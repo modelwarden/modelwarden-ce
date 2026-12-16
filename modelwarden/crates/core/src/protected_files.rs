@@ -157,9 +157,10 @@ impl ProtectedFiles {
             set.add_secret_dir(&directory.join("secrets"));
             set.add_secret(&directory.join("tls").join("key.pem"));
             set.add_secret(&directory.join(".audit-chain-signing-key"));
-            // Peer-cluster shared secret and sync state sidecar beside discovery dir.
+            // Peer-cluster shared secret, sync state sidecar, and saved peer CA certs beside discovery dir.
             set.add_secret(&directory.join(crate::config::PEER_CLUSTER_SECRET_FILE));
             set.add_secret(&directory.join(crate::config::PEER_CLUSTER_STATE_FILE));
+            set.add_dir(&directory.join("peers"));
         }
         // Discovery can contain an inline client key in legacy installs.
         set.add_secret(discovery_file);
@@ -237,6 +238,7 @@ impl ProtectedFiles {
         self.add_secret(&config_dir.join(".audit-chain-signing-key"));
         self.add_secret(&config_dir.join(crate::config::PEER_CLUSTER_SECRET_FILE));
         self.add_secret(&config_dir.join(crate::config::PEER_CLUSTER_STATE_FILE));
+        self.add_dir(&config_dir.join("peers"));
         self.add_file(&config_dir.join("license-state.json"));
         self.add_file(&config_dir.join("license-state.last-good.json"));
         self.add_file(&config_dir.join("license-state.corrupt.json"));
@@ -1479,10 +1481,16 @@ mod tests {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: Some(peer_key.clone()),
+                pinned_cert_sha256: None,
             });
         let anchored = ProtectedFiles::for_owner_modes(&root.join("client.json"), None, None)
             .with_config_anchored_secrets(&root.join("config.json"), &cfg);
         assert!(anchored.is_secret(&anchored_secret.to_string_lossy()));
         assert!(anchored.is_secret(&peer_key.to_string_lossy()));
+        let saved_peer_ca = root.join("peers").join("peer-a-ca.pem");
+        assert!(install.is_protected(&saved_peer_ca.to_string_lossy()));
+        assert!(!install.is_secret(&saved_peer_ca.to_string_lossy()));
+        assert!(anchored.is_protected(&saved_peer_ca.to_string_lossy()));
+        assert!(!anchored.is_secret(&saved_peer_ca.to_string_lossy()));
     }
 }

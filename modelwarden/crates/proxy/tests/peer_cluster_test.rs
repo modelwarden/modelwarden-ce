@@ -22,11 +22,13 @@ use mw_core::session_modes::Mode;
 use mw_core::types::{AuditEvent, ProviderFormat};
 use mw_proxy::client_discovery::{CLIENT_DISCOVERY_FILE_NAME, ClientDiscoveryGuard};
 use mw_proxy::peer_cluster::{
-    HEADER_PEER_NODE, HEADER_PEER_NONCE, HEADER_PEER_SIGNATURE, HEADER_PEER_TIMESTAMP,
-    InboundTlsTransport, PATH_PEER_CONFIG_BUNDLE, PATH_PEER_CONFIG_FORWARD, PATH_PEER_CONFIG_SYNC,
-    PATH_PEER_STATUS, PeerConfigBundleResponse, PeerConfigForwardRequest, PeerConfigSyncRequest,
-    PeerStatusResponse, live_status_snapshot, on_local_config_committed, pull_from_peer,
-    push_to_peers, resolve_conflict, sign_peer_request,
+    HEADER_PAIR_NONCE, HEADER_PAIR_SIGNATURE, HEADER_PAIR_TIMESTAMP, HEADER_PEER_NODE,
+    HEADER_PEER_NONCE, HEADER_PEER_SIGNATURE, HEADER_PEER_TIMESTAMP, InboundTlsTransport,
+    PATH_PEER_CONFIG_BUNDLE, PATH_PEER_CONFIG_FORWARD, PATH_PEER_CONFIG_SYNC, PATH_PEER_PAIR,
+    PATH_PEER_STATUS, PairWithCodeRequest, PeerConfigBundleResponse, PeerConfigForwardRequest,
+    PeerConfigSyncRequest, PeerStatusResponse, create_pairing_token, live_status_snapshot,
+    on_local_config_committed, pair_with_code, pull_from_peer, push_to_peers,
+    reconcile_peer_cluster_tick, resolve_conflict, sign_peer_request,
 };
 use mw_proxy::server::{AppState, build_router_with_config_path_and_kill_switch};
 use mw_proxy::tls_listener::{
@@ -68,6 +70,19 @@ fn generate_ecdsa_p256_localhost_pem() -> (Vec<u8>, Vec<u8>) {
     params
         .subject_alt_names
         .push(rcgen::SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let cert = params.self_signed(&key).expect("self-signed ECDSA cert");
+    (
+        encode_pem("CERTIFICATE", cert.der().as_ref()),
+        encode_pem("PRIVATE KEY", &key.serialize_der()),
+    )
+}
+
+fn generate_ecdsa_p256_docker_mismatched_san_pem() -> (Vec<u8>, Vec<u8>) {
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ECDSA P-256 keypair");
+    let mut params = rcgen::CertificateParams::new(vec!["unraid-selfsigned.internal".to_string()])
+        .expect("certificate params");
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
     let cert = params.self_signed(&key).expect("self-signed ECDSA cert");
     (
         encode_pem("CERTIFICATE", cert.der().as_ref()),
@@ -157,6 +172,32 @@ async fn spawn_peer_proxy(
     config.config_watch.enabled = false;
     config.logging.folder = dir.path().join("logs").display().to_string();
     config.audit.log_dir = dir.path().join("audit").display().to_string();
+
+    if let Some((ref cert_pem, ref key_pem)) = tls_pem
+        && config.proxy.tls.cert_path.trim().is_empty()
+    {
+        let tls_dir = dir.path().join("tls");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&tls_dir)
+                .expect("create private test tls dir");
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&tls_dir).expect("create test tls dir");
+        }
+        let cert_path = tls_dir.join("cert.pem");
+        let key_path = tls_dir.join("key.pem");
+        write_sensitive_file_sync(&cert_path, cert_pem).expect("write test cert.pem");
+        write_sensitive_file_sync(&key_path, key_pem).expect("write test key.pem");
+        config.proxy.tls.enabled = true;
+        config.proxy.tls.cert_path = cert_path.display().to_string();
+        config.proxy.tls.key_path = key_path.display().to_string();
+    }
 
     let bytes = serde_json::to_vec_pretty(&config).expect("serialize initial config");
     write_sensitive_file_sync(&config_path, &bytes).expect("write initial config");
@@ -302,6 +343,7 @@ async fn test_1_status_hmac_auth_replay_skew_and_client_json_auto_publish() {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             }];
         })
         .await;
@@ -434,6 +476,7 @@ async fn test_2_primary_to_replica_sync_preserves_machine_local_fields() {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             }];
             cfg.route.insert(
                 "fast-cluster-route".into(),
@@ -523,6 +566,7 @@ async fn test_3_replica_edit_forwarding_commits_on_primary_and_fans_out() {
                     enabled: true,
                     ca_cert_path: None,
                     client_api_key_file: None,
+                    pinned_cert_sha256: None,
                 },
                 PeerNodeConfig {
                     id: "replica-b".into(),
@@ -531,6 +575,7 @@ async fn test_3_replica_edit_forwarding_commits_on_primary_and_fans_out() {
                     enabled: true,
                     ca_cert_path: None,
                     client_api_key_file: None,
+                    pinned_cert_sha256: None,
                 },
             ];
         })
@@ -545,6 +590,7 @@ async fn test_3_replica_edit_forwarding_commits_on_primary_and_fans_out() {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             }];
             cfg.route.insert(
                 "claude-sonnet-4".into(),
@@ -633,6 +679,7 @@ async fn test_4_bidirectional_sync_divergence_conflict_and_resolution() {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             }];
         })
         .await;
@@ -645,6 +692,7 @@ async fn test_4_bidirectional_sync_divergence_conflict_and_resolution() {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             }];
         })
         .await;
@@ -964,6 +1012,7 @@ async fn test_5_provider_credentials_stripped_over_http_and_synced_over_verified
                     enabled: true,
                     ca_cert_path: Some(primary_ca_path.clone()),
                     client_api_key_file: None,
+                    pinned_cert_sha256: None,
                 },
                 PeerNodeConfig {
                     id: "tls-replica-opt-in".into(),
@@ -972,6 +1021,7 @@ async fn test_5_provider_credentials_stripped_over_http_and_synced_over_verified
                     enabled: true,
                     ca_cert_path: Some(primary_ca_path.clone()),
                     client_api_key_file: None,
+                    pinned_cert_sha256: None,
                 },
             ];
             cfg.safe_bash_commands = vec!["echo over-https".into()];
@@ -1023,6 +1073,7 @@ async fn test_5_provider_credentials_stripped_over_http_and_synced_over_verified
                 enabled: true,
                 ca_cert_path: Some(opt_in_ca_path.clone()),
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             }];
         })
         .await;
@@ -1064,6 +1115,7 @@ async fn test_6_live_runtime_session_coordination_replicates_immediately() {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             }];
         })
         .await;
@@ -1076,6 +1128,7 @@ async fn test_6_live_runtime_session_coordination_replicates_immediately() {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             }];
         })
         .await;
@@ -1433,6 +1486,7 @@ async fn test_7_bidirectional_asymmetric_scopes_status_and_multi_push_no_false_c
                 enabled: true,
                 ca_cert_path: Some(ca_a.clone()),
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             }];
         })
         .await;
@@ -1446,6 +1500,7 @@ async fn test_7_bidirectional_asymmetric_scopes_status_and_multi_push_no_false_c
                 enabled: true,
                 ca_cert_path: Some(ca_b.clone()),
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             }];
         })
         .await;
@@ -1599,4 +1654,480 @@ async fn test_7_bidirectional_asymmetric_scopes_status_and_multi_push_no_false_c
 
     peer_a.stop().await;
     peer_b.stop().await;
+}
+
+#[tokio::test]
+async fn test_8_two_click_cert_pinned_pairing_multi_peer_join_and_loopback_auto_convergence() {
+    use mw_core::config::PeerPairingTokenPayload;
+    use sha2::{Digest, Sha256};
+    use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+
+    let nas_tls_pem = generate_ecdsa_p256_docker_mismatched_san_pem();
+    let nas_leaf_der = CertificateDer::pem_slice_iter(&nas_tls_pem.0)
+        .next()
+        .expect("leaf cert")
+        .expect("parse leaf cert");
+    let expected_nas_fp = {
+        let digest = Sha256::digest(nas_leaf_der.as_ref());
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    };
+    let mut nas_cfg = ModelWardenConfig::default_valid();
+    nas_cfg.proxy.peer_cluster.enabled = false;
+    nas_cfg.proxy.peer_cluster.node_id = Some("NAS".into());
+    nas_cfg.audit_only = true;
+    let mut proxy_b = spawn_peer_proxy(nas_cfg, None, Some(nas_tls_pem.clone())).await;
+
+    let mut desktop_cfg = ModelWardenConfig::default_valid();
+    desktop_cfg.proxy.peer_cluster.enabled = false;
+    desktop_cfg.proxy.peer_cluster.node_id = Some("desktop-primary".into());
+    desktop_cfg.route.insert(
+        "desktop-initial-route".into(),
+        vec![ProviderConfig {
+            name: "openai".into(),
+            endpoint: "https://api.example.test/v1".into(),
+            model: "gpt-5.4".into(),
+            format: ProviderFormat::OpenAI,
+            ..ProviderConfig::default()
+        }],
+    );
+    let mut proxy_a = spawn_peer_proxy(desktop_cfg, None, None).await;
+
+    let nas_port = proxy_b.saved_config().await.proxy.port;
+    let host_header = format!("127.0.0.1:{nas_port}");
+    let first_token = create_pairing_token(&proxy_b.state, Some(&host_header), None)
+        .await
+        .expect("mint first pairing token");
+    assert_eq!(
+        first_token.base_url,
+        format!("https://127.0.0.1:{nas_port}")
+    );
+    assert_eq!(
+        first_token.cert_sha256.as_deref(),
+        Some(expected_nas_fp.as_str())
+    );
+    let decoded =
+        PeerPairingTokenPayload::decode(&first_token.pairing_code).expect("decode mwpair code");
+    assert_eq!(decoded.n, "NAS");
+
+    // 5 bad attempts must wipe the active pairing code.
+    for attempt in 0..5 {
+        let mut forged = decoded.clone();
+        forged.t = format!("{:064x}", attempt + 1);
+        let forged_code = forged.encode().expect("encode forged pairing code");
+        let err = pair_with_code(
+            &proxy_a.state,
+            PairWithCodeRequest {
+                pairing_code: forged_code,
+                priority: 2,
+                sync_topology: PeerSyncTopology::Bidirectional,
+                scopes: None,
+                override_base_url: None,
+                peer_id_override: None,
+            },
+        )
+        .await
+        .expect_err("forged one-time token must be rejected");
+        assert!(err.contains("401") || err.contains("invalid"));
+    }
+    let wiped_err = pair_with_code(
+        &proxy_a.state,
+        PairWithCodeRequest {
+            pairing_code: first_token.pairing_code.clone(),
+            priority: 2,
+            sync_topology: PeerSyncTopology::Bidirectional,
+            scopes: None,
+            override_base_url: None,
+            peer_id_override: None,
+        },
+    )
+    .await
+    .expect_err("active pairing token must be wiped after 5 failed attempts");
+    assert!(wiped_err.contains("403") || wiped_err.contains("No active pairing code"));
+
+    // MITM rejection on wrong leaf certificate fingerprint.
+    let rogue_tls_pem = generate_ecdsa_p256_docker_mismatched_san_pem();
+    let mut rogue_proxy = spawn_peer_proxy(
+        ModelWardenConfig::default_valid(),
+        None,
+        Some(rogue_tls_pem),
+    )
+    .await;
+    let fresh_token = create_pairing_token(&proxy_b.state, Some(&host_header), None)
+        .await
+        .expect("mint fresh pairing token");
+    let mitm_err = pair_with_code(
+        &proxy_a.state,
+        PairWithCodeRequest {
+            pairing_code: fresh_token.pairing_code.clone(),
+            priority: 2,
+            sync_topology: PeerSyncTopology::Bidirectional,
+            scopes: None,
+            override_base_url: Some(rogue_proxy.base_url.clone()),
+            peer_id_override: None,
+        },
+    )
+    .await
+    .expect_err("MITM proxy presenting wrong certificate must fail pinned TLS handshake");
+    assert!(mitm_err.contains("Could not reach peer"));
+    rogue_proxy.stop().await;
+
+    // Cert-pinned 2-click pairing succeeds despite missing IP SAN & CA:FALSE.
+    let summary = pair_with_code(
+        &proxy_a.state,
+        PairWithCodeRequest {
+            pairing_code: fresh_token.pairing_code.clone(),
+            priority: 2,
+            sync_topology: PeerSyncTopology::Bidirectional,
+            scopes: None,
+            override_base_url: None,
+            peer_id_override: None,
+        },
+    )
+    .await
+    .expect("cert-pinned pairing must succeed");
+    assert!(summary.contains("NAS") && summary.contains("online and in sync"));
+
+    // Single-use replay rejected.
+    let replay_err = pair_with_code(
+        &proxy_a.state,
+        PairWithCodeRequest {
+            pairing_code: fresh_token.pairing_code.clone(),
+            priority: 2,
+            sync_topology: PeerSyncTopology::Bidirectional,
+            scopes: None,
+            override_base_url: None,
+            peer_id_override: None,
+        },
+    )
+    .await
+    .expect_err("consumed pairing code must fail");
+    assert!(replay_err.contains("403") || replay_err.contains("401"));
+
+    let a_saved = proxy_a.saved_config().await;
+    let b_saved = proxy_b.saved_config().await;
+    assert_eq!(a_saved.proxy.peer_cluster.peers.len(), 1);
+    assert_eq!(
+        a_saved.proxy.peer_cluster.peers[0]
+            .pinned_cert_sha256
+            .as_deref(),
+        Some(expected_nas_fp.as_str())
+    );
+    assert!(
+        a_saved.proxy.peer_cluster.peers[0]
+            .ca_cert_path
+            .as_ref()
+            .is_some_and(|p| p.exists())
+    );
+    assert!(b_saved.route.contains_key("desktop-initial-route"));
+    assert!(b_saved.audit_only);
+
+    // Loopback 3-way auto-convergence: NAS edit -> Desktop auto-pulls.
+    proxy_b
+        .update_config_and_save(|cfg| {
+            cfg.route.insert(
+                "nas-added-route".into(),
+                vec![ProviderConfig {
+                    name: "openai".into(),
+                    endpoint: "https://api.example.test/v1".into(),
+                    model: "gpt-5.4-mini".into(),
+                    format: ProviderFormat::OpenAI,
+                    ..ProviderConfig::default()
+                }],
+            );
+        })
+        .await;
+    reconcile_peer_cluster_tick(&proxy_a.state).await;
+    assert!(
+        proxy_a
+            .saved_config()
+            .await
+            .route
+            .contains_key("nas-added-route")
+    );
+
+    // Offline Desktop edit while NAS stayed on baseline -> auto-pushes without conflict.
+    proxy_a
+        .update_config_and_save(|cfg| {
+            cfg.route.insert(
+                "desktop-offline-route".into(),
+                vec![ProviderConfig {
+                    name: "openai".into(),
+                    endpoint: "https://api.example.test/v1".into(),
+                    model: "gpt-5.4".into(),
+                    format: ProviderFormat::OpenAI,
+                    ..ProviderConfig::default()
+                }],
+            );
+        })
+        .await;
+    reconcile_peer_cluster_tick(&proxy_a.state).await;
+    assert!(
+        proxy_b
+            .saved_config()
+            .await
+            .route
+            .contains_key("desktop-offline-route")
+    );
+    assert!(!proxy_a.state.peer_cluster.sync_state().conflict_paused);
+
+    // 3rd-node join reuses Desktop's existing cluster secret.
+    let mut node_c_cfg = ModelWardenConfig::default_valid();
+    node_c_cfg.proxy.peer_cluster.enabled = false;
+    node_c_cfg.proxy.peer_cluster.node_id = Some("laptop-peer".into());
+    let mut proxy_c = spawn_peer_proxy(node_c_cfg, None, None).await;
+    let c_token = create_pairing_token(&proxy_c.state, None, None)
+        .await
+        .expect("mint pairing token on Proxy C");
+    pair_with_code(
+        &proxy_a.state,
+        PairWithCodeRequest {
+            pairing_code: c_token.pairing_code,
+            priority: 1,
+            sync_topology: PeerSyncTopology::Bidirectional,
+            scopes: None,
+            override_base_url: None,
+            peer_id_override: None,
+        },
+    )
+    .await
+    .expect("3rd node join must succeed");
+    let secret_a = std::fs::read_to_string(proxy_a.dir().join(PEER_CLUSTER_SECRET_FILE)).unwrap();
+    let secret_c = std::fs::read_to_string(proxy_c.dir().join(PEER_CLUSTER_SECRET_FILE)).unwrap();
+    assert_eq!(secret_a.trim(), secret_c.trim());
+
+    let final_health = proxy_a
+        .state
+        .peer_cluster
+        .probe_all_peers(&proxy_a.state)
+        .await;
+    assert_eq!(final_health.len(), 2);
+    assert!(
+        final_health
+            .iter()
+            .all(|h| h.healthy && h.in_sync == Some(true))
+    );
+
+    let _ = (
+        PATH_PEER_PAIR,
+        HEADER_PAIR_TIMESTAMP,
+        HEADER_PAIR_NONCE,
+        HEADER_PAIR_SIGNATURE,
+    );
+
+    proxy_a.stop().await;
+    proxy_b.stop().await;
+    proxy_c.stop().await;
+}
+
+#[tokio::test]
+async fn test_9_cursor_advance_secret_rollback_and_mixed_tls_creds() {
+    use mw_core::config::PeerPairingTokenPayload;
+    use mw_proxy::peer_cluster::PeerPairEnrollRequest;
+
+    // 1. Mutual Bidirectional pull -> probe cursor advance -> subsequent edit without false conflict.
+    let mut cfg_a = ModelWardenConfig::default_valid();
+    cfg_a.proxy.peer_cluster.enabled = true;
+    cfg_a.proxy.peer_cluster.node_id = Some("mutual-a".into());
+    cfg_a.proxy.peer_cluster.sync_topology = PeerSyncTopology::Bidirectional;
+    cfg_a.provider_accounts.insert(
+        "openai".into(),
+        ProviderAccountConfig {
+            display_name: "OpenAI".into(),
+            api_key: "sk-must-not-leak-mixed-tls-9999".into(),
+            api_keys: Vec::new(),
+            api_key_ref: None,
+            api_key_refs: Vec::new(),
+            auth: None,
+            transports: std::collections::BTreeMap::from([(
+                "default".into(),
+                ProviderTransportConfig {
+                    endpoint: "https://api.example.test/v1".into(),
+                    format: ProviderFormat::OpenAI,
+                    auth_style: ProviderAuthStyle::Bearer,
+                    post_quantum_key_exchange: None,
+                },
+            )]),
+        },
+    );
+    let mut proxy_a = spawn_peer_proxy(cfg_a, Some(CLUSTER_SECRET), None).await;
+
+    let mut cfg_b = ModelWardenConfig::default_valid();
+    cfg_b.proxy.peer_cluster.enabled = true;
+    cfg_b.proxy.peer_cluster.node_id = Some("mutual-b".into());
+    cfg_b.proxy.peer_cluster.sync_topology = PeerSyncTopology::Bidirectional;
+    let mut proxy_b = spawn_peer_proxy(cfg_b, Some(CLUSTER_SECRET), None).await;
+
+    proxy_a
+        .update_config_and_save(|cfg| {
+            cfg.proxy.peer_cluster.peers = vec![PeerNodeConfig {
+                id: "peer-slot-b".into(),
+                base_url: proxy_b.base_url.clone(),
+                priority: 1,
+                enabled: true,
+                ca_cert_path: None,
+                client_api_key_file: None,
+                pinned_cert_sha256: None,
+            }];
+        })
+        .await;
+    proxy_b
+        .update_config_and_save(|cfg| {
+            cfg.proxy.peer_cluster.peers = vec![PeerNodeConfig {
+                id: "peer-slot-a".into(),
+                base_url: proxy_a.base_url.clone(),
+                priority: 1,
+                enabled: true,
+                ca_cert_path: None,
+                client_api_key_file: None,
+                pinned_cert_sha256: None,
+            }];
+        })
+        .await;
+
+    push_to_peers(&proxy_a.state, None, true)
+        .await
+        .expect("initial mutual push D1");
+    let _ = proxy_b
+        .state
+        .peer_cluster
+        .probe_all_peers(&proxy_b.state)
+        .await;
+
+    proxy_b
+        .update_config_and_save(|cfg| {
+            cfg.allowlist.push("mutual_edit_d2".into());
+        })
+        .await;
+    reconcile_peer_cluster_tick(&proxy_a.state).await;
+    assert!(
+        proxy_a
+            .saved_config()
+            .await
+            .allowlist
+            .contains(&"mutual_edit_d2".to_string())
+    );
+
+    let b_health = proxy_b
+        .state
+        .peer_cluster
+        .probe_all_peers(&proxy_b.state)
+        .await;
+    assert_eq!(b_health[0].in_sync, Some(true));
+
+    proxy_b
+        .update_config_and_save(|cfg| {
+            cfg.allowlist.push("mutual_edit_d3".into());
+        })
+        .await;
+    reconcile_peer_cluster_tick(&proxy_b.state).await;
+    assert!(!proxy_b.state.peer_cluster.sync_state().conflict_paused);
+    assert!(!proxy_a.state.peer_cluster.sync_state().conflict_paused);
+    assert!(
+        proxy_a
+            .saved_config()
+            .await
+            .allowlist
+            .contains(&"mutual_edit_d3".to_string())
+    );
+
+    // 2. Existing HTTP peer clamps `provider_credentials` when pairing a new HTTPS peer.
+    let tls_pem_c = generate_ecdsa_p256_docker_mismatched_san_pem();
+    let mut cfg_c = ModelWardenConfig::default_valid();
+    cfg_c.proxy.peer_cluster.node_id = Some("https-node-c".into());
+    let mut proxy_c = spawn_peer_proxy(cfg_c, None, Some(tls_pem_c)).await;
+    let c_port = proxy_c.saved_config().await.proxy.port;
+    let c_token = create_pairing_token(&proxy_c.state, Some(&format!("127.0.0.1:{c_port}")), None)
+        .await
+        .expect("mint pairing code on C");
+
+    pair_with_code(
+        &proxy_a.state,
+        PairWithCodeRequest {
+            pairing_code: c_token.pairing_code,
+            priority: 2,
+            sync_topology: PeerSyncTopology::Bidirectional,
+            scopes: Some(PeerSyncScopes {
+                provider_credentials: true,
+                ..PeerSyncScopes::default()
+            }),
+            override_base_url: None,
+            peer_id_override: None,
+        },
+    )
+    .await
+    .expect("pairing HTTPS peer C while HTTP peer B exists must clamp creds");
+
+    let a_after_c = proxy_a.saved_config().await;
+    let c_after_pair = proxy_c.saved_config().await;
+    assert!(!a_after_c.proxy.peer_cluster.scopes.provider_credentials);
+    assert!(!c_after_pair.proxy.peer_cluster.scopes.provider_credentials);
+    assert!(
+        c_after_pair
+            .provider_accounts
+            .get("openai")
+            .is_some_and(|acct| acct.api_key.is_empty())
+    );
+    let post_c_health = proxy_a
+        .state
+        .peer_cluster
+        .probe_all_peers(&proxy_a.state)
+        .await;
+    assert!(
+        post_c_health
+            .iter()
+            .all(|h| h.healthy && h.in_sync == Some(true))
+    );
+
+    // 3. `handle_peer_pair` preserves existing `peer-cluster.secret` if config validation fails.
+    let existing_secret = "existing-cluster-secret-must-survive-failed-pair-0123456789";
+    let mut cfg_d = ModelWardenConfig::default_valid();
+    cfg_d.proxy.peer_cluster.node_id = Some("node-d".into());
+    let mut proxy_d = spawn_peer_proxy(cfg_d, Some(existing_secret), None).await;
+    let d_token = create_pairing_token(&proxy_d.state, None, None)
+        .await
+        .expect("mint pairing code on D");
+    let decoded_d = PeerPairingTokenPayload::decode(&d_token.pairing_code).unwrap();
+
+    let mut bad_cfg = ModelWardenConfig::default_valid();
+    bad_cfg.thresholds.allow_below = 0.9;
+    bad_cfg.thresholds.deny_above = 0.2;
+    let bad_bundle = extract_portable_bundle(&bad_cfg, &PeerSyncScopes::default());
+    let bad_digest = bundle_digest(&bad_bundle);
+    let bad_req = PeerPairEnrollRequest {
+        sender_node_id: "bad-sender".into(),
+        cluster_shared_secret: "replacement-secret-that-must-not-overwrite-disk-999999".into(),
+        requested_topology: PeerSyncTopology::Bidirectional,
+        scopes: PeerSyncScopes::default(),
+        initial_bundle: Some(bad_bundle),
+        initial_bundle_digest: Some(bad_digest),
+    };
+    let body = serde_json::to_vec(&bad_req).unwrap();
+    let ts = now_secs_i64();
+    let nonce = "rollback-nonce-1";
+    let sig = sign_peer_request(&decoded_d.t, "POST", PATH_PEER_PAIR, ts, nonce, &body);
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{}{}", proxy_d.base_url, PATH_PEER_PAIR))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(HEADER_PAIR_TIMESTAMP, ts.to_string())
+        .header(HEADER_PAIR_NONCE, nonce)
+        .header(HEADER_PAIR_SIGNATURE, sig)
+        .body(body)
+        .send()
+        .await
+        .expect("send invalid pair payload");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let disk_secret = std::fs::read_to_string(proxy_d.dir().join(PEER_CLUSTER_SECRET_FILE))
+        .expect("read existing secret");
+    assert_eq!(disk_secret.trim(), existing_secret);
+
+    proxy_a.stop().await;
+    proxy_b.stop().await;
+    proxy_c.stop().await;
+    proxy_d.stop().await;
 }

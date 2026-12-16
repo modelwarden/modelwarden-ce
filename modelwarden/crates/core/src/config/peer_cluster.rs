@@ -23,6 +23,12 @@ pub const PEER_CLUSTER_SECRET_FILE: &str = "peer-cluster.secret";
 /// Persistent peer-cluster sync state sidecar anchored beside `config.json`.
 pub const PEER_CLUSTER_STATE_FILE: &str = "peer-cluster-state.json";
 
+/// Prefix for portable cert-pinned one-time pairing codes (`mwpair_<base64url>`).
+pub const PEER_PAIRING_CODE_PREFIX: &str = "mwpair_";
+
+/// Maximum accepted character length of an encoded `mwpair_...` pairing code.
+pub const PEER_PAIRING_CODE_MAX_LEN: usize = 4096;
+
 /// Built-in owner-only heuristic rows that are NEVER exported in portable
 /// config bundles and NEVER overwritten during inbound peer sync.
 pub const PEER_SYNC_OWNER_ONLY_ROWS: [&str; 3] = [
@@ -139,6 +145,10 @@ pub struct PeerNodeConfig {
     pub ca_cert_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_api_key_file: Option<PathBuf>,
+    /// Optional SHA-256 hex fingerprint (64 hex chars) pinning the peer's TLS
+    /// leaf certificate DER (populated automatically by `mwpair_...` pairing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_cert_sha256: Option<String>,
 }
 
 impl PeerNodeConfig {
@@ -192,6 +202,235 @@ pub fn is_valid_peer_node_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Validate a 64-character hexadecimal SHA-256 digest / 256-bit hex secret.
+pub fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Generate a 256-bit (64 lowercase hex char) CSPRNG secret for peer-cluster
+/// HMAC auth or one-time pairing codes.
+pub fn generate_peer_hex_secret() -> Result<zeroize::Zeroizing<String>, String> {
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(bytes.as_mut())
+        .map_err(|error| format!("OS CSPRNG unavailable for peer secret generation: {error}"))?;
+    let mut out = String::with_capacity(64);
+    for byte in bytes.iter() {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(zeroize::Zeroizing::new(out))
+}
+
+/// Portable one-time pairing payload encoded inside `mwpair_<base64url(JSON)>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerPairingTokenPayload {
+    /// Format version (currently `1`).
+    pub v: u8,
+    /// Reachable `http://` or `https://` base URL of the receiving peer proxy.
+    pub u: String,
+    /// Stable node identifier of the receiving peer proxy.
+    pub n: String,
+    /// Optional 64-hex SHA-256 fingerprint of the receiver's active TLS leaf
+    /// certificate DER (present whenever receiver listens on `https://`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp: Option<String>,
+    /// 256-bit (64-hex) single-use pairing secret held in receiver RAM.
+    pub t: String,
+    /// Expiration timestamp in Unix epoch seconds.
+    pub exp: u64,
+}
+
+fn validate_pairing_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("pairing URL must not be empty".into());
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("pairing URL must not contain whitespace or control characters".into());
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("pairing URL must start with http:// or https://".into());
+    }
+    let parsed =
+        url::Url::parse(trimmed).map_err(|_| "pairing URL is not valid HTTP(S)".to_string())?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("pairing URL must include a non-empty host".into());
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || url_authority_has_userinfo(trimmed)
+    {
+        return Err("pairing URL must not contain embedded credentials".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("pairing URL must not include a query string or fragment".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn encode_base64url_nopad(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[(n & 0x3f) as usize] as char);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            out.push(B64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        }
+        _ => {}
+    }
+    out
+}
+
+fn decode_base64url_char(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64url(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim_end_matches('=');
+    let pad_len = input.len() - trimmed.len();
+    if pad_len > 2 {
+        return Err("invalid base64url padding".into());
+    }
+    if pad_len > 0 && !input.len().is_multiple_of(4) {
+        return Err("invalid padded base64url length".into());
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 == 1 {
+        return Err("invalid base64url length".into());
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        let a = decode_base64url_char(chunk[0]).ok_or("invalid base64url character")?;
+        let b = decode_base64url_char(chunk[1]).ok_or("invalid base64url character")?;
+        let c = decode_base64url_char(chunk[2]).ok_or("invalid base64url character")?;
+        let d = decode_base64url_char(chunk[3]).ok_or("invalid base64url character")?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+    }
+    match chunks.remainder() {
+        [] => {}
+        [c0, c1] => {
+            let a = decode_base64url_char(*c0).ok_or("invalid base64url character")?;
+            let b = decode_base64url_char(*c1).ok_or("invalid base64url character")?;
+            if (b & 0x0f) != 0 {
+                return Err("non-canonical trailing base64url bits".into());
+            }
+            out.push((a << 2) | (b >> 4));
+        }
+        [c0, c1, c2] => {
+            let a = decode_base64url_char(*c0).ok_or("invalid base64url character")?;
+            let b = decode_base64url_char(*c1).ok_or("invalid base64url character")?;
+            let c = decode_base64url_char(*c2).ok_or("invalid base64url character")?;
+            if (c & 0x03) != 0 {
+                return Err("non-canonical trailing base64url bits".into());
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+        _ => return Err("invalid base64url length".into()),
+    }
+    Ok(out)
+}
+
+impl PeerPairingTokenPayload {
+    /// Validate and normalize fields in place (lowercase hex for `fp` and `t`,
+    /// stripped trailing `/` on `u`).
+    pub fn validate_and_normalize(&mut self) -> Result<(), String> {
+        if self.v != 1 {
+            return Err(format!("unsupported pairing code version {}", self.v));
+        }
+        self.u = validate_pairing_base_url(&self.u)?;
+        let node = self.n.trim().to_string();
+        if !is_valid_peer_node_id(&node) {
+            return Err("pairing node_id must be 1..=64 ASCII [A-Za-z0-9._-] characters".into());
+        }
+        self.n = node;
+        if let Some(fp) = &self.fp {
+            let clean_fp = fp.trim();
+            if !is_valid_sha256_hex(clean_fp) {
+                return Err("pairing certificate fingerprint must be 64 hex characters".into());
+            }
+            if !self.u.starts_with("https://") {
+                return Err("pairing certificate fingerprint requires an https:// URL".into());
+            }
+            self.fp = Some(clean_fp.to_ascii_lowercase());
+        }
+        let clean_t = self.t.trim();
+        if !is_valid_sha256_hex(clean_t) {
+            return Err("pairing one-time secret must be 64 hex characters".into());
+        }
+        self.t = clean_t.to_ascii_lowercase();
+        if self.exp == 0 {
+            return Err("pairing expiration timestamp must be non-zero".into());
+        }
+        Ok(())
+    }
+
+    /// Encode this pairing payload into a canonical `mwpair_<base64url>` string.
+    pub fn encode(&self) -> Result<String, String> {
+        let mut normalized = self.clone();
+        normalized.validate_and_normalize()?;
+        let json_bytes = serde_json::to_vec(&normalized)
+            .map_err(|error| format!("failed to serialize pairing code: {error}"))?;
+        let encoded = format!(
+            "{PEER_PAIRING_CODE_PREFIX}{}",
+            encode_base64url_nopad(&json_bytes)
+        );
+        if encoded.len() > PEER_PAIRING_CODE_MAX_LEN {
+            return Err("encoded pairing code exceeds maximum allowed length".into());
+        }
+        Ok(encoded)
+    }
+
+    /// Decode and validate a `mwpair_...` pairing code string.
+    pub fn decode(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("pairing code is empty".into());
+        }
+        if trimmed.len() > PEER_PAIRING_CODE_MAX_LEN {
+            return Err("pairing code exceeds maximum allowed length".into());
+        }
+        let body = trimmed
+            .strip_prefix(PEER_PAIRING_CODE_PREFIX)
+            .ok_or_else(|| format!("pairing code must start with '{PEER_PAIRING_CODE_PREFIX}'"))?;
+        let json_bytes = decode_base64url(body)?;
+        let mut payload: Self = serde_json::from_slice(&json_bytes)
+            .map_err(|error| format!("invalid pairing code payload: {error}"))?;
+        payload.validate_and_normalize()?;
+        Ok(payload)
+    }
 }
 
 fn is_empty_or_invalid_path(path: &Path) -> bool {
@@ -312,6 +551,18 @@ impl PeerClusterConfig {
                 && is_empty_or_invalid_path(api_key_file)
             {
                 errors.push(format!("{prefix}.client_api_key_file must not be empty"));
+            }
+            if let Some(fp) = &peer.pinned_cert_sha256 {
+                if !is_valid_sha256_hex(fp) {
+                    errors.push(format!(
+                        "{prefix}.pinned_cert_sha256 must be 64 hexadecimal SHA-256 characters"
+                    ));
+                }
+                if !peer.base_url.starts_with("https://") {
+                    errors.push(format!(
+                        "{prefix}.pinned_cert_sha256 requires an https:// base_url"
+                    ));
+                }
             }
         }
         errors
@@ -1466,6 +1717,7 @@ mod tests {
                 enabled: true,
                 ca_cert_path: Some(PathBuf::from("/etc/mw/ca.pem")),
                 client_api_key_file: Some(PathBuf::from("/etc/mw/peer1.key")),
+                pinned_cert_sha256: None,
             }],
             ..PeerClusterConfig::default()
         };
@@ -1510,6 +1762,7 @@ mod tests {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             }];
             assert!(
                 !bad.validate().is_empty(),
@@ -1527,6 +1780,7 @@ mod tests {
                     enabled: true,
                     ca_cert_path: None,
                     client_api_key_file: None,
+                    pinned_cert_sha256: None,
                 },
                 PeerNodeConfig {
                     id: "dup".into(),
@@ -1535,6 +1789,7 @@ mod tests {
                     enabled: true,
                     ca_cert_path: None,
                     client_api_key_file: None,
+                    pinned_cert_sha256: None,
                 },
             ],
             ..PeerClusterConfig::default()
@@ -1550,6 +1805,7 @@ mod tests {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             }],
             ..PeerClusterConfig::default()
         };
@@ -1574,6 +1830,7 @@ mod tests {
                     enabled: true,
                     ca_cert_path: None,
                     client_api_key_file: None,
+                    pinned_cert_sha256: None,
                 }],
                 ..PeerClusterConfig::default()
             };
@@ -2084,6 +2341,193 @@ mod tests {
             assert_eq!(
                 state_b.last_synced_digest.as_deref(),
                 Some(final_b.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_cert_sha256_validation_and_serde_omission() {
+        let valid_fp = "a".repeat(64);
+        let ok = PeerClusterConfig {
+            peers: vec![PeerNodeConfig {
+                id: "nas".into(),
+                base_url: "https://nas.example.test:3758".into(),
+                priority: 2,
+                enabled: true,
+                ca_cert_path: None,
+                client_api_key_file: None,
+                pinned_cert_sha256: Some(valid_fp.clone()),
+            }],
+            ..PeerClusterConfig::default()
+        };
+        assert!(ok.validate().is_empty());
+
+        let plain = PeerNodeConfig {
+            id: "nas".into(),
+            base_url: "https://nas.example.test:3758".into(),
+            priority: 2,
+            enabled: true,
+            ca_cert_path: None,
+            client_api_key_file: None,
+            pinned_cert_sha256: None,
+        };
+        let encoded = serde_json::to_value(&plain).unwrap();
+        assert!(encoded.get("pinned_cert_sha256").is_none());
+
+        for (url, fp) in [
+            ("https://nas.example.test:3758", "abcd".to_string()),
+            ("https://nas.example.test:3758", "z".repeat(64)),
+            ("http://nas.example.test:3758", valid_fp),
+        ] {
+            let bad = PeerClusterConfig {
+                peers: vec![PeerNodeConfig {
+                    id: "nas".into(),
+                    base_url: url.into(),
+                    priority: 2,
+                    enabled: true,
+                    ca_cert_path: None,
+                    client_api_key_file: None,
+                    pinned_cert_sha256: Some(fp),
+                }],
+                ..PeerClusterConfig::default()
+            };
+            assert!(
+                !bad.validate().is_empty(),
+                "invalid pinned_cert_sha256 on {url} must fail validation"
+            );
+        }
+    }
+
+    #[test]
+    fn pairing_code_roundtrip_and_tamper_rejection_seeded_sweep() {
+        const PAIR_SEED: u64 = 0x4D57_5041_4952_0001;
+        let mut rng = SplitMix64::new(PAIR_SEED);
+        let hex_chars = b"0123456789abcdefABCDEF";
+        let id_chars = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+
+        for case in 0..200 {
+            let use_tls = rng.next_bool();
+            let port = 1024 + (rng.next_range(60_000) as u16);
+            let host = match rng.next_range(3) {
+                0 => format!(
+                    "192.168.{}.{}",
+                    rng.next_range(255),
+                    1 + rng.next_range(254)
+                ),
+                1 => format!("peer-{case}.example.test"),
+                _ => "[fd00::1]".to_string(),
+            };
+            let trailing = if rng.next_bool() { "/" } else { "" };
+            let url = format!(
+                "{}://{}:{}{}",
+                if use_tls { "https" } else { "http" },
+                host,
+                port,
+                trailing
+            );
+            let node_len = 1 + rng.next_range(32);
+            let node_id: String = (0..node_len)
+                .map(|_| id_chars[rng.next_range(id_chars.len())] as char)
+                .collect();
+            let secret: String = (0..64)
+                .map(|_| hex_chars[rng.next_range(hex_chars.len())] as char)
+                .collect();
+            let fp = if use_tls && rng.next_bool() {
+                Some(
+                    (0..64)
+                        .map(|_| hex_chars[rng.next_range(hex_chars.len())] as char)
+                        .collect::<String>(),
+                )
+            } else {
+                None
+            };
+            let exp = 1_800_000_000u64 + (rng.next_u64() % 1_000_000);
+
+            let payload = PeerPairingTokenPayload {
+                v: 1,
+                u: url.clone(),
+                n: node_id.clone(),
+                fp: fp.clone(),
+                t: secret.clone(),
+                exp,
+            };
+            let code = payload
+                .encode()
+                .unwrap_or_else(|e| panic!("seed={PAIR_SEED:#x} case={case}: encode failed: {e}"));
+            assert!(code.starts_with(PEER_PAIRING_CODE_PREFIX));
+
+            let padded = match (code.len() - PEER_PAIRING_CODE_PREFIX.len()) % 4 {
+                2 => format!("  {code}==\n"),
+                3 => format!("\t{code}=\r\n"),
+                _ => format!(" {code} "),
+            };
+            let decoded = PeerPairingTokenPayload::decode(&padded)
+                .unwrap_or_else(|e| panic!("seed={PAIR_SEED:#x} case={case}: decode failed: {e}"));
+            assert_eq!(decoded.v, 1, "seed={PAIR_SEED:#x} case={case}");
+            assert_eq!(
+                decoded.u,
+                url.trim_end_matches('/'),
+                "seed={PAIR_SEED:#x} case={case}"
+            );
+            assert_eq!(decoded.n, node_id, "seed={PAIR_SEED:#x} case={case}");
+            assert_eq!(
+                decoded.fp,
+                fp.as_deref().map(str::to_ascii_lowercase),
+                "seed={PAIR_SEED:#x} case={case}"
+            );
+            assert_eq!(
+                decoded.t,
+                secret.to_ascii_lowercase(),
+                "seed={PAIR_SEED:#x} case={case}"
+            );
+            assert_eq!(decoded.exp, exp, "seed={PAIR_SEED:#x} case={case}");
+
+            let wrong_prefix = code.replacen(PEER_PAIRING_CODE_PREFIX, "mwbad_", 1);
+            assert!(
+                PeerPairingTokenPayload::decode(&wrong_prefix).is_err(),
+                "seed={PAIR_SEED:#x} case={case}: wrong prefix must fail"
+            );
+
+            let bad_b64 = format!("{code}!");
+            assert!(
+                PeerPairingTokenPayload::decode(&bad_b64).is_err(),
+                "seed={PAIR_SEED:#x} case={case}: invalid base64 char must fail"
+            );
+        }
+
+        let valid_secret = "0".repeat(64);
+        let valid_fp = "f".repeat(64);
+        for bad_json in [
+            format!(
+                r#"{{"v":2,"u":"https://p.example.test","n":"nas","t":"{valid_secret}","exp":100}}"#
+            ),
+            format!(
+                r#"{{"v":1,"u":"http://p.example.test","n":"nas","fp":"{valid_fp}","t":"{valid_secret}","exp":100}}"#
+            ),
+            format!(
+                r#"{{"v":1,"u":"https://user:pass@p.example.test","n":"nas","t":"{valid_secret}","exp":100}}"#
+            ),
+            format!(
+                r#"{{"v":1,"u":"https://p.example.test?x=1","n":"nas","t":"{valid_secret}","exp":100}}"#
+            ),
+            format!(
+                r#"{{"v":1,"u":"https://p.example.test","n":"bad/id","t":"{valid_secret}","exp":100}}"#
+            ),
+            r#"{"v":1,"u":"https://p.example.test","n":"nas","t":"short","exp":100}"#.to_string(),
+            format!(
+                r#"{{"v":1,"u":"https://p.example.test","n":"nas","t":"{valid_secret}","exp":0}}"#
+            ),
+            format!(
+                r#"{{"v":1,"u":"https://p.example.test","n":"nas","t":"{valid_secret}","exp":100,"extra":1}}"#
+            ),
+        ] {
+            let crafted = format!(
+                "{PEER_PAIRING_CODE_PREFIX}{}",
+                encode_base64url_nopad(bad_json.as_bytes())
+            );
+            assert!(
+                PeerPairingTokenPayload::decode(&crafted).is_err(),
+                "malformed payload must fail decode: {bad_json}"
             );
         }
     }

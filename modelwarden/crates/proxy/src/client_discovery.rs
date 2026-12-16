@@ -311,6 +311,9 @@ fn render(config: &ModelWardenConfig, identity: &DiscoveryIdentity) -> Vec<u8> {
             if let Some(ca_cert_path) = &peer.ca_cert_path {
                 entry.insert("ca_cert_path".into(), json!(ca_cert_path));
             }
+            if let Some(pinned_cert_sha256) = &peer.pinned_cert_sha256 {
+                entry.insert("pinned_cert_sha256".into(), json!(pinned_cert_sha256));
+            }
             if let Some(api_key_file) = &peer.client_api_key_file {
                 entry.insert(
                     "client_key".into(),
@@ -610,6 +613,7 @@ mod failover_endpoints_tests {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             },
             // Duplicate of manual failover with trailing slash -> must be deduplicated
             PeerNodeConfig {
@@ -619,6 +623,7 @@ mod failover_endpoints_tests {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             },
             // Priority-1 load-balanced peer
             PeerNodeConfig {
@@ -628,6 +633,7 @@ mod failover_endpoints_tests {
                 enabled: true,
                 ca_cert_path: Some(PathBuf::from("/etc/modelwarden/cluster-ca.pem")),
                 client_api_key_file: Some(peer_key_file.clone()),
+                pinned_cert_sha256: Some("a".repeat(64)),
             },
             // Priority-2 standby peer
             PeerNodeConfig {
@@ -637,6 +643,7 @@ mod failover_endpoints_tests {
                 enabled: true,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             },
             // Disabled peer -> must be omitted
             PeerNodeConfig {
@@ -646,6 +653,7 @@ mod failover_endpoints_tests {
                 enabled: false,
                 ca_cert_path: None,
                 client_api_key_file: None,
+                pinned_cert_sha256: None,
             },
         ];
 
@@ -671,6 +679,7 @@ mod failover_endpoints_tests {
                 "base_url": "https://peer-lb.example.test:3758",
                 "priority": 1,
                 "ca_cert_path": "/etc/modelwarden/cluster-ca.pem",
+                "pinned_cert_sha256": "a".repeat(64),
                 "client_key": {"kind": "file", "path": peer_key_file},
             })
         );
@@ -700,6 +709,7 @@ mod failover_endpoints_tests {
             enabled: true,
             ca_cert_path: None,
             client_api_key_file: None,
+            pinned_cert_sha256: None,
         }];
 
         let discovery = ClientDiscovery::default();

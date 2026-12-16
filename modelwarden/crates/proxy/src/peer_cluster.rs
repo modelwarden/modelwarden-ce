@@ -36,9 +36,9 @@ use mw_core::approvals::{
 };
 use mw_core::config::{
     InboundSyncOutcome, ModelWardenConfig, PeerClusterConfig, PeerConflictResolution,
-    PeerNodeConfig, PeerSyncScopes, PeerSyncState, PeerSyncTopology, PortableConfigBundle,
-    bundle_digest, evaluate_inbound_sync, extract_portable_bundle, is_valid_peer_node_id,
-    merge_portable_bundle, portable_digest,
+    PeerNodeConfig, PeerPairingTokenPayload, PeerSyncScopes, PeerSyncState, PeerSyncTopology,
+    PortableConfigBundle, bundle_digest, evaluate_inbound_sync, extract_portable_bundle,
+    generate_peer_hex_secret, is_valid_peer_node_id, merge_portable_bundle, portable_digest,
 };
 use mw_core::file_leases::{AcquireLeaseRequest, FileLeaseMode, now_epoch_ms};
 use mw_core::sensitive_file::{
@@ -49,7 +49,16 @@ use mw_core::session_modes::{MAX_DURATION_SECS, MIN_DURATION_SECS, Mode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+use tokio_rustls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use tokio_rustls::rustls::crypto::{
+    CryptoProvider, verify_tls12_signature, verify_tls13_signature,
+};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
+use tokio_rustls::rustls::{
+    ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
+};
 use zeroize::Zeroizing;
 
 use crate::config_publication::ConfigApplyError;
@@ -62,12 +71,25 @@ pub const HEADER_PEER_TIMESTAMP: &str = "x-mw-peer-timestamp";
 pub const HEADER_PEER_NONCE: &str = "x-mw-peer-nonce";
 pub const HEADER_PEER_SIGNATURE: &str = "x-mw-peer-signature";
 pub const HEADER_PEER_SCOPES: &str = "x-mw-peer-scopes";
+pub const HEADER_PAIR_TIMESTAMP: &str = "x-mw-pair-timestamp";
+pub const HEADER_PAIR_NONCE: &str = "x-mw-pair-nonce";
+pub const HEADER_PAIR_SIGNATURE: &str = "x-mw-pair-signature";
 
 pub const PATH_PEER_STATUS: &str = "/v1/peers/status";
 pub const PATH_PEER_SESSION_EVENT: &str = "/v1/peers/session-event";
 pub const PATH_PEER_CONFIG_SYNC: &str = "/v1/peers/config-sync";
 pub const PATH_PEER_CONFIG_BUNDLE: &str = "/v1/peers/config-bundle";
 pub const PATH_PEER_CONFIG_FORWARD: &str = "/v1/peers/config-forward";
+pub const PATH_PEER_PAIR: &str = "/v1/peers/pair";
+
+/// Validity window (in seconds) of a one-time `mwpair_...` pairing token (10 minutes).
+pub const PAIRING_TOKEN_TTL_SECS: u64 = 600;
+/// Upper bound on concurrent unexpired pairing codes held in RAM.
+const MAX_ACTIVE_PAIRING_TOKENS: usize = 8;
+/// Consecutive invalid pairing attempts before all active pairing codes are wiped.
+const MAX_PAIRING_FAILED_ATTEMPTS: u32 = 5;
+/// Maximum trimmed character length of a peer-cluster shared secret.
+const MAX_SHARED_SECRET_LEN: usize = 4096;
 
 /// Maximum permitted clock skew between cluster peers in seconds.
 pub const MAX_PEER_CLOCK_SKEW_SECS: i64 = 60;
@@ -235,6 +257,55 @@ pub struct PeerConfigForwardResponse {
     pub sync_revision: u64,
 }
 
+/// Output returned when minting a one-time `mwpair_...` code.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreatedPairingToken {
+    pub pairing_code: String,
+    pub base_url: String,
+    pub node_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cert_sha256: Option<String>,
+    pub expires_at_epoch_secs: u64,
+}
+
+/// Wire request body for `POST /v1/peers/pair` (authenticated by one-time token HMAC).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerPairEnrollRequest {
+    pub sender_node_id: String,
+    pub cluster_shared_secret: String,
+    pub requested_topology: PeerSyncTopology,
+    pub scopes: PeerSyncScopes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_bundle: Option<PortableConfigBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_bundle_digest: Option<String>,
+}
+
+/// Wire response body for `POST /v1/peers/pair`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerPairEnrollResponse {
+    pub responder_node_id: String,
+    pub version: String,
+    pub sync_topology: PeerSyncTopology,
+    pub scopes: PeerSyncScopes,
+    pub applied_digest: String,
+    pub sync_revision: u64,
+}
+
+/// Local operator request to pair with a peer using its `mwpair_...` code.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairWithCodeRequest {
+    pub pairing_code: String,
+    pub priority: u32,
+    pub sync_topology: PeerSyncTopology,
+    #[serde(default)]
+    pub scopes: Option<PeerSyncScopes>,
+    #[serde(default)]
+    pub override_base_url: Option<String>,
+    #[serde(default)]
+    pub peer_id_override: Option<String>,
+}
+
 /// RAII guard suppressing outbound config pushes while applying an inbound
 /// peer sync or conflict resolution so peers never ping-pong updates.
 pub struct OutboundPushSuppressGuard {
@@ -285,7 +356,87 @@ impl NonceReplayCache {
 struct PeerClientCacheKey {
     ca_cert_path: Option<PathBuf>,
     ca_cert_mtime: Option<SystemTime>,
+    pinned_cert_sha256: Option<String>,
     pqc_enabled: bool,
+}
+
+struct PairingTokenRecord {
+    otk: Zeroizing<String>,
+    expires_at_epoch_secs: u64,
+}
+
+#[derive(Default)]
+struct PairingTokenStore {
+    active: VecDeque<PairingTokenRecord>,
+    failed_attempts: u32,
+}
+
+enum PairingVerifyOutcome {
+    NotArmed,
+    Invalid,
+    Matched,
+}
+
+impl PairingTokenStore {
+    fn purge_expired(&mut self, now_secs: u64) {
+        self.active
+            .retain(|record| record.expires_at_epoch_secs > now_secs);
+    }
+
+    fn insert(&mut self, otk: Zeroizing<String>, now_secs: u64) -> u64 {
+        self.purge_expired(now_secs);
+        while self.active.len() >= MAX_ACTIVE_PAIRING_TOKENS {
+            let _ = self.active.pop_front();
+        }
+        let expires_at = now_secs.saturating_add(PAIRING_TOKEN_TTL_SECS);
+        self.active.push_back(PairingTokenRecord {
+            otk,
+            expires_at_epoch_secs: expires_at,
+        });
+        self.failed_attempts = 0;
+        expires_at
+    }
+
+    fn verify_and_consume(
+        &mut self,
+        ts_raw: &str,
+        nonce: &str,
+        body: &[u8],
+        sig: &str,
+        now_secs: u64,
+    ) -> PairingVerifyOutcome {
+        self.purge_expired(now_secs);
+        if self.active.is_empty() {
+            return PairingVerifyOutcome::NotArmed;
+        }
+        let mut matched_idx: Option<usize> = None;
+        for (idx, record) in self.active.iter().enumerate() {
+            let ok = verify_peer_signature(
+                record.otk.as_str(),
+                "POST",
+                PATH_PEER_PAIR,
+                ts_raw,
+                nonce,
+                body,
+                sig,
+            );
+            if ok && matched_idx.is_none() {
+                matched_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = matched_idx {
+            let _ = self.active.remove(idx);
+            self.failed_attempts = 0;
+            PairingVerifyOutcome::Matched
+        } else {
+            self.failed_attempts = self.failed_attempts.saturating_add(1);
+            if self.failed_attempts >= MAX_PAIRING_FAILED_ATTEMPTS {
+                self.active.clear();
+                self.failed_attempts = 0;
+            }
+            PairingVerifyOutcome::Invalid
+        }
+    }
 }
 
 /// Shared peer-cluster runtime attached to [`AppState`].
@@ -294,6 +445,7 @@ pub struct PeerClusterRuntime {
     state_path: Option<PathBuf>,
     sync_state: Mutex<PeerSyncState>,
     replay_cache: Mutex<NonceReplayCache>,
+    pairing_tokens: Mutex<PairingTokenStore>,
     health: RwLock<HashMap<String, PeerLiveHealth>>,
     clients: Mutex<HashMap<PeerClientCacheKey, reqwest::Client>>,
     suppress_outbound_push: Arc<AtomicUsize>,
@@ -322,6 +474,7 @@ impl PeerClusterRuntime {
             state_path,
             sync_state: Mutex::new(initial_state),
             replay_cache: Mutex::new(NonceReplayCache::default()),
+            pairing_tokens: Mutex::new(PairingTokenStore::default()),
             health: RwLock::new(HashMap::new()),
             clients: Mutex::new(HashMap::new()),
             suppress_outbound_push: Arc::new(AtomicUsize::new(0)),
@@ -440,22 +593,33 @@ impl PeerClusterRuntime {
     }
 
     /// Build or retrieve a cached pure-`rustls` + hybrid PQC `reqwest::Client`
-    /// for `peer`, loading any configured `ca_cert_path` custom root CAs.
+    /// for `peer`, preferring constant-time leaf SHA-256 pinning when
+    /// `peer.pinned_cert_sha256` is configured, else loading `ca_cert_path` CAs.
     fn http_client_for_peer(
         &self,
         peer: &PeerNodeConfig,
         pqc_enabled: bool,
     ) -> Result<reqwest::Client, String> {
-        let resolved_ca = peer
-            .ca_cert_path
+        let pinned_fp = peer
+            .pinned_cert_sha256
             .as_deref()
-            .map(|p| self.resolve_peer_path(p));
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let resolved_ca = if pinned_fp.is_some() {
+            None
+        } else {
+            peer.ca_cert_path
+                .as_deref()
+                .map(|p| self.resolve_peer_path(p))
+        };
         let ca_mtime = resolved_ca
             .as_deref()
             .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
         let cache_key = PeerClientCacheKey {
             ca_cert_path: resolved_ca.clone(),
             ca_cert_mtime: ca_mtime,
+            pinned_cert_sha256: pinned_fp.clone(),
             pqc_enabled,
         };
         {
@@ -464,17 +628,25 @@ impl PeerClusterRuntime {
                 return Ok(existing.clone());
             }
         }
-        let extra_roots = match resolved_ca.as_deref() {
-            Some(path) => load_peer_ca_certs(path, &peer.id)?,
-            None => Vec::new(),
+        let tls_config = if let Some(ref fp_hex) = pinned_fp {
+            let expected = decode_hex_32(fp_hex).ok_or_else(|| {
+                format!("peer '{}': invalid pinned_cert_sha256 fingerprint", peer.id)
+            })?;
+            build_pinned_tls_client_config(expected, pqc_enabled, None)
+                .map_err(|error| format!("peer '{}': pinned TLS config error: {error}", peer.id))?
+        } else {
+            let extra_roots = match resolved_ca.as_deref() {
+                Some(path) => load_peer_ca_certs(path, &peer.id)?,
+                None => Vec::new(),
+            };
+            mw_core::tls::build_client_config(
+                pqc_enabled,
+                true,
+                &extra_roots,
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            )
+            .map_err(|error| format!("peer '{}': TLS config error: {error}", peer.id))?
         };
-        let tls_config = mw_core::tls::build_client_config(
-            pqc_enabled,
-            true,
-            &extra_roots,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        )
-        .map_err(|error| format!("peer '{}': TLS config error: {error}", peer.id))?;
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -529,6 +701,17 @@ impl PeerClusterRuntime {
     /// Probe all configured peers via `GET /v1/peers/status` in parallel
     /// (`1.5s` timeout per peer) and update the cached health map.
     pub async fn probe_all_peers(&self, state: &AppState) -> Vec<PeerLiveHealth> {
+        self.probe_all_peers_detailed(state)
+            .await
+            .into_iter()
+            .map(|(health, _)| health)
+            .collect()
+    }
+
+    async fn probe_all_peers_detailed(
+        &self,
+        state: &AppState,
+    ) -> Vec<(PeerLiveHealth, Option<(String, String)>)> {
         let local_cfg = load_authoritative_config(state).await;
         let cluster = &local_cfg.proxy.peer_cluster;
         let now_secs = now_unix_secs();
@@ -557,7 +740,7 @@ impl PeerClusterRuntime {
             for entry in &entries {
                 map.insert(entry.id.clone(), entry.clone());
             }
-            return entries;
+            return entries.into_iter().map(|e| (e, None)).collect();
         }
 
         let secret = match self.load_shared_secret(cluster) {
@@ -586,7 +769,7 @@ impl PeerClusterRuntime {
                 for entry in &entries {
                     map.insert(entry.id.clone(), entry.clone());
                 }
-                return entries;
+                return entries.into_iter().map(|e| (e, None)).collect();
             }
         };
 
@@ -614,6 +797,7 @@ impl PeerClusterRuntime {
                             last_error: None,
                             checked_at_epoch_secs: now_secs,
                         },
+                        None,
                         None,
                     );
                 }
@@ -651,7 +835,10 @@ impl PeerClusterRuntime {
                                 let local_digest =
                                     portable_digest(local_cfg_ref, &effective_scopes);
                                 let in_sync = local_digest == remote.portable_digest;
-                                let baseline_seed = in_sync.then_some(local_digest);
+                                let baseline_seed = in_sync.then(|| local_digest.clone());
+                                let digest_pair = remote
+                                    .healthy
+                                    .then_some((local_digest, remote.portable_digest));
                                 (
                                     PeerLiveHealth {
                                         id: peer.id.clone(),
@@ -668,6 +855,7 @@ impl PeerClusterRuntime {
                                         checked_at_epoch_secs: now_secs,
                                     },
                                     baseline_seed,
+                                    digest_pair,
                                 )
                             }
                             Err(error) => (
@@ -685,6 +873,7 @@ impl PeerClusterRuntime {
                                     last_error: Some(format!("invalid peer status JSON: {error}")),
                                     checked_at_epoch_secs: now_secs,
                                 },
+                                None,
                                 None,
                             ),
                         }
@@ -705,6 +894,7 @@ impl PeerClusterRuntime {
                             checked_at_epoch_secs: now_secs,
                         },
                         None,
+                        None,
                     ),
                     Err(error) => (
                         PeerLiveHealth {
@@ -722,16 +912,17 @@ impl PeerClusterRuntime {
                             checked_at_epoch_secs: now_secs,
                         },
                         None,
+                        None,
                     ),
                 }
             }
         });
 
         let results = futures::future::join_all(futures).await;
-        let mut entries = Vec::with_capacity(results.len());
+        let mut detailed = Vec::with_capacity(results.len());
         let mut verified_baselines: Vec<(String, Option<String>, String)> = Vec::new();
         let mut discovered_aliases: Vec<(String, String)> = Vec::new();
-        for (health_entry, baseline_seed) in results {
+        for (health_entry, baseline_seed, digest_pair) in results {
             if let Some(ref remote_node_id) = health_entry.remote_node_id
                 && remote_node_id != &health_entry.id
             {
@@ -744,24 +935,26 @@ impl PeerClusterRuntime {
                     digest,
                 ));
             }
-            entries.push(health_entry);
+            detailed.push((health_entry, digest_pair));
         }
 
-        // Persist discovered `remote_node_id -> local_peer_id` aliases and seed
-        // per-peer verified baseline digests when no cursor is recorded yet.
         if !verified_baselines.is_empty() || !discovered_aliases.is_empty() {
+            let single_peer = cluster.peers.len() == 1;
             let needs_update = {
                 let guard = self.sync_state.lock().unwrap_or_else(|e| e.into_inner());
                 let alias_missing = discovered_aliases
                     .iter()
                     .any(|(r, l)| guard.peer_node_aliases.get(r) != Some(l));
-                let seed_needed = !guard.conflict_paused
+                let cursor_stale = !guard.conflict_paused
                     && !verified_baselines.is_empty()
                     && (guard.last_synced_digest.is_none()
-                        || verified_baselines
-                            .iter()
-                            .any(|(id, _, _)| !guard.peer_synced_digests.contains_key(id)));
-                alias_missing || seed_needed
+                        || verified_baselines.iter().any(|(id, remote_id, d)| {
+                            guard.peer_synced_digests.get(id) != Some(d)
+                                || remote_id
+                                    .as_ref()
+                                    .is_some_and(|r| guard.peer_synced_digests.get(r) != Some(d))
+                        }));
+                alias_missing || cursor_stale
             };
             if needs_update {
                 self.update_sync_state(|st| {
@@ -772,13 +965,17 @@ impl PeerClusterRuntime {
                         return;
                     }
                     for (peer_id, remote_id, digest) in verified_baselines {
-                        if let Some(remote_id) = remote_id {
-                            st.record_peer_alias(remote_id, peer_id.clone());
+                        if let Some(ref remote_id) = remote_id {
+                            st.record_peer_alias(remote_id.clone(), peer_id.clone());
+                            st.record_peer_digest(remote_id.clone(), digest.clone());
                         }
-                        if !st.peer_synced_digests.contains_key(&peer_id) {
-                            st.record_peer_digest(peer_id.clone(), digest.clone());
-                        }
-                        if st.last_synced_digest.is_none() {
+                        st.record_peer_digest(peer_id.clone(), digest.clone());
+                        let matches_last_peer = st.last_sync_peer_id.as_deref()
+                            == Some(peer_id.as_str())
+                            || remote_id
+                                .as_deref()
+                                .is_some_and(|r| st.last_sync_peer_id.as_deref() == Some(r));
+                        if st.last_synced_digest.is_none() || single_peer || matches_last_peer {
                             st.last_synced_digest = Some(digest);
                             st.last_sync_at_epoch_secs = Some(now_secs);
                             st.last_sync_peer_id = Some(peer_id);
@@ -790,10 +987,10 @@ impl PeerClusterRuntime {
 
         let mut map = self.health.write().unwrap_or_else(|e| e.into_inner());
         map.clear();
-        for entry in &entries {
+        for (entry, _) in &detailed {
             map.insert(entry.id.clone(), entry.clone());
         }
-        entries
+        detailed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1040,6 +1237,222 @@ fn load_peer_ca_certs(path: &Path, peer_id: &str) -> Result<Vec<CertificateDer<'
         ));
     }
     Ok(certs)
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+#[derive(Debug)]
+struct PinnedServerCertVerifier {
+    expected_sha256: [u8; 32],
+    provider: Arc<CryptoProvider>,
+    captured_leaf_der: Option<Arc<Mutex<Option<Vec<u8>>>>>,
+}
+
+impl ServerCertVerifier for PinnedServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        let actual: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
+        if !constant_time_eq_32(&actual, &self.expected_sha256) {
+            return Err(RustlsError::General(
+                "peer TLS certificate SHA-256 fingerprint mismatch".into(),
+            ));
+        }
+        if let Some(slot) = &self.captured_leaf_der {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(end_entity.as_ref().to_vec());
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn build_pinned_tls_client_config(
+    expected_sha256: [u8; 32],
+    pqc_enabled: bool,
+    captured_leaf_der: Option<Arc<Mutex<Option<Vec<u8>>>>>,
+) -> Result<ClientConfig, String> {
+    let provider = mw_core::tls::crypto_provider(pqc_enabled);
+    let verifier = Arc::new(PinnedServerCertVerifier {
+        expected_sha256,
+        provider: Arc::clone(&provider),
+        captured_leaf_der,
+    });
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| format!("TLS protocol version setup failed: {error}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+fn encode_cert_pem(der: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            pem.push_str(line);
+            pem.push('\n');
+        }
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem.into_bytes()
+}
+
+fn validate_host_authority(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '?' | '#' | '@'))
+    {
+        return None;
+    }
+    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        &rest[..end]
+    } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        h
+    } else {
+        trimmed
+    };
+    if host_part.is_empty()
+        || host_part == "0.0.0.0"
+        || host_part == "::"
+        || host_part == "0:0:0:0:0:0:0:0"
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn validate_override_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Base URL must not be empty.".into());
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("Base URL must not contain whitespace or control characters.".into());
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("Base URL must start with http:// or https://.".into());
+    }
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|_| "Base URL is not valid HTTP(S).".to_string())?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "Base URL must include a non-empty host.".to_string())?;
+    if host == "0.0.0.0" || host == "::" || host == "[::]" {
+        return Err("Base URL must use a routable IP or hostname, not a wildcard bind.".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Base URL must not contain embedded credentials.".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Base URL must not contain a query string or fragment.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn save_peer_ca_pem(config_path: &Path, peer_id: &str, der: &[u8]) -> Result<PathBuf, String> {
+    let peers_dir = config_dir_from_file(config_path).join("peers");
+    if let Ok(meta) = std::fs::symlink_metadata(&peers_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "refusing to write peer CA certificate into non-directory path {}",
+                peers_dir.display()
+            ));
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&peers_dir)
+                .map_err(|error| {
+                    format!(
+                        "failed to create peers directory {}: {error}",
+                        peers_dir.display()
+                    )
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&peers_dir).map_err(|error| {
+                format!(
+                    "failed to create peers directory {}: {error}",
+                    peers_dir.display()
+                )
+            })?;
+        }
+    }
+    let filename = format!("{}-ca.pem", sanitize_node_id(peer_id));
+    let target = peers_dir.join(filename);
+    let pem_bytes = encode_cert_pem(der);
+    write_protected_file_sync(&target, &pem_bytes).map_err(|error| {
+        format!(
+            "failed to write peer CA certificate {}: {error}",
+            target.display()
+        )
+    })?;
+    Ok(target)
 }
 
 fn now_unix_secs_i64() -> i64 {
@@ -1369,6 +1782,7 @@ pub fn routes() -> Router<AppState> {
         .route(PATH_PEER_CONFIG_SYNC, post(handle_peer_config_sync))
         .route(PATH_PEER_CONFIG_BUNDLE, get(handle_peer_config_bundle))
         .route(PATH_PEER_CONFIG_FORWARD, post(handle_peer_config_forward))
+        .route(PATH_PEER_PAIR, post(handle_peer_pair))
 }
 
 fn encode_scopes_header(scopes: &PeerSyncScopes) -> String {
@@ -1907,6 +2321,725 @@ pub async fn handle_peer_config_forward(
     .into_response()
 }
 
+/// Mint a single-use, 10-minute, RAM-only cert-pinned pairing code (`mwpair_...`)
+/// for enrolling this proxy into another proxy's cluster.
+pub async fn create_pairing_token(
+    state: &AppState,
+    host_header: Option<&str>,
+    public_base_url_override: Option<&str>,
+) -> Result<CreatedPairingToken, String> {
+    let local_cfg = load_authoritative_config(state).await;
+    let tls_active = state.tls_acceptor_handle().is_some() || local_cfg.proxy.tls.enabled;
+    let cert_sha256 = if tls_active {
+        let cert_path_str = local_cfg.proxy.tls.cert_path.trim();
+        if cert_path_str.is_empty() {
+            return Err(
+                "TLS is enabled on this proxy, but proxy.tls.cert_path is empty; cannot compute pairing certificate fingerprint."
+                    .into(),
+            );
+        }
+        let resolved_cert = state
+            .peer_cluster
+            .resolve_peer_path(Path::new(cert_path_str));
+        let certs = load_peer_ca_certs(&resolved_cert, "local-tls").map_err(|error| {
+            format!("Cannot read active TLS certificate for pairing fingerprint: {error}")
+        })?;
+        let leaf = certs.first().ok_or_else(|| {
+            "Active TLS certificate file contained no leaf certificate.".to_string()
+        })?;
+        Some(sha256_hex(leaf.as_ref()))
+    } else {
+        None
+    };
+
+    let base_url = if let Some(override_raw) = public_base_url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let validated = validate_override_base_url(override_raw)?;
+        if tls_active && !validated.starts_with("https://") {
+            return Err(
+                "This proxy serves HTTPS; public_base_url must start with https://.".into(),
+            );
+        }
+        if !tls_active && !validated.starts_with("http://") {
+            return Err("This proxy serves HTTP; public_base_url must start with http://.".into());
+        }
+        validated
+    } else if let Some(authority) = host_header.and_then(validate_host_authority) {
+        format!(
+            "{}://{}",
+            if tls_active { "https" } else { "http" },
+            authority
+        )
+    } else {
+        let raw_host = local_cfg.proxy.host.trim();
+        if raw_host.is_empty() || raw_host == "0.0.0.0" || raw_host == "::" || raw_host == "[::]" {
+            return Err(
+                "Proxy is bound to a wildcard address; provide a reachable Host or Base URL override."
+                    .into(),
+            );
+        }
+        let formatted_host = if raw_host.contains(':') && !raw_host.starts_with('[') {
+            format!("[{raw_host}]")
+        } else {
+            raw_host.to_string()
+        };
+        format!(
+            "{}://{}:{}",
+            if tls_active { "https" } else { "http" },
+            formatted_host,
+            local_cfg.proxy.port
+        )
+    };
+
+    let node_id = state.peer_cluster.effective_node_id(&local_cfg);
+    let otk = generate_peer_hex_secret()?;
+    let now_secs = now_unix_secs();
+    let expires_at = state
+        .peer_cluster
+        .pairing_tokens
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(otk.clone(), now_secs);
+
+    let payload = PeerPairingTokenPayload {
+        v: 1,
+        u: base_url.clone(),
+        n: node_id.clone(),
+        fp: cert_sha256.clone(),
+        t: otk.as_str().to_owned(),
+        exp: expires_at,
+    };
+    let pairing_code = payload.encode()?;
+
+    Ok(CreatedPairingToken {
+        pairing_code,
+        base_url,
+        node_id,
+        cert_sha256,
+        expires_at_epoch_secs: expires_at,
+    })
+}
+
+/// `POST /v1/peers/pair` — receiver-side one-time cert-pinned enrollment endpoint.
+pub async fn handle_peer_pair(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    body: Bytes,
+) -> Response {
+    let Some(ts_raw) = header_str(&headers, HEADER_PAIR_TIMESTAMP) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "pair_missing_timestamp",
+            "Missing X-MW-Pair-Timestamp header.",
+        );
+    };
+    let Ok(ts) = ts_raw.parse::<i64>() else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "pair_invalid_timestamp",
+            "Invalid X-MW-Pair-Timestamp value.",
+        );
+    };
+    let now_i64 = now_unix_secs_i64();
+    if now_i64.abs_diff(ts) > MAX_PEER_CLOCK_SKEW_SECS as u64 {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "pair_timestamp_skew",
+            "Pairing request timestamp outside allowed ±60s clock skew window.",
+        );
+    }
+    let Some(nonce) = header_str(&headers, HEADER_PAIR_NONCE) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "pair_missing_nonce",
+            "Missing X-MW-Pair-Nonce header.",
+        );
+    };
+    if nonce.len() > 128
+        || nonce
+            .bytes()
+            .any(|b| !b.is_ascii_graphic() || b == b'\n' || b == b'\r')
+    {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "pair_invalid_nonce",
+            "Invalid X-MW-Pair-Nonce format.",
+        );
+    }
+    let Some(sig) = header_str(&headers, HEADER_PAIR_SIGNATURE) else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "pair_missing_signature",
+            "Missing X-MW-Pair-Signature header.",
+        );
+    };
+
+    let now_secs = u64::try_from(now_i64).unwrap_or(0);
+    let outcome = state
+        .peer_cluster
+        .pairing_tokens
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .verify_and_consume(ts_raw, nonce, &body, sig, now_secs);
+    match outcome {
+        PairingVerifyOutcome::NotArmed => {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "pairing_not_armed",
+                "No active pairing code on this proxy. Generate a fresh pairing code first.",
+            );
+        }
+        PairingVerifyOutcome::Invalid => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "pairing_token_invalid",
+                "Pairing code signature is invalid or has already been consumed.",
+            );
+        }
+        PairingVerifyOutcome::Matched => {}
+    }
+
+    let fresh = state
+        .peer_cluster
+        .replay_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .check_and_insert(&format!("pair:{nonce}"), now_i64);
+    if !fresh {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "pair_nonce_replayed",
+            "Pairing request nonce has already been used.",
+        );
+    }
+
+    let Ok(payload) = serde_json::from_slice::<PeerPairEnrollRequest>(&body) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_pair_request",
+            "Malformed peer pairing JSON payload.",
+        );
+    };
+    if !is_valid_peer_node_id(payload.sender_node_id.trim()) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_sender_node_id",
+            "Sender node_id is invalid.",
+        );
+    }
+    let trimmed_secret = payload.cluster_shared_secret.trim();
+    if trimmed_secret.len() < MIN_SHARED_SECRET_LEN
+        || trimmed_secret.len() > MAX_SHARED_SECRET_LEN
+        || trimmed_secret.chars().any(char::is_control)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_cluster_secret",
+            "Cluster shared secret must be 32..=4096 non-control characters.",
+        );
+    }
+    if let Some(ref bundle) = payload.initial_bundle {
+        let computed = bundle_digest(bundle);
+        if let Some(ref expected) = payload.initial_bundle_digest
+            && !expected.is_empty()
+            && expected != &computed
+        {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "bundle_digest_mismatch",
+                "Initial bundle digest mismatch.",
+            );
+        }
+    }
+
+    let inbound_is_tls = request_arrived_over_tls(&state, &extensions);
+    let _write_guard = state.config_write_lock.lock().await;
+    let local_cfg = load_authoritative_config(&state).await;
+
+    let Some(secret_path) = state
+        .peer_cluster
+        .resolve_secret_path(&local_cfg.proxy.peer_cluster)
+    else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "secret_path_unavailable",
+            "Receiver has no config_file_path to persist peer-cluster.secret.",
+        );
+    };
+
+    let mut next_cfg = local_cfg.clone();
+    next_cfg.proxy.peer_cluster.enabled = true;
+    next_cfg.proxy.peer_cluster.sync_topology = payload.requested_topology;
+    let all_existing_peers_tls = next_cfg
+        .proxy
+        .peer_cluster
+        .peers
+        .iter()
+        .filter(|p| p.enabled)
+        .all(PeerNodeConfig::is_tls);
+    next_cfg.proxy.peer_cluster.scopes = PeerSyncScopes {
+        provider_credentials: inbound_is_tls
+            && payload.scopes.provider_credentials
+            && all_existing_peers_tls,
+        ..payload.scopes
+    };
+
+    if matches!(
+        payload.requested_topology,
+        PeerSyncTopology::Replica | PeerSyncTopology::Bidirectional
+    ) && let Some(ref bundle) = payload.initial_bundle
+    {
+        let effective_scopes = bundle
+            .scopes
+            .intersect(&next_cfg.proxy.peer_cluster.scopes, inbound_is_tls);
+        next_cfg = merge_portable_bundle(&next_cfg, bundle, &effective_scopes);
+    }
+
+    if let Err(error) = mw_core::config::validate_config(&next_cfg) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "pair_apply_failed",
+            &format!("merged peer configuration failed validation: {error}"),
+        );
+    }
+
+    let secret_preexisted = std::fs::symlink_metadata(&secret_path).is_ok();
+    let previous_secret = read_sensitive_file_async(&secret_path, MAX_SHARED_SECRET_BYTES)
+        .await
+        .ok();
+    let secret_bytes = Zeroizing::new(trimmed_secret.as_bytes().to_vec());
+    let write_path = secret_path.clone();
+    let secret_write = tokio::task::spawn_blocking(move || {
+        write_protected_file_sync(&write_path, secret_bytes.as_slice())
+    })
+    .await;
+    if !matches!(secret_write, Ok(Ok(()))) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "secret_write_failed",
+            "Failed to persist peer-cluster.secret with owner-only permissions.",
+        );
+    }
+
+    let applied_raw = match apply_merged_config_locked(&state, &local_cfg, next_cfg).await {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            let rollback_path = secret_path.clone();
+            let _ = tokio::task::spawn_blocking(move || match previous_secret {
+                Some(prev) => {
+                    let _ = write_protected_file_sync(&rollback_path, prev.as_slice());
+                }
+                None if !secret_preexisted => {
+                    let _ = std::fs::remove_file(&rollback_path);
+                }
+                None => {}
+            })
+            .await;
+            return error_response(StatusCode::BAD_REQUEST, "pair_apply_failed", &error);
+        }
+    };
+    let responder_node_id = state.peer_cluster.effective_node_id(&applied_raw);
+    let effective_scopes_for_digest = payload
+        .scopes
+        .intersect(&applied_raw.proxy.peer_cluster.scopes, inbound_is_tls);
+    let applied_digest = portable_digest(&applied_raw, &effective_scopes_for_digest);
+    let sync_revision = state.peer_cluster.update_sync_state(|st| {
+        st.clear_conflict_resolved(
+            applied_digest.clone(),
+            Some(payload.sender_node_id.clone()),
+            now_secs,
+        );
+        st.record_peer_digest(payload.sender_node_id.clone(), applied_digest.clone());
+        st.sync_revision
+    });
+
+    Json(PeerPairEnrollResponse {
+        responder_node_id,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        sync_topology: applied_raw.proxy.peer_cluster.sync_topology,
+        scopes: applied_raw.proxy.peer_cluster.scopes,
+        applied_digest,
+        sync_revision,
+    })
+    .into_response()
+}
+
+/// Pair this proxy (Sender) with another proxy (Receiver) using its one-time
+/// `mwpair_...` code, pinning Receiver's TLS leaf certificate when present and
+/// enrolling Receiver into this proxy's cluster secret and baseline config.
+pub async fn pair_with_code(state: &AppState, req: PairWithCodeRequest) -> Result<String, String> {
+    let token = PeerPairingTokenPayload::decode(&req.pairing_code)?;
+    let now_secs = now_unix_secs();
+    if token.exp <= now_secs {
+        return Err(
+            "Pairing code has expired (codes last 10 minutes). Generate a fresh code on the peer proxy."
+                .into(),
+        );
+    }
+
+    let target_base_url = if let Some(override_raw) = req
+        .override_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_override_base_url(override_raw)?
+    } else {
+        token.u.clone()
+    };
+    let target_is_tls = target_base_url.starts_with("https://");
+    if token.fp.is_some() && !target_is_tls {
+        return Err(
+            "Pairing code includes a TLS certificate fingerprint and requires an https:// URL."
+                .into(),
+        );
+    }
+
+    let initial_cfg = load_authoritative_config(state).await;
+    let local_node_id = state.peer_cluster.effective_node_id(&initial_cfg);
+    let local_host = initial_cfg.proxy.host.trim();
+    let local_formatted_host = if local_host.contains(':') && !local_host.starts_with('[') {
+        format!("[{local_host}]")
+    } else {
+        local_host.to_string()
+    };
+    let local_http = format!("http://{local_formatted_host}:{}", initial_cfg.proxy.port);
+    let local_https = format!("https://{local_formatted_host}:{}", initial_cfg.proxy.port);
+    if token.n == local_node_id && (target_base_url == local_http || target_base_url == local_https)
+    {
+        return Err(
+            "Cannot pair a proxy with itself. Generate the pairing code on the OTHER proxy and paste it here."
+                .into(),
+        );
+    }
+
+    let cluster_secret = match state
+        .peer_cluster
+        .load_shared_secret(&initial_cfg.proxy.peer_cluster)
+    {
+        Ok(existing) => existing,
+        Err(_) => {
+            let secret_path = state
+                .peer_cluster
+                .resolve_secret_path(&initial_cfg.proxy.peer_cluster)
+                .ok_or_else(|| {
+                    "Cannot persist peer-cluster.secret without a configured config_file_path."
+                        .to_string()
+                })?;
+            let generated = generate_peer_hex_secret()?;
+            let write_bytes = Zeroizing::new(generated.as_bytes().to_vec());
+            let write_path = secret_path.clone();
+            tokio::task::spawn_blocking(move || {
+                write_protected_file_sync(&write_path, write_bytes.as_slice())
+            })
+            .await
+            .map_err(|error| format!("secret writer task failed: {error}"))?
+            .map_err(|error| format!("failed to write peer-cluster.secret: {error}"))?;
+            generated
+        }
+    };
+
+    let desired_scopes = req.scopes.unwrap_or(initial_cfg.proxy.peer_cluster.scopes);
+    let (sender_topology, receiver_topology) = match req.sync_topology {
+        PeerSyncTopology::Bidirectional => (
+            PeerSyncTopology::Bidirectional,
+            PeerSyncTopology::Bidirectional,
+        ),
+        PeerSyncTopology::Primary => (PeerSyncTopology::Primary, PeerSyncTopology::Replica),
+        PeerSyncTopology::Replica => (PeerSyncTopology::Replica, PeerSyncTopology::Primary),
+        PeerSyncTopology::Off => (PeerSyncTopology::Off, PeerSyncTopology::Off),
+    };
+
+    let provisional_id = req
+        .peer_id_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_peer_node_id(id))
+        .unwrap_or(&token.n);
+    let all_other_enabled_tls = initial_cfg
+        .proxy
+        .peer_cluster
+        .peers
+        .iter()
+        .filter(|p| {
+            p.enabled
+                && p.id != provisional_id
+                && p.base_url.trim().trim_end_matches('/') != target_base_url.as_str()
+        })
+        .all(PeerNodeConfig::is_tls);
+    let send_scopes = PeerSyncScopes {
+        provider_credentials: desired_scopes.provider_credentials
+            && target_is_tls
+            && all_other_enabled_tls,
+        ..desired_scopes
+    };
+    let (initial_bundle, initial_bundle_digest) = if matches!(
+        receiver_topology,
+        PeerSyncTopology::Replica | PeerSyncTopology::Bidirectional
+    ) {
+        let bundle = extract_portable_bundle(&initial_cfg, &send_scopes);
+        let digest = bundle_digest(&bundle);
+        (Some(bundle), Some(digest))
+    } else {
+        (None, None)
+    };
+
+    let pqc_enabled = initial_cfg.proxy.tls.post_quantum_key_exchange;
+    let captured_leaf_der = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let tls_config = if let Some(ref fp_hex) = token.fp {
+        let expected = decode_hex_32(fp_hex)
+            .ok_or_else(|| "Pairing code TLS fingerprint is invalid.".to_string())?;
+        build_pinned_tls_client_config(expected, pqc_enabled, Some(Arc::clone(&captured_leaf_der)))?
+    } else {
+        mw_core::tls::build_client_config(
+            pqc_enabled,
+            true,
+            &[],
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        )?
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(PEER_SYNC_TIMEOUT)
+        .use_preconfigured_tls(tls_config)
+        .build()
+        .map_err(|error| format!("failed to build pairing HTTP client: {error}"))?;
+
+    let enroll_req = PeerPairEnrollRequest {
+        sender_node_id: local_node_id.clone(),
+        cluster_shared_secret: cluster_secret.as_str().to_owned(),
+        requested_topology: receiver_topology,
+        scopes: send_scopes,
+        initial_bundle,
+        initial_bundle_digest,
+    };
+    let body = serde_json::to_vec(&enroll_req)
+        .map_err(|error| format!("failed to serialize pairing request: {error}"))?;
+    let timestamp = now_unix_secs_i64();
+    let nonce = uuid::Uuid::new_v4().as_simple().to_string();
+    let signature = sign_peer_request(&token.t, "POST", PATH_PEER_PAIR, timestamp, &nonce, &body);
+
+    let pair_url = format!("{target_base_url}{PATH_PEER_PAIR}");
+    let response = client
+        .post(&pair_url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(HEADER_PAIR_TIMESTAMP, timestamp.to_string())
+        .header(HEADER_PAIR_NONCE, &nonce)
+        .header(HEADER_PAIR_SIGNATURE, signature)
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "Could not reach peer at {target_base_url}: {}",
+                error.without_url()
+            )
+        })?;
+    let status = response.status();
+    let resp_bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("Failed reading pairing response: {}", error.without_url()))?;
+    if !status.is_success() {
+        let detail = serde_json::from_slice::<Value>(&resp_bytes)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(format!("Peer rejected pairing ({status}): {detail}"));
+    }
+    let enroll_resp: PeerPairEnrollResponse = serde_json::from_slice(&resp_bytes)
+        .map_err(|error| format!("Invalid pairing response JSON from peer: {error}"))?;
+
+    let mut peer_id = req
+        .peer_id_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| is_valid_peer_node_id(id))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if is_valid_peer_node_id(&enroll_resp.responder_node_id) {
+                enroll_resp.responder_node_id.clone()
+            } else {
+                token.n.clone()
+            }
+        });
+    if peer_id == local_node_id {
+        peer_id = sanitize_node_id(&format!("{peer_id}-peer"));
+    }
+
+    let saved_ca_path = {
+        let captured = captured_leaf_der
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match (captured, state.config_file_path.as_deref()) {
+            (Some(der), Some(cfg_path)) => Some(save_peer_ca_pem(cfg_path, &peer_id, &der)?),
+            _ => None,
+        }
+    };
+
+    let priority = req.priority.max(1);
+    {
+        let _write_guard = state.config_write_lock.lock().await;
+        let baseline = load_authoritative_config(state).await;
+        let mut saved = baseline.clone();
+        let existing_key_file = saved
+            .proxy
+            .peer_cluster
+            .peers
+            .iter()
+            .find(|p| {
+                p.id == peer_id
+                    || p.base_url.trim().trim_end_matches('/') == target_base_url.as_str()
+            })
+            .and_then(|p| p.client_api_key_file.clone());
+
+        saved.proxy.peer_cluster.peers.retain(|p| {
+            p.id != peer_id && p.base_url.trim().trim_end_matches('/') != target_base_url.as_str()
+        });
+        saved.proxy.peer_cluster.peers.push(PeerNodeConfig {
+            id: peer_id.clone(),
+            base_url: target_base_url.clone(),
+            priority,
+            enabled: true,
+            ca_cert_path: saved_ca_path,
+            client_api_key_file: existing_key_file,
+            pinned_cert_sha256: token.fp.clone(),
+        });
+        saved.proxy.peer_cluster.enabled = true;
+        saved.proxy.peer_cluster.sync_topology = sender_topology;
+        let all_enabled_tls = saved
+            .proxy
+            .peer_cluster
+            .peers
+            .iter()
+            .filter(|p| p.enabled)
+            .all(PeerNodeConfig::is_tls);
+        saved.proxy.peer_cluster.scopes = PeerSyncScopes {
+            provider_credentials: send_scopes.provider_credentials && all_enabled_tls,
+            ..desired_scopes
+        };
+        let applied = apply_merged_config_locked(state, &baseline, saved).await?;
+
+        let done_secs = now_unix_secs();
+        let effective_recorded_scopes = applied
+            .proxy
+            .peer_cluster
+            .scopes
+            .intersect(&enroll_resp.scopes, target_is_tls);
+        let recorded_digest = if effective_recorded_scopes
+            == send_scopes.intersect(&enroll_resp.scopes, target_is_tls)
+            && !enroll_resp.applied_digest.is_empty()
+        {
+            enroll_resp.applied_digest.clone()
+        } else {
+            portable_digest(&applied, &effective_recorded_scopes)
+        };
+        state.peer_cluster.update_sync_state(|st| {
+            if enroll_resp.responder_node_id != peer_id {
+                st.record_peer_alias(enroll_resp.responder_node_id.clone(), peer_id.clone());
+            }
+            if !recorded_digest.is_empty() && sender_topology != PeerSyncTopology::Replica {
+                st.record_peer_digest(peer_id.clone(), recorded_digest.clone());
+                if enroll_resp.responder_node_id != peer_id {
+                    st.record_peer_digest(
+                        enroll_resp.responder_node_id.clone(),
+                        recorded_digest.clone(),
+                    );
+                }
+                st.clear_conflict_resolved(recorded_digest, Some(peer_id.clone()), done_secs);
+            }
+        });
+    }
+
+    if sender_topology == PeerSyncTopology::Replica {
+        pull_from_peer(state, Some(&peer_id), true).await?;
+    }
+
+    let health = state.peer_cluster.probe_all_peers(state).await;
+    let peer_health = health.iter().find(|h| h.id == peer_id);
+    let latency_note = peer_health
+        .and_then(|h| h.latency_ms)
+        .map(|ms| format!(" ({ms} ms)"))
+        .unwrap_or_default();
+    let sync_note = if sender_topology == PeerSyncTopology::Off {
+        "failover & session coordination active"
+    } else if peer_health.and_then(|h| h.in_sync) == Some(true) {
+        "online and in sync"
+    } else {
+        "paired"
+    };
+    Ok(format!(
+        "Paired with '{peer_id}' at {target_base_url}{latency_note} — {sync_note}."
+    ))
+}
+
+/// Run one health-probe + 3-way auto-convergence pass across all enabled peers.
+pub async fn reconcile_peer_cluster_tick(state: &AppState) {
+    let detailed = state.peer_cluster.probe_all_peers_detailed(state).await;
+    let local_cfg = load_authoritative_config(state).await;
+    let cluster = &local_cfg.proxy.peer_cluster;
+    if !cluster.enabled || cluster.sync_topology == PeerSyncTopology::Off {
+        return;
+    }
+    if state.peer_cluster.sync_state().conflict_paused {
+        return;
+    }
+
+    let mut changed = false;
+    for (health, digests) in detailed {
+        let Some((local_digest, remote_digest)) = digests else {
+            continue;
+        };
+        if !health.healthy || local_digest == remote_digest {
+            continue;
+        }
+        match cluster.sync_topology {
+            PeerSyncTopology::Off => {}
+            PeerSyncTopology::Primary => {
+                if push_to_peers(state, Some(&health.id), false).await.is_ok() {
+                    changed = true;
+                }
+            }
+            PeerSyncTopology::Replica => {
+                if pull_from_peer(state, Some(&health.id), false).await.is_ok() {
+                    changed = true;
+                }
+            }
+            PeerSyncTopology::Bidirectional => {
+                let current_sync = state.peer_cluster.sync_state();
+                if current_sync.conflict_paused {
+                    break;
+                }
+                let base = current_sync
+                    .base_digest_for_peer(&health.id)
+                    .map(str::to_owned);
+                if base.as_deref() == Some(local_digest.as_str()) {
+                    if pull_from_peer(state, Some(&health.id), false).await.is_ok() {
+                        changed = true;
+                    }
+                } else if base.as_deref() == Some(remote_digest.as_str()) {
+                    if push_to_peers(state, Some(&health.id), false).await.is_ok() {
+                        changed = true;
+                    }
+                } else {
+                    let _ = pull_from_peer(state, Some(&health.id), false).await;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if changed {
+        let _ = state.peer_cluster.probe_all_peers(state).await;
+    }
+}
+
 /// Spawn the background mutual health prober (`5s` cadence, `1.5s` timeout per
 /// peer). Holds only weak references to runtime state so dropped test routers
 /// terminate cleanly.
@@ -1927,7 +3060,7 @@ pub fn spawn_health_prober(state: AppState) {
             }
             let enabled = state.config.read().await.proxy.peer_cluster.enabled;
             if enabled {
-                let _ = state.peer_cluster.probe_all_peers(&state).await;
+                reconcile_peer_cluster_tick(&state).await;
             }
         }
     });
