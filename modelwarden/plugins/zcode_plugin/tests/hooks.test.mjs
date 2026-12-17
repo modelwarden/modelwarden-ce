@@ -700,6 +700,7 @@ const COMMANDS = {
   UserPromptSubmit: 'node "${ZCODE_PLUGIN_ROOT}/hooks/user-prompt-submit.mjs" || exit 0',
   PreToolUse: 'node "${ZCODE_PLUGIN_ROOT}/hooks/pre-tool-use.mjs" || exit 2',
   PermissionRequest: 'node "${ZCODE_PLUGIN_ROOT}/hooks/permission-request.mjs" || exit 0',
+  Stop: 'node "${ZCODE_PLUGIN_ROOT}/hooks/stop.mjs" || exit 0',
 };
 
 function hookCommand(event) {
@@ -1462,7 +1463,7 @@ describe("Package", () => {
   };
 
   test("hooks.json: every tool, named hooks, and timeouts above the gateway's waits", () => {
-    assert.deepEqual(Object.keys(hooks).sort(), ["PermissionRequest", "PreToolUse", "SessionStart", "UserPromptSubmit"]);
+    assert.deepEqual(Object.keys(hooks).sort(), ["PermissionRequest", "PreToolUse", "SessionStart", "Stop", "UserPromptSubmit"]);
     const pre = only("PreToolUse");
     assert.equal(pre.matcher, undefined, "PreToolUse runs for every tool");
     assert.equal(pre.hooks[0].statusMessage, "ModelWarden: checking this tool call");
@@ -1485,6 +1486,9 @@ describe("Package", () => {
     const start = only("SessionStart");
     assert.equal(start.hooks[0].command, COMMANDS.SessionStart);
     assert.equal(start.hooks[0].statusMessage, "ModelWarden: syncing your ModelWarden models");
+    const stop = only("Stop");
+    assert.equal(stop.hooks[0].command, COMMANDS.Stop);
+    assert.ok(stop.hooks[0].timeoutMs <= 30_000, "Stop hook timeout is bounded <= 30 s");
   });
 
   test("the three manifests carry the plugin's version", () => {

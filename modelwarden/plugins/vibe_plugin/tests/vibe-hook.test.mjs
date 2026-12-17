@@ -541,10 +541,14 @@ describe("deadlines and static contract", () => {
     assert.equal(new Set(hooks.map((entry) => entry.name)).size, hooks.length);
     const pre = hooks.find((entry) => entry.type === "pre_tool");
     const post = hooks.find((entry) => entry.type === "post_tool");
+    const postAgent = hooks.find((entry) => entry.type === "post_agent");
     assert.deepEqual([pre.match, pre.strict, pre.timeout], ["*", true, 3600]);
     assert.deepEqual([post.match, post.strict, post.timeout], ["*", false, 15]);
+    assert.ok(postAgent, "hooks.toml must register post_agent");
+    assert.deepEqual([postAgent.strict, postAgent.timeout], [false, 15]);
     assert.equal(pre.command, 'node "$PLUGIN_ROOT/hooks/vibe-hook.mjs" pre_tool');
     assert.equal(post.command, 'node "$PLUGIN_ROOT/hooks/vibe-hook.mjs" post_tool');
+    assert.equal(postAgent.command, 'node "$PLUGIN_ROOT/hooks/vibe-hook.mjs" post_agent');
     for (const entry of hooks) assert.ok(!entry.command.includes("FAIL_OPEN"));
   });
 
@@ -552,8 +556,9 @@ describe("deadlines and static contract", () => {
     // A change to the template must come with a reviewed change to this hash.
     // 0.1.2: pre_tool timeout 600.0 -> 3600.0 and its comment (plan
     // hook-deadline-follows-timeout-020; Vibe 3.0.4 honours 3600 s, step 0).
+    // 0.1.4: added non-strict post_agent hook for Completion Guard & clean lease release.
     const bytes = readFileSync(path.join(ROOT, "ai.mistral.vibe", "hooks.toml"));
-    assert.equal(createHash("sha256").update(bytes).digest("hex"), "6a58296dced45eabfed83164bc67ef333e0aaf83bf8aeb1029cd134783724926");
+    assert.equal(createHash("sha256").update(bytes).digest("hex"), "1d75c0c9129c15a4c43b091d28b90262b0daebe786c3ffed9f3842efa41baecd");
     assert.ok(!bytes.toString("utf8").replace(/^#.*$/gm, "").includes("FAIL_OPEN"));
   });
 
@@ -1604,6 +1609,141 @@ describe("conversation context (Vibe 3.0.4 unified session store)", () => {
       assert.equal(proxy.requests.length, 1);
       assert.equal("context" in proxy.requests[0].body, false, off);
     }
+  });
+});
+
+describe("post_agent / stop hook", () => {
+  const stopEvent = (overrides = {}) => ({
+    session_id: "sess-vibe-stop-1",
+    hook_event_name: "post_agent",
+    last_assistant_message: "All tests pass!",
+    user_prompt: "Run cargo test and verify.",
+    ...overrides,
+  });
+
+  test("bounce emits Vibe post_agent deny JSON to trigger one revision; allow/record_receipt stay silent", async () => {
+    proxy.respondWith(verdict({ action: "bounce", challenge: "Run the test suite after your final edit.", bounced: true }));
+    const bounced = await runHook("post_agent", stopEvent());
+    assert.equal(bounced.code, 0);
+    assert.equal(bounced.stderr, "");
+    assert.deepEqual(JSON.parse(bounced.stdout), {
+      decision: "deny",
+      reason: "Run the test suite after your final edit.",
+    });
+    assert.equal(proxy.requests.length, 1);
+    assert.equal(proxy.requests[0].url, "/v1/hooks/stop");
+    assert.equal(proxy.requests[0].body.client, "vibe");
+    assert.equal(proxy.requests[0].body.session_id, "sess-vibe-stop-1");
+    assert.equal(proxy.requests[0].body.final_response, "All tests pass!");
+    assert.equal(proxy.requests[0].body.user_prompt, "Run cargo test and verify.");
+
+    proxy.reset();
+    proxy.respondWith(verdict({ action: "bounce", challenge: "Verify tests." }));
+    const aliasBounce = await runHook("stop", stopEvent({ hook_event_name: "Stop" }));
+    assert.equal(aliasBounce.code, 0);
+    assert.deepEqual(JSON.parse(aliasBounce.stdout), { decision: "deny", reason: "Verify tests." });
+
+    for (const answer of [{ action: "allow" }, { action: "record_receipt" }, { action: "bounce", challenge: "   " }]) {
+      proxy.reset();
+      proxy.respondWith(verdict(answer));
+      const res = await runHook("post_agent", stopEvent());
+      assert.deepEqual([res.code, res.stdout, res.stderr], [0, "", ""], JSON.stringify(answer));
+    }
+  });
+
+  test("hard anti-loop guard skips POST when stop_hook_active is true", async () => {
+    proxy.respondWith(verdict({ action: "bounce", challenge: "must not trigger" }));
+    for (const payload of [stopEvent({ stop_hook_active: true }), stopEvent({ stopHookActive: true })]) {
+      proxy.reset();
+      const res = await runHook("post_agent", payload);
+      assert.deepEqual([res.code, res.stdout, res.stderr], [0, "", ""]);
+      assert.equal(proxy.requests.length, 0);
+    }
+  });
+
+  test("forwards subagent agent_id and parent attribution without releasing parent session leases", async () => {
+    proxy.respondWith(verdict({ action: "allow" }));
+    const res = await runHook(
+      "post_agent",
+      stopEvent({ session_id: "child-vibe-9", parent_session_id: "parent-vibe-1" }),
+      { MODELWARDEN_TERMINAL_ID: "term-vibe-7" },
+    );
+    assert.deepEqual([res.code, res.stdout, res.stderr], [0, "", ""]);
+    assert.equal(proxy.requests.length, 1);
+    assert.equal(proxy.requests[0].body.session_id, "parent-vibe-1");
+    assert.equal(proxy.requests[0].body.agent_id, "child-vibe-9");
+    assert.equal(proxy.requests[0].body.terminal_key, "term-vibe-7");
+  });
+
+  test("extracts latest assistant & user messages from Vibe transcript_path when stdin omits them", async () => {
+    const sessionDir = path.join(tmp, "vibe-stop-transcript");
+    mkdirSync(path.join(sessionDir, "journal"), { recursive: true, mode: 0o700 });
+    const row = {
+      sequence: 1,
+      type: "projection_delta",
+      payload: {
+        delta: [
+          { op: "append_entry", entry: { id: "s1", type: "message", role: "user", content: "Fix the parser and run tests." } },
+          { op: "append_entry", entry: { id: "s2", type: "message", role: "assistant", content: "Done, tests are green." } },
+        ],
+      },
+    };
+    writeFileSync(path.join(sessionDir, "journal", "0000000000000001.jsonl"), `${JSON.stringify(row)}\n`, { mode: 0o600 });
+    proxy.respondWith(verdict({ action: "allow" }));
+    const res = await runHook("post_agent", {
+      session_id: "sess-vibe-transcript",
+      hook_event_name: "post_agent",
+      transcript_path: sessionDir,
+    });
+    assert.deepEqual([res.code, res.stdout, res.stderr], [0, "", ""]);
+    assert.equal(proxy.requests.length, 1);
+    assert.equal(proxy.requests[0].body.final_response, "Done, tests are green.");
+    assert.equal(proxy.requests[0].body.user_prompt, "Fix the parser and run tests.");
+  });
+
+  test("truncates multibyte UTF-8 final_response safely to <= 16 KiB", async () => {
+    const emoji = "🔥".repeat(5000);
+    const cjk = "漢".repeat(6000);
+    assert.ok(Buffer.byteLength(hook.truncateUtf8Bytes(emoji, 16 * 1024), "utf8") <= 16 * 1024);
+    assert.ok(!hook.truncateUtf8Bytes(emoji, 16 * 1024).includes("\uFFFD"));
+    assert.ok(Buffer.byteLength(hook.truncateUtf8Bytes(cjk, 16 * 1024), "utf8") <= 16 * 1024);
+    assert.ok(!hook.truncateUtf8Bytes(cjk, 16 * 1024).includes("\uFFFD"));
+
+    proxy.respondWith(verdict({ action: "allow" }));
+    const res = await runHook("post_agent", stopEvent({ last_assistant_message: emoji }));
+    assert.deepEqual([res.code, res.stdout, res.stderr], [0, "", ""]);
+    assert.equal(proxy.requests.length, 1);
+    const sent = proxy.requests[0].body.final_response;
+    assert.ok(Buffer.byteLength(sent, "utf8") <= 16 * 1024);
+    assert.ok(!sent.includes("\uFFFD"));
+  });
+
+  test("strictly fail-open on unreachable proxy, HTTP 500, invalid JSON, bad stdin, and timeout", async () => {
+    const badCases = [
+      ["unreachable", stopEvent(), { MODELWARDEN_BASE_URL: closedUrl }],
+      ["not json stdin", "{bad", {}],
+      ["missing session_id", { hook_event_name: "post_agent" }, {}],
+    ];
+    for (const [label, stdin, env] of badCases) {
+      const res = await runHook("post_agent", stdin, env);
+      assert.deepEqual([res.code, res.stdout, res.stderr], [0, "", ""], label);
+    }
+    for (const [label, responder] of [
+      ["http 500", verdict({ error: "boom" }, 500)],
+      ["invalid json", () => ({ status: 200, body: "not-json" })],
+    ]) {
+      proxy.reset();
+      proxy.respondWith(responder);
+      const res = await runHook("post_agent", stopEvent());
+      assert.deepEqual([res.code, res.stdout, res.stderr], [0, "", ""], label);
+    }
+    proxy.reset();
+    proxy.respondWith(() => "hang");
+    const started = Date.now();
+    const res = await runHook("post_agent", stopEvent(), { MODELWARDEN_STOP_TIMEOUT_MS: "1000" });
+    assert.deepEqual([res.code, res.stdout, res.stderr], [0, "", ""]);
+    assert.ok(Date.now() - started < 4_000);
+    proxy.server.closeAllConnections?.();
   });
 });
 

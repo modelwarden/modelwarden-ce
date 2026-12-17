@@ -2780,6 +2780,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             extension_annotations: Vec::new(),
             extension_tightened_by: None,
             hard_protection: None,
+            command_breakdown: None,
         };
         self.apply_context_metadata(&mut evaluation, config);
         let persisted = self
@@ -2936,16 +2937,19 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         force_reason: &str,
         request_body: Option<&serde_json::Value>,
     ) -> Evaluation {
-        self.evaluate_inner(
-            trace_id,
-            session_id,
-            tool_call,
-            config,
-            request_body,
-            true,
-            force_reason,
-        )
-        .await
+        let mut evaluation = self
+            .evaluate_inner(
+                trace_id,
+                session_id,
+                tool_call,
+                config,
+                request_body,
+                true,
+                force_reason,
+            )
+            .await;
+        self.populate_command_breakdown(&mut evaluation, config);
+        evaluation
     }
 
     /// Evaluate a DLP-flagged request directly through the Safety Judge chain
@@ -3026,16 +3030,19 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         config: &ModelWardenConfig,
         request_body: Option<&serde_json::Value>,
     ) -> Evaluation {
-        self.evaluate_inner(
-            trace_id,
-            session_id,
-            tool_call,
-            config,
-            request_body,
-            false,
-            "",
-        )
-        .await
+        let mut evaluation = self
+            .evaluate_inner(
+                trace_id,
+                session_id,
+                tool_call,
+                config,
+                request_body,
+                false,
+                "",
+            )
+            .await;
+        self.populate_command_breakdown(&mut evaluation, config);
+        evaluation
     }
 
     pub(crate) async fn evaluate_with_context_timed(
@@ -3559,6 +3566,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     extension_annotations: Vec::new(),
                     extension_tightened_by: None,
                     hard_protection: None,
+                    command_breakdown: None,
                 };
                 self.record_audit_event_if_audit_stage_active(
                     config,
@@ -3610,6 +3618,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 extension_annotations: Vec::new(),
                 extension_tightened_by: None,
                 hard_protection: None,
+                command_breakdown: None,
             };
             let persisted = self
                 .record_audit_event_if_audit_stage_active(config, trace_id, session_id, &evaluation)
@@ -3778,6 +3787,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     extension_annotations: Vec::new(),
                     extension_tightened_by: None,
                     hard_protection: None,
+                    command_breakdown: None,
                 };
 
                 if config.audit_only {
@@ -3865,6 +3875,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     extension_annotations: Vec::new(),
                     extension_tightened_by: None,
                     hard_protection: None,
+                    command_breakdown: None,
                 };
                 let persisted = self
                     .record_audit_event_if_audit_stage_active(
@@ -3938,6 +3949,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 extension_annotations: Vec::new(),
                 extension_tightened_by: None,
                 hard_protection: None,
+                command_breakdown: None,
             };
             let persisted = self
                 .record_audit_event_if_audit_stage_active(config, trace_id, session_id, &evaluation)
@@ -4199,6 +4211,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     extension_annotations: Vec::new(),
                     extension_tightened_by: None,
                     hard_protection: None,
+                    command_breakdown: None,
                 };
                 let persisted = self
                     .record_audit_event_if_audit_stage_active(
@@ -4753,6 +4766,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             extension_annotations: Vec::new(),
             extension_tightened_by: None,
             hard_protection: initial_hard_protection,
+            command_breakdown: None,
         };
         let judge_decided_chain = chain_to_judge && evaluation.judge_verdict.is_some();
         self.apply_chain_match(
@@ -6477,6 +6491,32 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 evaluation.judge_skip_reason = Some("judge_unavailable".to_string());
             }
         }
+        self.populate_command_breakdown(evaluation, config);
+    }
+
+    /// Attach a bounded, redacted shell AST per-part breakdown when enabled.
+    /// Runs strictly after all policy/arbitration/extension decisions so it can
+    /// never weaken any `Block`, `HardProtectionReason`, or `Flag`.
+    fn populate_command_breakdown(&self, evaluation: &mut Evaluation, config: &ModelWardenConfig) {
+        if evaluation.command_breakdown.is_some() || !config.heuristics.ast_breakdown.enabled {
+            return;
+        }
+        let workspace_root = self
+            .judge_client_root
+            .as_ref()
+            .and_then(|root| match root.local() {
+                Some(crate::judge_files::JudgeClientRoot::Known(path)) => Some(path.as_path()),
+                _ => None,
+            })
+            .or_else(|| {
+                (!config.wrapper_runtime.workspace_root.trim().is_empty())
+                    .then(|| std::path::Path::new(config.wrapper_runtime.workspace_root.as_str()))
+            });
+        evaluation.command_breakdown = mw_core::command_ast::build_tool_call_command_breakdown(
+            &evaluation.tool_call,
+            workspace_root,
+            &config.redact_keys,
+        );
     }
 }
 
@@ -7128,6 +7168,15 @@ fn audit_event(
         chain_scope: None,
         extension_annotations: evaluation.extension_annotations.clone(),
         client_context: None,
+        // Omit on clean Allow rows so JSONL audit logs have zero bloat;
+        // attach on Flag / Ask / Deny / Block rows.
+        command_breakdown: if matches!(evaluation.final_action, FinalAction::Allow)
+            && matches!(evaluation.heuristic_verdict, HeuristicVerdict::Allow)
+        {
+            None
+        } else {
+            evaluation.command_breakdown.clone()
+        },
     }
 }
 

@@ -7,6 +7,7 @@ pub mod diagnostic_journal;
 pub mod error_monitoring;
 pub mod event_severity;
 pub mod heatmap;
+pub mod prefix_breaks;
 pub mod pricing;
 pub mod pricing_catalog;
 pub mod pricing_tiers;
@@ -38,6 +39,12 @@ pub use cron_monitor::{
 };
 pub use error_monitoring::{
     ErrorCategory, ErrorReport, ErrorSeverity, ErrorStore, GroupedErrorView,
+};
+pub use prefix_breaks::{
+    DEFAULT_CACHE_TTL_SECS, MAX_PREFIX_BREAK_EVENTS, MAX_PREFIX_CHECKPOINTS,
+    MAX_TRACKED_PREFIX_SESSIONS, PrefixBreakAttributionSummary, PrefixBreakCause,
+    PrefixBreakCauseBucket, PrefixBreakEvent, PrefixBreakTracker, PromptPrefixFingerprint,
+    canonical_tool_name, extract_prefix_fingerprint, extract_prefix_fingerprint_with_tool_order,
 };
 pub use pricing::{
     CachePrice, CostTrendsDay, CostTrendsResponse, ModelCostRow, ModelPrice, ModelPriceEntry,

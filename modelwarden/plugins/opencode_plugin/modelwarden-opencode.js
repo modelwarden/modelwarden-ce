@@ -1808,6 +1808,189 @@ function cannotCheck(why, client) {
 }
 
 const HEALTH_TIMEOUT_MS = 3000;
+const STOP_HTTP_TIMEOUT_MS = 10_000;
+const STOP_MAX_TIMEOUT_MS = 30_000;
+const STOP_FINAL_RESPONSE_MAX_BYTES = 16 * 1024;
+const STOP_DEDUPE_COOLDOWN_MS = 1_500;
+const stopHookActiveSessions = new Set();
+const stopInFlightSessions = new Set();
+const stopLastHandledAt = new Map();
+
+function rememberStopHandled(sessionID, nowMs) {
+    stopLastHandledAt.delete(sessionID);
+    stopLastHandledAt.set(sessionID, nowMs);
+    if (stopLastHandledAt.size > 512) {
+        stopLastHandledAt.delete(stopLastHandledAt.keys().next().value);
+    }
+}
+
+function resolveStopTimeoutMs(env = process.env) {
+    const raw = typeof env?.MODELWARDEN_STOP_TIMEOUT_MS === "string" ? env.MODELWARDEN_STOP_TIMEOUT_MS.trim() : "";
+    if (raw === "") return STOP_HTTP_TIMEOUT_MS;
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0) return STOP_HTTP_TIMEOUT_MS;
+    return Math.min(Math.max(1_000, Math.floor(num)), STOP_MAX_TIMEOUT_MS);
+}
+
+// Truncate text to at most `maxBytes` UTF-8 bytes on a Unicode codepoint
+// boundary without splitting multi-byte UTF-8 sequences or surrogate pairs.
+function truncateUtf8Bytes(text, maxBytes = STOP_FINAL_RESPONSE_MAX_BYTES) {
+    if (typeof text !== "string" || text === "" || maxBytes <= 0) return "";
+    const safe = wellFormed(text);
+    if (Buffer.byteLength(safe, "utf8") <= maxBytes) return safe;
+    let bytes = 0;
+    let out = "";
+    for (const ch of safe) {
+        const chBytes = Buffer.byteLength(ch, "utf8");
+        if (bytes + chBytes > maxBytes) break;
+        out += ch;
+        bytes += chBytes;
+    }
+    return out;
+}
+
+function resetStopHookGuard() {
+    stopHookActiveSessions.clear();
+    stopInFlightSessions.clear();
+    stopLastHandledAt.clear();
+}
+
+function latestMessageTextByRole(messages, role) {
+    if (!Array.isArray(messages)) return "";
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const entry = messages[i];
+        if (entry?.info?.role !== role) continue;
+        const text = writtenText(entry?.parts);
+        if (text) return text;
+    }
+    return "";
+}
+
+// Strictly fail-open Stop / session.idle hook (POST /v1/hooks/stop):
+// always releases cross-harness file leases on turn end and surfaces opt-in
+// Completion Guard bounce challenges without ever trapping a turn on error.
+async function handleSessionStop(toolContext, sessionID, options = {}) {
+    try {
+        if (typeof sessionID !== "string" || !/^[\x21-\x7e]+$/.test(sessionID)) {
+            return { action: "allow", skipped: "invalid_session" };
+        }
+        // Hard anti-loop guard: never bounce twice when the caller explicitly flags re-entry.
+        if (options?.stopHookActive === true || options?.stop_hook_active === true) {
+            stopHookActiveSessions.delete(sessionID);
+            return { action: "allow", skipped: "stop_hook_active" };
+        }
+        // OpenCode 2 emits both `session.idle` and `session.status` (`idle`) for the
+        // same turn end. Deduplicate in-flight and short-cooldown follow-ups BEFORE
+        // checking/deleting `stopHookActiveSessions` so a duplicate event never fires
+        // a second `/v1/hooks/stop` call or clears the bounce anti-loop guard early.
+        const nowMs = typeof options?.nowMs === "number" && Number.isFinite(options.nowMs)
+            ? options.nowMs
+            : Date.now();
+        if (stopInFlightSessions.has(sessionID)) {
+            return { action: "allow", skipped: "stop_in_flight" };
+        }
+        const lastHandled = stopLastHandledAt.get(sessionID);
+        if (typeof lastHandled === "number" && nowMs - lastHandled < STOP_DEDUPE_COOLDOWN_MS) {
+            return { action: "allow", skipped: "stop_dedupe_cooldown" };
+        }
+        if (stopHookActiveSessions.has(sessionID)) {
+            stopHookActiveSessions.delete(sessionID);
+            rememberStopHandled(sessionID, nowMs);
+            return { action: "allow", skipped: "stop_hook_active" };
+        }
+
+        stopInFlightSessions.add(sessionID);
+        try {
+            if (await offlineFor(toolContext?.client, sessionID)) {
+                return { action: "allow", skipped: "offline" };
+            }
+            const root = await rootSessionOf(toolContext?.client, sessionID);
+            const subagent = subagentIdentity(sessionID, options?.agent);
+            const rawAgentId = typeof options?.agentId === "string" && options.agentId !== ""
+                ? options.agentId
+                : (typeof options?.agent_id === "string" && options.agent_id !== "" ? options.agent_id : subagent?.agent_id);
+            let agentId = sanitizeLabel(rawAgentId, 128);
+            // LRU eviction in `sessionInfos` must never let a child subagent stop
+            // omit `agent_id` and prematurely release parent file leases.
+            if (root && sessionID && root !== sessionID && !agentId) {
+                agentId = sanitizeLabel(sessionID, 128);
+            }
+
+            let finalResponse = typeof options?.finalResponse === "string" ? options.finalResponse : "";
+            let userPrompt = typeof options?.userPrompt === "string" ? options.userPrompt : "";
+            if ((!finalResponse || !userPrompt) && !contextOptedOut() && typeof toolContext?.client?.session?.messages === "function") {
+                try {
+                    const timeoutMs = Math.min(2_000, resolveStopTimeoutMs(process.env));
+                    const list = await byDeadline(
+                        toolContext.client.session.messages({ path: { id: sessionID }, query: { limit: 12 } }),
+                        Date.now() + timeoutMs,
+                    );
+                    const rows = Array.isArray(list?.data) ? list.data : (Array.isArray(list) ? list : []);
+                    if (!finalResponse) finalResponse = latestMessageTextByRole(rows, "assistant");
+                    if (!userPrompt) userPrompt = latestMessageTextByRole(rows, "user");
+                } catch {
+                    // Message lookup is optional and never fails the Stop hook.
+                }
+            }
+
+            const extraHeaders = correlationHeaders(process.env);
+            const terminalKey = firstNonEmpty(options?.terminalKey, options?.terminal_key, extraHeaders["X-ModelWarden-Terminal-Id"]);
+            const payload = {
+                client: HOOK_CLIENT,
+                session_id: root,
+                final_response: truncateUtf8Bytes(finalResponse, STOP_FINAL_RESPONSE_MAX_BYTES),
+            };
+            if (userPrompt) payload.user_prompt = truncateUtf8Bytes(userPrompt, STOP_FINAL_RESPONSE_MAX_BYTES);
+            if (agentId) payload.agent_id = agentId;
+            if (terminalKey) payload.terminal_key = terminalKey;
+
+            const stopTimeoutMs = resolveStopTimeoutMs(process.env);
+            const proxy = resolveProxy();
+            const { response: res } = await modelWardenFetch(
+                "/hooks/stop",
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", ...extraHeaders },
+                    body: JSON.stringify(payload),
+                    signal: AbortSignal.timeout(stopTimeoutMs),
+                },
+                proxy,
+                { sessionId: root, maxBytes: MAX_HOOK_RESPONSE_BYTES },
+            );
+            if (res.status !== 200) return { action: "allow", status: res.status };
+            let answer;
+            try { answer = await res.json(); } catch { return { action: "allow", error: "invalid_json" }; }
+            if (answer?.action === "bounce" && typeof answer?.challenge === "string" && answer.challenge.trim() !== "") {
+                const challenge = answer.challenge.trim();
+                if (stopHookActiveSessions.size >= 512) {
+                    stopHookActiveSessions.delete(stopHookActiveSessions.values().next().value);
+                }
+                stopHookActiveSessions.add(sessionID);
+                await notify(toolContext?.client, `ModelWarden Completion Guard: ${challenge}`, "warning").catch(() => {});
+                if (typeof toolContext?.client?.session?.promptAsync === "function") {
+                    try {
+                        await toolContext.client.session.promptAsync({
+                            path: { id: sessionID },
+                            body: { parts: [{ type: "text", text: challenge }] },
+                        });
+                    } catch {
+                        // Notification already surfaced cleanly; never fail the turn.
+                    }
+                }
+                return { action: "bounce", challenge };
+            }
+            return { action: typeof answer?.action === "string" ? answer.action : "allow" };
+        } finally {
+            stopInFlightSessions.delete(sessionID);
+            const handledAt = typeof options?.nowMs === "number" && Number.isFinite(options.nowMs)
+                ? options.nowMs
+                : Date.now();
+            rememberStopHandled(sessionID, handledAt);
+        }
+    } catch {
+        return { action: "allow", error: true };
+    }
+}
 
 // Claude Code's SessionStart health check: once per new conversation, say so
 // when ModelWarden is unreachable, since every tool call will then be blocked
@@ -2864,6 +3047,9 @@ async function checkToolCall(context, input, output) {
     if (typeof sessionID !== "string" || !/^[\x21-\x7e]+$/.test(sessionID)) {
         return cannotCheck("OpenCode gave no usable session ID", context.client);
     }
+    // New tool activity starts a fresh turn segment: clear any short idle-dedupe
+    // cooldown so the turn's next idle event is evaluated normally.
+    stopLastHandledAt.delete(sessionID);
     // Offline (the owner's signed grant for this session, or for the parent
     // conversation of a subagent, as Claude Code's subagents share theirs): as
     // if ModelWarden were not installed.
@@ -3028,8 +3214,16 @@ export async function ModelWardenPlugin(pluginInput) {
     const toolContext = { client: pluginInput?.client, directory, directoryHeader, host, sendNames,
         worktree: displayPathValue(pluginInput?.worktree) };
     return {
-        // Session events carry each conversation's current title and parent.
+        // Session events carry each conversation's current title and parent,
+        // and session.idle triggers the fail-open Completion Guard & lease release.
         event: async ({ event }) => {
+            if (event?.type === "session.idle") {
+                const idleSessionId = event?.properties?.sessionID ?? event?.properties?.info?.id;
+                if (typeof idleSessionId === "string" && idleSessionId !== "") {
+                    void handleSessionStop(toolContext, idleSessionId).catch(() => {});
+                }
+                return;
+            }
             const info = event?.properties?.info;
             if (typeof info?.id !== "string") return;
             // Seed the parent cache so a subagent's first model request and
@@ -3053,6 +3247,8 @@ export async function ModelWardenPlugin(pluginInput) {
                 rememberTitle(info.id, info.title);
             } else if (event.type === "session.deleted") {
                 sessionTitles.delete(info.id);
+                stopHookActiveSessions.delete(info.id);
+                stopLastHandledAt.delete(info.id);
             }
         },
         "chat.headers": async (input, output) => {
@@ -3507,11 +3703,17 @@ async function registerV2Identity(ctx, identity) {
             if (event.type === "session.created" && !data.parentID) {
                 warnIfUnreachable(identity.client, data.sessionID).catch(() => {});
             }
+            if (event.type === "session.idle"
+                || (event.type === "session.status" && data?.status?.type === "idle")) {
+                void handleSessionStop(identity, data.sessionID).catch(() => {});
+            }
             if ((event.type === "session.created" || event.type === "session.renamed")
                 && typeof data.title === "string") {
                 rememberTitle(data.sessionID, data.title);
             } else if (event.type === "session.deleted") {
                 sessionTitles.delete(data.sessionID);
+                stopHookActiveSessions.delete(data.sessionID);
+                stopLastHandledAt.delete(data.sessionID);
             }
         }
     })().catch(() => {});
@@ -3620,6 +3822,16 @@ ModelWardenPlugin._contract = {
     modelWardenFetch,
     isFailoverEligibleError,
     isFailoverEligibleResponse,
+    resolveStopTimeoutMs,
+    truncateUtf8Bytes,
+    handleSessionStop,
+    resetStopHookGuard,
+    stopHookActiveSessions,
+    stopInFlightSessions,
+    stopLastHandledAt,
+    sessionInfos,
+    sessionRoots,
+    STOP_DEDUPE_COOLDOWN_MS,
 };
 
 export default { id: "modelwarden", setup, server: ModelWardenPlugin };

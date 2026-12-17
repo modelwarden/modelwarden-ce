@@ -109,6 +109,37 @@ export function preToolWaitMs(budgetMs) {
 }
 /** Deadline for one post_tool outcome report; well below its 15 s timeout. */
 export const OUTCOME_HTTP_TIMEOUT_MS = 2_000;
+/** Default fail-open deadline for one post_agent / stop check (clamped 1..=30 s). */
+export const STOP_HTTP_TIMEOUT_MS = 10_000;
+export const STOP_MAX_TIMEOUT_MS = 30_000;
+export const STOP_FINAL_RESPONSE_MAX_BYTES = 16 * 1024;
+
+export function resolveStopTimeoutMs(env = process.env) {
+  const raw = firstNonEmpty(env?.MODELWARDEN_STOP_TIMEOUT_MS);
+  if (raw === "") return STOP_HTTP_TIMEOUT_MS;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return STOP_HTTP_TIMEOUT_MS;
+  return Math.min(Math.max(1_000, Math.floor(num)), STOP_MAX_TIMEOUT_MS);
+}
+
+/**
+ * Truncate text to at most `maxBytes` UTF-8 bytes on a Unicode codepoint
+ * boundary (never splitting multi-byte UTF-8 sequences or surrogate pairs).
+ */
+export function truncateUtf8Bytes(text, maxBytes = STOP_FINAL_RESPONSE_MAX_BYTES) {
+  if (typeof text !== "string" || text === "" || maxBytes <= 0) return "";
+  const safe = wellFormed(text);
+  if (Buffer.byteLength(safe, "utf8") <= maxBytes) return safe;
+  let bytes = 0;
+  let out = "";
+  for (const ch of safe) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > maxBytes) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out;
+}
 const MAX_SMALL_FILE_BYTES = 64 * 1024;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const REASON_MAX = 600;
@@ -1932,6 +1963,119 @@ async function postTool(env) {
 }
 
 // ---------------------------------------------------------------------------
+// post_agent / stop (fail-open Completion Guard & file-lease release)
+// ---------------------------------------------------------------------------
+
+function latestMessageByRole(messages, role) {
+  if (!Array.isArray(messages)) return "";
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m?.role === role && typeof m.content === "string" && m.content.trim() !== "") {
+      return m.content.trim();
+    }
+  }
+  return "";
+}
+
+async function postAgent(env) {
+  // Strictly fail-open: unreachable proxy, timeout, non-200, invalid JSON, or
+  // any error exits 0 silently without blocking the turn.
+  const quiet = () => process.exit(0);
+  process.on("uncaughtException", quiet);
+  process.on("unhandledRejection", quiet);
+  // A closed pipe must not turn into a crash (non-zero exit).
+  process.stdout.on("error", () => {});
+  const timeoutMs = resolveStopTimeoutMs(env);
+  setTimeout(quiet, timeoutMs + 500).unref();
+  try {
+    const input = JSON.parse(readFileSync(0, "utf8"));
+    if (!isPlainObject(input)) return;
+    if (
+      typeof input.hook_event_name === "string" &&
+      input.hook_event_name !== "" &&
+      input.hook_event_name !== "post_agent" &&
+      input.hook_event_name !== "stop" &&
+      input.hook_event_name !== "Stop"
+    ) {
+      return;
+    }
+    // Hard anti-loop guard: never bounce twice on harness re-entry.
+    if (input.stop_hook_active === true || input.stopHookActive === true) return;
+    if (typeof input.session_id !== "string" || !SESSION_ID.test(input.session_id)) return;
+    const attribution = resolveAttribution(input, env);
+    if (offlineMode(HOOK_CLIENT, resolveOfflineSessionId(input), env)) return;
+
+    const explicitAgentId = sanitizeLabel(firstNonEmpty(input.agent_id, input.agentId), 128);
+    const agentId = explicitAgentId ?? attribution.agentId;
+
+    let finalResponse = firstNonEmpty(
+      input.last_assistant_message,
+      input.final_response,
+      input.assistant_response,
+      input.message,
+    );
+    let userPrompt = firstNonEmpty(input.user_prompt, input.userPrompt);
+    if (
+      (!finalResponse || !userPrompt) &&
+      sendContextEnabled(env) &&
+      typeof input.transcript_path === "string" &&
+      input.transcript_path !== ""
+    ) {
+      const ctx = readVibeTranscriptContext(input.transcript_path, {
+        parentSessionId: typeof input.parent_session_id === "string" ? input.parent_session_id : undefined,
+        isSubagent: agentId !== undefined,
+      });
+      if (!finalResponse) finalResponse = latestMessageByRole(ctx.messages, "assistant");
+      if (!userPrompt) userPrompt = latestMessageByRole(ctx.messages, "user");
+    }
+
+    const headers = correlationHeaders(env);
+    const terminalKey = firstNonEmpty(input.terminal_key, input.terminalKey, headers["X-ModelWarden-Terminal-Id"]);
+    const body = {
+      client: HOOK_CLIENT,
+      session_id: attribution.sessionId,
+      final_response: truncateUtf8Bytes(finalResponse, STOP_FINAL_RESPONSE_MAX_BYTES),
+    };
+    if (userPrompt) body.user_prompt = truncateUtf8Bytes(userPrompt, STOP_FINAL_RESPONSE_MAX_BYTES);
+    if (agentId !== undefined) body.agent_id = agentId;
+    if (terminalKey) body.terminal_key = terminalKey;
+
+    const settings = resolveSettings(env);
+    const apiKey = clientKey(settings);
+    validateDestination(settings, { credential: apiKey !== "" });
+    const response = await request("POST", `${settings.baseUrl}/v1/hooks/stop`, {
+      body,
+      apiKey,
+      timeoutMs,
+      headers,
+    });
+    if (response.status !== 200) return;
+    let answer;
+    try {
+      answer = JSON.parse(response.body);
+    } catch {
+      return;
+    }
+    if (
+      isPlainObject(answer) &&
+      answer.action === "bounce" &&
+      typeof answer.challenge === "string" &&
+      answer.challenge.trim() !== ""
+    ) {
+      // Vibe's post_agent wire protocol (_foreign_hooks.py:_interpret_post_agent_stdout):
+      // `{"decision":"deny","reason":...}` requests a single turn revision; empty stdout accepts.
+      // Flush stdout via finish(...) before exiting so pipes never truncate the verdict.
+      finish({ decision: "deny", reason: answer.challenge.trim() });
+      return;
+    }
+  } catch {
+    // Swallowed on purpose: Stop / post_agent is strictly fail-open.
+  } finally {
+    finish(undefined);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Entry
 // ---------------------------------------------------------------------------
 
@@ -1944,8 +2088,12 @@ export async function run(mode, env = process.env) {
     await postTool(env);
     process.exit(0);
   }
+  if (mode === "post_agent" || mode === "stop") {
+    await postAgent(env);
+    return;
+  }
   // A broken hooks.toml, not a verdict: Vibe's failure path (strict denies).
-  finish(undefined, `unknown hook mode ${JSON.stringify(String(mode))}; expected pre_tool or post_tool`, 2);
+  finish(undefined, `unknown hook mode ${JSON.stringify(String(mode))}; expected pre_tool, post_tool or post_agent`, 2);
 }
 
 /** Whether Node runs this file as its entry module (not imported by a test). */

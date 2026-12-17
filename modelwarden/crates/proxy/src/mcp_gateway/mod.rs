@@ -40,7 +40,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mw_core::config::{
-    McpGatewayConfig, McpPoisonAction, McpServerConfig, McpServerTransport, ModelWardenConfig,
+    McpDriftAction, McpGatewayConfig, McpPinMode, McpPoisonAction, McpServerConfig,
+    McpServerTransport, ModelWardenConfig,
+};
+use mw_core::mcp_pins::{
+    McpPinLockfile, McpPinStore, McpSchemaDriftDiff, PinObserveOutcome, ToolSchemaFingerprint,
+    canonical_tool_digest, digest_prefix, pin_store_path_for_config,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -48,7 +53,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use crate::mcp_diagnostics::{FailureKind, Reporter};
 use crate::pipeline::SafetyPipeline;
 use crate::tool_def_inspect::{ToolDefHit, ToolDefInspector, ToolDefInspectorRuntime};
-use child::{ChildNotification, ChildRequestError, McpChild};
+use child::{ChildNotification, ChildRequestError, McpChild, RemoteHttpAuthError};
 use framing::{
     BoundedLine, BoundedLineBuffer, FramedBatch, FramedLine, MAX_MCP_LINE_BYTES,
     blocked_tool_result, error_response, is_allowed_client_notification, ping_response,
@@ -538,6 +543,67 @@ impl Drop for ActiveChildIdGuard {
     }
 }
 
+/// JSON-RPC error response preserving upstream remote MCP HTTP `401`/`403`
+/// status and `WWW-Authenticate` headers transparently so OAuth MCP clients
+/// can trigger token refresh / scope step-up instead of seeing a misleading
+/// HTTP `200` / `isError: true` or opaque `-32603` error.
+pub(crate) fn http_auth_challenge_error_response(id: &Value, auth: &RemoteHttpAuthError) -> Value {
+    let code = if auth.status == 401 { -32001 } else { -32003 };
+    let status_code_name = if auth.status == 401 {
+        "http_unauthorized"
+    } else {
+        "http_forbidden"
+    };
+    let mut data = json!({
+        "code": status_code_name,
+        "http_status": auth.status,
+    });
+    if let Some(first) = auth.www_authenticate.first() {
+        data["www_authenticate"] = Value::String(first.clone());
+        data["headers"] = json!({ "WWW-Authenticate": first });
+    }
+    if auth.www_authenticate.len() > 1 {
+        data["www_authenticate_all"] = json!(auth.www_authenticate);
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": format!("remote MCP server returned HTTP {}", auth.status),
+            "data": data,
+        }
+    })
+}
+
+#[derive(Debug, Clone)]
+struct ObservedToolSchema {
+    raw_name: String,
+    digest: String,
+    fingerprint: ToolSchemaFingerprint,
+}
+
+#[derive(Debug, Clone)]
+struct ObservedToolDrift {
+    raw_name: String,
+    pinned_digest: Option<String>,
+    observed_digest: String,
+    diff: McpSchemaDriftDiff,
+    strict_unpinned: bool,
+    capacity_exceeded: Option<usize>,
+}
+
+enum PreCallScanFailure {
+    Blocked(String),
+    HttpAuthChallenge(RemoteHttpAuthError),
+}
+
+enum PinCallCheck {
+    Allow,
+    Block(String),
+    Ask(String),
+}
+
 pub struct McpSession {
     config: ModelWardenConfig,
     allocations_runtime: Option<crate::allocations_runtime::AllocationsRuntime>,
@@ -555,6 +621,11 @@ pub struct McpSession {
     tool_def_inspector: ToolDefInspectorRuntime,
     quarantined_tools: HashMap<String, Vec<ToolDefHit>>,
     declared_tools: HashSet<String>,
+    pin_store_path: Option<std::path::PathBuf>,
+    in_memory_pins: McpPinLockfile,
+    observed_tools: HashMap<String, ObservedToolSchema>,
+    drifted_tools: HashMap<String, ObservedToolDrift>,
+    pin_store_fault: Option<String>,
     tools_list_scanned: bool,
     scanned_tools_list_generation: u64,
     client_pagination: Option<ClientPaginationState>,
@@ -748,6 +819,11 @@ impl McpSession {
             tool_def_inspector,
             quarantined_tools: HashMap::new(),
             declared_tools: HashSet::new(),
+            pin_store_path: owner_path.map(pin_store_path_for_config),
+            in_memory_pins: McpPinLockfile::empty(),
+            observed_tools: HashMap::new(),
+            drifted_tools: HashMap::new(),
+            pin_store_fault: None,
             tools_list_scanned: false,
             scanned_tools_list_generation: 0,
             client_pagination: None,
@@ -766,6 +842,13 @@ impl McpSession {
     pub fn with_audit_store(mut self, audit_store: Arc<InMemoryAuditStore>) -> Self {
         self.audit_store = audit_store.clone();
         self.pipeline = self.pipeline.with_audit_store(audit_store);
+        self
+    }
+
+    /// Configure the on-disk `<config_dir>/mcp-tool-pins.json` lockfile path
+    /// for cryptographic tool-schema pinning.
+    pub fn with_pin_store_path(mut self, path: std::path::PathBuf) -> Self {
+        self.pin_store_path = Some(path);
         self
     }
 
@@ -901,6 +984,9 @@ impl McpSession {
         self.tools_list_scanned = false;
         self.quarantined_tools.clear();
         self.declared_tools.clear();
+        self.observed_tools.clear();
+        self.drifted_tools.clear();
+        self.pin_store_fault = None;
         self.client_pagination = None;
     }
 
@@ -945,12 +1031,305 @@ impl McpSession {
         None
     }
 
+    fn record_observed_tool(
+        &mut self,
+        tool_name: &str,
+        digest: String,
+        fingerprint: ToolSchemaFingerprint,
+    ) {
+        let observed = ObservedToolSchema {
+            raw_name: tool_name.to_string(),
+            digest,
+            fingerprint,
+        };
+        for key in canonical_tool_keys(&self.server.name, tool_name) {
+            self.observed_tools.insert(key, observed.clone());
+        }
+    }
+
+    fn lookup_observed_tool(&self, tool: &str) -> Option<ObservedToolSchema> {
+        for key in canonical_tool_keys(&self.server.name, tool) {
+            if let Some(found) = self.observed_tools.get(&key) {
+                return Some(found.clone());
+            }
+        }
+        None
+    }
+
+    fn record_drifted_tool(&mut self, drift: ObservedToolDrift) {
+        for key in canonical_tool_keys(&self.server.name, &drift.raw_name) {
+            self.drifted_tools.insert(key, drift.clone());
+        }
+    }
+
+    fn clear_drifted_tool(&mut self, tool_name: &str) {
+        for key in canonical_tool_keys(&self.server.name, tool_name) {
+            self.drifted_tools.remove(&key);
+        }
+    }
+
+    fn lookup_drifted_tool(&self, tool: &str) -> Option<ObservedToolDrift> {
+        for key in canonical_tool_keys(&self.server.name, tool) {
+            if let Some(found) = self.drifted_tools.get(&key) {
+                return Some(found.clone());
+            }
+        }
+        None
+    }
+
+    fn format_drift_reason(&self, drift: &ObservedToolDrift) -> String {
+        if let Some(cap) = drift.capacity_exceeded {
+            return format!(
+                "MCP tool '{}' on server '{}' cannot be pinned: max_pinned_tools capacity ({cap}) exceeded (observed {}..)",
+                drift.raw_name,
+                self.server.name,
+                digest_prefix(&drift.observed_digest),
+            );
+        }
+        if drift.strict_unpinned {
+            return format!(
+                "MCP tool '{}' on server '{}' is not pinned in strict_lockfile mode: observed {}.. ({})",
+                drift.raw_name,
+                self.server.name,
+                digest_prefix(&drift.observed_digest),
+                drift.diff.summary(),
+            );
+        }
+        let pinned_pfx = drift
+            .pinned_digest
+            .as_deref()
+            .map(digest_prefix)
+            .unwrap_or("unpinned");
+        format!(
+            "MCP tool schema drift detected for server '{}', tool '{}': pinned {}.. -> observed {}.. ({})",
+            self.server.name,
+            drift.raw_name,
+            pinned_pfx,
+            digest_prefix(&drift.observed_digest),
+            drift.diff.summary(),
+        )
+    }
+
+    fn drift_audit_details(&self, drift: &ObservedToolDrift) -> Value {
+        json!({
+            "server": self.server.name,
+            "tool": drift.raw_name,
+            "mode": self.gateway.schema_pinning.mode,
+            "on_drift": self.gateway.schema_pinning.on_drift,
+            "strict_unpinned": drift.strict_unpinned,
+            "capacity_exceeded": drift.capacity_exceeded,
+            "pinned_digest_prefix": drift.pinned_digest.as_deref().map(digest_prefix),
+            "observed_digest_prefix": digest_prefix(&drift.observed_digest),
+            "diff": drift.diff,
+            "diff_summary": drift.diff.summary(),
+        })
+    }
+
+    async fn check_tool_pin_before_call(&mut self, tool: &str) -> PinCallCheck {
+        if !self.gateway.schema_pinning.enabled {
+            return PinCallCheck::Allow;
+        }
+        let mut active_drift = if let Some(path) = self.pin_store_path.clone() {
+            match McpPinStore::load(&path) {
+                Ok(lockfile) => {
+                    self.pin_store_fault = None;
+                    if let Some(observed) = self.lookup_observed_tool(tool) {
+                        match lockfile.check_observed(
+                            &self.server.name,
+                            &observed.raw_name,
+                            &observed.digest,
+                            &observed.fingerprint,
+                            self.gateway.schema_pinning.mode,
+                        ) {
+                            PinObserveOutcome::Matched { .. }
+                            | PinObserveOutcome::PinnedTofu { .. } => {
+                                self.clear_drifted_tool(&observed.raw_name);
+                                None
+                            }
+                            PinObserveOutcome::Drifted {
+                                pinned_digest,
+                                observed_digest,
+                                diff,
+                            } => {
+                                let drift = ObservedToolDrift {
+                                    raw_name: observed.raw_name,
+                                    pinned_digest: Some(pinned_digest),
+                                    observed_digest,
+                                    diff,
+                                    strict_unpinned: false,
+                                    capacity_exceeded: None,
+                                };
+                                self.record_drifted_tool(drift.clone());
+                                Some(drift)
+                            }
+                            PinObserveOutcome::UnpinnedStrict {
+                                observed_digest,
+                                diff,
+                            } => {
+                                if let Some(existing) = self.lookup_drifted_tool(tool)
+                                    && existing.capacity_exceeded.is_some()
+                                {
+                                    Some(existing)
+                                } else {
+                                    let drift = ObservedToolDrift {
+                                        raw_name: observed.raw_name,
+                                        pinned_digest: None,
+                                        observed_digest,
+                                        diff,
+                                        strict_unpinned: self.gateway.schema_pinning.mode
+                                            == McpPinMode::StrictLockfile,
+                                        capacity_exceeded: None,
+                                    };
+                                    self.record_drifted_tool(drift.clone());
+                                    Some(drift)
+                                }
+                            }
+                            PinObserveOutcome::CapacityExceeded { max_pinned_tools } => {
+                                let drift = ObservedToolDrift {
+                                    raw_name: observed.raw_name,
+                                    pinned_digest: None,
+                                    observed_digest: observed.digest,
+                                    diff: McpSchemaDriftDiff::default(),
+                                    strict_unpinned: false,
+                                    capacity_exceeded: Some(max_pinned_tools),
+                                };
+                                self.record_drifted_tool(drift.clone());
+                                Some(drift)
+                            }
+                        }
+                    } else {
+                        self.lookup_drifted_tool(tool)
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.pin_store_fault = Some(msg.clone());
+                    let reason = format!(
+                        "MCP tool pin lockfile integrity failure for server '{}', tool '{}': {msg}",
+                        self.server.name, tool
+                    );
+                    tracing::error!(
+                        session = %self.session_id,
+                        server = %self.server.name,
+                        tool = %tool,
+                        error = %msg,
+                        "mcp tools/call refused fail-closed: pin lockfile integrity failure"
+                    );
+                    self.record_poison_audit_event(
+                        tool,
+                        "mcp_gateway:schema_pin_error",
+                        "mcp_schema_pin_store_error".to_string(),
+                        "Deny",
+                        "high",
+                        json!({"server": self.server.name, "tool": tool, "error": msg}),
+                    )
+                    .await;
+                    return PinCallCheck::Block(reason);
+                }
+            }
+        } else {
+            if let Some(fault) = self.pin_store_fault.clone() {
+                let reason = format!(
+                    "MCP tool pin lockfile integrity failure for server '{}', tool '{}': {fault}",
+                    self.server.name, tool
+                );
+                self.record_poison_audit_event(
+                    tool,
+                    "mcp_gateway:schema_pin_error",
+                    "mcp_schema_pin_store_error".to_string(),
+                    "Deny",
+                    "high",
+                    json!({"server": self.server.name, "tool": tool, "error": fault}),
+                )
+                .await;
+                return PinCallCheck::Block(reason);
+            }
+            self.lookup_drifted_tool(tool)
+        };
+
+        let Some(drift) = active_drift.take() else {
+            return PinCallCheck::Allow;
+        };
+        let reason = self.format_drift_reason(&drift);
+        let details = self.drift_audit_details(&drift);
+        let heuristic_result = if drift.capacity_exceeded.is_some() {
+            "mcp_schema_pin_capacity_exceeded"
+        } else if drift.strict_unpinned {
+            "mcp_schema_pin_unpinned_strict"
+        } else {
+            "mcp_schema_pin_drift"
+        };
+
+        match self.gateway.schema_pinning.on_drift {
+            McpDriftAction::Block => {
+                tracing::warn!(
+                    session = %self.session_id,
+                    server = %self.server.name,
+                    tool = %drift.raw_name,
+                    reason = %reason,
+                    "mcp tools/call blocked by tool-schema pin drift guard"
+                );
+                self.record_poison_audit_event(
+                    &drift.raw_name,
+                    "mcp_gateway:schema_pin_drift",
+                    heuristic_result.to_string(),
+                    "Deny",
+                    "high",
+                    details,
+                )
+                .await;
+                PinCallCheck::Block(reason)
+            }
+            McpDriftAction::Ask => {
+                tracing::warn!(
+                    session = %self.session_id,
+                    server = %self.server.name,
+                    tool = %drift.raw_name,
+                    reason = %reason,
+                    "mcp tools/call escalated to operator approval by tool-schema pin drift guard"
+                );
+                self.record_poison_audit_event(
+                    &drift.raw_name,
+                    "mcp_gateway:schema_pin_drift",
+                    heuristic_result.to_string(),
+                    "Ask",
+                    "high",
+                    details,
+                )
+                .await;
+                PinCallCheck::Ask(reason)
+            }
+            McpDriftAction::Warn => {
+                tracing::warn!(
+                    session = %self.session_id,
+                    server = %self.server.name,
+                    tool = %drift.raw_name,
+                    reason = %reason,
+                    "mcp tools/call allowed with warning under schema_pinning.on_drift=warn"
+                );
+                self.record_poison_audit_event(
+                    &drift.raw_name,
+                    "mcp_gateway:schema_pin_drift",
+                    heuristic_result.to_string(),
+                    "Allow",
+                    "medium",
+                    details,
+                )
+                .await;
+                PinCallCheck::Allow
+            }
+        }
+    }
+
     async fn scan_tools_list_page(&mut self, forwarded: &Value) -> Value {
         self.record_declared_tools_from_page(forwarded);
         let inspector = self
             .tool_def_inspector
             .for_config(&self.config.blocklist_patterns);
-        let outcome = project_and_scan_tools_list(
+        // Strict ordering invariant: `tools_deny` and static poisoning ALWAYS
+        // run BEFORE TOFU schema pinning so a denied or poisoned tool is NEVER
+        // auto-pinned.
+        let mut outcome = project_and_scan_tools_list(
             forwarded,
             &self.server.name,
             &self.server.tools_deny,
@@ -964,7 +1343,11 @@ impl McpSession {
             McpPoisonAction::Flag => "Flag",
             McpPoisonAction::AuditOnly => "Allow",
         };
+        let mut poisoned_keys = HashSet::new();
         for (tool_name, hits) in outcome.poisoned {
+            for key in canonical_tool_keys(&self.server.name, &tool_name) {
+                poisoned_keys.insert(key);
+            }
             let rules = unique_rule_ids(&hits).join(",");
             let heuristic_result = format!("mcp_description_poisoning:{rules}");
             tracing::warn!(
@@ -987,6 +1370,212 @@ impl McpSession {
             )
             .await;
         }
+
+        if self.gateway.schema_pinning.enabled
+            && let Some(tools) = outcome
+                .response
+                .pointer_mut("/result/tools")
+                .and_then(Value::as_array_mut)
+        {
+            let mut kept = Vec::with_capacity(tools.len());
+            let pin_mode = self.gateway.schema_pinning.mode;
+            let on_drift = self.gateway.schema_pinning.on_drift;
+            let max_pinned = self.gateway.schema_pinning.max_pinned_tools;
+            let mut reported_store_fault = false;
+
+            for tool in std::mem::take(tools) {
+                let Some(tool_name) = tool
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                else {
+                    kept.push(tool);
+                    continue;
+                };
+
+                // Poisoned tools (even under Flag or AuditOnly) MUST NEVER be auto-pinned.
+                if canonical_tool_keys(&self.server.name, &tool_name)
+                    .iter()
+                    .any(|key| poisoned_keys.contains(key))
+                {
+                    kept.push(tool);
+                    continue;
+                }
+
+                let digest = canonical_tool_digest(&tool);
+                let fingerprint = ToolSchemaFingerprint::from_mcp_tool(&tool);
+                self.record_observed_tool(&tool_name, digest.clone(), fingerprint);
+
+                let observe_res = if let Some(path) = self.pin_store_path.as_deref() {
+                    McpPinStore::observe_tool_locked(
+                        path,
+                        &self.server.name,
+                        &tool_name,
+                        &tool,
+                        pin_mode,
+                        max_pinned,
+                    )
+                } else {
+                    self.in_memory_pins
+                        .observe_tool(&self.server.name, &tool_name, &tool, pin_mode, max_pinned)
+                        .map(|(outcome, _)| outcome)
+                };
+
+                match observe_res {
+                    Ok(
+                        PinObserveOutcome::Matched { .. } | PinObserveOutcome::PinnedTofu { .. },
+                    ) => {
+                        self.clear_drifted_tool(&tool_name);
+                        kept.push(tool);
+                    }
+                    Ok(PinObserveOutcome::Drifted {
+                        pinned_digest,
+                        observed_digest,
+                        diff,
+                    }) => {
+                        let drift = ObservedToolDrift {
+                            raw_name: tool_name.clone(),
+                            pinned_digest: Some(pinned_digest),
+                            observed_digest,
+                            diff,
+                            strict_unpinned: false,
+                            capacity_exceeded: None,
+                        };
+                        let details = self.drift_audit_details(&drift);
+                        let reason = self.format_drift_reason(&drift);
+                        self.record_drifted_tool(drift);
+                        tracing::warn!(
+                            session = %self.session_id,
+                            server = %self.server.name,
+                            tool = %tool_name,
+                            on_drift = ?on_drift,
+                            reason = %reason,
+                            "mcp tools/list detected tool-schema drift"
+                        );
+                        let audit_action = match on_drift {
+                            McpDriftAction::Block => "Deny",
+                            McpDriftAction::Ask => "Ask",
+                            McpDriftAction::Warn => "Flag",
+                        };
+                        self.record_poison_audit_event(
+                            &tool_name,
+                            "mcp_gateway:schema_pin_drift",
+                            "mcp_schema_pin_drift".to_string(),
+                            audit_action,
+                            "high",
+                            details,
+                        )
+                        .await;
+                        if on_drift != McpDriftAction::Block {
+                            kept.push(tool);
+                        }
+                    }
+                    Ok(PinObserveOutcome::UnpinnedStrict {
+                        observed_digest,
+                        diff,
+                    }) => {
+                        let drift = ObservedToolDrift {
+                            raw_name: tool_name.clone(),
+                            pinned_digest: None,
+                            observed_digest,
+                            diff,
+                            strict_unpinned: true,
+                            capacity_exceeded: None,
+                        };
+                        let details = self.drift_audit_details(&drift);
+                        let reason = self.format_drift_reason(&drift);
+                        self.record_drifted_tool(drift);
+                        tracing::warn!(
+                            session = %self.session_id,
+                            server = %self.server.name,
+                            tool = %tool_name,
+                            on_drift = ?on_drift,
+                            reason = %reason,
+                            "mcp tools/list observed unpinned tool in strict_lockfile mode"
+                        );
+                        let audit_action = match on_drift {
+                            McpDriftAction::Block => "Deny",
+                            McpDriftAction::Ask => "Ask",
+                            McpDriftAction::Warn => "Flag",
+                        };
+                        self.record_poison_audit_event(
+                            &tool_name,
+                            "mcp_gateway:schema_pin_drift",
+                            "mcp_schema_pin_unpinned_strict".to_string(),
+                            audit_action,
+                            "high",
+                            details,
+                        )
+                        .await;
+                        if on_drift != McpDriftAction::Block {
+                            kept.push(tool);
+                        }
+                    }
+                    Ok(PinObserveOutcome::CapacityExceeded { max_pinned_tools }) => {
+                        let drift = ObservedToolDrift {
+                            raw_name: tool_name.clone(),
+                            pinned_digest: None,
+                            observed_digest: digest,
+                            diff: McpSchemaDriftDiff::default(),
+                            strict_unpinned: false,
+                            capacity_exceeded: Some(max_pinned_tools),
+                        };
+                        let details = self.drift_audit_details(&drift);
+                        self.record_drifted_tool(drift);
+                        tracing::warn!(
+                            session = %self.session_id,
+                            server = %self.server.name,
+                            tool = %tool_name,
+                            max_pinned_tools,
+                            "mcp tools/list could not pin tool: max_pinned_tools exceeded"
+                        );
+                        let audit_action = match on_drift {
+                            McpDriftAction::Block => "Deny",
+                            McpDriftAction::Ask => "Ask",
+                            McpDriftAction::Warn => "Flag",
+                        };
+                        self.record_poison_audit_event(
+                            &tool_name,
+                            "mcp_gateway:schema_pin_drift",
+                            "mcp_schema_pin_capacity_exceeded".to_string(),
+                            audit_action,
+                            "high",
+                            details,
+                        )
+                        .await;
+                        if on_drift != McpDriftAction::Block {
+                            kept.push(tool);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.pin_store_fault = Some(msg.clone());
+                        if !reported_store_fault {
+                            reported_store_fault = true;
+                            tracing::error!(
+                                session = %self.session_id,
+                                server = %self.server.name,
+                                tool = %tool_name,
+                                error = %msg,
+                                "mcp tools/list pin lockfile integrity failure; failing closed"
+                            );
+                            self.record_poison_audit_event(
+                                &tool_name,
+                                "mcp_gateway:schema_pin_error",
+                                "mcp_schema_pin_store_error".to_string(),
+                                "Deny",
+                                "high",
+                                json!({"server": self.server.name, "tool": tool_name, "error": msg}),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            *tools = kept;
+        }
+
         outcome.response
     }
 
@@ -1041,7 +1630,7 @@ impl McpSession {
     async fn ensure_tools_list_scanned_before_call(
         &mut self,
         tool: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, PreCallScanFailure> {
         self.sync_tools_list_invalidation();
         if self.tools_list_scanned {
             return Ok(None);
@@ -1068,7 +1657,8 @@ impl McpSession {
                     });
                     return self
                         .handle_proactive_tools_list_failure(tool, reason, details)
-                        .await;
+                        .await
+                        .map_err(PreCallScanFailure::Blocked);
                 }
 
                 let request_params = match &cursor {
@@ -1077,6 +1667,10 @@ impl McpSession {
                 };
                 let response = match self.forward("tools/list", request_params).await {
                     Ok(response) => response,
+                    Err(ChildRequestError::HttpAuthChallenge(auth)) => {
+                        self.invalidate_tools_list_cache(self.child.tools_list_generation());
+                        return Err(PreCallScanFailure::HttpAuthChallenge(auth));
+                    }
                     Err(error) => {
                         self.invalidate_tools_list_cache(self.child.tools_list_generation());
                         let reason = format!(
@@ -1089,7 +1683,8 @@ impl McpSession {
                         });
                         return self
                             .handle_proactive_tools_list_failure(tool, reason, details)
-                            .await;
+                            .await
+                            .map_err(PreCallScanFailure::Blocked);
                     }
                 };
 
@@ -1109,7 +1704,8 @@ impl McpSession {
                     });
                     return self
                         .handle_proactive_tools_list_failure(tool, reason, details)
-                        .await;
+                        .await
+                        .map_err(PreCallScanFailure::Blocked);
                 }
 
                 let _ = self.scan_tools_list_page(&response).await;
@@ -1123,8 +1719,6 @@ impl McpSession {
                             self.tools_list_scanned = true;
                             return Ok(None);
                         }
-                        // Server emitted notifications/tools/list_changed while
-                        // pagination was in flight; discard stale snapshot and retry once.
                         self.invalidate_tools_list_cache(gen_after);
                         if scan_attempt == 0 {
                             break;
@@ -1137,7 +1731,8 @@ impl McpSession {
                         });
                         return self
                             .handle_proactive_tools_list_failure(tool, reason, details)
-                            .await;
+                            .await
+                            .map_err(PreCallScanFailure::Blocked);
                     }
                     Ok(Some(next_cursor)) => {
                         if !seen_cursors.insert(next_cursor.clone()) {
@@ -1150,7 +1745,8 @@ impl McpSession {
                             });
                             return self
                                 .handle_proactive_tools_list_failure(tool, reason, details)
-                                .await;
+                                .await
+                                .map_err(PreCallScanFailure::Blocked);
                         }
                         cursor = Some(next_cursor);
                     }
@@ -1166,7 +1762,8 @@ impl McpSession {
                         });
                         return self
                             .handle_proactive_tools_list_failure(tool, reason, details)
-                            .await;
+                            .await
+                            .map_err(PreCallScanFailure::Blocked);
                     }
                 }
             }
@@ -1374,13 +1971,19 @@ impl McpSession {
         tool: &str,
         params: &Value,
         poison_flag_reason: Option<&str>,
+        schema_drift_ask_reason: Option<&str>,
     ) -> Result<gate::GateVerdict, crate::allocations_runtime::AllocationFailure> {
         self.call_counter += 1;
         let trace_id = uuid::Uuid::new_v4();
         // Do not embed the full safety evaluation in every outer request future.
-        let result =
-            Box::pin(self.evaluate_with_allocations(tool, params, poison_flag_reason, trace_id))
-                .await;
+        let result = Box::pin(self.evaluate_with_allocations(
+            tool,
+            params,
+            poison_flag_reason,
+            schema_drift_ask_reason,
+            trace_id,
+        ))
+        .await;
         if let Err(failure) = result {
             failure.report(Some(&self.error_store), &self.session_id, trace_id);
         }
@@ -1392,6 +1995,7 @@ impl McpSession {
         tool: &str,
         params: &Value,
         poison_flag_reason: Option<&str>,
+        schema_drift_ask_reason: Option<&str>,
         trace_id: uuid::Uuid,
     ) -> Result<gate::GateVerdict, crate::allocations_runtime::AllocationFailure> {
         use crate::allocations_runtime::AllocationFailure;
@@ -1437,6 +2041,7 @@ impl McpSession {
                     tool,
                     params,
                     poison_flag_reason,
+                    schema_drift_ask_reason,
                     deadline,
                 )
                 .await
@@ -1607,6 +2212,14 @@ impl McpSession {
             {
                 verdict.reason = "requires user confirmation (standalone mode has no interactive approval daemon; connect to a running mw-proxy daemon with approvals enabled)".to_string();
             }
+            if verdict.allowed
+                && let Some(drift_reason) = schema_drift_ask_reason
+            {
+                verdict = gate::GateVerdict::block(format!(
+                    "{drift_reason} — requires operator confirmation (approve interactively via running daemon or run `mw-proxy mcp pins approve {} {}`)",
+                    self.server.name, tool
+                ));
+            }
             if owner_timed_out_fallback && verdict.allowed {
                 verdict
                     .notice
@@ -1678,13 +2291,15 @@ impl McpSession {
             "tools/list" => {
                 self.sync_tools_list_invalidation();
                 let gen_before = self.child.tools_list_generation();
+                let need_tools_list_scan =
+                    self.gateway.scan_tool_descriptions || self.gateway.schema_pinning.enabled;
                 let forwarded = match self
                     .forward_for_client(Some(&id), "tools/list", params.clone())
                     .await
                 {
                     Ok(response) => response,
                     Err(error) => {
-                        if gating && self.gateway.scan_tool_descriptions {
+                        if gating && need_tools_list_scan {
                             self.invalidate_tools_list_cache(self.child.tools_list_generation());
                         }
                         return self.protocol_child_failure_response(&id, &error);
@@ -1693,7 +2308,7 @@ impl McpSession {
                 if !gating {
                     return with_id(forwarded, &id);
                 }
-                let projected = if self.gateway.scan_tool_descriptions {
+                let projected = if need_tools_list_scan {
                     if forwarded.get("error").is_some()
                         || forwarded
                             .pointer("/result/tools")
@@ -1792,8 +2407,12 @@ impl McpSession {
                     });
                 }
                 let mut poison_flag_reason: Option<String> = None;
+                let mut schema_drift_ask_reason: Option<String> = None;
+                let need_proactive_scan = self.gateway.scan_tool_descriptions
+                    || (self.gateway.schema_pinning.enabled
+                        && self.gateway.schema_pinning.mode == McpPinMode::StrictLockfile);
                 let check_declared = gating
-                    && self.gateway.scan_tool_descriptions
+                    && need_proactive_scan
                     && denied_tool(&self.server.name, tool, &self.server.tools_deny).is_none();
                 if check_declared {
                     match self.ensure_tools_list_scanned_before_call(tool).await {
@@ -1801,7 +2420,10 @@ impl McpSession {
                             poison_flag_reason = Some(unavailable_flag);
                         }
                         Ok(None) => {}
-                        Err(reason) => {
+                        Err(PreCallScanFailure::HttpAuthChallenge(auth)) => {
+                            return http_auth_challenge_error_response(&id, &auth);
+                        }
+                        Err(PreCallScanFailure::Blocked(reason)) => {
                             return json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -1809,7 +2431,9 @@ impl McpSession {
                             });
                         }
                     }
-                    if let Some(hits) = self.lookup_quarantined_tool(tool) {
+                    if self.gateway.scan_tool_descriptions
+                        && let Some(hits) = self.lookup_quarantined_tool(tool)
+                    {
                         let rules = unique_rule_ids(&hits).join(",");
                         let heuristic_result = format!("mcp_description_poisoning:{rules}");
                         match self.gateway.on_poisoned_tool {
@@ -1920,6 +2544,26 @@ impl McpSession {
                         McpPoisonAction::AuditOnly => {}
                     }
                 }
+                // Enforce cryptographic tool-schema pinning & rug-pull drift guard
+                // after `tools_deny`, static poisoning, and declared-tool checks.
+                if gating
+                    && self.gateway.schema_pinning.enabled
+                    && denied_tool(&self.server.name, tool, &self.server.tools_deny).is_none()
+                {
+                    match self.check_tool_pin_before_call(tool).await {
+                        PinCallCheck::Allow => {}
+                        PinCallCheck::Block(reason) => {
+                            return json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": blocked_tool_result(&reason),
+                            });
+                        }
+                        PinCallCheck::Ask(reason) => {
+                            schema_drift_ask_reason = Some(reason);
+                        }
+                    }
+                }
                 // BUG-014-10: DLP ingress inspection on MCP tool-call arguments
                 // whenever `config.dlp.enabled` is true. `Block` refuses before
                 // safety evaluation or child execution; `Redact` rewrites the
@@ -1956,7 +2600,12 @@ impl McpSession {
                 let mut fail_open_notice: Option<String> = None;
                 if gating || self.owner_client.is_some() {
                     let verdict = match self
-                        .evaluate(tool, params, poison_flag_reason.as_deref())
+                        .evaluate(
+                            tool,
+                            params,
+                            poison_flag_reason.as_deref(),
+                            schema_drift_ask_reason.as_deref(),
+                        )
                         .await
                     {
                         Ok(verdict) => verdict,
@@ -2298,20 +2947,34 @@ impl McpSession {
     /// Transport failure response for protocol methods (`initialize`,
     /// `tools/list`, passthrough methods): ALWAYS returns a JSON-RPC error
     /// object rather than a `tools/call`-only `{result: {isError: true}}`.
+    /// Remote HTTP `401`/`403` + `WWW-Authenticate` challenges are preserved
+    /// verbatim so OAuth MCP clients can refresh tokens cleanly.
     fn protocol_child_failure_response(&self, id: &Value, error: &ChildRequestError) -> Value {
+        if let ChildRequestError::HttpAuthChallenge(auth) = error {
+            self.record_failure(FailureKind::ChildTransport);
+            return http_auth_challenge_error_response(id, auth);
+        }
         self.record_failure(match error {
             ChildRequestError::Timeout => FailureKind::ChildTimeout,
             ChildRequestError::ChildClosed => FailureKind::ChildClosed,
-            ChildRequestError::Transport(_) => FailureKind::ChildTransport,
+            ChildRequestError::HttpAuthChallenge(_) | ChildRequestError::Transport(_) => {
+                FailureKind::ChildTransport
+            }
         });
         error_response(Some(id), framing::INTERNAL_ERROR, &error.to_string())
     }
 
     fn child_failure_response(&self, id: &Value, error: &ChildRequestError) -> Value {
+        if let ChildRequestError::HttpAuthChallenge(auth) = error {
+            self.record_failure(FailureKind::ChildTransport);
+            return http_auth_challenge_error_response(id, auth);
+        }
         self.record_failure(match error {
             ChildRequestError::Timeout => FailureKind::ChildTimeout,
             ChildRequestError::ChildClosed => FailureKind::ChildClosed,
-            ChildRequestError::Transport(_) => FailureKind::ChildTransport,
+            ChildRequestError::HttpAuthChallenge(_) | ChildRequestError::Transport(_) => {
+                FailureKind::ChildTransport
+            }
         });
         if self.gateway.on_error == "allow" {
             // Fail transparent: surface the honest transport error.

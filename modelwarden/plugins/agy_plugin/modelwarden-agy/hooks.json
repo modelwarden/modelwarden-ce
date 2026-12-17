@@ -38,6 +38,13 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/run-hook.sh stop",
+        "timeout": 15
+      }
     ]
   }
 }

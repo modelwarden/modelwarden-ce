@@ -588,6 +588,7 @@ mod tests {
             arguments: json!({"command":"echo inert-owner-test"}),
             action: super::super::OwnerAction::Evaluate,
             poison_flag_reason: None,
+            schema_drift_ask_reason: None,
             audit_event: None,
             client_cwd: None,
             post_tool_result: None,
@@ -815,7 +816,8 @@ mod tests {
                     "shell",
                     &params,
                     None,
-                    Duration::from_secs(2)
+                    None,
+                    Duration::from_secs(2),
                 )
                 .await
                 .is_err()
@@ -831,7 +833,8 @@ mod tests {
                     "shell",
                     &params,
                     None,
-                    Duration::from_secs(2)
+                    None,
+                    Duration::from_secs(2),
                 )
                 .await
                 .is_err()
@@ -888,6 +891,7 @@ mod tests {
                     1,
                     "echo",
                     &json!({"arguments": {"text": "ninth-client"}}),
+                    None,
                     None,
                     Duration::from_secs(10),
                 )

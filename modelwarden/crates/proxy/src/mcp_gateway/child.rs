@@ -120,6 +120,18 @@ pub fn classify_child_message(value: &Value) -> ChildInboundMessage {
     ChildInboundMessage::Ignore
 }
 
+/// Preserved upstream HTTP `401 Unauthorized` / `403 Forbidden` challenge
+/// from a remote MCP server (RFC 9728 / MCP OAuth). Never flattened into a
+/// misleading HTTP `200` / opaque `-32603` error so clients can perform OAuth
+/// token refresh or scope step-up cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteHttpAuthError {
+    pub status: u16,
+    /// Preserved `WWW-Authenticate` response header values (bounded and
+    /// control-char stripped).
+    pub www_authenticate: Vec<String>,
+}
+
 /// Failure modes for a child round-trip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildRequestError {
@@ -127,6 +139,9 @@ pub enum ChildRequestError {
     Timeout,
     /// The child closed stdout / exited before answering.
     ChildClosed,
+    /// Upstream remote MCP HTTP `401`/`403` authentication/authorization
+    /// challenge with preserved `WWW-Authenticate` header(s).
+    HttpAuthChallenge(RemoteHttpAuthError),
     /// The child's stdin is no longer writable (process gone).
     Transport(String),
 }
@@ -136,6 +151,18 @@ impl std::fmt::Display for ChildRequestError {
         match self {
             Self::Timeout => write!(f, "MCP server request timed out"),
             Self::ChildClosed => write!(f, "MCP server closed its output"),
+            Self::HttpAuthChallenge(auth) => {
+                if auth.www_authenticate.is_empty() {
+                    write!(f, "remote MCP server returned HTTP {}", auth.status)
+                } else {
+                    write!(
+                        f,
+                        "remote MCP server returned HTTP {} (WWW-Authenticate: {})",
+                        auth.status,
+                        auth.www_authenticate.join(", ")
+                    )
+                }
+            }
             Self::Transport(error) => write!(f, "MCP server transport failure: {error}"),
         }
     }

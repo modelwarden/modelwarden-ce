@@ -228,6 +228,14 @@ impl PipelineTemplate {
     ) -> Option<&Arc<mw_core::session_ledger::SessionLedgerStore>> {
         self.parts.session_ledger.as_ref()
     }
+
+    pub(crate) fn file_leases(&self) -> Option<&Arc<mw_core::file_leases::FileLeaseStore>> {
+        self.parts.file_leases.as_ref()
+    }
+
+    pub(crate) fn peer_cluster(&self) -> Option<&Arc<crate::peer_cluster::PeerClusterRuntime>> {
+        self.parts.peer_cluster.as_ref()
+    }
 }
 
 #[cfg(test)]

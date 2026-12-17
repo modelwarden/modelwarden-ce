@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 
 use super::child::{
     ChildInboundMessage, ChildNotification, ChildRequestError, DEFAULT_NOTIFY_TIMEOUT,
-    classify_child_message,
+    RemoteHttpAuthError, classify_child_message,
 };
 use super::framing::MAX_MCP_LINE_BYTES;
 
@@ -47,11 +47,53 @@ const MAX_MCP_PROTOCOL_VERSION_BYTES: usize = 64;
 /// Bounded timeout for best-effort `DELETE` session termination on shutdown.
 const SESSION_DELETE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Maximum number of `WWW-Authenticate` header values preserved from a remote
+/// MCP HTTP `401`/`403` response.
+const MAX_WWW_AUTHENTICATE_HEADERS: usize = 8;
+/// Maximum byte length per preserved `WWW-Authenticate` header value.
+const MAX_WWW_AUTHENTICATE_BYTES: usize = 2048;
+
+/// Extract a preserved [`RemoteHttpAuthError`] when a remote MCP HTTP response
+/// returns `401 Unauthorized` or `403 Forbidden`, retaining all valid
+/// `WWW-Authenticate` challenge headers transparently for OAuth token refresh.
+pub(crate) fn extract_http_auth_challenge(
+    status: reqwest::StatusCode,
+    headers: &HeaderMap,
+) -> Option<RemoteHttpAuthError> {
+    if status != reqwest::StatusCode::UNAUTHORIZED && status != reqwest::StatusCode::FORBIDDEN {
+        return None;
+    }
+    let www_authenticate = headers
+        .get_all(reqwest::header::WWW_AUTHENTICATE)
+        .iter()
+        .take(MAX_WWW_AUTHENTICATE_HEADERS)
+        .filter_map(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(|s| {
+            if s.len() <= MAX_WWW_AUTHENTICATE_BYTES {
+                s.to_string()
+            } else {
+                let mut end = MAX_WWW_AUTHENTICATE_BYTES;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s[..end].to_string()
+            }
+        })
+        .collect();
+    Some(RemoteHttpAuthError {
+        status: status.as_u16(),
+        www_authenticate,
+    })
+}
+
 #[derive(Clone)]
 enum SseEndpointState {
     Pending,
     Ready(Url),
     Closed,
+    AuthChallenge(RemoteHttpAuthError),
     Failed(String),
 }
 
@@ -77,6 +119,9 @@ impl std::fmt::Debug for SseEndpointState {
                 .field(&redacted_url_for_debug(url))
                 .finish(),
             Self::Closed => f.write_str("Closed"),
+            Self::AuthChallenge(auth) => {
+                f.debug_tuple("AuthChallenge").field(&auth.status).finish()
+            }
             Self::Failed(err) => f.debug_tuple("Failed").field(err).finish(),
         }
     }
@@ -454,6 +499,8 @@ impl RemoteMcpClient {
         self.record_response_session_header(resp.headers()).await;
         if resp.status().is_success() {
             Ok(())
+        } else if let Some(auth) = extract_http_auth_challenge(resp.status(), resp.headers()) {
+            Err(ChildRequestError::HttpAuthChallenge(auth))
         } else {
             Err(ChildRequestError::Transport(format!(
                 "remote MCP server returned HTTP {}",
@@ -565,6 +612,9 @@ impl RemoteMcpClient {
             return Err(ChildRequestError::ChildClosed);
         }
         if !status.is_success() {
+            if let Some(auth) = extract_http_auth_challenge(status, resp.headers()) {
+                return Err(ChildRequestError::HttpAuthChallenge(auth));
+            }
             return Err(ChildRequestError::Transport(format!(
                 "remote MCP server returned HTTP {}",
                 status.as_u16()
@@ -698,6 +748,9 @@ impl RemoteMcpClient {
                 match &*state {
                     SseEndpointState::Ready(url) => return Ok(url.clone()),
                     SseEndpointState::Closed => return Err(ChildRequestError::ChildClosed),
+                    SseEndpointState::AuthChallenge(auth) => {
+                        return Err(ChildRequestError::HttpAuthChallenge(auth.clone()));
+                    }
                     SseEndpointState::Failed(msg) => {
                         return Err(ChildRequestError::Transport(msg.clone()));
                     }
@@ -767,6 +820,9 @@ impl RemoteMcpClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&id);
+            if let Some(auth) = extract_http_auth_challenge(resp.status(), resp.headers()) {
+                return Err(ChildRequestError::HttpAuthChallenge(auth));
+            }
             return Err(ChildRequestError::Transport(format!(
                 "remote MCP SSE endpoint returned HTTP {}",
                 resp.status().as_u16()
@@ -881,10 +937,14 @@ fn spawn_legacy_sse_task(
                 resp
             }
             Ok(resp) => {
-                let _ = endpoint_tx.send(SseEndpointState::Failed(format!(
-                    "remote MCP SSE stream returned HTTP {}",
-                    resp.status().as_u16()
-                )));
+                if let Some(auth) = extract_http_auth_challenge(resp.status(), resp.headers()) {
+                    let _ = endpoint_tx.send(SseEndpointState::AuthChallenge(auth));
+                } else {
+                    let _ = endpoint_tx.send(SseEndpointState::Failed(format!(
+                        "remote MCP SSE stream returned HTTP {}",
+                        resp.status().as_u16()
+                    )));
+                }
                 pending
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1106,5 +1166,40 @@ mod tests {
             !client_dbg.contains("header-secret-val"),
             "RemoteMcpClient Debug leaked header: {client_dbg}"
         );
+    }
+
+    #[test]
+    fn extract_http_auth_challenge_preserves_401_and_403_www_authenticate_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            reqwest::header::WWW_AUTHENTICATE,
+            HeaderValue::from_static(
+                r#"Bearer realm="mcp", resource_metadata="https://mcp.example.test/.well-known/oauth-protected-resource", error="invalid_token""#,
+            ),
+        );
+        let c401 =
+            extract_http_auth_challenge(reqwest::StatusCode::UNAUTHORIZED, &headers).unwrap();
+        assert_eq!(c401.status, 401);
+        assert_eq!(c401.www_authenticate.len(), 1);
+        assert!(c401.www_authenticate[0].contains("resource_metadata="));
+
+        let mut headers_403 = HeaderMap::new();
+        headers_403.append(
+            reqwest::header::WWW_AUTHENTICATE,
+            HeaderValue::from_static(r#"Bearer error="insufficient_scope", scope="files:write""#),
+        );
+        let c403 =
+            extract_http_auth_challenge(reqwest::StatusCode::FORBIDDEN, &headers_403).unwrap();
+        assert_eq!(c403.status, 403);
+        assert_eq!(
+            c403.www_authenticate,
+            vec![r#"Bearer error="insufficient_scope", scope="files:write""#.to_string()]
+        );
+
+        assert!(
+            extract_http_auth_challenge(reqwest::StatusCode::INTERNAL_SERVER_ERROR, &headers)
+                .is_none()
+        );
+        assert!(extract_http_auth_challenge(reqwest::StatusCode::OK, &headers).is_none());
     }
 }

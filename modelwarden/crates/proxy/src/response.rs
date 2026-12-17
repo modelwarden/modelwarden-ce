@@ -4248,6 +4248,12 @@ async fn provider_buffered_body_with_file_lease(
         {
             observer.observe_json(&value, false).await;
         }
+        let prefix_fingerprint = crate::prompt_caching::build_prefix_fingerprint(
+            request_body,
+            entry,
+            config,
+            upstream_request_model(entry, request_model(request_body).unwrap_or(&entry.model)),
+        );
         let cache_summary = record_token_usage_from_body_with_journal_route(
             &body,
             entry,
@@ -4256,6 +4262,8 @@ async fn provider_buffered_body_with_file_lease(
             route_canonical.as_deref().or(route_key.as_deref()),
             &observability_store,
             client_identity.as_deref(),
+            Some(session_id),
+            prefix_fingerprint,
         )
         .await;
         crate::token_usage::record_session_context_usage(
@@ -4915,6 +4923,40 @@ async fn provider_buffered_body_with_file_lease(
         // Replay append has no suspension point after publication. Disarming
         // here keeps the normal and cancelled owners mutually exclusive.
         cancellation.record = None;
+        if evaluations.is_empty()
+            && !limit_exceeded
+            && let Ok(parsed_value) = serde_json::from_slice::<Value>(&original_response_body)
+            && crate::hook_gateway::stop::is_buffered_final_text_turn(&parser_format, &parsed_value)
+        {
+            let final_text =
+                crate::session_goal::extract_assistant_text_from_response_value(&parsed_value);
+            let turn_pipeline = pipeline.request_pipeline(
+                None,
+                crate::pipeline::capacity::CapacityPolicy::non_hook(
+                    crate::judge_concurrency::JudgePriority::Live,
+                    config,
+                ),
+                crate::pipeline::EndpointCeiling::Served(served_endpoint),
+            );
+            crate::hook_gateway::stop::on_proxy_final_text_turn(
+                crate::hook_gateway::stop::ProxyFinalTurnContext {
+                    config,
+                    session_id,
+                    provider_name: &entry.name,
+                    wire_format: replay_entry.format.as_wire_format(),
+                    client_identity: client_identity.as_deref(),
+                    client_context: client_context.as_ref(),
+                    file_leases: turn_pipeline.file_leases.as_ref(),
+                    peer_cluster: turn_pipeline.peer_cluster.as_ref(),
+                    session_ledger: pipeline.session_ledger(),
+                    audit_store: pipeline.audit_store(),
+                    error_store: pipeline.error_store(),
+                    logging_snapshot: logging_snapshot.as_ref(),
+                    final_response_text: (!final_text.is_empty()).then_some(final_text.as_str()),
+                },
+            )
+            .await;
+        }
         let combined_notice =
             crate::extensions::post_tool::merge_notices(dlp_notice, ext_web_notice);
         let file_lease_warning = crate::pipeline::file_lease_warning_for_evaluations(&evaluations);
@@ -4924,6 +4966,12 @@ async fn provider_buffered_body_with_file_lease(
             file_lease_warning,
         )
     } else if status.is_success() {
+        let prefix_fingerprint = crate::prompt_caching::build_prefix_fingerprint(
+            request_body,
+            entry,
+            config,
+            upstream_request_model(entry, request_model(request_body).unwrap_or(&entry.model)),
+        );
         let cache_summary = record_token_usage_from_body_with_journal_route(
             &body,
             entry,
@@ -4932,6 +4980,8 @@ async fn provider_buffered_body_with_file_lease(
             route_canonical.as_deref().or(route_key.as_deref()),
             &observability_store,
             client_identity.as_deref(),
+            Some(session_id),
+            prefix_fingerprint,
         )
         .await;
         crate::token_usage::record_session_context_usage(
@@ -4944,6 +4994,36 @@ async fn provider_buffered_body_with_file_lease(
             entry.context_window,
             config.completion_guard.mid_context_saturation_pct,
         );
+        if let Ok(parsed_value) = serde_json::from_slice::<Value>(&body)
+            && crate::hook_gateway::stop::is_buffered_final_text_turn(&parser_format, &parsed_value)
+        {
+            let turn_pipeline = pipeline.request_pipeline(
+                None,
+                crate::pipeline::capacity::CapacityPolicy::non_hook(
+                    crate::judge_concurrency::JudgePriority::Live,
+                    config,
+                ),
+                crate::pipeline::EndpointCeiling::Served(served_endpoint),
+            );
+            crate::hook_gateway::stop::on_proxy_final_text_turn(
+                crate::hook_gateway::stop::ProxyFinalTurnContext {
+                    config,
+                    session_id,
+                    provider_name: &entry.name,
+                    wire_format: audit_response_format(entry, &parser_format).as_wire_format(),
+                    client_identity: client_identity.as_deref(),
+                    client_context: client_context.as_ref(),
+                    file_leases: turn_pipeline.file_leases.as_ref(),
+                    peer_cluster: turn_pipeline.peer_cluster.as_ref(),
+                    session_ledger: pipeline.session_ledger(),
+                    audit_store: pipeline.audit_store(),
+                    error_store: pipeline.error_store(),
+                    logging_snapshot: logging_snapshot.as_ref(),
+                    final_response_text: None,
+                },
+            )
+            .await;
+        }
         (body, false, None)
     } else {
         (body, false, None)
@@ -4986,10 +5066,13 @@ async fn record_token_usage_from_body(
         None,
         observability_store,
         None,
+        None,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_token_usage_from_body_with_journal_route(
     body: &[u8],
     entry: &mw_core::types::ProviderEntry,
@@ -4998,6 +5081,8 @@ async fn record_token_usage_from_body_with_journal_route(
     journal_route: Option<&str>,
     observability_store: &Option<Arc<RwLock<ObservabilityStore>>>,
     client_identity: Option<&mw_core::client_identity::ClientIdentity>,
+    session_id: Option<&str>,
+    prefix_fingerprint: Option<mw_core::observability::PromptPrefixFingerprint>,
 ) -> CacheUsageSummary {
     if observability_store.is_none() {
         return CacheUsageSummary::default();
@@ -5024,7 +5109,9 @@ async fn record_token_usage_from_body_with_journal_route(
         upstream_model,
     )
     .with_journal_route(journal_route.map(str::to_string))
-    .with_client_harness(client_harness);
+    .with_client_harness(client_harness)
+    .with_session_id(session_id.map(str::to_string))
+    .with_prefix_fingerprint(prefix_fingerprint);
     // A complete upstream response has already consumed these tokens. Keep
     // the accounting owner alive when the client drops during the store wait,
     // while preserving write-before-return ordering on normal completion.
@@ -5622,14 +5709,24 @@ fn provider_streaming_body_with_health(
             .clone()
             .or_else(|| request_model(request_body).map(str::to_string))
             .unwrap_or_else(|| entry.model.clone());
+        let usage_upstream_model =
+            upstream_request_model(entry, request_model(request_body).unwrap_or(&entry.model));
+        let prefix_fingerprint = crate::prompt_caching::build_prefix_fingerprint(
+            request_body,
+            entry,
+            config,
+            usage_upstream_model,
+        );
         let usage_attribution = TokenUsageAttribution::new(
             observability_store.clone(),
             entry.name.clone(),
             usage_model,
-            upstream_request_model(entry, request_model(request_body).unwrap_or(&entry.model)),
+            usage_upstream_model,
         )
         .with_journal_route(route_canonical.clone().or(route_key.clone()))
-        .with_client_harness(client_identity.as_deref().map(|id| id.client.clone()));
+        .with_client_harness(client_identity.as_deref().map(|id| id.client.clone()))
+        .with_session_id((!session_id.is_empty()).then(|| session_id.clone()))
+        .with_prefix_fingerprint(prefix_fingerprint);
         return transparent_stream_body_with_health(
             upstream,
             prefix_bytes,
@@ -5751,7 +5848,13 @@ fn provider_streaming_body_with_health(
     .with_context_window(entry.context_window)
     .with_audit_wire_format(&audit_format)
     .with_capacity_kill_switch(approvals_kill_switch.clone())
-    .with_health_outcome(health_outcome);
+    .with_health_outcome(health_outcome)
+    .with_prefix_fingerprint(crate::prompt_caching::build_prefix_fingerprint(
+        request_body,
+        entry,
+        config,
+        &provider_model,
+    ));
     if parser_format == ProviderFormat::OpenAIResponses {
         // Queue before the first provider byte, including empty prewarm
         // completions. A bare delta after processing a terminal is invalid
@@ -9834,6 +9937,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             extension_annotations: Vec::new(),
             extension_tightened_by: None,
             hard_protection: None,
+            command_breakdown: None,
         };
 
         record_session_replay(ReplayRecordContext {
@@ -9949,6 +10053,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
                 extension_annotations: Vec::new(),
                 extension_tightened_by: None,
                 hard_protection: None,
+                command_breakdown: None,
             }]);
         }
 
@@ -10127,6 +10232,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             extension_annotations: Vec::new(),
             extension_tightened_by: None,
             hard_protection: None,
+            command_breakdown: None,
         };
 
         // Aliased resolution: route_model rolls up under the canonical target
@@ -10452,6 +10558,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             extension_annotations: Vec::new(),
             extension_tightened_by: None,
             hard_protection: None,
+            command_breakdown: None,
         }
     }
 

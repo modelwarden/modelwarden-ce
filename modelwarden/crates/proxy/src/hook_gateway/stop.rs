@@ -40,6 +40,7 @@ use mw_core::session_ledger::{
 use mw_core::types::{AuditEvent, ClientContext, HeuristicVerdict, JudgeAction, ToolCall};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -910,4 +911,519 @@ pub(crate) async fn handle_hook_stop(
         })),
     )
         .into_response()
+}
+
+/// Maximum UTF-8 byte budget for optional streamed assistant text excerpts
+/// evaluated on opt-in pure-HTTP turn-end receipts.
+pub(crate) const MAX_PROXY_FINAL_TEXT_EXCERPT_BYTES: usize = 16 * 1024;
+
+fn is_tool_stop_reason(reason: &str) -> bool {
+    let lower = reason.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "tool_calls" | "tool_use" | "function_call")
+}
+
+fn is_final_text_stop_reason(reason: &str) -> bool {
+    let lower = reason.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "stop" | "end_turn" | "stop_sequence")
+}
+
+fn responses_output_has_tool_item(value: &Value) -> bool {
+    value
+        .get("output")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str).is_some_and(|ty| {
+                    matches!(
+                        ty,
+                        "function_call"
+                            | "custom_tool_call"
+                            | "computer_call"
+                            | "local_shell_call"
+                            | "mcp_call"
+                            | "tool_use"
+                    )
+                })
+            })
+        })
+}
+
+/// Returns `true` when a buffered upstream JSON response represents a clean
+/// final assistant turn with zero tool calls (`finish_reason == "stop"` /
+/// `stop_reason == "end_turn"` / Responses `status == "completed"`).
+pub(crate) fn is_buffered_final_text_turn(
+    format: &mw_core::types::ProviderFormat,
+    value: &Value,
+) -> bool {
+    use mw_core::types::ProviderFormat;
+    match format {
+        ProviderFormat::OpenAI => {
+            let Some(choice) = value
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+            else {
+                return false;
+            };
+            let finish_reason = choice
+                .get("finish_reason")
+                .or_else(|| choice.get("finishReason"))
+                .and_then(Value::as_str);
+            if !finish_reason.is_some_and(is_final_text_stop_reason) {
+                return false;
+            }
+            let message = choice.get("message");
+            let has_tool_calls = message
+                .and_then(|m| m.get("tool_calls"))
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty());
+            let has_fn_call = message
+                .and_then(|m| m.get("function_call"))
+                .is_some_and(|v| !v.is_null());
+            !has_tool_calls && !has_fn_call
+        }
+        ProviderFormat::Anthropic => {
+            let stop_reason = value.get("stop_reason").and_then(Value::as_str);
+            if !stop_reason.is_some_and(is_final_text_stop_reason) {
+                return false;
+            }
+            let has_tool_block =
+                value
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| {
+                        blocks.iter().any(|b| {
+                            b.get("type").and_then(Value::as_str).is_some_and(|ty| {
+                                matches!(ty, "tool_use" | "server_tool_use" | "mcp_tool_use")
+                            })
+                        })
+                    });
+            !has_tool_block
+        }
+        ProviderFormat::OpenAIResponses => {
+            value.get("status").and_then(Value::as_str) == Some("completed")
+                && !responses_output_has_tool_item(value)
+        }
+        ProviderFormat::Gemini => {
+            let Some(candidate) = value
+                .get("candidates")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+            else {
+                return false;
+            };
+            let finish_reason = candidate
+                .get("finishReason")
+                .or_else(|| candidate.get("finish_reason"))
+                .and_then(Value::as_str);
+            if !finish_reason.is_some_and(is_final_text_stop_reason) {
+                return false;
+            }
+            let has_fn = candidate
+                .pointer("/content/parts")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| parts.iter().any(|p| p.get("functionCall").is_some()));
+            !has_fn
+        }
+        ProviderFormat::Bedrock => {
+            let stop_reason = value
+                .get("stopReason")
+                .or_else(|| value.get("stop_reason"))
+                .and_then(Value::as_str);
+            if !stop_reason.is_some_and(is_final_text_stop_reason) {
+                return false;
+            }
+            let has_tool = value
+                .pointer("/output/message/content")
+                .or_else(|| value.get("content"))
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks.iter().any(|b| {
+                        b.get("toolUse").is_some()
+                            || b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    })
+                });
+            !has_tool
+        }
+        ProviderFormat::Ollama => {
+            if value.get("done").and_then(Value::as_bool) != Some(true) {
+                return false;
+            }
+            let done_reason = value.get("done_reason").and_then(Value::as_str);
+            if done_reason.is_some_and(|r| !is_final_text_stop_reason(r)) {
+                return false;
+            }
+            let has_tools = value
+                .pointer("/message/tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty());
+            !has_tools
+        }
+        ProviderFormat::Mcp => false,
+    }
+}
+
+/// Inspect one complete upstream SSE frame for terminal stop signals.
+/// Returns `(is_final_text_stop, is_tool_stop)`.
+pub(crate) fn stream_event_stop_signal(
+    format: &mw_core::types::ProviderFormat,
+    raw_event: &[u8],
+) -> (bool, bool) {
+    use mw_core::types::ProviderFormat;
+    let Some(sse) = crate::stream_sse::parse_sse(raw_event) else {
+        return (false, false);
+    };
+    let trimmed = sse.data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return (false, false);
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return (false, false);
+    };
+    match format {
+        ProviderFormat::OpenAI => {
+            let reason = val
+                .pointer("/choices/0/finish_reason")
+                .or_else(|| val.pointer("/choices/0/finishReason"))
+                .and_then(Value::as_str);
+            match reason {
+                Some(r) if is_tool_stop_reason(r) => (false, true),
+                Some(r) if is_final_text_stop_reason(r) => (true, false),
+                _ => (false, false),
+            }
+        }
+        ProviderFormat::Anthropic => {
+            let reason = val
+                .pointer("/delta/stop_reason")
+                .or_else(|| val.get("stop_reason"))
+                .and_then(Value::as_str);
+            match reason {
+                Some(r) if is_tool_stop_reason(r) => (false, true),
+                Some(r) if is_final_text_stop_reason(r) => (true, false),
+                _ => (false, false),
+            }
+        }
+        ProviderFormat::OpenAIResponses => {
+            let event_type = val
+                .get("type")
+                .and_then(Value::as_str)
+                .or(sse.event.as_deref());
+            if !matches!(event_type, Some("response.completed" | "response.done")) {
+                return (false, false);
+            }
+            let response_obj = val.get("response").unwrap_or(&val);
+            let status_ok = response_obj
+                .get("status")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s == "completed");
+            if !status_ok {
+                return (false, false);
+            }
+            if responses_output_has_tool_item(response_obj) {
+                (false, true)
+            } else {
+                (true, false)
+            }
+        }
+        ProviderFormat::Gemini => {
+            let Some(candidate) = val.pointer("/candidates/0") else {
+                return (false, false);
+            };
+            let has_fn = candidate
+                .pointer("/content/parts")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| parts.iter().any(|p| p.get("functionCall").is_some()));
+            if has_fn {
+                return (false, true);
+            }
+            let reason = candidate
+                .get("finishReason")
+                .or_else(|| candidate.get("finish_reason"))
+                .and_then(Value::as_str);
+            if reason.is_some_and(is_final_text_stop_reason) {
+                (true, false)
+            } else {
+                (false, false)
+            }
+        }
+        ProviderFormat::Bedrock => {
+            let reason = val
+                .get("stopReason")
+                .or_else(|| val.get("stop_reason"))
+                .or_else(|| val.pointer("/delta/stop_reason"))
+                .or_else(|| val.pointer("/messageStop/stopReason"))
+                .or_else(|| val.pointer("/messageStop/stop_reason"))
+                .and_then(Value::as_str);
+            match reason {
+                Some(r) if is_tool_stop_reason(r) => (false, true),
+                Some(r) if is_final_text_stop_reason(r) => (true, false),
+                _ => (false, false),
+            }
+        }
+        ProviderFormat::Ollama => {
+            if val.get("done").and_then(Value::as_bool) != Some(true) {
+                return (false, false);
+            }
+            let has_tools = val
+                .pointer("/message/tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty());
+            let reason = val.get("done_reason").and_then(Value::as_str);
+            if has_tools || reason.is_some_and(is_tool_stop_reason) {
+                (false, true)
+            } else if reason.is_none_or(is_final_text_stop_reason) {
+                (true, false)
+            } else {
+                (false, false)
+            }
+        }
+        ProviderFormat::Mcp => (false, false),
+    }
+}
+
+/// Append a bounded UTF-8 safe excerpt of assistant text deltas from one SSE
+/// frame. Never alters wire bytes.
+pub(crate) fn append_stream_text_excerpt(
+    format: &mw_core::types::ProviderFormat,
+    raw_event: &[u8],
+    buf: &mut String,
+    max_bytes: usize,
+) {
+    use mw_core::types::ProviderFormat;
+    if buf.len() >= max_bytes {
+        return;
+    }
+    let Some(sse) = crate::stream_sse::parse_sse(raw_event) else {
+        return;
+    };
+    let trimmed = sse.data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return;
+    };
+    let piece: Option<&str> = match format {
+        ProviderFormat::OpenAI => val
+            .pointer("/choices/0/delta/content")
+            .and_then(Value::as_str),
+        ProviderFormat::Anthropic => {
+            if val.get("type").and_then(Value::as_str) == Some("content_block_delta")
+                && val.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta")
+            {
+                val.pointer("/delta/text").and_then(Value::as_str)
+            } else {
+                None
+            }
+        }
+        ProviderFormat::OpenAIResponses => {
+            if val.get("type").and_then(Value::as_str) == Some("response.output_text.delta") {
+                val.get("delta").and_then(Value::as_str)
+            } else {
+                None
+            }
+        }
+        ProviderFormat::Gemini => val
+            .pointer("/candidates/0/content/parts/0/text")
+            .and_then(Value::as_str),
+        ProviderFormat::Bedrock => val
+            .pointer("/delta/text")
+            .or_else(|| val.pointer("/contentBlockDelta/delta/text"))
+            .and_then(Value::as_str),
+        ProviderFormat::Ollama => val.pointer("/message/content").and_then(Value::as_str),
+        ProviderFormat::Mcp => None,
+    };
+    let Some(text) = piece else {
+        return;
+    };
+    let remaining = max_bytes.saturating_sub(buf.len());
+    if text.len() <= remaining {
+        buf.push_str(text);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&text[..end]);
+    }
+}
+
+/// Inputs for [`on_proxy_final_text_turn`] when a pure-HTTP (non-hook)
+/// assistant turn finishes without tool calls.
+pub(crate) struct ProxyFinalTurnContext<'a> {
+    pub(crate) config: &'a ModelWardenConfig,
+    pub(crate) session_id: &'a str,
+    pub(crate) provider_name: &'a str,
+    pub(crate) wire_format: &'a str,
+    pub(crate) client_identity: Option<&'a mw_core::client_identity::ClientIdentity>,
+    pub(crate) client_context: Option<&'a ClientContext>,
+    pub(crate) file_leases: Option<&'a Arc<mw_core::file_leases::FileLeaseStore>>,
+    pub(crate) peer_cluster: Option<&'a Arc<crate::peer_cluster::PeerClusterRuntime>>,
+    pub(crate) session_ledger: Option<&'a Arc<mw_core::session_ledger::SessionLedgerStore>>,
+    pub(crate) audit_store: Option<&'a Arc<mw_core::audit::InMemoryAuditStore>>,
+    pub(crate) error_store:
+        Option<&'a Arc<Mutex<mw_core::observability::error_monitoring::ErrorStore>>>,
+    pub(crate) logging_snapshot: Option<&'a Arc<mw_core::logging_runtime::PreparedLogging>>,
+    pub(crate) final_response_text: Option<&'a str>,
+}
+
+/// Pure-HTTP turn-end hook invoked from `response.rs` and `streaming.rs` when a
+/// non-tool final assistant turn completes (`finish_reason == "stop"` /
+/// `stop_reason == "end_turn"` / Responses `status == "completed"`).
+///
+/// Invariants:
+/// - Never alters streamed or buffered response bytes.
+/// - Subagent isolation: skips lease release and receipts when `agent_id` is present.
+/// - Always releases active `file_leases` held by `session_id` (and replicates
+///   across peers when peer clustering is enabled).
+/// - Only emits a redacted `ProofOfWorkReceipt` audit event when
+///   `config.enabled && config.completion_guard.emit_proxy_turn_receipts`.
+pub(crate) async fn on_proxy_final_text_turn(ctx: ProxyFinalTurnContext<'_>) {
+    // Subagent isolation: a subagent sharing a parent's session_id must never
+    // release the parent's active file leases or emit parent turn receipts.
+    if ctx
+        .client_identity
+        .and_then(|id| id.agent_id.as_deref())
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        return;
+    }
+    let clean_sid = ctx.session_id.trim();
+    if clean_sid.is_empty() || clean_sid.starts_with("model:") {
+        return;
+    }
+
+    // Always release active cross-harness file-edit leases held by this session.
+    if let Some(store) = ctx.file_leases {
+        let released = store.release_session(clean_sid, mw_core::file_leases::now_epoch_ms());
+        if released > 0
+            && let Some(peer_cluster) = ctx.peer_cluster
+        {
+            peer_cluster.broadcast_session_event_with_config(
+                ctx.config,
+                crate::peer_cluster::PeerSessionEvent::FileLeaseReleaseSession {
+                    session_id: clean_sid.to_string(),
+                },
+            );
+        }
+    }
+
+    if !ctx.config.enabled || !ctx.config.completion_guard.emit_proxy_turn_receipts {
+        return;
+    }
+
+    let client_label = ctx
+        .client_identity
+        .map(|id| id.client.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(ctx.provider_name);
+    let snapshot = ctx
+        .session_ledger
+        .and_then(|ledger| ledger.snapshot(clean_sid))
+        .unwrap_or_else(|| empty_snapshot(client_label, clean_sid));
+
+    let dlp = mw_core::dlp::DlpEngine::shared_from_config(&ctx.config.dlp);
+    let triggers = if ctx.config.completion_guard.enabled && !snapshot.is_read_only_turn() {
+        let redacted_text = ctx
+            .final_response_text
+            .map(|text| redact_ipc_text(text, &ctx.config.redact_keys, dlp.as_ref()))
+            .unwrap_or_default();
+        let gate_policy = CompletionGatePolicy::from_config(&ctx.config.completion_guard);
+        evaluate_completion_gate(&snapshot, &redacted_text, &gate_policy).triggers
+    } else {
+        Vec::new()
+    };
+
+    let mut receipt = snapshot.to_receipt(
+        StopGuardAction::RecordReceipt.as_str(),
+        triggers,
+        None,
+        snapshot.bounces_used_in_task,
+    );
+    if let Some(summary) = receipt.summary.as_mut() {
+        *summary = redact_ipc_text(summary, &ctx.config.redact_keys, dlp.as_ref());
+    }
+
+    let event_id = Uuid::new_v4();
+    let audit_event = redact_audit_event(
+        &AuditEvent {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            event_id,
+            session_id: clean_sid.to_string(),
+            provider: ctx.provider_name.to_string(),
+            tool_name: COMPLETION_GUARD_TOOL_NAME.to_string(),
+            final_action: "completion_receipt".to_string(),
+            decision_source: "completion_guard:proxy_turn_end".to_string(),
+            risk_level: "low".to_string(),
+            judge_reasoning: Some(receipt.format_summary()),
+            wire_format: ctx.wire_format.to_string(),
+            client_identity: ctx.client_identity.cloned().map(Box::new),
+            client_context: ctx.client_context.cloned(),
+            proof_of_work: Some(receipt),
+            ..AuditEvent::default()
+        },
+        &ctx.config.redact_keys,
+    );
+
+    if let Some(audit_store) = ctx.audit_store {
+        audit_store.record_event(audit_event.clone());
+    }
+    if ctx.config.audit.enabled
+        && let Some(logging) = ctx.logging_snapshot
+        && let Err(err) = crate::audit_runtime::record_with_shared_error_sink(
+            ctx.config,
+            &audit_event,
+            ctx.error_store,
+            "completion_guard_proxy_turn",
+            logging,
+        )
+        .await
+    {
+        tracing::warn!(
+            error = %err,
+            "failed to persist proxy turn-end completion_guard receipt"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mw_core::types::ProviderFormat;
+
+    #[test]
+    fn bedrock_converse_stream_message_stop_and_text_excerpt_signals() {
+        let camel_end = br#"data: {"messageStop":{"stopReason":"end_turn"}}"#;
+        assert_eq!(
+            stream_event_stop_signal(&ProviderFormat::Bedrock, camel_end),
+            (true, false),
+            "Bedrock ConverseStream messageStop.stopReason=end_turn must signal final text stop"
+        );
+
+        let snake_end = br#"data: {"messageStop":{"stop_reason":"end_turn"}}"#;
+        assert_eq!(
+            stream_event_stop_signal(&ProviderFormat::Bedrock, snake_end),
+            (true, false),
+            "Bedrock ConverseStream messageStop.stop_reason=end_turn must signal final text stop"
+        );
+
+        let tool_stop = br#"data: {"messageStop":{"stopReason":"tool_use"}}"#;
+        assert_eq!(
+            stream_event_stop_signal(&ProviderFormat::Bedrock, tool_stop),
+            (false, true),
+            "Bedrock ConverseStream messageStop.stopReason=tool_use must signal tool stop"
+        );
+
+        let max_tokens = br#"data: {"messageStop":{"stopReason":"max_tokens"}}"#;
+        assert_eq!(
+            stream_event_stop_signal(&ProviderFormat::Bedrock, max_tokens),
+            (false, false),
+            "Bedrock ConverseStream max_tokens must not signal clean final text stop"
+        );
+
+        let delta = br#"data: {"contentBlockDelta":{"delta":{"text":"Bedrock final answer."}}}"#;
+        let mut excerpt = String::new();
+        append_stream_text_excerpt(&ProviderFormat::Bedrock, delta, &mut excerpt, 128);
+        assert_eq!(excerpt, "Bedrock final answer.");
+    }
 }

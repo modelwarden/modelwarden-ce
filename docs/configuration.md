@@ -2,7 +2,7 @@
 
 ModelWarden Community Edition runs on **Linux and macOS (Apple Silicon & Intel)** from a single owner-protected JSON configuration file (`mw-proxy --config <PATH>`). Edits to the file are validated and hot-reloaded automatically when `config_watch.enabled` is `true` (the default); listener host, port, and `proxy.tls` changes require restarting `mw-proxy`.
 
-Official `0.3.0` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, multi-arch (`linux/amd64` + `linux/arm64`) Docker images with the embedded Web Dashboard (`mwf_` free key; [Docker guide](https://modelwarden.ai/docs/docker)), and Commercial Pro/Enterprise editions (remote out-of-band approvals, Owner Standing Grants, persistent audit logs, log drains, multi-provider failover, and remote `wss://` wrapper peers; signed `.msi`/`.pkg` installers planned next) are available at [modelwarden.ai](https://modelwarden.ai) ([pricing](https://modelwarden.ai/pricing) · [docs](https://modelwarden.ai/docs)).
+Official `0.4.0` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, multi-arch (`linux/amd64` + `linux/arm64`) Docker images with the embedded Web Dashboard (`mwf_` free key; [Docker guide](https://modelwarden.ai/docs/docker)), and Commercial Pro/Enterprise editions (remote out-of-band approvals, Owner Standing Grants, persistent audit logs, log drains, multi-provider failover, and remote `wss://` wrapper peers; signed `.msi`/`.pkg` installers planned next) are available at [modelwarden.ai](https://modelwarden.ai) ([pricing](https://modelwarden.ai/pricing) · [docs](https://modelwarden.ai/docs)).
 
 ---
 
@@ -198,6 +198,12 @@ mw-proxy deny <token>
   - `"streamable_http"`: connects to a remote MCP Streamable HTTP endpoint (`url`, optional `auth_ref` and `headers_refs`, SSRF/DNS-pinned egress, loopback opt-in via `allow_loopback`).
   - `"sse"`: connects to a legacy MCP HTTP+SSE endpoint (`url`, `auth_ref`, `headers_refs`, same SSRF and credential-protection boundaries).
 - `mcp_gateway.servers[].env_refs` / `command_refs` / `auth_ref` / `headers_refs`: pass secrets via `SecretReference` (`{"kind": "environment", "name": "..."}` or `{"kind": "file", "path": "..."}`) without embedding literals in `config.json`.
+- **Tool-Schema Pinning & Rug-Pull Drift Guard (`mcp_gateway.schema_pinning`):**
+  - `mcp_gateway.schema_pinning.enabled` (default `true`): computes canonical sorted-key SHA-256 digests over each MCP tool's `{ name, description, inputSchema, outputSchema, annotations }` surface and stores pins in `<config_dir>/mcp-tool-pins.json` (`0600`, symlink-safe fail-closed lockfile). Manage pins via `mw-proxy mcp pins list`, `mw-proxy mcp pins approve <server> <tool|--all>`, and `mw-proxy mcp pins reset <server> <tool|--all>`.
+  - `mcp_gateway.schema_pinning.mode`: `"tofu"` (default; auto-pins the first clean observation) or `"strict_lockfile"` (only pre-approved digests admitted).
+  - `mcp_gateway.schema_pinning.on_drift`: `"block"` (default), `"ask"`, or `"warn"` when a tool schema drifts after pinning.
+  - `mcp_gateway.schema_pinning.detect_http_session_drift` (default `true`): tracks mid-session `tools[]` digest drift on HTTP LLM requests (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`), injecting an anti-injection preamble and emitting redacted `Flag` audit events without persisting raw descriptions or prompts.
+  - `mcp_gateway.schema_pinning.max_pinned_tools` (default `4096`, range `1..=65536`): maximum pinned tool entries retained in the lockfile.
 
 ---
 
@@ -210,9 +216,13 @@ mw-proxy deny <token>
   - `mw-proxy` records verified reads, edits and checks in a per-session ledger. It distinguishes direct owner instructions from quoted history and questions. A completed task's restrictions retire with the task. An explicit ongoing stop stays in force within its stated scope until the owner lifts it.
   - For proxied requests, send a stable, unique `x-modelwarden-session` value for each conversation. A pinned `/goal` then follows that conversation across incremental turns, model changes and restarts. A new `/goal` replaces it and `/goal cancel` clears it. Requests without an explicit session ID use a separate scope. Hook sessions have their own scope through `/v1/hooks/session-goal`.
   - Set `completion_guard.enabled: true` (opt-in, off by default) to gate end-of-turn `POST /v1/hooks/stop` calls against the execution ledger (`max_bounces` hard-capped at `1` per task, read-only turns bypass automatically, `judge_audit_enabled` enables an opt-in independent BYO Judge completion audit).
+  - Set `completion_guard.emit_proxy_turn_receipts: true` (opt-in, default `false`) to emit redacted `ProofOfWorkReceipt` audit events on clean non-tool final HTTP turns without modifying response bytes; active `file_leases` are always released on non-tool final turns regardless of this flag.
   - Or attach the out-of-process [`mw-ext-completion-guard`](extending-modelwarden.md) binary as a `stop_evaluate` extension hook.
-- **Anthropic Prompt Caching (`prompt_caching`):**
+- **Shell AST Breakdown (`heuristics.ast_breakdown`):**
+  - `heuristics.ast_breakdown.enabled` (default `true`): attaches bounded, redacted per-part shell AST breakdowns (command heads, pipeline/subshell structure, and per-part hazards) to non-Allow audit events and local CLI approvals (`mw-proxy approvals list`, text and `--json`).
+- **Prompt Caching & Tool-Order Stabilization (`prompt_caching`):**
   - `prompt_caching.enabled` (default `false`), `min_token_threshold` (default `1024`), `ttl` (default `"5m"`, or `"1h"`), and `defer_to_client` (default `true`): injects block-level `cache_control` breakpoints on native Anthropic Messages requests (never on Bedrock endpoints). When `ttl` is `"1h"` and `defer_to_client` is `false`, trailing proxy breakpoints clamp down to `"5m"` whenever an earlier client marker uses `"5m"` or omits `ttl`.
+  - `prompt_caching.stabilize_tool_order` (default `false`): stably sorts `tools[]` by canonical tool name across Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses requests before cache breakpoint placement to preserve prompt-cache prefixes across turns.
 - **Historical Model Pricing (`pricing.models[].effective_from`):**
   - Optional `YYYY-MM-DD` (UTC midnight) or RFC3339 timestamp boundary on `pricing.models[]` entries so usage records resolve against the rate active at their recorded timestamp.
 - **Estimated Cost Response Header (`proxy.expose_cost_headers`):**

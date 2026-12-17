@@ -133,6 +133,8 @@ fn sanitize_owner_audit_decision_source(raw: &str) -> String {
             | "mcp_gateway:invalid_tool_name"
             | "mcp_gateway:undeclared_tool"
             | "mcp_gateway:post_tool_result"
+            | "mcp_gateway:schema_pin_drift"
+            | "mcp_gateway:schema_pin_error"
     ) {
         return raw.to_string();
     }
@@ -145,7 +147,7 @@ fn sanitize_owner_audit_decision_source(raw: &str) -> String {
 }
 
 fn sanitize_owner_audit_final_action(raw: &str) -> String {
-    if matches!(raw, "Deny" | "Allow" | "Flag" | "Redact" | "Block") {
+    if matches!(raw, "Deny" | "Allow" | "Flag" | "Redact" | "Block" | "Ask") {
         return raw.to_string();
     }
     for prefix in ["Deny (", "Flag (", "Redact ("] {
@@ -242,6 +244,8 @@ struct OwnerRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     poison_flag_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema_drift_ask_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     audit_event: Option<OwnerAuditReport>,
     /// Client working directory reported by the local stdio MCP gateway
     /// process so the daemon evaluates call-scoped roots (Antinomy #003 Bug #6).
@@ -276,12 +280,21 @@ impl OwnerRequest {
                             && reason.len() <= 1024
                             && !reason.chars().any(char::is_control)
                     })
+                    && self
+                        .schema_drift_ask_reason
+                        .as_deref()
+                        .is_none_or(|reason| {
+                            !reason.is_empty()
+                                && reason.len() <= 1024
+                                && !reason.chars().any(char::is_control)
+                        })
                     && self.client_cwd.as_deref().is_none_or(|cwd| {
                         !cwd.is_empty() && cwd.len() <= 4096 && !cwd.chars().any(char::is_control)
                     })
             }
             OwnerAction::AuditToolEvent => {
                 self.poison_flag_reason.is_none()
+                    && self.schema_drift_ask_reason.is_none()
                     && self.client_cwd.is_none()
                     && self.post_tool_result.is_none()
                     && self.audit_event.as_ref().is_some_and(|report| {
@@ -294,6 +307,8 @@ impl OwnerRequest {
                                 | "mcp_gateway:invalid_tool_name"
                                 | "mcp_gateway:undeclared_tool"
                                 | "mcp_gateway:post_tool_result"
+                                | "mcp_gateway:schema_pin_drift"
+                                | "mcp_gateway:schema_pin_error"
                         ) || is_valid_extension_decision_source(
                             &report.decision_source,
                         ) || (report.decision_source.starts_with("extension:")
@@ -301,7 +316,7 @@ impl OwnerRequest {
                             && !report.decision_source.chars().any(char::is_control));
                         let action_ok = matches!(
                             report.final_action.as_str(),
-                            "Deny" | "Allow" | "Flag" | "Redact" | "Block"
+                            "Deny" | "Allow" | "Flag" | "Redact" | "Block" | "Ask"
                         ) || ((report.final_action.starts_with("Deny (")
                             || report.final_action.starts_with("Flag (")
                             || report.final_action.starts_with("Redact ("))
@@ -320,6 +335,7 @@ impl OwnerRequest {
             }
             OwnerAction::PostToolResult => {
                 self.poison_flag_reason.is_none()
+                    && self.schema_drift_ask_reason.is_none()
                     && self.client_cwd.is_none()
                     && self.audit_event.is_none()
                     && self.post_tool_result.as_ref().is_some_and(|req| {
@@ -497,6 +513,7 @@ impl OwnerClient {
         tool: &str,
         params: &Value,
         poison_flag_reason: Option<&str>,
+        schema_drift_ask_reason: Option<&str>,
         deadline: Duration,
     ) -> Result<Option<GateVerdict>, AllocationFailure> {
         if let Err(reason) = validate_owner_tool_name(tool) {
@@ -548,6 +565,9 @@ impl OwnerClient {
             poison_flag_reason: poison_flag_reason.map(|reason| {
                 sanitize_owner_field(reason, "mcp_description_poisoning", MAX_OWNER_FIELD_BYTES)
             }),
+            schema_drift_ask_reason: schema_drift_ask_reason.map(|reason| {
+                sanitize_owner_field(reason, "mcp_schema_pin_drift", MAX_OWNER_FIELD_BYTES)
+            }),
             audit_event: None,
             client_cwd,
             post_tool_result: None,
@@ -593,6 +613,7 @@ impl OwnerClient {
             arguments: Value::Null,
             action: OwnerAction::AuditToolEvent,
             poison_flag_reason: None,
+            schema_drift_ask_reason: None,
             audit_event: Some(report),
             client_cwd: None,
             post_tool_result: None,
@@ -637,6 +658,7 @@ impl OwnerClient {
             arguments: Value::Null,
             action: OwnerAction::PostToolResult,
             poison_flag_reason: None,
+            schema_drift_ask_reason: None,
             audit_event: None,
             client_cwd: None,
             post_tool_result: Some(OwnerPostToolRequest {
@@ -1169,7 +1191,7 @@ async fn evaluate_with_deadline(
             scoped.set_judge_client_root(crate::judge_files::JudgeClientRoot::reported(Some(cwd)));
         }
         let params = serde_json::json!({"name":request.tool, "arguments":request.arguments});
-        let outcome = gate::evaluate_tool_call_with_evaluation(
+        let mut outcome = gate::evaluate_tool_call_with_evaluation(
             &mut scoped,
             &request.id.to_string(),
             &request.session.to_string(),
@@ -1189,6 +1211,16 @@ async fn evaluate_with_deadline(
         drop(call_errors);
         if failed {
             return OwnerReply::Rejected { id: request.id };
+        }
+        // When schema pinning `on_drift = ask` flagged this call and the base
+        // safety pipeline returned `Allow`, escalate to interactive `Ask`
+        // (preserving any stronger `Deny` from heuristics/judge/extensions!).
+        if matches!(
+            outcome.evaluation.final_action,
+            mw_core::types::FinalAction::Allow
+        ) && request.schema_drift_ask_reason.is_some()
+        {
+            outcome.evaluation.final_action = mw_core::types::FinalAction::Ask;
         }
         if matches!(
             outcome.evaluation.final_action,
@@ -1350,11 +1382,20 @@ async fn resolve_owner_ask(
         evaluation.tool_call.arguments.clone(),
         &config.redact_keys,
     );
-    let judge_reasoning = crate::approvals::approval_hold_reasoning_with_keys(
+    let fallback_reasoning = request
+        .schema_drift_ask_reason
+        .as_deref()
+        .unwrap_or("Flagged; requires operator confirmation");
+    let mut judge_reasoning = crate::approvals::approval_hold_reasoning_with_keys(
         evaluation,
         &config.redact_keys,
-        "Flagged; requires operator confirmation",
+        fallback_reasoning,
     );
+    if let Some(drift_reason) = request.schema_drift_ask_reason.as_deref()
+        && !judge_reasoning.contains(drift_reason)
+    {
+        judge_reasoning = format!("{drift_reason} | {judge_reasoning}");
+    }
     let registered = match crate::approvals::register_or_refuse_repeat(
         &state.approvals_registry,
         RegisterRequest {

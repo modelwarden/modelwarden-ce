@@ -69,6 +69,26 @@ pub struct PromptCachingConfig {
     /// remain within Anthropic's 4-breakpoint limit (clamping TTL to `"5m"`
     /// when preceded by a shorter-lived client marker).
     pub defer_to_client: bool,
+
+    /// Opt-in deterministic `tools[]` ordering across Anthropic Messages,
+    /// OpenAI Chat Completions, and OpenAI Responses requests. When true,
+    /// `tools[]` are stably sorted by canonical tool name before breakpoint
+    /// placement, migrating any trailing-tool `cache_control` breakpoint to the
+    /// new last tool while preserving `<= 4` breakpoints and monotonic TTL
+    /// order. Defaults to `false` so outgoing bytes stay byte-identical when
+    /// disabled.
+    #[serde(default)]
+    pub stabilize_tool_order: bool,
+
+    /// Track session prompt-cache prefix-break root causes in observability
+    /// using strictly 32-byte SHA-256 structural digests (zero raw prompts or
+    /// tool schemas retained). Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub track_prefix_breaks: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for PromptCachingConfig {
@@ -78,7 +98,16 @@ impl Default for PromptCachingConfig {
             min_token_threshold: 1024,
             ttl: AnthropicCacheTtl::default(),
             defer_to_client: true,
+            stabilize_tool_order: false,
+            track_prefix_breaks: true,
         }
+    }
+}
+
+impl PromptCachingConfig {
+    /// Whether every field equals its default value.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -89,6 +118,7 @@ mod tests {
     #[test]
     fn default_is_disabled_with_safe_threshold() {
         let config = PromptCachingConfig::default();
+        assert!(config.is_default());
         assert!(
             !config.enabled,
             "prompt caching should be opt-in by default"
@@ -96,6 +126,8 @@ mod tests {
         assert_eq!(config.min_token_threshold, 1024);
         assert!(config.defer_to_client);
         assert_eq!(config.ttl, AnthropicCacheTtl::FiveMinutes);
+        assert!(!config.stabilize_tool_order);
+        assert!(config.track_prefix_breaks);
     }
 
     #[test]
@@ -104,13 +136,18 @@ mod tests {
             "enabled": true,
             "min_token_threshold": 2048,
             "ttl": "1h",
-            "defer_to_client": false
+            "defer_to_client": false,
+            "stabilize_tool_order": true,
+            "track_prefix_breaks": false
         }"#;
         let config: PromptCachingConfig = serde_json::from_str(json).unwrap();
+        assert!(!config.is_default());
         assert!(config.enabled);
         assert_eq!(config.min_token_threshold, 2048);
         assert_eq!(config.ttl, AnthropicCacheTtl::OneHour);
         assert!(!config.defer_to_client);
+        assert!(config.stabilize_tool_order);
+        assert!(!config.track_prefix_breaks);
     }
 
     #[test]
@@ -121,16 +158,21 @@ mod tests {
         assert_eq!(config.min_token_threshold, 1024);
         assert_eq!(config.ttl, AnthropicCacheTtl::FiveMinutes);
         assert!(config.defer_to_client);
+        assert!(!config.stabilize_tool_order);
+        assert!(config.track_prefix_breaks);
     }
 
     #[test]
     fn empty_json_uses_all_defaults() {
         let json = "{}";
         let config: PromptCachingConfig = serde_json::from_str(json).unwrap();
+        assert!(config.is_default());
         assert!(!config.enabled);
         assert_eq!(config.min_token_threshold, 1024);
         assert_eq!(config.ttl, AnthropicCacheTtl::FiveMinutes);
         assert!(config.defer_to_client);
+        assert!(!config.stabilize_tool_order);
+        assert!(config.track_prefix_breaks);
     }
 
     #[test]
@@ -140,7 +182,10 @@ mod tests {
             min_token_threshold: 512,
             ttl: AnthropicCacheTtl::OneHour,
             defer_to_client: false,
+            stabilize_tool_order: true,
+            track_prefix_breaks: false,
         };
+        assert!(!original.is_default());
         let serialized = serde_json::to_string(&original).unwrap();
         let deserialized: PromptCachingConfig = serde_json::from_str(&serialized).unwrap();
         assert_eq!(deserialized, original);

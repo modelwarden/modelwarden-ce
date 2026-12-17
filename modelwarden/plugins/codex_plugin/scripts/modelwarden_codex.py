@@ -2784,16 +2784,21 @@ HOOKS_COMMAND_ARGS = {
     "postToolUse": "tool-outcome",
     "userPromptSubmit": "user-prompt-submit",
     "sessionStart": "session-start",
+    "stop": "stop",
 }
 HOOKS_COMMAND_RE = re.compile(
-    r'^sh "(?:\$\{PLUGIN_ROOT\}|/[^"\n]+)/hooks/run-hook\.sh" (pre-tool-use|tool-outcome|user-prompt-submit|session-start)\Z'
+    r'^sh "(?:\$\{PLUGIN_ROOT\}|/[^"\n]+)/hooks/run-hook\.sh" (pre-tool-use|tool-outcome|user-prompt-submit|session-start|stop)\Z'
 )
 # Required events: hooks mode refuses to enable without them.
 HOOKS_EVENTS = {"preToolUse": "pre_tool_use", "postToolUse": "post_tool_use"}
-# Optional events (session modes, plan session-modes.md rev 4): trusted, with the same
+# Optional events (session modes & Stop hook): trusted, with the same
 # key, command and hash checks, when Codex lists them; an older plugin without them
 # still enables hooks mode.
-HOOKS_OPTIONAL_EVENTS = {"userPromptSubmit": "user_prompt_submit", "sessionStart": "session_start"}
+HOOKS_OPTIONAL_EVENTS = {
+    "userPromptSubmit": "user_prompt_submit",
+    "sessionStart": "session_start",
+    "stop": "stop",
+}
 HOOKS_LIST_TIMEOUT_SECONDS = 20.0
 HOOKS_MAX_LIST_BYTES = 2 * 1024 * 1024
 HOOKS_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")

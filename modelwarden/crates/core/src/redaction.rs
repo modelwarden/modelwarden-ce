@@ -2217,6 +2217,23 @@ pub fn redact_audit_event(
     {
         *text = redact_text_with_keys(text, keys);
     }
+    if let Some(breakdown) = event.command_breakdown.as_mut() {
+        breakdown.redact_with_keys(keys);
+        const COMMAND_ARG_KEYS: &[&str] = &[
+            "command", "cmd", "script", "shell", "bash", "sh", "argv", "args", "input", "code",
+        ];
+        let command_masked_in_args = event.tool_args_redacted.as_object().is_some_and(|obj| {
+            obj.iter().any(|(k, v)| {
+                COMMAND_ARG_KEYS
+                    .iter()
+                    .any(|candidate| k.eq_ignore_ascii_case(candidate))
+                    && v.as_str() == Some(MASK)
+            })
+        });
+        if command_masked_in_args {
+            breakdown.mask_command_text();
+        }
+    }
     if let Some(pow) = event.proof_of_work.as_mut() {
         pow.guard_action = redact_text_with_keys(&pow.guard_action, keys);
         for trigger in &mut pow.triggers {

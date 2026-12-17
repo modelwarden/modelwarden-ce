@@ -38,3 +38,13 @@ strict = false
 timeout = 15.0
 command = "node \"$PLUGIN_ROOT/hooks/vibe-hook.mjs\" post_tool"
 description = "Report the tool call's outcome to ModelWarden"
+
+[[hooks]]
+name = "modelwarden-post-agent"
+type = "post_agent"
+# Fail-open turn-end hook: checks opt-in Completion Guard and releases file leases.
+# Vibe requires strict = false on post_agent hooks.
+strict = false
+timeout = 15.0
+command = "node \"$PLUGIN_ROOT/hooks/vibe-hook.mjs\" post_agent"
+description = "Verify completion and release file leases at the end of a turn"

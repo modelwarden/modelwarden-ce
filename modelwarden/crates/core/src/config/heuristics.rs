@@ -43,6 +43,28 @@ pub enum UnjudgedFlagAction {
     Ask,
 }
 
+/// Configuration for bounded shell AST per-part breakdown on approvals and
+/// non-Allow audit events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AstBreakdownConfig {
+    /// Compute and attach bounded per-part shell AST breakdowns (default: true).
+    pub enabled: bool,
+}
+
+impl Default for AstBreakdownConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl AstBreakdownConfig {
+    /// Whether this config equals its default value (omitted from saved JSON).
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Heuristic tuning section. Defaults keep every behavior byte-identical to
 /// the pre-knob build.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +97,9 @@ pub struct HeuristicsConfig {
     /// case. Empty by default.
     #[serde(default)]
     pub visible_command_programs: Vec<String>,
+    /// Bounded shell AST per-part breakdown for approvals and non-Allow audit events.
+    #[serde(default, skip_serializing_if = "AstBreakdownConfig::is_default")]
+    pub ast_breakdown: AstBreakdownConfig,
 }
 
 fn default_incomplete_block_overrides_flag() -> bool {
@@ -89,6 +114,7 @@ impl Default for HeuristicsConfig {
             incomplete_block_overrides_flag: default_incomplete_block_overrides_flag(),
             non_runner_programs: Vec::new(),
             visible_command_programs: Vec::new(),
+            ast_breakdown: AstBreakdownConfig::default(),
         }
     }
 }
@@ -317,5 +343,25 @@ mod tests {
         .unwrap();
         crate::config::validate_config(&config)
             .expect("custom pattern names are valid override targets");
+    }
+
+    #[test]
+    fn ast_breakdown_defaults_enabled_and_skips_when_default() {
+        let cfg = HeuristicsConfig::default();
+        assert!(cfg.ast_breakdown.enabled);
+        assert!(cfg.ast_breakdown.is_default());
+        let val = serde_json::to_value(&cfg).unwrap();
+        assert!(
+            val.get("ast_breakdown").is_none(),
+            "default ast_breakdown must be omitted when serializing"
+        );
+        let disabled: ModelWardenConfig = serde_json::from_value(base_config_json(json!({
+            "ast_breakdown": {"enabled": false}
+        })))
+        .unwrap();
+        assert!(!disabled.heuristics.ast_breakdown.enabled);
+        assert!(!disabled.heuristics.ast_breakdown.is_default());
+        let serialized = serde_json::to_value(&disabled.heuristics).unwrap();
+        assert_eq!(serialized["ast_breakdown"]["enabled"], json!(false));
     }
 }

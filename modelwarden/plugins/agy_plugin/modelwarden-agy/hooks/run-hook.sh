@@ -23,7 +23,7 @@ deny() {
 if ! command -v node >/dev/null 2>&1; then
   if [ "$hook" = "pre-tool-use" ] && [ "$fail_open" = false ]; then
     deny "ModelWarden could not check this tool call (Node.js is not on PATH), so it is blocked (fail-closed)."
-  elif [ "$hook" = "pre-invocation" ]; then
+  elif [ "$hook" = "pre-invocation" ] || [ "$hook" = "stop" ]; then
     printf '{}\n'
   fi
   exit 0
@@ -34,7 +34,7 @@ status=$?
 if [ "$status" -ne 0 ]; then
   if [ "$hook" = "pre-tool-use" ] && [ "$fail_open" = false ]; then
     deny "ModelWarden could not check this tool call (the hook script failed), so it is blocked (fail-closed)."
-  elif [ "$hook" = "pre-invocation" ]; then
+  elif [ "$hook" = "pre-invocation" ] || [ "$hook" = "stop" ]; then
     printf '{}\n'
   fi
   exit 0

@@ -371,6 +371,9 @@ pub struct Evaluation {
     /// `Deny`, independent of `judge_skip_reason` or `judge_verdict_source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_protection: Option<HardProtectionReason>,
+    /// Bounded shell AST per-part breakdown for approvals and audit events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_breakdown: Option<crate::command_ast::CommandBreakdown>,
 }
 
 /// `judge_skip_reason` when every licence judge slot stayed busy until the
@@ -847,6 +850,10 @@ pub struct AuditEvent {
     /// remain byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof_of_work: Option<crate::session_ledger::ProofOfWorkReceipt>,
+    /// Bounded shell AST per-part breakdown (attached only on non-Allow rows;
+    /// omitted on clean Allow so JSONL audit logs have zero bloat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_breakdown: Option<crate::command_ast::CommandBreakdown>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -1341,6 +1348,7 @@ mod tests {
             extension_annotations: Vec::new(),
             extension_tightened_by: None,
             hard_protection: None,
+            command_breakdown: None,
         };
         let json = serde_json::to_value(&eval).unwrap();
         assert_eq!(json["final_action"], serde_json::json!("Allow"));
@@ -1721,6 +1729,7 @@ mod tests {
             extension_annotations: Vec::new(),
             extension_tightened_by: None,
             hard_protection: None,
+            command_breakdown: None,
         };
         for reason in CAPACITY_GUARD_SKIP_REASONS {
             assert!(
@@ -1838,6 +1847,7 @@ mod tests {
             allocation_decision: None,
             judge_observation: None,
             hard_protection: None,
+            command_breakdown: None,
         };
 
         for case_idx in 0..cases {

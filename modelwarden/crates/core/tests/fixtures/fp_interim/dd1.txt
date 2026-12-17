@@ -1,1 +1,1 @@
-{"cmd": "rtk rg -n '(^def |^class |TODO|FIXME|one-file-system|fallocate|st_blocks|fsync|mkfs|compress|nodiscard|mount|grow|posix|except|fixture)' dossier-cutover/mw-dossier-stage.py"}
+{"cmd": "rtk rg -n '(^def |^class |TODO|FIXME|one-file-system|fallocate|st_blocks|fsync|mkfs|compress|nodiscard|mount|grow|posix|except|fixture)' release-cutover/mw-release-stage.py"}

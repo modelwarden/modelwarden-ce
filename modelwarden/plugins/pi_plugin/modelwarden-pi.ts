@@ -2670,6 +2670,190 @@ function rememberExpansion(event: { messageType?: unknown; prompt?: unknown } | 
 }
 
 const HEALTH_TIMEOUT_MS = 3000;
+const STOP_HTTP_TIMEOUT_MS = 10_000;
+const STOP_MAX_TIMEOUT_MS = 30_000;
+const STOP_FINAL_RESPONSE_MAX_BYTES = 16 * 1024;
+const stopHookActiveSessions = new Set<string>();
+
+function resolveStopTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+	const raw = typeof env?.MODELWARDEN_STOP_TIMEOUT_MS === "string" ? env.MODELWARDEN_STOP_TIMEOUT_MS.trim() : "";
+	if (raw === "") return STOP_HTTP_TIMEOUT_MS;
+	const num = Number(raw);
+	if (!Number.isFinite(num) || num <= 0) return STOP_HTTP_TIMEOUT_MS;
+	return Math.min(Math.max(1_000, Math.floor(num)), STOP_MAX_TIMEOUT_MS);
+}
+
+// Truncate text to at most `maxBytes` UTF-8 bytes on a Unicode codepoint
+// boundary without splitting multi-byte UTF-8 sequences or surrogate pairs.
+function truncateUtf8Bytes(text: unknown, maxBytes = STOP_FINAL_RESPONSE_MAX_BYTES): string {
+	if (typeof text !== "string" || text === "" || maxBytes <= 0) return "";
+	const safe = wellFormed(text);
+	if (Buffer.byteLength(safe, "utf8") <= maxBytes) return safe;
+	let bytes = 0;
+	let out = "";
+	for (const ch of safe) {
+		const chBytes = Buffer.byteLength(ch, "utf8");
+		if (bytes + chBytes > maxBytes) break;
+		out += ch;
+		bytes += chBytes;
+	}
+	return out;
+}
+
+function resetStopHookGuard(): void {
+	stopHookActiveSessions.clear();
+}
+
+function extractPiMessageText(message: unknown): string {
+	if (!message || typeof message !== "object") return "";
+	const content = (message as { content?: unknown }).content;
+	if (typeof content === "string") return content.trim();
+	if (Array.isArray(content)) {
+		const parts: string[] = [];
+		for (const block of content) {
+			if (block && typeof block === "object" && (block as { type?: unknown }).type === "text") {
+				const text = (block as { text?: unknown }).text;
+				if (typeof text === "string" && text.trim() !== "") parts.push(text.trim());
+			}
+		}
+		return parts.join("\n").trim();
+	}
+	return "";
+}
+
+function latestPiMessageByRole(messages: unknown, role: "assistant" | "user"): string {
+	if (!Array.isArray(messages)) return "";
+	for (let i = messages.length - 1; i >= 0; i -= 1) {
+		const msg = messages[i];
+		if (!msg || typeof msg !== "object" || (msg as { role?: unknown }).role !== role) continue;
+		const text = extractPiMessageText(msg);
+		if (text) return text;
+	}
+	return "";
+}
+
+type PiStopEvent = {
+	messages?: unknown[];
+	stop_hook_active?: boolean;
+	stopHookActive?: boolean;
+	final_response?: string;
+	last_assistant_message?: string;
+	user_prompt?: string;
+	agent_id?: string;
+	terminal_key?: string;
+};
+
+type PiStopSender = {
+	sendMessage?: (
+		message: { customType: string; content: string; display: boolean },
+		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+	) => void;
+};
+
+// Strictly fail-open agent_end hook (POST /v1/hooks/stop):
+// releases file leases on turn end and triggers at most one Completion Guard
+// follow-up turn when enabled. Never throws or blocks an agent turn on error.
+async function handleAgentEnd(
+	event: PiStopEvent,
+	ctx: HookContext,
+	pi?: PiStopSender,
+): Promise<{ action: string; challenge?: string; skipped?: string; error?: boolean }> {
+	try {
+		const sessionId = sessionIdOf(ctx);
+		if (!sessionId) return { action: "allow", skipped: "invalid_session" };
+		const parent = parentSessionId();
+		const wireSession = parent ?? sessionId;
+		// Hard anti-loop guard: never bounce twice on re-entry.
+		if (
+			event?.stop_hook_active === true ||
+			event?.stopHookActive === true ||
+			stopHookActiveSessions.has(wireSession)
+		) {
+			stopHookActiveSessions.delete(wireSession);
+			return { action: "allow", skipped: "stop_hook_active" };
+		}
+		if (offlineGrant(offlineLedger(), sessionId)) {
+			return { action: "allow", skipped: "offline" };
+		}
+
+		const rawAgentId =
+			typeof event?.agent_id === "string" && event.agent_id !== ""
+				? event.agent_id
+				: parent
+					? sessionId
+					: undefined;
+		const agentId = sanitizeLabel(rawAgentId, 128);
+		const messages = Array.isArray(event?.messages) ? event.messages : [];
+		const finalResponse =
+			(typeof event?.final_response === "string" && event.final_response.trim() !== ""
+				? event.final_response
+				: typeof event?.last_assistant_message === "string" && event.last_assistant_message.trim() !== ""
+					? event.last_assistant_message
+					: latestPiMessageByRole(messages, "assistant"));
+		const userPrompt =
+			(typeof event?.user_prompt === "string" && event.user_prompt.trim() !== ""
+				? event.user_prompt
+				: latestPiMessageByRole(messages, "user"));
+
+		const extraHeaders = correlationHeaders(process.env);
+		const terminalKey =
+			(typeof event?.terminal_key === "string" && event.terminal_key.trim() !== ""
+				? event.terminal_key.trim()
+				: extraHeaders["X-ModelWarden-Terminal-Id"] ?? "");
+
+		const payload: Record<string, unknown> = {
+			client: HOOK_CLIENT,
+			session_id: wireSession,
+			final_response: truncateUtf8Bytes(finalResponse, STOP_FINAL_RESPONSE_MAX_BYTES),
+		};
+		if (userPrompt) payload.user_prompt = truncateUtf8Bytes(userPrompt, STOP_FINAL_RESPONSE_MAX_BYTES);
+		if (agentId) payload.agent_id = agentId;
+		if (terminalKey) payload.terminal_key = terminalKey;
+
+		const stopTimeoutMs = resolveStopTimeoutMs(process.env);
+		const { response } = await modelWardenFetch(
+			"/hooks/stop",
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json", ...extraHeaders },
+				body: JSON.stringify(payload),
+				signal: AbortSignal.timeout(stopTimeoutMs),
+			},
+			resolveProxy(),
+			{ sessionId: wireSession, maxBytes: MAX_HOOK_RESPONSE_BYTES },
+		);
+		if (response.status !== 200) return { action: "allow" };
+		const answer = objectValue(await response.json().catch(() => null));
+		if (
+			answer?.action === "bounce" &&
+			typeof answer.challenge === "string" &&
+			answer.challenge.trim() !== ""
+		) {
+			const challenge = answer.challenge.trim();
+			if (stopHookActiveSessions.size >= 512) {
+				const oldest = stopHookActiveSessions.values().next().value;
+				if (oldest !== undefined) stopHookActiveSessions.delete(oldest);
+			}
+			stopHookActiveSessions.add(wireSession);
+			if (typeof pi?.sendMessage === "function") {
+				try {
+					pi.sendMessage(
+						{ customType: "modelwarden-completion-guard", content: challenge, display: true },
+						{ triggerTurn: true, deliverAs: "followUp" },
+					);
+				} catch {
+					notifier(ctx)(`ModelWarden Completion Guard: ${challenge}`, "warning");
+				}
+			} else {
+				notifier(ctx)(`ModelWarden Completion Guard: ${challenge}`, "warning");
+			}
+			return { action: "bounce", challenge };
+		}
+		return { action: typeof answer?.action === "string" ? answer.action : "allow" };
+	} catch {
+		return { action: "allow", error: true };
+	}
+}
 const healthCheckedSessions = new Set<string>();
 
 // Claude Code's SessionStart health check: once per session, say so when
@@ -3236,6 +3420,10 @@ export default async function (pi: ExtensionAPI) {
 	pi.on("tool_call", (event, ctx) => checkToolCall(event, ctx, host, sendNames));
 	// A call the user approved in pi's dialog: report that it ran (or failed).
 	pi.on("tool_result", (event) => reportTerminalResult(event));
+	// Turn-end Completion Guard & file-lease release (strictly fail-open).
+	pi.on("agent_end", (event, ctx) => {
+		void handleAgentEnd(event as unknown as PiStopEvent, ctx, pi).catch(() => {});
+	});
 	// Who wrote a prompt: pi stores a template or skill expansion as the user's
 	// message, so remember the raw input and the expansion to label it.
 	pi.on("input", (event, ctx) => rememberInput(event, ctx));
@@ -3491,6 +3679,10 @@ export const _contract = {
 	markEndpointUnhealthy,
 	clearEndpointUnhealthy,
 	resolveConnectTimeoutMs,
+	resolveStopTimeoutMs,
+	truncateUtf8Bytes,
+	handleAgentEnd,
+	resetStopHookGuard,
 	resolveFailoverCooldownMs,
 	loadCaCert,
 	readDiscovery,

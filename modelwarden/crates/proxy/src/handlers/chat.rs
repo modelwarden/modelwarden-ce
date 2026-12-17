@@ -281,16 +281,33 @@ async fn chat_completion(
                             request_body,
                         );
                 }
-                let inspector = state
+                let detect_drift = config.mcp_gateway.schema_pinning.enabled
+                    && config.mcp_gateway.schema_pinning.detect_http_session_drift;
+                let hits = state
                     .tool_def_inspector
-                    .for_config(&config.blocklist_patterns);
-                let hits = crate::tool_def_inspect::inspect_and_inject_detailed_for_protocol(
-                    inspector.as_ref(),
-                    request_body,
-                    WireProtocol::ChatCompletions,
-                    crate::tool_def_inspect::ClientTools::Unknown,
-                );
+                    .inspect_and_inject_for_protocol_with_session(
+                        &config.blocklist_patterns,
+                        request_body,
+                        WireProtocol::ChatCompletions,
+                        crate::tool_def_inspect::ClientTools::Unknown,
+                        session_scope.is_explicit.then_some(session_id.as_str()),
+                        detect_drift,
+                    );
                 crate::tool_def_inspect::log_tool_def_hits(&hits, &session_id, "openai");
+                crate::tool_def_inspect::record_http_session_drift_audit_events(
+                    &hits,
+                    crate::tool_def_inspect::HttpSessionDriftAuditContext {
+                        state: &state,
+                        config: &config,
+                        logging: &logging_snapshot,
+                        session_id: &session_id,
+                        model: &model,
+                        wire_format: "openai",
+                        client_identity: session_scope.client_identity.as_deref(),
+                        client_context: client_context.as_ref(),
+                    },
+                )
+                .await;
             }
 
             state

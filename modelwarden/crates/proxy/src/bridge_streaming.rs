@@ -2518,6 +2518,10 @@ struct BridgeStreamState {
     /// Terminal-only reconstruction cursor for the re-run: items handled so
     /// far and whether that terminal reconstructs text.
     terminal_resume: Option<(usize, bool)>,
+    saw_final_text_stop_reason: bool,
+    saw_tool_stop_reason: bool,
+    proxy_final_text_excerpt: String,
+    proxy_final_turn_handled: bool,
 }
 
 impl BridgeStreamState {
@@ -2953,6 +2957,9 @@ struct BridgeFinalizerCtx {
     audit_store: Arc<InMemoryAuditStore>,
     logging_snapshot: Option<Arc<mw_core::logging_runtime::PreparedLogging>>,
     client_identity: Option<Arc<mw_core::client_identity::ClientIdentity>>,
+    client_context: Option<mw_core::types::ClientContext>,
+    file_leases: Option<Arc<mw_core::file_leases::FileLeaseStore>>,
+    peer_cluster: Option<Arc<crate::peer_cluster::PeerClusterRuntime>>,
     error_store: Option<Arc<std::sync::Mutex<ErrorStore>>>,
     replay_store: Option<Arc<RwLock<SessionReplayStore>>>,
     trace_store: Option<Arc<RwLock<TraceStore>>>,
@@ -3051,13 +3058,20 @@ impl BridgeFinalizerCtx {
     }
 
     fn token_usage_attribution(&self) -> TokenUsageAttribution {
+        let upstream_model = upstream_request_model(&self.entry, &self.route_model);
+        let prefix_fingerprint = crate::prompt_caching::build_prefix_fingerprint(
+            self.request_body.as_ref(),
+            &self.entry,
+            &self.config,
+            upstream_model,
+        );
         TokenUsageAttribution::new(
             self.observability_store.clone(),
             self.provider_name.clone(),
             self.route_canonical
                 .clone()
                 .unwrap_or_else(|| self.route_model.clone()),
-            upstream_request_model(&self.entry, &self.route_model),
+            upstream_model,
         )
         .with_journal_route(
             self.route_canonical
@@ -3065,6 +3079,8 @@ impl BridgeFinalizerCtx {
                 .or_else(|| self.route_key.clone()),
         )
         .with_client_harness(self.client_identity.as_deref().map(|id| id.client.clone()))
+        .with_session_id((!self.session_id.is_empty()).then(|| self.session_id.clone()))
+        .with_prefix_fingerprint(prefix_fingerprint)
     }
 
     async fn finalize_error(
@@ -3238,6 +3254,8 @@ impl BridgeFinalizerCtx {
         completed: CompletedBridgeEvaluations,
         mut token_usage: StreamTokenUsage,
         dlp_summary: Option<crate::dlp_inspect::OutboundDlpAuditSummary>,
+        is_clean_final_text_turn: bool,
+        final_response_excerpt: String,
     ) {
         let context = self.clone();
         let replay_bytes = replay_bytes.to_vec();
@@ -3261,6 +3279,27 @@ impl BridgeFinalizerCtx {
                 context.entry.context_window,
                 context.config.completion_guard.mid_context_saturation_pct,
             );
+            if is_clean_final_text_turn {
+                crate::hook_gateway::stop::on_proxy_final_text_turn(
+                    crate::hook_gateway::stop::ProxyFinalTurnContext {
+                        config: &context.config,
+                        session_id: &context.session_id,
+                        provider_name: &context.provider_name,
+                        wire_format: context.entry.format.as_wire_format(),
+                        client_identity: context.client_identity.as_deref(),
+                        client_context: context.client_context.as_ref(),
+                        file_leases: context.file_leases.as_ref(),
+                        peer_cluster: context.peer_cluster.as_ref(),
+                        session_ledger: context.session_ledger.as_ref(),
+                        audit_store: Some(&context.audit_store),
+                        error_store: context.error_store.as_ref(),
+                        logging_snapshot: context.logging_snapshot.as_ref(),
+                        final_response_text: (!final_response_excerpt.is_empty())
+                            .then_some(final_response_excerpt.as_str()),
+                    },
+                )
+                .await;
+            }
             if let Some(tracker) = &context.health_outcome {
                 tracker.heal();
             }
@@ -3702,7 +3741,19 @@ async fn reconstruct_terminal_only_output(
                 if reconstruct_text {
                     state.saw_relevant_content = true;
                     state.text_emitted = true;
-                    output.extend(state.filter_outbound_dlp_bytes(openai_text_delta(&text)));
+                    let delta_bytes = openai_text_delta(&text);
+                    if config.enabled
+                        && config.completion_guard.emit_proxy_turn_receipts
+                        && config.completion_guard.enabled
+                    {
+                        crate::hook_gateway::stop::append_stream_text_excerpt(
+                            &ProviderFormat::OpenAI,
+                            &delta_bytes,
+                            &mut state.proxy_final_text_excerpt,
+                            crate::hook_gateway::stop::MAX_PROXY_FINAL_TEXT_EXCERPT_BYTES,
+                        );
+                    }
+                    output.extend(state.filter_outbound_dlp_bytes(delta_bytes));
                 }
             }
             ReconstructedOutput::Reasoning(text) => {
@@ -3718,6 +3769,7 @@ async fn reconstruct_terminal_only_output(
                 arguments,
                 thought_signature,
             } => {
+                state.saw_tool_stop_reason = true;
                 if state.processed_tool_indices.contains(&output_index) {
                     continue;
                 }
@@ -3929,6 +3981,7 @@ async fn process_bridge_event(
         | BridgeEvent::CustomToolDone { .. }
         | BridgeEvent::BuiltinItemStart { .. }
         | BridgeEvent::BuiltinItemDone { .. } => {
+            state.saw_tool_stop_reason = true;
             if processed_tool_event(&event, &state.processed_tool_indices) {
                 return ProcessResult::None;
             }
@@ -3996,7 +4049,19 @@ async fn process_bridge_event(
                 for text in &fallback_texts {
                     state.text_emitted = true;
                     state.saw_relevant_content = true;
-                    output.extend(state.filter_outbound_dlp_bytes(openai_text_delta(text)));
+                    let delta_bytes = openai_text_delta(text);
+                    if config.enabled
+                        && config.completion_guard.emit_proxy_turn_receipts
+                        && config.completion_guard.enabled
+                    {
+                        crate::hook_gateway::stop::append_stream_text_excerpt(
+                            &ProviderFormat::OpenAI,
+                            &delta_bytes,
+                            &mut state.proxy_final_text_excerpt,
+                            crate::hook_gateway::stop::MAX_PROXY_FINAL_TEXT_EXCERPT_BYTES,
+                        );
+                    }
+                    output.extend(state.filter_outbound_dlp_bytes(delta_bytes));
                 }
                 state.terminal_text_fallback = fallback_texts;
             }
@@ -4069,7 +4134,19 @@ async fn process_bridge_event(
                 for text in &fallback_texts {
                     state.text_emitted = true;
                     state.saw_relevant_content = true;
-                    output.extend(state.filter_outbound_dlp_bytes(openai_text_delta(text)));
+                    let delta_bytes = openai_text_delta(text);
+                    if config.enabled
+                        && config.completion_guard.emit_proxy_turn_receipts
+                        && config.completion_guard.enabled
+                    {
+                        crate::hook_gateway::stop::append_stream_text_excerpt(
+                            &ProviderFormat::OpenAI,
+                            &delta_bytes,
+                            &mut state.proxy_final_text_excerpt,
+                            crate::hook_gateway::stop::MAX_PROXY_FINAL_TEXT_EXCERPT_BYTES,
+                        );
+                    }
+                    output.extend(state.filter_outbound_dlp_bytes(delta_bytes));
                 }
                 state.terminal_text_fallback = fallback_texts;
             }
@@ -4100,8 +4177,12 @@ async fn process_bridge_event(
             }
 
             let finish_reason = if state.tool_emitted {
+                state.saw_tool_stop_reason = true;
                 "tool_calls"
             } else {
+                if !state.saw_tool_stop_reason && state.processed_tool_indices.is_empty() {
+                    state.saw_final_text_stop_reason = true;
+                }
                 "stop"
             };
             output.extend(state.flush_outbound_dlp_bytes());
@@ -4220,6 +4301,7 @@ fn bridge_streaming_body_with_limits(
     let audit_store_clone = audit_store.clone();
     let logging_snapshot_clone = logging_snapshot.clone();
     let client_identity_clone = client_identity.clone();
+    let client_context_clone = client_context.clone();
     let replay_store_clone = session_replay_store.clone();
     let session_id_clone = session_id.clone();
     let request_body_clone = request_body.cloned();
@@ -4257,6 +4339,9 @@ fn bridge_streaming_body_with_limits(
         audit_store: audit_store_clone.clone(),
         logging_snapshot: logging_snapshot_clone.clone(),
         client_identity: client_identity_clone.clone(),
+        client_context: client_context_clone.clone(),
+        file_leases: template.file_leases().cloned(),
+        peer_cluster: template.peer_cluster().cloned(),
         error_store: error_store_clone.clone(),
         replay_store: replay_store_clone.clone(),
         trace_store: trace_store.clone(),
@@ -4380,6 +4465,9 @@ fn bridge_streaming_body_with_limits(
             audit_store: audit_store_clone,
             logging_snapshot: logging_snapshot_clone,
             client_identity: client_identity_clone,
+            client_context: client_context_clone,
+            file_leases: template.file_leases().cloned(),
+            peer_cluster: template.peer_cluster().cloned(),
             error_store: error_store_clone,
             replay_store: replay_store_clone,
             trace_store,
@@ -4446,6 +4534,10 @@ fn bridge_streaming_body_with_limits(
                 rerun_terminal_frame: false,
                 deferred_pending_tools: Vec::new(),
                 terminal_resume: None,
+                saw_final_text_stop_reason: false,
+                saw_tool_stop_reason: false,
+                proxy_final_text_excerpt: String::new(),
+                proxy_final_turn_handled: false,
             }),
             params: loop_params,
             goal_clear: stream_goal_clear,
@@ -4678,6 +4770,28 @@ async fn bridge_streaming_step_body(
                             &raw_event,
                             max_inc,
                         );
+                        let (is_final_stop, is_tool_stop) =
+                            crate::hook_gateway::stop::stream_event_stop_signal(
+                                &ProviderFormat::OpenAIResponses,
+                                &raw_event,
+                            );
+                        if is_tool_stop {
+                            state.saw_tool_stop_reason = true;
+                        }
+                        if is_final_stop {
+                            state.saw_final_text_stop_reason = true;
+                        }
+                        if fctx.config.enabled
+                            && fctx.config.completion_guard.emit_proxy_turn_receipts
+                            && fctx.config.completion_guard.enabled
+                        {
+                            crate::hook_gateway::stop::append_stream_text_excerpt(
+                                &ProviderFormat::OpenAIResponses,
+                                &raw_event,
+                                &mut state.proxy_final_text_excerpt,
+                                crate::hook_gateway::stop::MAX_PROXY_FINAL_TEXT_EXCERPT_BYTES,
+                            );
+                        }
                         if let Some(observer) = state.leakage.as_mut() {
                             observer.observe_sse(&raw_event).await;
                         }
@@ -4843,11 +4957,28 @@ async fn bridge_streaming_step_body(
                                         engine.finish_denial_turn();
                                     }
                                     let dlp_summary = state.take_outbound_dlp_audit_summary();
+                                    let completed = extract_evaluations(state);
+                                    let is_clean_final_text_turn = !state.proxy_final_turn_handled
+                                        && completed.evaluations.is_empty()
+                                        && !state.tool_emitted
+                                        && state.processed_tool_indices.is_empty()
+                                        && state.saw_final_text_stop_reason
+                                        && !state.saw_tool_stop_reason;
+                                    if is_clean_final_text_turn {
+                                        state.proxy_final_turn_handled = true;
+                                    }
+                                    let final_text_excerpt = if is_clean_final_text_turn {
+                                        std::mem::take(&mut state.proxy_final_text_excerpt)
+                                    } else {
+                                        String::new()
+                                    };
                                     fctx.finalize_success(
                                         &state.replay_bytes,
-                                        extract_evaluations(state),
+                                        completed,
                                         std::mem::take(&mut state.token_usage),
                                         dlp_summary,
+                                        is_clean_final_text_turn,
+                                        final_text_excerpt,
                                     )
                                     .await;
                                 }

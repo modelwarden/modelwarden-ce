@@ -178,7 +178,7 @@ pub struct OngoingOwnerStop {
 }
 
 /// Compact Proof-of-Work / Integrity Receipt attached to completion-guard
-/// `AuditEvent`s and Session Replay entries (`user05`).
+/// `AuditEvent`s and Session Replay entries (Completion Guard).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProofOfWorkReceipt {
     pub files_read: u32,
@@ -262,7 +262,7 @@ impl ProofOfWorkReceipt {
     }
 }
 
-/// Soft mid-context saturation telemetry surfaced on `/admin/sessions` (`user05`).
+/// Soft mid-context saturation telemetry for Completion Guard session monitoring.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionContextTelemetry {
     pub client: String,
@@ -524,7 +524,7 @@ static CLAIMED_TESTS_PASS_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// True when the assistant's final response explicitly discloses to the user
-/// what was NOT verified (the mandatory honesty escape hatch in `user05`).
+/// what was NOT verified (the mandatory honesty escape hatch for Completion Guard).
 pub fn has_explicit_unverified_disclosure(final_response: &str) -> bool {
     let lower = final_response.to_ascii_lowercase();
     const PHRASES: &[&str] = &[
@@ -590,7 +590,7 @@ pub fn detect_claim_contradictions(
     notes
 }
 
-/// Deterministic Evidence-Backed Completion & Anti-Sandbagging Gate (`user05`).
+/// Deterministic Evidence-Backed Completion & Anti-Sandbagging Gate (Completion Guard).
 pub fn evaluate_completion_gate(
     snapshot: &SessionLedgerSnapshot,
     final_response: &str,

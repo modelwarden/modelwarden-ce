@@ -51,6 +51,7 @@ pub mod log_drain_credentials;
 pub mod log_drains;
 pub mod logging_runtime;
 pub mod mcp_credentials;
+pub mod mcp_pins;
 pub mod model_facts;
 pub mod models_dev;
 pub mod mount_casefold;

@@ -179,6 +179,7 @@ async fn prompt_caching_follows_its_settings_on_the_way_to_a_messages_upstream()
             min_token_threshold,
             ttl: Default::default(),
             defer_to_client,
+            ..Default::default()
         };
     let spawn_with = |prompt_caching: PromptCachingConfig| {
         let endpoint = endpoint.clone();
@@ -293,6 +294,7 @@ async fn the_real_proxy_applies_prompt_caching_at_start_and_after_each_saved_edi
         min_token_threshold: 10,
         ttl: Default::default(),
         defer_to_client: true,
+        ..Default::default()
     };
     mw_core::sensitive_file::write_sensitive_file_sync(
         &path,

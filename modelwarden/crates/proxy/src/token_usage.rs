@@ -19,6 +19,8 @@ pub(crate) struct TokenUsageAttribution {
     upstream_model: Option<String>,
     journal_route: Option<String>,
     client_harness: Option<String>,
+    session_id: Option<String>,
+    prefix_fingerprint: Option<mw_core::observability::PromptPrefixFingerprint>,
 }
 
 impl TokenUsageAttribution {
@@ -39,6 +41,8 @@ impl TokenUsageAttribution {
             upstream_model: (!upstream_model.trim().is_empty()).then_some(upstream_model),
             journal_route: None,
             client_harness: None,
+            session_id: None,
+            prefix_fingerprint: None,
         }
     }
 
@@ -52,6 +56,22 @@ impl TokenUsageAttribution {
     pub(crate) fn with_client_harness(mut self, client_harness: Option<String>) -> Self {
         self.client_harness =
             mw_core::observability::normalize_client_harness(client_harness.as_deref());
+        self
+    }
+
+    pub(crate) fn with_session_id(mut self, session_id: Option<String>) -> Self {
+        self.session_id = session_id.and_then(|raw| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        self
+    }
+
+    pub(crate) fn with_prefix_fingerprint(
+        mut self,
+        prefix_fingerprint: Option<mw_core::observability::PromptPrefixFingerprint>,
+    ) -> Self {
+        self.prefix_fingerprint = prefix_fingerprint;
         self
     }
 }
@@ -103,6 +123,8 @@ pub(crate) struct OwnedTokenUsageWrite {
     store: Arc<RwLock<ObservabilityStore>>,
     row: TokenUsage,
     journal_route: Option<String>,
+    session_id: Option<String>,
+    prefix_fingerprint: Option<mw_core::observability::PromptPrefixFingerprint>,
 }
 
 impl OwnedTokenUsageWrite {
@@ -117,7 +139,51 @@ impl OwnedTokenUsageWrite {
         let price = attached
             .as_ref()
             .and_then(|attachment| attachment.pricing.price(&self.row));
+        let is_judge = self.row.purpose != mw_core::observability::UsagePurpose::Request;
+        let estimated_wasted_usd = if self.prefix_fingerprint.is_some() {
+            if self.row.cache_creation_input_tokens > 0 {
+                let mut write_only = self.row.clone();
+                write_only.prompt_tokens = 0;
+                write_only.completion_tokens = 0;
+                write_only.total_tokens = self.row.cache_creation_input_tokens;
+                write_only.cache_read_input_tokens = 0;
+                write_only.cache_tokens_in_prompt = Some(false);
+                let write_price = attached
+                    .as_ref()
+                    .and_then(|attachment| attachment.pricing.price(&write_only));
+                write_price
+                    .as_ref()
+                    .filter(|p| !p.unpriced && p.currency.eq_ignore_ascii_case("USD"))
+                    .map(|p| p.cache_cost)
+                    .or_else(|| {
+                        price
+                            .as_ref()
+                            .filter(|p| {
+                                !p.unpriced
+                                    && p.currency.eq_ignore_ascii_case("USD")
+                                    && self.row.cache_read_input_tokens == 0
+                            })
+                            .map(|p| p.cache_cost)
+                    })
+                    .unwrap_or(0.0)
+            } else {
+                price
+                    .as_ref()
+                    .filter(|p| !p.unpriced && p.currency.eq_ignore_ascii_case("USD"))
+                    .map(|p| p.prompt_cost)
+                    .unwrap_or(0.0)
+            }
+        } else {
+            0.0
+        };
         let mut store = self.store.write().await;
+        if let Some(mut fp) = self.prefix_fingerprint.take()
+            && !is_judge
+            && let Some(sid) = self.session_id.as_deref()
+        {
+            fp.turn_unix = self.row.recorded_at;
+            store.observe_prefix_turn(sid, fp, &self.row, estimated_wasted_usd);
+        }
         store.record_token_usage_journaled_for_route(
             self.row,
             self.journal_route.as_deref(),
@@ -805,6 +871,12 @@ impl StreamTokenUsage {
                 record_price: Default::default(),
             },
             journal_route: attribution.journal_route.clone(),
+            session_id: attribution.session_id.clone(),
+            prefix_fingerprint: if purpose == mw_core::observability::UsagePurpose::Request {
+                attribution.prefix_fingerprint.clone()
+            } else {
+                None
+            },
         })
     }
 

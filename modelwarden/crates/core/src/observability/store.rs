@@ -936,6 +936,8 @@ pub struct ObservabilityStore {
     usage_history: UsageHistoryCoverage,
     /// The journal (and its pricing snapshot) records are written through, when one is attached.
     usage: Option<Arc<UsageAttachment>>,
+    /// Bounded prompt-cache prefix-break root-cause attribution tracker (<= 512 sessions, <= 2048 events).
+    prefix_break_tracker: super::prefix_breaks::PrefixBreakTracker,
 }
 
 /// Fixed reasons a restart replay could not restore all retained history.
@@ -1136,6 +1138,7 @@ impl ObservabilityStore {
             usage_replay_running: false,
             usage_history: UsageHistoryCoverage::default(),
             usage: None,
+            prefix_break_tracker: super::prefix_breaks::PrefixBreakTracker::new(),
         }
     }
 
@@ -1775,6 +1778,29 @@ impl ObservabilityStore {
 
     pub fn token_usage_iter(&self) -> impl Iterator<Item = &TokenUsage> {
         self.token_usage.iter()
+    }
+
+    /// Observe one completed proxied request turn for prompt-cache prefix-break
+    /// attribution (bounded <= 512 sessions, <= 2,048 events; digests only).
+    pub fn observe_prefix_turn(
+        &mut self,
+        session_id: &str,
+        fingerprint: super::prefix_breaks::PromptPrefixFingerprint,
+        usage: &TokenUsage,
+        estimated_wasted_usd: f64,
+    ) -> Option<super::prefix_breaks::PrefixBreakEvent> {
+        self.prefix_break_tracker
+            .observe_turn(session_id, fingerprint, usage, estimated_wasted_usd)
+    }
+
+    /// Summarize attributed prompt-cache prefix-break events within `[window_start, window_end]`.
+    pub fn summarize_prefix_break_attribution(
+        &self,
+        window_start: i64,
+        window_end: i64,
+    ) -> super::prefix_breaks::PrefixBreakAttributionSummary {
+        self.prefix_break_tracker
+            .summarize_window(window_start, window_end)
     }
 
     /// Record one usage record, and journal it through the attached journal when there is one. `priced_with` is

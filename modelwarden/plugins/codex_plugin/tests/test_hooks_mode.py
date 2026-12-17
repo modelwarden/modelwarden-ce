@@ -872,12 +872,13 @@ class SessionStartHook(unittest.TestCase):
 class HooksJson(unittest.TestCase):
     def test_registration_and_timeouts(self):
         document = json.loads((HOOKS_DIR / "hooks.json").read_text())
-        self.assertEqual(set(document["hooks"]), {"PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"})
+        self.assertEqual(set(document["hooks"]), {"PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart", "Stop"})
         for event, script in (
             ("PreToolUse", "pre-tool-use"),
             ("PostToolUse", "tool-outcome"),
             ("UserPromptSubmit", "user-prompt-submit"),
             ("SessionStart", "session-start"),
+            ("Stop", "stop"),
         ):
             groups = document["hooks"][event]
             self.assertEqual(len(groups), 1)
@@ -892,6 +893,7 @@ class HooksJson(unittest.TestCase):
         self.assertLessEqual(document["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 30)
         # The session-mode line waits for one short proxy answer only.
         self.assertLessEqual(document["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"], 30)
+        self.assertLessEqual(document["hooks"]["Stop"][0]["hooks"][0]["timeout"], 30)
         self.assertGreater(pre, 240 + 60)
 
     def test_the_manifest_does_not_list_hooks_and_the_package_has_no_claude_hooks(self):
@@ -1407,7 +1409,7 @@ class Controller(unittest.TestCase):
         # dict, so an odd app-server answer is ignored instead of raising TypeError
         # past the bounded ControllerError contract.
         expected = [(POST_KEY, POST_HASH), (PRE_KEY, PRE_HASH)]
-        for event in ([], ["preToolUse"], {}, {"name": "preToolUse"}, 7, None, "stop"):
+        for event in ([], ["preToolUse"], {}, {"name": "preToolUse"}, 7, None, "unknownEvent"):
             with self.subTest(event=event):
                 odd = dict(STANDARD_ENTRIES[0], eventName=event)
                 self.assertEqual(controller._plugin_hook_entries([*STANDARD_ENTRIES, odd]), expected)
@@ -2647,6 +2649,144 @@ class Antinomy004Hardening(unittest.TestCase):
         target_index.write_text(json.dumps({"id": SESSION, "thread_name": "ShouldNotRead"}) + "\n")
         os.symlink(target_index, home.home / "session_index.jsonl")
         self.assertIsNone(hook.codex_thread_name(home.env(), SESSION))
+
+
+class TestStopHook(unittest.TestCase):
+    STOP_INPUT = {
+        "session_id": SESSION,
+        "hook_event_name": "Stop",
+        "last_assistant_message": "All tests pass!",
+        "user_prompt": "Fix the bug and run pytest.",
+        "cwd": "/work/project",
+    }
+
+    def test_hooks_json_and_controller_register_stop_hook(self):
+        doc = json.loads((HOOKS_DIR / "hooks.json").read_text())
+        self.assertIn("Stop", doc["hooks"])
+        stop_groups = doc["hooks"]["Stop"]
+        self.assertEqual(len(stop_groups), 1)
+        entry = stop_groups[0]["hooks"][0]
+        self.assertEqual(entry["type"], "command")
+        self.assertIn("run-hook.sh\" stop", entry["command"])
+        self.assertLessEqual(entry["timeout"], 30)
+        self.assertEqual(controller.HOOKS_COMMAND_ARGS.get("stop"), "stop")
+        self.assertIn("stop", controller.HOOKS_OPTIONAL_EVENTS)
+        stop_key = f"{PLUGIN_ID}:hooks/hooks.json:stop:0:0"
+        stop_hash = "sha256:" + "e" * 64
+        stop_listed = {
+            "source": "plugin",
+            "key": stop_key,
+            "currentHash": stop_hash,
+            "eventName": "stop",
+            "command": f'sh "${{PLUGIN_ROOT}}/hooks/run-hook.sh" stop',
+            "pluginId": PLUGIN_ID,
+        }
+        discovered = controller._plugin_hook_entries(
+            [
+                {"source": "plugin", "key": PRE_KEY, "currentHash": PRE_HASH, "eventName": "preToolUse", "command": 'sh "${PLUGIN_ROOT}/hooks/run-hook.sh" pre-tool-use', "pluginId": PLUGIN_ID},
+                {"source": "plugin", "key": POST_KEY, "currentHash": POST_HASH, "eventName": "postToolUse", "command": 'sh "${PLUGIN_ROOT}/hooks/run-hook.sh" tool-outcome', "pluginId": PLUGIN_ID},
+                stop_listed,
+            ]
+        )
+        self.assertIn((stop_key, stop_hash), discovered)
+
+    def test_bounce_emits_block_decision_across_cli_modes_and_allow_is_silent(self):
+        home = Home(self)
+        proxy = Proxy(lambda h: reply(h, 200, {"action": "bounce", "challenge": "Run pytest after your final edit.", "bounced": True}))
+        self.addCleanup(proxy.close)
+        home.enable(proxy.url)
+
+        for argv in (["stop"], ["--event", "stop"], ["--event=stop"], []):
+            proxy.requests.clear()
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.object(sys, "stderr", stderr):
+                code = hook.main(
+                    argv,
+                    stdin=io.StringIO(json.dumps(self.STOP_INPUT)),
+                    stdout=stdout,
+                    env=home.env(MODELWARDEN_TERMINAL_ID="term-codex-9"),
+                    exit_fn=lambda _c: None,
+                    hard_exit_fn=lambda _c: None,
+                )
+            self.assertEqual((code, stderr.getvalue()), (0, ""), argv)
+            self.assertEqual(json.loads(stdout.getvalue()), {"decision": "block", "reason": "Run pytest after your final edit."}, argv)
+            self.assertEqual(len(proxy.requests), 1, argv)
+            req = proxy.requests[0]
+            self.assertEqual(req["path"], "/v1/hooks/stop")
+            self.assertEqual(req["body"]["client"], "codex")
+            self.assertEqual(req["body"]["session_id"], SESSION)
+            self.assertEqual(req["body"]["final_response"], "All tests pass!")
+            self.assertEqual(req["body"]["user_prompt"], "Fix the bug and run pytest.")
+            self.assertEqual(req["body"]["terminal_key"], "term-codex-9")
+
+        for answer in ({"action": "allow"}, {"action": "record_receipt"}, {"action": "bounce", "challenge": "  "}):
+            p2 = Proxy(lambda h, a=answer: reply(h, 200, a))
+            self.addCleanup(p2.close)
+            home.enable(p2.url)
+            self.assertEqual(run_hook("stop", self.STOP_INPUT, home.env()), (0, "", ""), answer)
+
+    def test_anti_loop_guard_and_subagent_isolation_and_utf8_truncation(self):
+        home = Home(self)
+        proxy = Proxy(lambda h: reply(h, 200, {"action": "bounce", "challenge": "must not bounce"}))
+        self.addCleanup(proxy.close)
+        home.enable(proxy.url)
+
+        for payload in ({**self.STOP_INPUT, "stop_hook_active": True}, {**self.STOP_INPUT, "stopHookActive": True}):
+            proxy.requests.clear()
+            self.assertEqual(run_hook("stop", payload, home.env()), (0, "", ""))
+            self.assertEqual(proxy.requests, [])
+
+        emoji_msg = "🚀" * 5000
+        cjk_prompt = "漢" * 6000
+        p2 = Proxy(lambda h: reply(h, 200, {"action": "allow"}))
+        self.addCleanup(p2.close)
+        home.enable(p2.url)
+        code, stdout, stderr = run_hook(
+            "stop",
+            {
+                **self.STOP_INPUT,
+                "agent_id": "subagent-worker-42",
+                "last_assistant_message": emoji_msg,
+                "user_prompt": cjk_prompt,
+            },
+            home.env(),
+        )
+        self.assertEqual((code, stdout, stderr), (0, "", ""))
+        self.assertEqual(len(p2.requests), 1)
+        body = p2.requests[0]["body"]
+        self.assertEqual(body["agent_id"], "subagent-worker-42")
+        self.assertLessEqual(len(body["final_response"].encode("utf-8")), 16 * 1024)
+        self.assertNotIn("\ufffd", body["final_response"])
+        self.assertTrue(body["final_response"].endswith("🚀"))
+        self.assertLessEqual(len(body["user_prompt"].encode("utf-8")), 16 * 1024)
+        self.assertNotIn("\ufffd", body["user_prompt"])
+        self.assertTrue(body["user_prompt"].endswith("漢"))
+
+    def test_strictly_fail_open_on_transport_http_parse_timeout_and_missing_state(self):
+        home = Home(self)
+        self.assertEqual(run_hook("stop", self.STOP_INPUT, home.env()), (0, "", ""))
+
+        home.enable("http://127.0.0.1:9")
+        self.assertEqual(run_hook("stop", self.STOP_INPUT, home.env()), (0, "", ""))
+
+        for raw in ("{not-json", json.dumps({"hook_event_name": "Stop"})):
+            self.assertEqual(run_hook("stop", raw, home.env()), (0, "", ""))
+
+        for status, val in ((500, {"error": "fail"}), (200, b"not-json")):
+            p = Proxy(lambda h, s=status, v=val: reply(h, s, v))
+            self.addCleanup(p.close)
+            home.enable(p.url)
+            self.assertEqual(run_hook("stop", self.STOP_INPUT, home.env()), (0, "", ""))
+
+        gate = threading.Event()
+        slow = Proxy(lambda h: gate.wait(10))
+        self.addCleanup(gate.set)
+        self.addCleanup(slow.close)
+        home.enable(slow.url)
+        started = time.monotonic()
+        res = run_hook("stop", self.STOP_INPUT, home.env(MODELWARDEN_STOP_TIMEOUT_MS="1000"))
+        self.assertEqual(res, (0, "", ""))
+        self.assertLess(time.monotonic() - started, 4.0)
 
 
 if __name__ == "__main__":

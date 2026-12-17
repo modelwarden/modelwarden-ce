@@ -47,6 +47,18 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/hooks/run-hook.sh\" stop",
+            "timeout": 15,
+            "statusMessage": "ModelWarden: checking completion and releasing file leases"
+          }
+        ]
+      }
     ]
   }
 }

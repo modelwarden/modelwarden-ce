@@ -8,11 +8,16 @@
 use serde::{Deserialize, Serialize};
 
 mod analysis;
+mod breakdown;
 mod parser;
 
 pub use analysis::{
     AstHazardVerdict, DANGEROUS_HEADS, HazardReason, NormalizedHead, TaintSink, TriageOutcome,
     normalized_command_heads, scan_hazards, triage_unparseable_syntax,
+};
+pub use breakdown::{
+    CommandBreakdown, CommandPartVerdict, MAX_BREAKDOWN_PARTS, MAX_PART_SNIPPET_BYTES,
+    build_command_breakdown, build_tool_call_command_breakdown,
 };
 pub use parser::parse_command;
 

@@ -178,6 +178,108 @@ pub enum McpPoisonAction {
     AuditOnly,
 }
 
+/// Pinning mode for MCP tool-schema rug-pull protection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPinMode {
+    /// Trust On First Use: first clean observation of a tool is pinned in
+    /// `<config_dir>/mcp-tool-pins.json`; any later mutation is flagged as drift.
+    #[default]
+    Tofu,
+    /// Only tools already pinned in `<config_dir>/mcp-tool-pins.json` with a
+    /// matching canonical SHA-256 digest are admitted; unpinned tools trigger
+    /// `on_drift`.
+    StrictLockfile,
+}
+
+/// Action taken when an MCP tool's canonical schema digest drifts from its
+/// pinned digest (or is unpinned in `strict_lockfile` mode).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpDriftAction {
+    /// Quarantine the drifted tool and reject `tools/call` with a clear
+    /// digest/diff error and audit event. Default (fail closed).
+    #[default]
+    Block,
+    /// Mark the tool as drifted and route `tools/call` through interactive
+    /// operator approval holding the structural diff summary (never silently
+    /// mutating the lockfile).
+    Ask,
+    /// Emit a warning and audit event while allowing `tools/call`.
+    Warn,
+}
+
+fn default_schema_pinning_enabled() -> bool {
+    true
+}
+
+fn default_detect_http_session_drift() -> bool {
+    true
+}
+
+fn default_max_pinned_tools() -> usize {
+    4096
+}
+
+/// Cryptographic MCP tool-schema pinning & rug-pull drift guard configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpSchemaPinningConfig {
+    /// Enable cryptographic SHA-256 tool-schema pinning & drift detection.
+    /// Default `true`.
+    #[serde(default = "default_schema_pinning_enabled")]
+    pub enabled: bool,
+
+    /// Pinning policy (`tofu` default | `strict_lockfile`).
+    #[serde(default)]
+    pub mode: McpPinMode,
+
+    /// Action taken on schema drift or unpinned tool in `strict_lockfile` mode
+    /// (`block` default | `ask` | `warn`).
+    #[serde(default)]
+    pub on_drift: McpDriftAction,
+
+    /// Detect mid-session `tools[]` schema drift on HTTP LLM requests
+    /// (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`) using a
+    /// bounded in-memory digest LRU. Default `true`.
+    #[serde(default = "default_detect_http_session_drift")]
+    pub detect_http_session_drift: bool,
+
+    /// Maximum total pinned tool entries retained in `mcp-tool-pins.json`
+    /// (`1..=65536`, default `4096`).
+    #[serde(default = "default_max_pinned_tools")]
+    pub max_pinned_tools: usize,
+}
+
+impl Default for McpSchemaPinningConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_schema_pinning_enabled(),
+            mode: McpPinMode::default(),
+            on_drift: McpDriftAction::default(),
+            detect_http_session_drift: default_detect_http_session_drift(),
+            max_pinned_tools: default_max_pinned_tools(),
+        }
+    }
+}
+
+impl McpSchemaPinningConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.max_pinned_tools == 0 || self.max_pinned_tools > 65_536 {
+            errors.push(
+                "mcp_gateway.schema_pinning.max_pinned_tools must be between 1 and 65536"
+                    .to_string(),
+            );
+        }
+        errors
+    }
+}
+
 fn default_scan_tool_descriptions() -> bool {
     true
 }
@@ -234,6 +336,10 @@ pub struct McpGatewayConfig {
     /// Default `drop_and_block` (fail closed).
     #[serde(default)]
     pub on_poisoned_tool: McpPoisonAction,
+
+    /// Cryptographic MCP tool-schema pinning & rug-pull drift guard.
+    #[serde(default, skip_serializing_if = "McpSchemaPinningConfig::is_default")]
+    pub schema_pinning: McpSchemaPinningConfig,
 }
 
 impl Default for McpGatewayConfig {
@@ -245,6 +351,7 @@ impl Default for McpGatewayConfig {
             request_timeout_secs: 60,
             scan_tool_descriptions: default_scan_tool_descriptions(),
             on_poisoned_tool: McpPoisonAction::default(),
+            schema_pinning: McpSchemaPinningConfig::default(),
         }
     }
 }
@@ -258,6 +365,7 @@ impl McpGatewayConfig {
         if self.request_timeout_secs == 0 {
             errors.push("mcp_gateway.request_timeout_secs must be greater than 0".to_string());
         }
+        errors.extend(self.schema_pinning.validate());
         let mut seen_names = std::collections::BTreeSet::new();
         for (index, server) in self.servers.iter().enumerate() {
             let prefix = format!("mcp_gateway.servers[{index}]");
@@ -391,6 +499,13 @@ mod tests {
             request_timeout_secs: 30,
             scan_tool_descriptions: false,
             on_poisoned_tool: McpPoisonAction::Flag,
+            schema_pinning: McpSchemaPinningConfig {
+                enabled: true,
+                mode: McpPinMode::StrictLockfile,
+                on_drift: McpDriftAction::Ask,
+                detect_http_session_drift: false,
+                max_pinned_tools: 1024,
+            },
         };
         let serialized = serde_json::to_string(&original).unwrap();
         let deserialized: McpGatewayConfig = serde_json::from_str(&serialized).unwrap();
@@ -516,5 +631,39 @@ mod tests {
                 "expected validation failure for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn schema_pinning_defaults_skip_serialization_and_validate_bounds() {
+        let cfg = McpGatewayConfig::default();
+        assert!(cfg.schema_pinning.is_default());
+        assert!(cfg.schema_pinning.enabled);
+        assert_eq!(cfg.schema_pinning.mode, McpPinMode::Tofu);
+        assert_eq!(cfg.schema_pinning.on_drift, McpDriftAction::Block);
+        assert!(cfg.schema_pinning.detect_http_session_drift);
+        assert_eq!(cfg.schema_pinning.max_pinned_tools, 4096);
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert!(
+            serialized.get("schema_pinning").is_none(),
+            "default schema_pinning should be omitted on disk: {serialized}"
+        );
+
+        let mut bad_zero = McpGatewayConfig::default();
+        bad_zero.schema_pinning.max_pinned_tools = 0;
+        assert!(
+            bad_zero
+                .validate()
+                .iter()
+                .any(|e| e.contains("max_pinned_tools"))
+        );
+
+        let mut bad_huge = McpGatewayConfig::default();
+        bad_huge.schema_pinning.max_pinned_tools = 65_537;
+        assert!(
+            bad_huge
+                .validate()
+                .iter()
+                .any(|e| e.contains("max_pinned_tools"))
+        );
     }
 }

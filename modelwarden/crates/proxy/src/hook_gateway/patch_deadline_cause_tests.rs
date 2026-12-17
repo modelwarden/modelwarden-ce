@@ -55,6 +55,7 @@ fn view(name: &str, action: FinalAction, skip: Option<&str>, chained: bool) -> E
         extension_annotations: Vec::new(),
         extension_tightened_by: None,
         hard_protection: None,
+        command_breakdown: None,
     }
 }
 

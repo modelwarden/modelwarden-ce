@@ -90,6 +90,18 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" stop",
+            "statusMessage": "ModelWarden: checking completion and releasing file leases",
+            "timeout": 15
+          }
+        ]
+      }
     ]
   }
 }

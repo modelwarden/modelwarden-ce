@@ -240,29 +240,207 @@ fn mark_newest_message(object: &mut Map<String, Value>, ttl: AnthropicCacheTtl) 
     }
 }
 
-/// The body leaving for `entry` at `path`, with breakpoints when the request's immutable config
-/// asks for them. Only native Anthropic Messages bindings (excluding Bedrock Anthropic endpoints)
-/// receive breakpoints; a transparent binding (the proxy is disabled) is forwarded byte for byte.
+/// Stably sort `tools[]` by canonical tool name across Anthropic Messages
+/// (`name`), OpenAI Chat (`function.name` / `name`), and OpenAI Responses
+/// (`name` / `type`), migrating any trailing-tool `cache_control` breakpoint
+/// cleanly to the new last tool while preserving `<= 4` breakpoints and
+/// monotonic non-increasing TTL order (`1h` before `5m`).
+///
+/// Returns `true` only when `tools[]` order or trailing marker placement
+/// actually changed; already-sorted arrays are left untouched.
+pub fn stabilize_tools(object: &mut Map<String, Value>) -> bool {
+    let Some(Value::Array(tools)) = object.get_mut("tools") else {
+        return false;
+    };
+    if tools.len() <= 1 {
+        return false;
+    }
+    let already_sorted = tools.windows(2).all(|w| {
+        mw_core::observability::canonical_tool_name(&w[0])
+            <= mw_core::observability::canonical_tool_name(&w[1])
+    });
+    if already_sorted {
+        return false;
+    }
+
+    // Lift any trailing-tool `cache_control` breakpoint so it stays at the end
+    // of `tools[]` after canonical sorting (matching Anthropic's tool-prefix
+    // cache breakpoint convention).
+    let trailing_cc = tools
+        .last_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|last| last.remove("cache_control"));
+
+    tools.sort_by(|a, b| {
+        mw_core::observability::canonical_tool_name(a)
+            .cmp(mw_core::observability::canonical_tool_name(b))
+    });
+
+    if let Some(trailing) = trailing_cc
+        && let Some(new_last) = tools.last_mut().and_then(Value::as_object_mut)
+    {
+        if let Some(existing) = new_last.get("cache_control") {
+            let clamped = marker_ttl(existing).min(marker_ttl(&trailing));
+            new_last.insert("cache_control".into(), marker(clamped));
+        } else {
+            new_last.insert("cache_control".into(), trailing);
+        }
+    }
+
+    // Enforce monotonic non-increasing TTL across `tools[]` (`1h` before `5m`).
+    let mut seen_five_min = false;
+    for tool in tools.iter_mut() {
+        if let Some(obj) = tool.as_object_mut()
+            && let Some(cc) = obj.get("cache_control")
+        {
+            match marker_ttl(cc) {
+                AnthropicCacheTtl::FiveMinutes => seen_five_min = true,
+                AnthropicCacheTtl::OneHour if seen_five_min => {
+                    obj.insert(
+                        "cache_control".into(),
+                        marker(AnthropicCacheTtl::FiveMinutes),
+                    );
+                }
+                AnthropicCacheTtl::OneHour => {}
+            }
+        }
+    }
+
+    true
+}
+
+/// The outgoing body with optional deterministic `tools[]` stabilization and
+/// Anthropic `cache_control` breakpoints applied, or the exact original bytes
+/// when nothing applies.
+pub fn apply_with_stabilize(
+    plan: Option<&PromptCachingPlan>,
+    stabilize_tool_order: bool,
+    path: &str,
+    body: Vec<u8>,
+) -> Vec<u8> {
+    let should_mark = plan.is_some()
+        && path.trim_end_matches('/').ends_with("/messages")
+        && plan.is_some_and(|p| approximate_tokens(&body) >= p.min_tokens);
+    if !stabilize_tool_order && !should_mark {
+        return body;
+    }
+    let Ok(mut value) = serde_json::from_slice::<Value>(&body) else {
+        return body;
+    };
+    let Some(object) = value.as_object_mut() else {
+        return body;
+    };
+    let mut changed = false;
+    if stabilize_tool_order && stabilize_tools(object) {
+        changed = true;
+    }
+    if should_mark
+        && let Some(plan) = plan
+        && mark(object, plan)
+    {
+        changed = true;
+    }
+    if !changed {
+        return body;
+    }
+    serde_json::to_vec(&value).unwrap_or(body)
+}
+
+/// The body leaving for `entry` at `path`, with optional deterministic
+/// `tools[]` stabilization (across Anthropic Messages, OpenAI Chat, and OpenAI
+/// Responses) and breakpoints when the request's immutable config asks for
+/// them. A transparent binding (the proxy is disabled) or a config with both
+/// `enabled == false` and `stabilize_tool_order == false` is forwarded byte for
+/// byte.
 pub(crate) fn apply_to_outgoing_with_config(
     entry: &mw_core::types::ProviderEntry,
     path: &str,
     config: Option<&mw_core::config::PromptCachingConfig>,
     body: Vec<u8>,
 ) -> Vec<u8> {
-    if entry.transparent_forward
-        || entry.format != mw_core::types::ProviderFormat::Anthropic
-        || crate::forward::endpoint_is_bedrock(&entry.endpoint)
-    {
+    if entry.transparent_forward {
         return body;
     }
-    let plan = config.and_then(|cfg| {
-        cfg.enabled.then(|| PromptCachingPlan {
+    let Some(cfg) = config else {
+        return body;
+    };
+    let should_stabilize = cfg.stabilize_tool_order
+        && matches!(
+            entry.format,
+            mw_core::types::ProviderFormat::Anthropic
+                | mw_core::types::ProviderFormat::OpenAI
+                | mw_core::types::ProviderFormat::OpenAIResponses
+                | mw_core::types::ProviderFormat::Bedrock
+        );
+    let plan = if cfg.enabled
+        && entry.format == mw_core::types::ProviderFormat::Anthropic
+        && !crate::forward::endpoint_is_bedrock(&entry.endpoint)
+    {
+        Some(PromptCachingPlan {
             min_tokens: u64::from(cfg.min_token_threshold),
             ttl: cfg.ttl,
             defer_to_client: cfg.defer_to_client,
         })
-    });
-    apply(plan.as_ref(), path, body)
+    } else {
+        None
+    };
+    if !should_stabilize && plan.is_none() {
+        return body;
+    }
+    apply_with_stabilize(plan.as_ref(), should_stabilize, path, body)
+}
+
+/// Build a strictly digest-only [`mw_core::observability::PromptPrefixFingerprint`]
+/// for a proxied request turn when `config.prompt_caching.track_prefix_breaks`
+/// is enabled. Stores zero raw prompt text or tool schemas.
+pub(crate) fn build_prefix_fingerprint(
+    request_body: Option<&Value>,
+    entry: &mw_core::types::ProviderEntry,
+    config: &mw_core::config::ModelWardenConfig,
+    upstream_model: &str,
+) -> Option<mw_core::observability::PromptPrefixFingerprint> {
+    if !config.prompt_caching.track_prefix_breaks {
+        return None;
+    }
+    let body = request_body?;
+    let object = body.as_object()?;
+    let existing_ttls = collect_marker_ttls(object);
+    let has_one_hour_marker = existing_ttls.contains(&AnthropicCacheTtl::OneHour)
+        || object
+            .get("cache_control")
+            .is_some_and(|cc| marker_ttl(cc) == AnthropicCacheTtl::OneHour);
+    let proxy_injects_one_hour = config.prompt_caching.enabled
+        && config.prompt_caching.ttl == AnthropicCacheTtl::OneHour
+        && !entry.transparent_forward
+        && entry.format == mw_core::types::ProviderFormat::Anthropic
+        && !crate::forward::endpoint_is_bedrock(&entry.endpoint)
+        && (existing_ttls.is_empty() || !config.prompt_caching.defer_to_client);
+    let effective_ttl_secs = if has_one_hour_marker || proxy_injects_one_hour {
+        3600
+    } else {
+        mw_core::observability::DEFAULT_CACHE_TTL_SECS
+    };
+    let preamble_injected = crate::tool_def_inspect::request_contains_preamble(body);
+    let stabilize = config.prompt_caching.stabilize_tool_order
+        && !entry.transparent_forward
+        && matches!(
+            entry.format,
+            mw_core::types::ProviderFormat::Anthropic
+                | mw_core::types::ProviderFormat::OpenAI
+                | mw_core::types::ProviderFormat::OpenAIResponses
+                | mw_core::types::ProviderFormat::Bedrock
+        );
+    let provider_model_key = format!("{}/{}", entry.name, upstream_model);
+    Some(
+        mw_core::observability::extract_prefix_fingerprint_with_tool_order(
+            body,
+            provider_model_key,
+            preamble_injected,
+            effective_ttl_secs,
+            0,
+            stabilize,
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -930,6 +1108,261 @@ mod tests {
                         assert!(
                             out_positions.windows(2).all(|w| w[0].2 >= w[1].2),
                             "seed=0x{seed:016x} case={case} global monotonic invariant failed: {out_positions:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stabilize_off_and_caching_off_is_strictly_byte_identical() {
+        let raw = br#"{  "model": "claude-sonnet-4", "tools": [{"name": "zeta"}, {"name": "alpha"}], "messages": [{"role": "user", "content": "hello"}]  }"#.to_vec();
+        let entry = mw_core::types::ProviderEntry {
+            name: "anthropic".into(),
+            endpoint: "https://api.anthropic.com".into(),
+            format: mw_core::types::ProviderFormat::Anthropic,
+            model: "claude-sonnet-4".into(),
+            ..Default::default()
+        };
+        let cfg = mw_core::config::PromptCachingConfig::default();
+        assert!(!cfg.enabled);
+        assert!(!cfg.stabilize_tool_order);
+        let out = apply_to_outgoing_with_config(&entry, "/v1/messages", Some(&cfg), raw.clone());
+        assert_eq!(out, raw, "outgoing bytes must be strictly byte-identical");
+    }
+
+    #[test]
+    fn stabilize_tools_supports_anthropic_openai_chat_and_responses() {
+        let mut anthropic = json!({
+            "model": "claude-sonnet-4",
+            "tools": [
+                {"name": "zeta", "input_schema": {"type": "object"}},
+                {"name": "alpha", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        assert!(stabilize_tools(anthropic.as_object_mut().unwrap()));
+        assert_eq!(anthropic["tools"][0]["name"], "alpha");
+        assert!(anthropic["tools"][0].get("cache_control").is_none());
+        assert_eq!(anthropic["tools"][1]["name"], "zeta");
+        assert_eq!(
+            anthropic["tools"][1]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+
+        let mut chat = json!({
+            "model": "gpt-5",
+            "tools": [
+                {"type": "function", "function": {"name": "write_file", "parameters": {}}},
+                {"type": "function", "function": {"name": "bash", "parameters": {}}},
+                {"type": "function", "function": {"name": "read_file", "parameters": {}}}
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        assert!(stabilize_tools(chat.as_object_mut().unwrap()));
+        let names: Vec<&str> = chat["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(mw_core::observability::canonical_tool_name)
+            .collect();
+        assert_eq!(names, vec!["bash", "read_file", "write_file"]);
+
+        let mut responses = json!({
+            "model": "gpt-5",
+            "tools": [
+                {"type": "function", "name": "z_tool", "parameters": {}},
+                {"type": "function", "name": "a_tool", "parameters": {}}
+            ],
+            "input": "hi"
+        });
+        assert!(stabilize_tools(responses.as_object_mut().unwrap()));
+        assert_eq!(responses["tools"][0]["name"], "a_tool");
+        assert_eq!(responses["tools"][1]["name"], "z_tool");
+    }
+
+    #[test]
+    fn prop_stabilize_tool_order_500_case_permutation_sweep() {
+        let seed = prop_seed() ^ 0x57AB_1112_0000_0500;
+        let mut rng = SplitMix64(seed);
+        let cases = 500usize;
+
+        for case in 0..cases {
+            let n_tools = 2 + rng.next_range(9);
+            let wire_kind = case % 3;
+
+            let base_tools: Vec<Value> = (0..n_tools)
+                .map(|i| {
+                    let name = format!("tool_{:02}_{}", (i * 7 + case) % 97, i);
+                    match wire_kind {
+                        0 => json!({
+                            "name": name,
+                            "description": format!("desc {case}:{i}"),
+                            "input_schema": {"type": "object", "properties": {"k": {"type": "string"}}}
+                        }),
+                        1 => json!({
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "description": format!("desc {case}:{i}"),
+                                "parameters": {"type": "object", "properties": {"k": {"type": "string"}}}
+                            }
+                        }),
+                        _ => json!({
+                            "type": "function",
+                            "name": name,
+                            "description": format!("desc {case}:{i}"),
+                            "parameters": {"type": "object", "properties": {"k": {"type": "string"}}}
+                        }),
+                    }
+                })
+                .collect();
+
+            let mut perm_a = base_tools.clone();
+            let mut perm_b = base_tools.clone();
+            for perm in [&mut perm_a, &mut perm_b] {
+                for i in 0..perm.len() {
+                    let j = i + rng.next_range(perm.len() - i);
+                    perm.swap(i, j);
+                }
+            }
+
+            let trailing_ttl = match rng.next_range(3) {
+                0 => None,
+                1 => Some(AnthropicCacheTtl::FiveMinutes),
+                _ => Some(AnthropicCacheTtl::OneHour),
+            };
+            if wire_kind == 0
+                && let Some(ttl) = trailing_ttl
+            {
+                for perm in [&mut perm_a, &mut perm_b] {
+                    perm.last_mut()
+                        .unwrap()
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("cache_control".into(), marker(ttl));
+                }
+            }
+
+            let build_req = |tools: Vec<Value>| -> Value {
+                match wire_kind {
+                    0 => {
+                        let sys_block = if trailing_ttl == Some(AnthropicCacheTtl::FiveMinutes) {
+                            json!([{"type": "text", "text": "System prompt with enough length to pass threshold easily.", "cache_control": {"type": "ephemeral"}}])
+                        } else {
+                            json!([{"type": "text", "text": "System prompt with enough length to pass threshold easily."}])
+                        };
+                        json!({
+                            "model": "claude-sonnet-4",
+                            "max_tokens": 512,
+                            "system": sys_block,
+                            "tools": tools,
+                            "messages": [
+                                {"role": "user", "content": "Please inspect the repository and summarize."}
+                            ]
+                        })
+                    }
+                    1 => json!({
+                        "model": "gpt-5",
+                        "tools": tools,
+                        "messages": [
+                            {"role": "system", "content": "System prompt."},
+                            {"role": "user", "content": "Hello"}
+                        ]
+                    }),
+                    _ => json!({
+                        "model": "gpt-5",
+                        "instructions": "System prompt.",
+                        "tools": tools,
+                        "input": [{"role": "user", "content": "Hello"}]
+                    }),
+                }
+            };
+
+            let req_a = build_req(perm_a);
+            let req_b = build_req(perm_b);
+            let plan = PromptCachingPlan {
+                min_tokens: 1,
+                ttl: if rng.next_range(2) == 0 {
+                    AnthropicCacheTtl::FiveMinutes
+                } else {
+                    AnthropicCacheTtl::OneHour
+                },
+                defer_to_client: rng.next_range(2) == 0,
+            };
+            let path = match wire_kind {
+                0 => "/v1/messages",
+                1 => "/v1/chat/completions",
+                _ => "/v1/responses",
+            };
+            let use_plan = wire_kind == 0 && rng.next_range(2) == 0;
+            let out_a: Value = serde_json::from_slice(&apply_with_stabilize(
+                use_plan.then_some(&plan),
+                true,
+                path,
+                serde_json::to_vec(&req_a).unwrap(),
+            ))
+            .unwrap();
+            let out_b: Value = serde_json::from_slice(&apply_with_stabilize(
+                use_plan.then_some(&plan),
+                true,
+                path,
+                serde_json::to_vec(&req_b).unwrap(),
+            ))
+            .unwrap();
+
+            let fp_in = mw_core::observability::extract_prefix_fingerprint(
+                &req_a,
+                "p/m".into(),
+                false,
+                300,
+                1000,
+            );
+            let fp_a = mw_core::observability::extract_prefix_fingerprint(
+                &out_a,
+                "p/m".into(),
+                false,
+                300,
+                1000,
+            );
+            let fp_b = mw_core::observability::extract_prefix_fingerprint(
+                &out_b,
+                "p/m".into(),
+                false,
+                300,
+                1000,
+            );
+
+            assert_eq!(
+                fp_a.tools_ordered_sha256, fp_b.tools_ordered_sha256,
+                "seed={seed:#x} case={case} wire={wire_kind}: stabilized permutations must yield identical tools_ordered_sha256"
+            );
+            assert_eq!(
+                fp_a.tools_set_sha256, fp_in.tools_set_sha256,
+                "seed={seed:#x} case={case} wire={wire_kind}: tool schema multiset must be preserved"
+            );
+            assert_eq!(
+                fp_b.tools_set_sha256, fp_in.tools_set_sha256,
+                "seed={seed:#x} case={case} wire={wire_kind}: tool schema multiset must be preserved"
+            );
+
+            if wire_kind == 0 {
+                for out in [&out_a, &out_b] {
+                    let positions = collect_marker_positions(out.as_object().unwrap());
+                    assert!(
+                        positions.len() <= MAX_BREAKPOINTS,
+                        "seed={seed:#x} case={case}: exceeded 4 breakpoints: {positions:?}"
+                    );
+                    assert!(
+                        positions.windows(2).all(|w| w[0].2 >= w[1].2),
+                        "seed={seed:#x} case={case}: violated monotonic TTL order: {positions:?}"
+                    );
+                    if let Some(ttl) = trailing_ttl {
+                        let last_tool = out["tools"].as_array().unwrap().last().unwrap();
+                        assert!(
+                            last_tool.get("cache_control").is_some(),
+                            "seed={seed:#x} case={case}: trailing tool breakpoint must migrate to new last tool (ttl={ttl:?})"
                         );
                     }
                 }

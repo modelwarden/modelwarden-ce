@@ -62,6 +62,7 @@ pub use self::extensions::{
     validate_extension_http_url,
 };
 pub use self::extra::{BuiltinOverride, CacheConfig, LogDrainConfig, LogDrainKind, LoggingConfig};
+pub use self::heuristics::AstBreakdownConfig;
 pub use self::judge::{
     ContextSinksConfig, JudgeConfig, JudgeInstructionMode, JudgeLicenseProviderRef, JudgeProvider,
     JudgeReviewPolicy, MAX_JUDGE_CUSTOM_INSTRUCTIONS_CHARS, MAX_TRUSTED_PROGRAM_NOTE_CHARS,
@@ -69,7 +70,8 @@ pub use self::judge::{
     WrapperMode, WrapperRuntimeConfig, validate_judge_custom_instructions,
 };
 pub use self::mcp_gateway::{
-    McpGatewayConfig, McpPoisonAction, McpServerConfig, McpServerTransport,
+    McpDriftAction, McpGatewayConfig, McpPinMode, McpPoisonAction, McpSchemaPinningConfig,
+    McpServerConfig, McpServerTransport,
 };
 pub use self::model_aliases::{
     AliasNameError, MAX_ALIAS_LENGTH, check_alias, check_alias_name, validate_model_aliases,

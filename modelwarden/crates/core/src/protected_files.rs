@@ -160,6 +160,8 @@ impl ProtectedFiles {
             // Peer-cluster shared secret, sync state sidecar, and saved peer CA certs beside discovery dir.
             set.add_secret(&directory.join(crate::config::PEER_CLUSTER_SECRET_FILE));
             set.add_secret(&directory.join(crate::config::PEER_CLUSTER_STATE_FILE));
+            set.add_secret(&directory.join(crate::mcp_pins::MCP_TOOL_PINS_FILE));
+            set.add_file(&directory.join(crate::mcp_pins::MCP_TOOL_PINS_LOCK_FILE));
             set.add_dir(&directory.join("peers"));
         }
         // Discovery can contain an inline client key in legacy installs.
@@ -238,6 +240,8 @@ impl ProtectedFiles {
         self.add_secret(&config_dir.join(".audit-chain-signing-key"));
         self.add_secret(&config_dir.join(crate::config::PEER_CLUSTER_SECRET_FILE));
         self.add_secret(&config_dir.join(crate::config::PEER_CLUSTER_STATE_FILE));
+        self.add_secret(&config_dir.join(crate::mcp_pins::MCP_TOOL_PINS_FILE));
+        self.add_file(&config_dir.join(crate::mcp_pins::MCP_TOOL_PINS_LOCK_FILE));
         self.add_dir(&config_dir.join("peers"));
         self.add_file(&config_dir.join("license-state.json"));
         self.add_file(&config_dir.join("license-state.last-good.json"));
@@ -1492,5 +1496,40 @@ mod tests {
         assert!(!install.is_secret(&saved_peer_ca.to_string_lossy()));
         assert!(anchored.is_protected(&saved_peer_ca.to_string_lossy()));
         assert!(!anchored.is_secret(&saved_peer_ca.to_string_lossy()));
+    }
+
+    #[test]
+    fn mcp_tool_pins_lockfile_is_registered_as_protected_secret() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let discovery_path = dir.path().join("client.json");
+        let pins_path = dir.path().join(crate::mcp_pins::MCP_TOOL_PINS_FILE);
+        let lock_path = dir.path().join(crate::mcp_pins::MCP_TOOL_PINS_LOCK_FILE);
+
+        let install = ProtectedFiles::for_install(&config_path, &discovery_path, None);
+        let pins_str = pins_path.to_string_lossy();
+        let lock_str = lock_path.to_string_lossy();
+        assert!(
+            install.is_secret(&pins_str),
+            "mcp-tool-pins.json must be protected against reads and writes"
+        );
+        assert!(
+            install.is_protected(&pins_str),
+            "mcp-tool-pins.json must be protected against modifications"
+        );
+        assert!(
+            install.is_protected(&lock_str),
+            "mcp-tool-pins.lock must be protected against modifications"
+        );
+
+        let owner_modes = ProtectedFiles::for_owner_modes(&discovery_path, None, None)
+            .with_config_anchored_secrets(
+                &config_path,
+                &crate::config::ModelWardenConfig::default_valid(),
+            );
+        assert!(
+            owner_modes.is_secret(&pins_str),
+            "owner_modes must protect mcp-tool-pins.json from reads and writes"
+        );
     }
 }

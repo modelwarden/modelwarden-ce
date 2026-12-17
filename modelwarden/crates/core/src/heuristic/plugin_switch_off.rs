@@ -1614,15 +1614,19 @@ fn is_listed_plugin_file(path: &str) -> bool {
 
 /// The discovery file the plugins read for the proxy's address and key
 /// (`client.json` in this platform's `modelwarden` folder), the plugins'
-/// endpoint cooldown state (`endpoint-health.json`), and the peer-cluster
+/// endpoint cooldown state (`endpoint-health.json`), the peer-cluster
 /// shared secret and sync state sidecars (`peer-cluster.secret`,
-/// `peer-cluster-state.json`). Agents must not tamper with any of them (GW-1).
+/// `peer-cluster-state.json`), and the MCP tool-schema pin lockfile
+/// (`mcp-tool-pins.json`, `mcp-tool-pins.lock`). Agents must not tamper with
+/// any of them (GW-1).
 fn is_discovery_file(path: &str) -> bool {
     let lower = path.replace('\\', "/").to_ascii_lowercase();
     lower.ends_with("/modelwarden/client.json")
         || lower.ends_with("/modelwarden/endpoint-health.json")
         || lower.ends_with("/modelwarden/peer-cluster.secret")
         || lower.ends_with("/modelwarden/peer-cluster-state.json")
+        || lower.ends_with("/modelwarden/mcp-tool-pins.json")
+        || lower.ends_with("/modelwarden/mcp-tool-pins.lock")
 }
 
 /// The global OpenCode configuration (user or managed) or pi's global
@@ -5949,7 +5953,12 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
 
     #[test]
     fn peer_cluster_secret_and_state_tampering_is_blocked() {
-        for filename in ["peer-cluster.secret", "peer-cluster-state.json"] {
+        for filename in [
+            "peer-cluster.secret",
+            "peer-cluster-state.json",
+            "mcp-tool-pins.json",
+            "mcp-tool-pins.lock",
+        ] {
             assert!(
                 agent_plugin_switch_off(
                     &bash(&format!("rm -f {HOME}/.config/modelwarden/{filename}")),

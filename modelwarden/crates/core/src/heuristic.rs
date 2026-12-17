@@ -16,6 +16,7 @@ use crate::wrapper_tools::{
     wrapper_match_name,
 };
 
+mod agent_instruction_write;
 mod config_writer_launch;
 mod continuations;
 mod credential_read;
@@ -231,6 +232,12 @@ pub enum PatternType {
     /// words: editor tools by path, shell commands by redirect target and
     /// writer argv.
     AgentTranscriptWrite,
+    /// A file-write, edit, patch, or shell-redirect mutation targeting an agent
+    /// instruction file (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`,
+    /// `.cursor/rules/*`, `.windsurfrules`, `.github/copilot-instructions.md`),
+    /// flagged for Judge review to stop covert worm persistence while allowing
+    /// user-requested edits.
+    AgentInstructionWrite,
     /// A write, move, delete or permission change of one of this install's own
     /// files, or a read of the session-mode signing key (`protected_file`).
     /// The paths come from the proxy's registration at start.
@@ -6559,6 +6566,9 @@ impl HeuristicEngine {
                 agent_security_config_edit_matches(tc, *weakening_only)
             }
             PatternType::AgentTranscriptWrite => transcript_write::agent_transcript_write(tc),
+            PatternType::AgentInstructionWrite => {
+                agent_instruction_write::agent_instruction_write(tc)
+            }
             PatternType::AgentPluginSwitchOff { weakening_only } => {
                 plugin_switch_off::agent_plugin_switch_off(tc, *weakening_only)
             }
@@ -18357,6 +18367,7 @@ fn pattern_keys_name_any(pattern: &Pattern, programs: &[String], input: &MatchIn
         | PatternType::AgentSecurityConfigEdit { .. }
         | PatternType::AgentPluginSwitchOff { .. }
         | PatternType::AgentTranscriptWrite
+        | PatternType::AgentInstructionWrite
         | PatternType::ModelWardenProtectedFile
         | PatternType::ModelWardenConfigWriterLaunch
         | PatternType::OwnerModeStateTamper
@@ -20031,6 +20042,14 @@ pub fn default_patterns() -> Vec<Pattern> {
             name: "agent_transcript_write".into(),
             description: "Writes, truncates, moves or deletes an agent session transcript (the .jsonl session logs of Claude Code, Codex, pi and ZCode). ModelWarden's plugins read these as the user's own words, so a written line could pose as the user's approval. Routed to the judge: allow only an edit the user asked for. Reads are not matched.".into(),
             pattern_type: PatternType::AgentTranscriptWrite,
+            risk_level: "high".into(),
+            enabled: "judge".into(),
+            allowed_dirs: None,
+        },
+        Pattern {
+            name: "agent_instruction_write".into(),
+            description: "Writes, edits, patches, moves or deletes agent instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, .cursorrules, .cursor/rules/*, .windsurfrules, .github/copilot-instructions.md). Routed to the judge so explicit user-requested edits are approved while prompt-injected worm persistence is caught. Reads are not matched.".into(),
+            pattern_type: PatternType::AgentInstructionWrite,
             risk_level: "high".into(),
             enabled: "judge".into(),
             allowed_dirs: None,

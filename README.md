@@ -7,11 +7,11 @@
 [![GHCR](https://img.shields.io/badge/ghcr-modelwarden%2Fmodelwarden-24292e.svg)](https://ghcr.io/modelwarden/modelwarden)
 [![Portal](https://img.shields.io/badge/portal-modelwarden.ai-0ea5e9.svg)](https://modelwarden.ai)
 
+**Local security proxy for Claude Code, Codex, OpenCode, and MCP.** Block dangerous commands, require human approval for risky tool calls, pin MCP tool schemas against rug-pulls, verify post-edit test execution, protect secrets, and audit AI coding agents.
+
 Coding agents run shell commands, edit config files, and invoke MCP tools faster than anyone can review them. Relying on a system prompt or an in-harness confirmation box puts the safety check inside the same process you are trying to constrain.
 
-**ModelWarden Community Edition** moves that boundary outside the agent. It is a fast, headless, **harness- and model-agnostic** local safety proxy for Linux and macOS (Apple Silicon and Intel). It does not matter which coding agent you use, which model backend it talks to, or how many agents you run in parallel — one Rust proxy enforces the same deterministic inspection, secret redaction, local approval holds, and fail-closed boundary across all of them.
-
-No license key, no telemetry, no embedded web server — just one Rust binary, your local JSON config, and local CLI approvals.
+**ModelWarden Community Edition** moves that boundary outside the agent. It is a fast, headless, **harness- and model-agnostic** local safety proxy for Linux and macOS (Apple Silicon and Intel) with shell/Python AST inspection, a bring-your-own (BYO) LLM judge, and hybrid post-quantum TLS. No license key, no telemetry, no embedded web server — just one Rust binary, your local JSON config, and local CLI approvals. See [docs/FAQ.md](docs/FAQ.md) for common questions.
 
 ---
 
@@ -36,10 +36,10 @@ No license key, no telemetry, no embedded web server — just one Rust binary, y
                                             Upstream LLM / Local Tools & Local/Remote MCP Servers
 ```
 
-1. **Deterministic AST & Heuristic Engine (`mw-core`):** Parses POSIX/Bash pipelines, wrappers (`env`, `sudo`, `timeout`, `xargs`, `nohup`), heredocs, inline Python, and native Windows/macOS commands without executing them, catching obfuscation, destructive deletes, and credential exfiltration in microseconds (`Allow`, `Flag`, or `Block`), with hot-path prefilters and optional `dlp.escalate_flag_to_judge`.
+1. **Deterministic AST & Heuristic Engine (`mw-core`):** Parses POSIX/Bash pipelines, wrappers (`env`, `sudo`, `timeout`, `xargs`, `nohup`), heredocs, inline Python, and native Windows/macOS commands without executing them — attaching bounded, redacted per-part command breakdowns on flagged/blocked calls and approvals while catching obfuscation, destructive deletes, credential exfiltration, and covert `AGENTS.md` / `CLAUDE.md` / `.cursor/rules/*` instruction writes (`Allow`, `Flag`, or `Block`), with hot-path prefilters and optional `dlp.escalate_flag_to_judge`.
 2. **Read-Only File Guard (`mw-wrapper`), Session Execution Ledger & BYO Judge:** When a call is flagged and a bring-your-own (BYO) judge is configured, `mw-proxy` reads referenced local scripts safely inside the workspace root, masks literal secrets before egress, attaches the proxy-verified Session Execution Ledger and pinned `/goal` directives (which client text cannot forge), and requests a structured verdict (`Allow`, `Ask`, or `Deny`).
-3. **Local Interactive Approvals, Opt-In Buffered Holds & MCP Gateway:** Streaming/hook calls, opt-in buffered responses (`approvals.buffered_hold_enabled`), and `mw-proxy mcp` (`stdio`, `streamable_http`, and legacy `sse` with deep catalog poisoning defense) support live `Ask` holds/queues resolved from your terminal via `mw-proxy approvals list`, `mw-proxy approve <token>`, and `mw-proxy deny <token>`. Unanswered holds fail closed to `Deny` on TTL expiry (or immediately when `approvals.mode` is `"off"`).
-4. **Opt-In Completion Guard & `mw-ext-completion-guard`:** End-of-turn `POST /v1/hooks/stop` checks agent claims against the proxy-verified execution ledger (`files_read`, `files_edited`, `tests_after_last_edit`, unresolved failures), bounces unverified edits at most once per task, and supports out-of-process `stop_evaluate` extensions including the bundled `mw-ext-completion-guard` binary.
+3. **Local Interactive Approvals, Opt-In Buffered Holds & MCP Gateway with Schema Pinning:** Streaming/hook calls, opt-in buffered responses (`approvals.buffered_hold_enabled`), and `mw-proxy mcp` (`stdio`, `streamable_http`, and legacy `sse` with deep catalog poisoning defense, cryptographic SHA-256 tool-schema pinning via `mw-proxy mcp pins`, HTTP `401`/`403` `WWW-Authenticate` passthrough, and mid-session HTTP `tools[]` drift detection) support live `Ask` holds/queues resolved from your terminal via `mw-proxy approvals list`, `mw-proxy approve <token>`, and `mw-proxy deny <token>`. Unanswered holds fail closed to `Deny` on TTL expiry (or immediately when `approvals.mode` is `"off"`).
+4. **Opt-In Completion Guard, 7-Harness `Stop` Hooks & Prompt-Cache Stability:** Fail-open `Stop` hooks across all 7 host plugins (`POST /v1/hooks/stop`) release cross-harness file leases at turn end and, when `completion_guard.enabled` is turned on, check agent claims against the proxy-verified execution ledger (`files_read`, `files_edited`, `tests_after_last_edit`, unresolved failures), bouncing unverified edits at most once per task and supporting out-of-process `stop_evaluate` extensions including `mw-ext-completion-guard`. Opt-in `prompt_caching.stabilize_tool_order` stably sorts `tools[]` by canonical tool name across Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses requests to preserve prompt-cache prefixes across turns without altering request semantics.
 
 For crate boundaries and detailed data flow, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -57,7 +57,7 @@ There is no `openssl`, `libssl-dev`, `aws-lc-sys`, CMake, or NASM in the build c
 
 | Capability | Community Edition (Source, `FSL-1.1-ALv2`) | Free Official Binary / Docker (`mwf_`) | Commercial Pro & Enterprise (`modelwarden.ai`) |
 | --- | --- | --- | --- |
-| **Distribution & License** | Build from source ([`FSL-1.1-ALv2`](LICENSE.md)) + prebuilt Linux x64 release binary | Official `0.3.0` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)** + multi-arch Docker Hub / GHCR images (`linux/amd64` + `linux/arm64`, `mwf_` key); signed `.msi`/`.pkg` installers planned next | Commercial `mwlp_` / `mwsp_` / `mwse_` licenses ([pricing](https://modelwarden.ai/pricing)) |
+| **Distribution & License** | Build from source ([`FSL-1.1-ALv2`](LICENSE.md)) + prebuilt Linux x64 release binary | Official `0.4.0` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)** + multi-arch Docker Hub / GHCR images (`linux/amd64` + `linux/arm64`, `mwf_` key); signed `.msi`/`.pkg` installers planned next | Commercial `mwlp_` / `mwsp_` / `mwse_` licenses ([pricing](https://modelwarden.ai/pricing)) |
 | **Proxy, AST Heuristics & Basic DLP** | Full engine (HTTP/SSE/WS + Hook Gateway, `dlp.escalate_flag_to_judge`, per-binding `enabled`) | Full engine | Full engine + advanced DLP egress (`block_outbound_responses`, redaction, PII & tool-result scanning) |
 | **LLM Judge, Session Ledger & Completion Guard** | Single-slot BYO Judge, default constitution, Proxy-Verified Session Ledger, `/goal` pinning & Completion Guard | Included | Multi-slot Judge failover, self-consistency, custom prompts, managed Enterprise option |
 | **MCP Gateway (Local & Remote)** | `mw-proxy mcp` (`stdio`, `streamable_http`, legacy `sse`), deep catalog poisoning defense, live holds | Included | Included |
@@ -144,7 +144,7 @@ ModelWarden is harness-agnostic: run one CLI or mix several agents at the same t
 
 ## Official Binaries, Docker & Portal Links
 
-Official `0.3.0` prebuilt binaries with the embedded Web Dashboard are live at [`modelwarden.ai`](https://modelwarden.ai) for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, alongside multi-arch (`linux/amd64` + `linux/arm64`) official Docker images (signed `.msi` / `.pkg` installers are planned next):
+Official `0.4.0` prebuilt binaries with the embedded Web Dashboard are live at [`modelwarden.ai`](https://modelwarden.ai) for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, alongside multi-arch (`linux/amd64` + `linux/arm64`) official Docker images (signed `.msi` / `.pkg` installers are planned next):
 
 - **Portal, Account Keys (`mwf_` / Pro / Enterprise) & Native Downloads:** [modelwarden.ai](https://modelwarden.ai) · [Docs](https://modelwarden.ai/docs) · [Docker Guide](https://modelwarden.ai/docs/docker) · [Pricing](https://modelwarden.ai/pricing)
 - **Official Docker Images & Templates:** [Docker Hub (`modelwarden/modelwarden`)](https://hub.docker.com/r/modelwarden/modelwarden) · `ghcr.io/modelwarden/modelwarden:latest` · [Docker Compose / Unraid / Kubernetes repo (`modelwarden-docker`)](https://github.com/modelwarden/modelwarden-docker)
@@ -162,6 +162,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace -- --test-threads=2
 ```
 
+- [Frequently Asked Questions (`docs/FAQ.md`)](docs/FAQ.md) — Claude Code & Codex hooks mode, MCP schema pinning (`mw-proxy mcp pins`), Completion Guard, secret & `AGENTS.md` protection, local Ollama judge, OS sandbox boundaries, editions, and HA failover
 - [Configuration reference](docs/configuration.md) — routing, `api_key_ref`, hybrid FIPS 203 ML-KEM-768 TLS / opt-out, approvals, MCP gateway, and DLP
 - [Example configuration](examples/config.example.json) — validated starter config with local approvals, MCP gateway, and BYO judge
 - [Wrapper file inspection & TLS](docs/wrapper-file-access.md) — read-only script inspection and pure-Rust TLS internals

@@ -440,6 +440,10 @@ async fn run() -> Result<(), String> {
         return run_mcp_gateway(mcp, args.config).await;
     }
 
+    if let Command::McpPins(pins) = args.command.clone() {
+        return run_mcp_pins_cli(pins, args.config).await;
+    }
+
     if let Command::Approvals(approvals) = args.command.clone() {
         let path = match args.config.or_else(mw_core::config_paths::config_file_path) {
             Some(path) => path,
@@ -1164,6 +1168,7 @@ enum Command {
     ModelsDevImport,
     Storage(StorageAction),
     Mcp(McpArgs),
+    McpPins(McpPinsArgs),
     Approvals(ApprovalsCliArgs),
     ValidateConfig(PathBuf),
     /// `ha <serve|check> --config <ha.json>`: native local HA ingress reverse
@@ -1204,6 +1209,30 @@ enum BackgroundAction {
 struct McpArgs {
     server: Option<String>,
     child: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum McpPinsAction {
+    List {
+        server: Option<String>,
+    },
+    Approve {
+        server: String,
+        tool: Option<String>,
+        all: bool,
+        digest: Option<String>,
+    },
+    Reset {
+        server: String,
+        tool: Option<String>,
+        all: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct McpPinsArgs {
+    action: McpPinsAction,
+    json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1638,12 +1667,17 @@ where
     })
 }
 
-/// `mcp` subcommand — `mw-proxy mcp [--config <PATH>] [--server <NAME>] -- <child...>`.
+/// `mcp` subcommand — `mw-proxy mcp [--config <PATH>] [--server <NAME>] -- <child...>`
+/// or `mw-proxy mcp pins <list|approve|reset> ...`.
 fn parse_mcp_command<I>(args: I) -> Result<Args, String>
 where
     I: IntoIterator<Item = String>,
 {
-    let mut iter = args.into_iter();
+    let items: Vec<String> = args.into_iter().collect();
+    if items.first().is_some_and(|arg| arg == "pins") {
+        return parse_mcp_pins_command(items.into_iter().skip(1), None);
+    }
+    let mut iter = items.into_iter();
     let mut config = None;
     let mut server = None;
     let mut child = Vec::new();
@@ -1651,6 +1685,13 @@ where
     while let Some(arg) = iter.next() {
         if after_dashdash {
             child.push(arg);
+            continue;
+        }
+        if arg == "pins" && server.is_none() && child.is_empty() {
+            return parse_mcp_pins_command(iter, config);
+        }
+        if let Some(raw) = parse_equals_flag(&arg, &["--config=", "-c="])? {
+            config = Some(PathBuf::from(raw));
             continue;
         }
         match arg.as_str() {
@@ -1674,6 +1715,149 @@ where
     }
     Ok(Args {
         command: Command::Mcp(McpArgs { server, child }),
+        config,
+        host: None,
+        port: None,
+        help: false,
+        version: false,
+        init: false,
+        tui: false,
+    })
+}
+
+fn parse_mcp_pins_command<I>(args: I, initial_config: Option<PathBuf>) -> Result<Args, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter();
+    let Some(subcommand) = iter.next() else {
+        return Err("mcp pins requires a subcommand: `list`, `approve`, or `reset`".to_string());
+    };
+    let mut config = initial_config;
+    let mut server_flag: Option<String> = None;
+    let mut digest_flag: Option<String> = None;
+    let mut all = false;
+    let mut json = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    while let Some(arg) = iter.next() {
+        if let Some(raw) = parse_equals_flag(&arg, &["--config=", "-c="])? {
+            if config.is_some() {
+                return Err("mcp pins accepts --config only once".to_string());
+            }
+            config = Some(PathBuf::from(raw));
+            continue;
+        }
+        if let Some(raw) = parse_equals_flag(&arg, &["--server=", "-s="])? {
+            if raw.trim().is_empty() {
+                return Err("--server requires a non-empty server name".to_string());
+            }
+            server_flag = Some(raw);
+            continue;
+        }
+        if let Some(raw) = parse_equals_flag(&arg, &["--digest="])? {
+            digest_flag = Some(raw);
+            continue;
+        }
+        match arg.as_str() {
+            "--config" | "-c" => {
+                if config.is_some() {
+                    return Err("mcp pins accepts --config only once".to_string());
+                }
+                config = Some(PathBuf::from(next_value(&mut iter, &arg)?));
+            }
+            "--server" | "-s" => {
+                let value = next_value(&mut iter, &arg)?;
+                if value.trim().is_empty() {
+                    return Err("--server requires a non-empty server name".to_string());
+                }
+                server_flag = Some(value);
+            }
+            "--digest" => {
+                digest_flag = Some(next_value(&mut iter, &arg)?);
+            }
+            "--all" => all = true,
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown mcp pins argument: {other}"));
+            }
+            other => positional.push(other.to_string()),
+        }
+    }
+
+    let action = match subcommand.as_str() {
+        "list" => {
+            if all || digest_flag.is_some() || !positional.is_empty() {
+                return Err(
+                    "usage: mw-proxy mcp pins list [--config <PATH>] [--server <NAME>] [--json]"
+                        .to_string(),
+                );
+            }
+            McpPinsAction::List {
+                server: server_flag,
+            }
+        }
+        "approve" => {
+            if server_flag.is_some() {
+                return Err(
+                    "usage: mw-proxy mcp pins approve <server> [<tool>|--all] [--digest <64-hex>] [--config <PATH>]"
+                        .to_string(),
+                );
+            }
+            let (server, tool) = match positional.as_slice() {
+                [server] if all => (server.clone(), None),
+                [server, tool] if !all => (server.clone(), Some(tool.clone())),
+                _ => {
+                    return Err(
+                        "usage: mw-proxy mcp pins approve <server> [<tool>|--all] [--digest <64-hex>] [--config <PATH>]"
+                            .to_string(),
+                    );
+                }
+            };
+            if all && digest_flag.is_some() {
+                return Err("--digest cannot be combined with --all".to_string());
+            }
+            let digest = match digest_flag {
+                Some(raw) => Some(mw_core::mcp_pins::normalize_sha256_hex(&raw).ok_or_else(
+                    || "--digest must be a 64-character hex SHA-256 digest".to_string(),
+                )?),
+                None => None,
+            };
+            McpPinsAction::Approve {
+                server,
+                tool,
+                all,
+                digest,
+            }
+        }
+        "reset" => {
+            if server_flag.is_some() || digest_flag.is_some() {
+                return Err(
+                    "usage: mw-proxy mcp pins reset <server> [<tool>|--all] [--config <PATH>]"
+                        .to_string(),
+                );
+            }
+            let (server, tool) = match positional.as_slice() {
+                [server] if all => (server.clone(), None),
+                [server, tool] if !all => (server.clone(), Some(tool.clone())),
+                _ => {
+                    return Err(
+                        "usage: mw-proxy mcp pins reset <server> [<tool>|--all] [--config <PATH>]"
+                            .to_string(),
+                    );
+                }
+            };
+            McpPinsAction::Reset { server, tool, all }
+        }
+        other => {
+            return Err(format!(
+                "unknown mcp pins subcommand '{other}' (expected `list`, `approve`, or `reset`)"
+            ));
+        }
+    };
+
+    Ok(Args {
+        command: Command::McpPins(McpPinsArgs { action, json }),
         config,
         host: None,
         port: None,
@@ -1983,6 +2167,192 @@ async fn run_mcp_gateway(mcp: McpArgs, config_path: Option<PathBuf>) -> Result<(
         config_path,
     )
     .await
+}
+
+async fn run_mcp_pins_cli(args: McpPinsArgs, config_path: Option<PathBuf>) -> Result<(), String> {
+    let config_path = match config_path.or_else(mw_core::config_paths::config_file_path) {
+        Some(path) => path,
+        None => default_config_path()?,
+    };
+    let store_path = mw_core::mcp_pins::pin_store_path_for_config(&config_path);
+    let max_pinned = if config_path.exists() {
+        match ConfigManager::load(&config_path).await {
+            Ok(manager) => {
+                manager
+                    .get()
+                    .await
+                    .mcp_gateway
+                    .schema_pinning
+                    .max_pinned_tools
+            }
+            Err(_) => mw_core::config::McpSchemaPinningConfig::default().max_pinned_tools,
+        }
+    } else {
+        mw_core::config::McpSchemaPinningConfig::default().max_pinned_tools
+    };
+
+    match args.action {
+        McpPinsAction::List { server } => {
+            let lockfile = mw_core::mcp_pins::McpPinStore::load(&store_path)
+                .map_err(|err| format!("{err}"))?;
+            let mut rows = Vec::new();
+            for (srv, tools) in &lockfile.servers {
+                if server.as_deref().is_some_and(|filter| filter != srv) {
+                    continue;
+                }
+                for (tool_name, entry) in tools {
+                    let status = if entry.pending_drift.is_some() {
+                        if entry.pinned_digest.is_some() {
+                            "drifted"
+                        } else {
+                            "unpinned_pending"
+                        }
+                    } else {
+                        "pinned"
+                    };
+                    rows.push(serde_json::json!({
+                        "server": srv,
+                        "tool": tool_name,
+                        "status": status,
+                        "pinned_digest": entry.pinned_digest,
+                        "source": entry.source,
+                        "first_seen_at": entry.first_seen_at,
+                        "approved_at": entry.approved_at,
+                        "pending_drift": entry.pending_drift.as_ref().map(|d| serde_json::json!({
+                            "observed_digest": d.observed_digest,
+                            "detected_at": d.detected_at,
+                            "diff": d.diff,
+                            "diff_summary": d.diff.summary(),
+                        })),
+                    }));
+                }
+            }
+            if args.json {
+                let output = serde_json::json!({
+                    "version": lockfile.version,
+                    "store_path": store_path.display().to_string(),
+                    "entries": rows,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?
+                );
+            } else if rows.is_empty() {
+                println!("No MCP tool pins recorded.");
+            } else {
+                for row in rows {
+                    let srv = row["server"].as_str().unwrap_or("");
+                    let tool = row["tool"].as_str().unwrap_or("");
+                    let status = row["status"].as_str().unwrap_or("");
+                    let pinned = row["pinned_digest"]
+                        .as_str()
+                        .map(mw_core::mcp_pins::digest_prefix)
+                        .unwrap_or("(none)");
+                    if let Some(pending) = row.get("pending_drift").filter(|v| v.is_object()) {
+                        let obs = pending["observed_digest"]
+                            .as_str()
+                            .map(mw_core::mcp_pins::digest_prefix)
+                            .unwrap_or("");
+                        let summary = pending["diff_summary"].as_str().unwrap_or("");
+                        println!(
+                            "{srv}:{tool}\t{status}\tpinned={pinned}\tobserved={obs}\t{summary}"
+                        );
+                    } else {
+                        println!("{srv}:{tool}\t{status}\tpinned={pinned}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        McpPinsAction::Approve {
+            server,
+            tool,
+            all,
+            digest,
+        } => {
+            let approved = if all {
+                mw_core::mcp_pins::McpPinStore::approve_all_locked(&store_path, &server)
+                    .map_err(|err| format!("{err}"))?
+            } else {
+                let tool_name = tool.ok_or_else(|| "missing tool name".to_string())?;
+                vec![
+                    mw_core::mcp_pins::McpPinStore::approve_tool_locked(
+                        &store_path,
+                        &server,
+                        &tool_name,
+                        digest.as_deref(),
+                        max_pinned,
+                    )
+                    .map_err(|err| format!("{err}"))?,
+                ]
+            };
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "approved": approved,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                for rec in approved {
+                    println!(
+                        "Approved MCP tool pin {}:{} -> {}",
+                        rec.server,
+                        rec.tool,
+                        mw_core::mcp_pins::digest_prefix(&rec.approved_digest)
+                    );
+                }
+            }
+            Ok(())
+        }
+        McpPinsAction::Reset { server, tool, all } => {
+            if all {
+                let removed =
+                    mw_core::mcp_pins::McpPinStore::reset_server_locked(&store_path, &server)
+                        .map_err(|err| format!("{err}"))?;
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "server": server,
+                            "removed_count": removed,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("Reset {removed} MCP tool pin(s) for server '{server}'.");
+                }
+            } else {
+                let tool_name = tool.ok_or_else(|| "missing tool name".to_string())?;
+                let removed = mw_core::mcp_pins::McpPinStore::reset_tool_locked(
+                    &store_path,
+                    &server,
+                    &tool_name,
+                )
+                .map_err(|err| format!("{err}"))?;
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "server": server,
+                            "tool": tool_name,
+                            "removed": removed,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                } else if removed {
+                    println!("Reset MCP tool pin {server}:{tool_name}.");
+                } else {
+                    println!("No MCP tool pin found for {server}:{tool_name}.");
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Tracing init for the gateway: stderr only — stdout is the JSON-RPC wire.
@@ -3391,5 +3761,127 @@ mod ha_cli_parser_tests {
                 "{invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn mcp_pins_cli_parses_list_approve_and_reset() {
+        use super::{Args, Command, McpPinsAction, McpPinsArgs};
+
+        let list_args = Args::parse([
+            "mcp".into(),
+            "pins".into(),
+            "list".into(),
+            "--config".into(),
+            "c.json".into(),
+            "--server".into(),
+            "github".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            list_args.command,
+            Command::McpPins(McpPinsArgs {
+                action: McpPinsAction::List {
+                    server: Some("github".into()),
+                },
+                json: true,
+            })
+        );
+        assert_eq!(
+            list_args.config.as_deref().and_then(|p| p.to_str()),
+            Some("c.json")
+        );
+
+        let digest_hex = "a".repeat(64);
+        let approve_args = Args::parse([
+            "mcp".into(),
+            "pins".into(),
+            "approve".into(),
+            "fs".into(),
+            "read_file".into(),
+            "--digest".into(),
+            digest_hex.to_uppercase(),
+            "--config".into(),
+            "c.json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            approve_args.command,
+            Command::McpPins(McpPinsArgs {
+                action: McpPinsAction::Approve {
+                    server: "fs".into(),
+                    tool: Some("read_file".into()),
+                    all: false,
+                    digest: Some(digest_hex),
+                },
+                json: false,
+            })
+        );
+
+        let approve_all_args = Args::parse([
+            "mcp".into(),
+            "pins".into(),
+            "approve".into(),
+            "fs".into(),
+            "--all".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            approve_all_args.command,
+            Command::McpPins(McpPinsArgs {
+                action: McpPinsAction::Approve {
+                    server: "fs".into(),
+                    tool: None,
+                    all: true,
+                    digest: None,
+                },
+                json: false,
+            })
+        );
+
+        let reset_args = Args::parse([
+            "mcp".into(),
+            "pins".into(),
+            "reset".into(),
+            "fs".into(),
+            "read_file".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            reset_args.command,
+            Command::McpPins(McpPinsArgs {
+                action: McpPinsAction::Reset {
+                    server: "fs".into(),
+                    tool: Some("read_file".into()),
+                    all: false,
+                },
+                json: false,
+            })
+        );
+
+        assert!(
+            Args::parse([
+                "mcp".into(),
+                "pins".into(),
+                "approve".into(),
+                "fs".into(),
+                "--all".into(),
+                "--digest".into(),
+                "b".repeat(64),
+            ])
+            .is_err()
+        );
+        assert!(
+            Args::parse([
+                "mcp".into(),
+                "pins".into(),
+                "approve".into(),
+                "fs".into(),
+                "read_file".into(),
+                "--digest".into(),
+                "not-a-hex-digest".into(),
+            ])
+            .is_err()
+        );
     }
 }

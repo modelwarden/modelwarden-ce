@@ -365,6 +365,7 @@ pub struct StreamPipeline {
     route_canonical: Option<String>,
     /// Persistent-journal route key (canonical route or matched pattern key for globs).
     journal_route: Option<String>,
+    prefix_fingerprint: Option<mw_core::observability::PromptPrefixFingerprint>,
     streaming_config: StreamingConfig,
     /// True after the first content-bearing non-object `delta` normalization
     /// warning has been emitted, so a persistently malformed upstream cannot
@@ -473,6 +474,14 @@ pub struct StreamPipeline {
     failed_builtin_indexes: std::collections::HashSet<usize>,
     /// Settles binding health only upon authoritative stream outcome (never on open headers/first byte).
     health_outcome: Option<crate::response::BindingHealthOutcomeTracker>,
+    /// Observed clean non-tool terminal stop reason (`stop` / `end_turn` / Responses `completed`).
+    saw_final_text_stop_reason: bool,
+    /// Observed tool-call stop reason (`tool_calls` / `tool_use` / Responses tool output).
+    saw_tool_stop_reason: bool,
+    /// Ensures pure-HTTP turn-end lease release / receipt emission runs at most once.
+    proxy_final_turn_handled: bool,
+    /// Bounded UTF-8 assistant text excerpt captured only when `emit_proxy_turn_receipts` is enabled.
+    proxy_final_text_excerpt: String,
 }
 
 /// One parked approval hold (C1). The notice has already streamed; the held
@@ -823,6 +832,7 @@ impl StreamPipeline {
             route_model: String::new(),
             route_canonical: None,
             journal_route: None,
+            prefix_fingerprint: None,
             streaming_config: StreamingConfig::default(),
             warned_non_object_delta: false,
             unevaluated_tool_notice_sent: false,
@@ -868,6 +878,10 @@ impl StreamPipeline {
             responses_builtin_outcomes: HashMap::new(),
             failed_builtin_indexes: Default::default(),
             health_outcome: None,
+            saw_final_text_stop_reason: false,
+            saw_tool_stop_reason: false,
+            proxy_final_turn_handled: false,
+            proxy_final_text_excerpt: String::new(),
         }
     }
 
@@ -1380,6 +1394,14 @@ impl StreamPipeline {
 
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
+        self
+    }
+
+    pub(crate) fn with_prefix_fingerprint(
+        mut self,
+        prefix_fingerprint: Option<mw_core::observability::PromptPrefixFingerprint>,
+    ) -> Self {
+        self.prefix_fingerprint = prefix_fingerprint;
         self
     }
 
@@ -1943,7 +1965,9 @@ impl StreamPipeline {
                     .clone()
                     .or_else(|| self.journal_route.clone()),
             )
-            .with_client_harness(self.client_identity.as_deref().map(|id| id.client.clone()));
+            .with_client_harness(self.client_identity.as_deref().map(|id| id.client.clone()))
+            .with_session_id((!self.session_id.is_empty()).then(|| self.session_id.clone()))
+            .with_prefix_fingerprint(self.prefix_fingerprint.clone());
             let estimated_context_tokens = self.token_usage.estimated_context_tokens();
             crate::token_usage::record_session_context_usage(
                 self.safety.as_ref().and_then(|s| s.session_ledger.as_ref()),
@@ -1955,6 +1979,36 @@ impl StreamPipeline {
                 self.context_window,
                 config.completion_guard.mid_context_saturation_pct,
             );
+            if !self.proxy_final_turn_handled
+                && tool_call_count == 0
+                && self.tool_calls_attempted == 0
+                && self.saw_final_text_stop_reason
+                && !self.saw_tool_stop_reason
+            {
+                self.proxy_final_turn_handled = true;
+                crate::hook_gateway::stop::on_proxy_final_text_turn(
+                    crate::hook_gateway::stop::ProxyFinalTurnContext {
+                        config,
+                        session_id: &self.session_id,
+                        provider_name: &self.upstream_provider_name,
+                        wire_format: &self.wire_format,
+                        client_identity: self.client_identity.as_deref(),
+                        client_context: self.client_context.as_ref(),
+                        file_leases: self.safety.as_ref().and_then(|s| s.file_leases.as_ref()),
+                        peer_cluster: self.safety.as_ref().and_then(|s| s.peer_cluster.as_ref()),
+                        session_ledger: self
+                            .safety
+                            .as_ref()
+                            .and_then(|s| s.session_ledger.as_ref()),
+                        audit_store: self.audit_store.as_ref(),
+                        error_store: self.error_store.as_ref(),
+                        logging_snapshot: self.logging_snapshot.as_ref(),
+                        final_response_text: (!self.proxy_final_text_excerpt.is_empty())
+                            .then_some(self.proxy_final_text_excerpt.as_str()),
+                    },
+                )
+                .await;
+            }
             if let Some(write) = self.token_usage.prepare_success_write(&attribution) {
                 let completed = Arc::new(AtomicBool::new(false));
                 let writer_completed = completed.clone();
@@ -2210,6 +2264,27 @@ impl StreamPipeline {
                 &raw_event,
                 self.streaming_config.max_incomplete_event_bytes,
             );
+            if !failure_before {
+                let (is_final_stop, is_tool_stop) =
+                    crate::hook_gateway::stop::stream_event_stop_signal(&self.format, &raw_event);
+                if is_tool_stop {
+                    self.saw_tool_stop_reason = true;
+                }
+                if is_final_stop {
+                    self.saw_final_text_stop_reason = true;
+                }
+                if config.enabled
+                    && config.completion_guard.emit_proxy_turn_receipts
+                    && config.completion_guard.enabled
+                {
+                    crate::hook_gateway::stop::append_stream_text_excerpt(
+                        &self.format,
+                        &raw_event,
+                        &mut self.proxy_final_text_excerpt,
+                        crate::hook_gateway::stop::MAX_PROXY_FINAL_TEXT_EXCERPT_BYTES,
+                    );
+                }
+            }
         }
         if let Some(observer) = self.leakage.as_mut() {
             observer.observe_sse(&raw_event).await;
@@ -6079,6 +6154,7 @@ mod tests {
             extension_annotations: Vec::new(),
             extension_tightened_by: None,
             hard_protection: None,
+            command_breakdown: None,
         }
     }
 
@@ -7318,6 +7394,7 @@ mod tests {
             extension_annotations: Vec::new(),
             extension_tightened_by: None,
             hard_protection: None,
+            command_breakdown: None,
         });
 
         let config = ModelWardenConfig::default_valid();
@@ -8076,6 +8153,7 @@ mod tests {
                 extension_annotations: Vec::new(),
                 extension_tightened_by: None,
                 hard_protection: None,
+                command_breakdown: None,
             });
             pipeline.completed_trace_stages.push(vec![MeasuredStage {
                 stage: TraceStage::HeuristicEval,
@@ -8179,6 +8257,7 @@ mod tests {
                 extension_annotations: Vec::new(),
                 extension_tightened_by: None,
                 hard_protection: None,
+                command_breakdown: None,
             });
 
             let config = ModelWardenConfig::default_valid();

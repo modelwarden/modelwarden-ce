@@ -1,6 +1,6 @@
 //! Opt-in Evidence-Backed Completion & Anti-Sandbagging Stop Gate configuration
-//! (`user05`). Disabled by default so casual Q&A turns incur zero nagging or
-//! extra latency.
+//! (Completion Guard). Disabled by default so casual Q&A turns incur zero nagging
+//! or extra latency.
 
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +44,12 @@ pub struct CompletionGuardConfig {
     /// `/admin/sessions` (default `50`, valid range `10..=95`).
     #[serde(default = "default_mid_context_saturation_pct")]
     pub mid_context_saturation_pct: u8,
+    /// Opt-in Proof-of-Work receipt emission at the end of pure-HTTP
+    /// (non-hook) assistant turns (`false` by default). Active `file_leases`
+    /// are always released on non-tool final assistant turns regardless of
+    /// this flag.
+    #[serde(default)]
+    pub emit_proxy_turn_receipts: bool,
 }
 
 impl Default for CompletionGuardConfig {
@@ -56,6 +62,7 @@ impl Default for CompletionGuardConfig {
             check_claim_contradictions: true,
             judge_audit_enabled: false,
             mid_context_saturation_pct: default_mid_context_saturation_pct(),
+            emit_proxy_turn_receipts: false,
         }
     }
 }
@@ -83,5 +90,34 @@ impl CompletionGuardConfig {
             );
         }
         errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_guard_defaults_and_serde_round_trip() {
+        let def = CompletionGuardConfig::default();
+        assert!(!def.enabled);
+        assert!(!def.emit_proxy_turn_receipts);
+        assert!(def.validate().is_empty());
+
+        // Older config JSON omitting `emit_proxy_turn_receipts` defaults to `false`.
+        let from_legacy: CompletionGuardConfig =
+            serde_json::from_str(r#"{"enabled": true}"#).expect("legacy JSON parses");
+        assert!(from_legacy.enabled);
+        assert!(!from_legacy.emit_proxy_turn_receipts);
+
+        let custom = CompletionGuardConfig {
+            enabled: true,
+            emit_proxy_turn_receipts: true,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&custom).expect("serialize");
+        let decoded: CompletionGuardConfig = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, custom);
+        assert!(decoded.emit_proxy_turn_receipts);
     }
 }

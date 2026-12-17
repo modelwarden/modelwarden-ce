@@ -1,6 +1,6 @@
 # Extending ModelWarden — Host Plugins & Server-Side Extension Runner
 
-ModelWarden provides two complementary extension surfaces in `0.3.0`:
+ModelWarden provides two complementary extension surfaces in `0.4.0`:
 
 1. **Host Plugins:** Connect any coding agent, IDE, or CLI harness to ModelWarden over the documented HTTP Hook API (`docs/plugin-api.md`). ModelWarden ships 7 first-party host plugins (Antigravity, Claude Code, Codex, OpenCode, Pi, Mistral Vibe, ZCode) plus a minimal reference implementation (`examples/minimal-host-plugin/`).
 2. **Out-of-Process Server-Side Extension Runner:** Process-isolated hooks that let operators plug custom policy checks (`pre_tool_evaluate`), tool-output scanners (`post_tool_result`), end-of-turn completion/honesty evaluators (`stop_evaluate`, including the official `mw-ext-completion-guard` binary), and SIEM/telemetry sinks (`audit_sink`) directly into `mw-proxy` and `mw-proxy mcp` without modifying the Rust core.

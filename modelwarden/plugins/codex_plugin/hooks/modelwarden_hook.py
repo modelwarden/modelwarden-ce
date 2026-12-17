@@ -95,6 +95,9 @@ HOOK_BUDGET_MAX_AGE_SECONDS = 7 * 24 * 3600
 # The most a PreToolUse run waits, after its answer is written, for the kept T's write.
 HOOK_BUDGET_WRITE_WAIT_SECONDS = 0.25
 OUTCOME_TIMEOUT_SECONDS = 2.0
+STOP_TIMEOUT_SECONDS = 10.0
+STOP_MAX_TIMEOUT_SECONDS = 30.0
+STOP_FINAL_RESPONSE_MAX_BYTES = 16 * 1024
 DEFAULT_CONNECT_TIMEOUT_MS = 1000
 DEFAULT_FAILOVER_COOLDOWN_MS = 15000
 ENDPOINT_HEALTH_FILE = "endpoint-health.json"
@@ -2778,6 +2781,134 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> None:
         return
 
 
+def resolve_stop_timeout_seconds(env: Mapping[str, str]) -> float:
+    raw = (env.get("MODELWARDEN_STOP_TIMEOUT_MS") or "").strip()
+    if not raw:
+        return STOP_TIMEOUT_SECONDS
+    try:
+        ms = float(raw)
+    except ValueError:
+        return STOP_TIMEOUT_SECONDS
+    if not (ms > 0.0) or ms != ms:
+        return STOP_TIMEOUT_SECONDS
+    return min(max(1.0, ms / 1000.0), STOP_MAX_TIMEOUT_SECONDS)
+
+
+def truncate_utf8_bytes(text: Any, max_bytes: int = STOP_FINAL_RESPONSE_MAX_BYTES) -> str:
+    """Truncate text to at most ``max_bytes`` UTF-8 bytes on a Unicode codepoint boundary."""
+    if not isinstance(text, str) or not text or max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return encoded.decode("utf-8")
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _latest_assistant_message(messages: list[dict[str, str]]) -> str:
+    for msg in reversed(messages):
+        if msg.get("role") == "assistant":
+            content = msg.get("content")
+            if isinstance(content, str):
+                trimmed = content.strip()
+                if trimmed and not trimmed.startswith("[tool call "):
+                    return trimmed
+    return ""
+
+
+def _latest_user_message(messages: list[dict[str, str]]) -> str:
+    for msg in reversed(messages):
+        if msg.get("role") == "user":
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+    return ""
+
+
+def stop_hook(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
+    """Stop: opt-in Completion Guard & file-lease release (POST /v1/hooks/stop).
+
+    Strictly fail-open: every transport/timeout/HTTP/parse/state error returns None
+    so the agent turn is never trapped. Checks ``stop_hook_active`` for anti-loop
+    protection, forwards ``agent_id`` for subagent isolation, and truncates
+    ``final_response`` / ``user_prompt`` safely to <= 16 KiB UTF-8.
+    """
+    try:
+        state = load_state(env)
+        if state is None:
+            return None
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        # Hard anti-loop guard: never bounce twice on harness re-entry.
+        if data.get("stop_hook_active") is True or data.get("stopHookActive") is True:
+            return None
+        session_id = data.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return None
+        if offline_mode("codex", session_id, env):
+            return None
+
+        agent_id = sanitize_label(data.get("agent_id") or data.get("agentId"), 128)
+        final_response = ""
+        for field in ("last_assistant_message", "final_response", "assistant_response", "message"):
+            val = data.get(field)
+            if isinstance(val, str) and val.strip():
+                final_response = val
+                break
+        user_prompt = ""
+        for field in ("user_prompt", "userPrompt"):
+            val = data.get(field)
+            if isinstance(val, str) and val.strip():
+                user_prompt = val
+                break
+        if (not final_response or not user_prompt) and send_context_enabled(env, state):
+            messages = read_transcript_context(data.get("transcript_path"))
+            if not final_response:
+                final_response = _latest_assistant_message(messages)
+            if not user_prompt:
+                user_prompt = _latest_user_message(messages)
+
+        extra_headers = correlation_headers(env, state=state)
+        terminal_key = _optional(data.get("terminal_key")) or _optional(
+            extra_headers.get("X-ModelWarden-Terminal-Id")
+        )
+        body: dict[str, Any] = {
+            "client": "codex",
+            "session_id": session_id,
+            "final_response": truncate_utf8_bytes(final_response, STOP_FINAL_RESPONSE_MAX_BYTES),
+        }
+        if user_prompt:
+            body["user_prompt"] = truncate_utf8_bytes(user_prompt, STOP_FINAL_RESPONSE_MAX_BYTES)
+        if agent_id is not None:
+            body["agent_id"] = agent_id
+        if terminal_key is not None:
+            body["terminal_key"] = terminal_key
+
+        status, resp_body, _ep = request_with_failover(
+            state,
+            env,
+            "POST",
+            "/v1/hooks/stop",
+            body=body,
+            session_id=session_id,
+            timeout=resolve_stop_timeout_seconds(env),
+            extra_headers=extra_headers,
+        )
+        if status != 200:
+            return None
+        answer = json.loads(resp_body.decode("utf-8"))
+        if (
+            isinstance(answer, dict)
+            and answer.get("action") == "bounce"
+            and isinstance(answer.get("challenge"), str)
+            and answer["challenge"].strip()
+        ):
+            return {"decision": "block", "reason": answer["challenge"].strip()}
+        return None
+    except Exception:  # noqa: BLE001 - strictly fail-open, never traps a turn
+        return None
+
+
 def _default_exit(code: int) -> None:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -2805,7 +2936,14 @@ def main(
     # After the answer is out: an exit that flushes nothing, so no stream the writer thread
     # may hold can keep the process. Tests that run main in-process record it.
     hard_exit_fn = os._exit if hard_exit_fn is None else hard_exit_fn
-    mode = argv[0] if argv else ""
+    mode = ""
+    if argv:
+        if argv[0] == "--event" and len(argv) >= 2:
+            mode = argv[1].strip().lower()
+        elif argv[0].startswith("--event="):
+            mode = argv[0].split("=", 1)[1].strip().lower()
+        else:
+            mode = argv[0].strip().lower()
     if mode == "tool-outcome":
         tool_outcome(stdin.read(), env)
         return 0
@@ -2818,6 +2956,34 @@ def main(
         output = user_prompt_submit(stdin.read(), env)
         if output is not None:
             stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
+        return 0
+    if mode == "stop":
+        stop_timer = threading.Timer(resolve_stop_timeout_seconds(env) + 0.5, lambda: exit_fn(0))
+        stop_timer.daemon = True
+        stop_timer.start()
+        try:
+            output = stop_hook(stdin.read(), env)
+        finally:
+            stop_timer.cancel()
+        if output is not None:
+            stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
+        return 0
+    if mode == "":
+        raw = stdin.read()
+        try:
+            peek = json.loads(raw)
+        except ValueError:
+            peek = None
+        if isinstance(peek, dict) and str(peek.get("hook_event_name") or "").strip().lower() == "stop":
+            stop_timer = threading.Timer(resolve_stop_timeout_seconds(env) + 0.5, lambda: exit_fn(0))
+            stop_timer.daemon = True
+            stop_timer.start()
+            try:
+                output = stop_hook(raw, env)
+            finally:
+                stop_timer.cancel()
+            if output is not None:
+                stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
         return 0
     if mode != "pre-tool-use":
         return 0

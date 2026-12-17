@@ -3427,7 +3427,7 @@ fn verdict_for(action: FinalAction, approvals_active: bool) -> Verdict {
 
 /// Same as [`verdict_for`], attaching an optional fail-open diagnostic notice
 /// (`Verdict::None { notice }`) so `on_error == "allow"` judge outages are
-/// never silent on hooks (Antinomy #002 Bug #7).
+/// never silent on hooks (hardening invariant).
 fn verdict_for_with_notice(
     action: FinalAction,
     approvals_active: bool,
@@ -3533,6 +3533,7 @@ mod hold_reasoning_redaction_tests {
             allocation_decision: None,
             judge_observation: None,
             hard_protection: None,
+            command_breakdown: None,
             tool_call: ToolCall {
                 provider: "hook".into(),
                 call_id: "call_1".into(),
@@ -3586,10 +3587,10 @@ mod hold_reasoning_redaction_tests {
 }
 
 #[cfg(test)]
-mod antinomy_002_tests {
+mod judge_fail_open_hardening_tests {
     use super::*;
 
-    /// Antinomy #002 Bug #7: `on_error == "allow"` fail-open attaches the
+    /// Hardening: `on_error == "allow"` fail-open attaches the
     /// `[Judge unavailable]` notice to `Verdict::None` while clean allows omit
     /// `notice` from the serialized hook JSON.
     #[tokio::test]
