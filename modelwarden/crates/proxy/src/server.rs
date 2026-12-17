@@ -578,7 +578,7 @@ pub fn build_router(config: Arc<RwLock<ModelWardenConfig>>) -> Router {
 }
 
 /// Return the full build result without installing client discovery.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn build_router_with_result(
     config: Arc<RwLock<ModelWardenConfig>>,
 ) -> RouterBuildResult {

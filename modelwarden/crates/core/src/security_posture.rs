@@ -222,6 +222,7 @@ fn is_plaintext_remote_http_url(raw: &str) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn safe_path_label(path: &Path) -> String {
     redact_text(&path.display().to_string())
 }
@@ -292,7 +293,9 @@ fn check_file_permissions(
     config_path: Option<&Path>,
 ) -> SecurityPostureCheck {
     let candidates = collect_sensitive_candidates(config, config_path);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut findings = Vec::new();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut status = PostureStatus::Pass;
     let mut checked_count = 0usize;
 

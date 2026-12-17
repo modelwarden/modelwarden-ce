@@ -12,12 +12,15 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use mw_core::audit::InMemoryAuditStore;
+#[cfg(unix)]
+use mw_core::config::{McpDriftAction, McpPoisonAction, McpSchemaPinningConfig};
 use mw_core::config::{
-    McpDriftAction, McpGatewayConfig, McpPinMode, McpPoisonAction, McpSchemaPinningConfig,
-    McpServerConfig, McpServerTransport, ModelWardenConfig,
+    McpGatewayConfig, McpPinMode, McpServerConfig, McpServerTransport, ModelWardenConfig,
 };
 use mw_core::kill_switch::KillSwitchState;
-use mw_core::mcp_pins::{MCP_TOOL_PINS_FILE, McpPinStore, canonical_tool_digest, digest_prefix};
+#[cfg(unix)]
+use mw_core::mcp_pins::{MCP_TOOL_PINS_FILE, digest_prefix};
+use mw_core::mcp_pins::{McpPinStore, canonical_tool_digest};
 use mw_proxy::mcp_gateway::McpSession;
 use mw_proxy::tool_def_inspect::{
     ANTI_INJECTION_PREAMBLE, ClientTools, HTTP_SESSION_DRIFT_RULE_ID, ToolDefInspectorRuntime,
@@ -39,6 +42,7 @@ fn base_config(dir: &std::path::Path) -> ModelWardenConfig {
     config
 }
 
+#[cfg(unix)]
 fn python_server(name: &str, script: &str, tools_deny: &[&str]) -> McpServerConfig {
     McpServerConfig {
         name: name.to_string(),
