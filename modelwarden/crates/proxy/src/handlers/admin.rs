@@ -5219,6 +5219,7 @@ pub async fn handle_health(State(state): State<AppState>) -> Json<serde_json::Va
     Json(serde_json::json!({
         "status": "ok",
         "hook_budget_ms": crate::hook_gateway::current_hook_budget_ms(&state).await,
+        "cluster_eligible": false,
     }))
 }
 

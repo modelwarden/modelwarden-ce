@@ -11,7 +11,15 @@
 
 Coding agents run shell commands, edit config files, and invoke MCP tools faster than anyone can review them. Relying on a system prompt or an in-harness confirmation box puts the safety check inside the same process you are trying to constrain.
 
-**ModelWarden Community Edition** moves that boundary outside the agent. It is a fast, headless, **harness- and model-agnostic** local safety proxy for Linux and macOS (Apple Silicon and Intel) with shell/Python AST inspection, a bring-your-own (BYO) LLM judge, and hybrid post-quantum TLS. No license key, no telemetry, no embedded web server — just one Rust binary, your local JSON config, and local CLI approvals. See [docs/FAQ.md](docs/FAQ.md) for common questions.
+**ModelWarden Community Edition** moves that boundary outside the agent. It is a fast, headless, **harness- and model-agnostic** local safety proxy for Linux and macOS (Apple Silicon and Intel) with shell/Python AST inspection, a bring-your-own (BYO) LLM judge, and hybrid post-quantum TLS. No license key, no telemetry, no embedded web server — just one Rust binary, your local JSON config, and local CLI approvals. See [docs/FAQ.md](docs/FAQ.md) for common questions and [benchmarks/README.md](benchmarks/README.md) for reproducible v0.4.0 measurements.
+
+### Verified v0.4.0 Performance (`mw-proxy-ce-0.4.0-linux-x86_64`)
+
+Measured with out-of-the-box defaults (`audit.log_allowed: false`, `audit.log_denied: true`) and 10 independent OS processes; reproduce locally with [`benchmarks/reproduce_v040_studies.py`](benchmarks/reproduce_v040_studies.py) ([methodology & full results](benchmarks/README.md)), backed by **`10,500+` automated security & invariant tests**:
+
+- **`247 µs` (`0.25 ms`) p50 deterministic AST fast-path** (`431 µs` p95, `565 µs` p99; `136 µs` clean read; `192 µs` Tier-1 hard block; `265 µs` dev shell; `368 µs` compound Shell AST; `260 µs` MCP schema rug-pull block) across 1,000 warmed calls with `0` Judge calls and `$0.00` Judge cost.
+- **`96%` zero-Judge-slot clearance** (`280 µs` / `0.28 ms` p50, `$0.00` Judge tokens) across a realistic 100-step coding session, paired with `257 µs` (`0.26 ms`) p50 Completion Guard Stop-hook checks (`100%` stale post-test edit & failure catch rate, `0%` false-positive bounces on verified & read-only turns).
+- **`6,995 calls/sec` across 10 simultaneous coding agents** (`3,000` calls across 10 independent OS processes in `0.429 s`, `0/3,000` errors or drops, `1.39 ms` saturated p50 / `2.19 ms` p99; mixed 500-call Judge-queueing burst at `289 µs` fast-path p50 with `20/20` queued Judge calls completed and `100%` cross-agent `file_leases` collision guard).
 
 ---
 
@@ -57,7 +65,7 @@ There is no `openssl`, `libssl-dev`, `aws-lc-sys`, CMake, or NASM in the build c
 
 | Capability | Community Edition (Source, `FSL-1.1-ALv2`) | Free Official Binary / Docker (`mwf_`) | Commercial Pro & Enterprise (`modelwarden.ai`) |
 | --- | --- | --- | --- |
-| **Distribution & License** | Build from source ([`FSL-1.1-ALv2`](LICENSE.md)) + prebuilt Linux x64 release binary | Official `0.4.0` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)** + multi-arch Docker Hub / GHCR images (`linux/amd64` + `linux/arm64`, `mwf_` key); signed `.msi`/`.pkg` installers planned next | Commercial `mwlp_` / `mwsp_` / `mwse_` licenses ([pricing](https://modelwarden.ai/pricing)) |
+| **Distribution & License** | Build from source ([`FSL-1.1-ALv2`](LICENSE.md)) + prebuilt Linux x64 release binary | Official `0.4.1` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)** + multi-arch Docker Hub / GHCR images (`linux/amd64` + `linux/arm64`, `mwf_` key); signed `.msi`/`.pkg` installers planned next | Commercial `mwlp_` / `mwsp_` / `mwse_` licenses ([pricing](https://modelwarden.ai/pricing)) |
 | **Proxy, AST Heuristics & Basic DLP** | Full engine (HTTP/SSE/WS + Hook Gateway, `dlp.escalate_flag_to_judge`, per-binding `enabled`) | Full engine | Full engine + advanced DLP egress (`block_outbound_responses`, redaction, PII & tool-result scanning) |
 | **LLM Judge, Session Ledger & Completion Guard** | Single-slot BYO Judge, default constitution, Proxy-Verified Session Ledger, `/goal` pinning & Completion Guard | Included | Multi-slot Judge failover, self-consistency, custom prompts, managed Enterprise option |
 | **MCP Gateway (Local & Remote)** | `mw-proxy mcp` (`stdio`, `streamable_http`, legacy `sse`), deep catalog poisoning defense, live holds | Included | Included |
@@ -65,6 +73,7 @@ There is no `openssl`, `libssl-dev`, `aws-lc-sys`, CMake, or NASM in the build c
 | **Server-Side Extensions** | `pre_tool_evaluate`, `post_tool_result`, `stop_evaluate` (`mw-ext-completion-guard`), `audit_sink` (`stdio`/`unix`/`http` JSON-RPC 2.0) | Included | Included + `approval_notifier` & signed HMAC-SHA256 remote callbacks |
 | **Interactive Approvals** | Local CLI (`mw-proxy approvals list`, `approve`, `deny`) + opt-in buffered holds (`buffered_hold_enabled`) | Embedded Web Dashboard (`/admin/approvals`), desktop cards, opt-in buffered holds & local CLI | Out-of-band remote approvals (push channels, Slack interactive callbacks, `approval_notifier` + signed HMAC-SHA256 callbacks) + Web UI + CLI |
 | **Web Dashboard & Audit** | Headless (CLI & JSON config) | Embedded Web Dashboard (live audit events, approvals, config editor, notifications) | Full Web Dashboard, Replay UI, persistent audit logs & log drains (SIEM/webhook) |
+| **Multi-Proxy HA & Peer Sync** | Portable `proxy.peer_cluster` config parsed & stripped at runtime; `mw-proxy ha` refused | Portable config parsed & stripped at runtime; `mw-proxy ha` refused | Native `mw-proxy ha` failover/load balancing & cert-pinned peer cluster sync (**1 unique paid license per clustered proxy node**, `N` proxies = `N` unique paid licenses) |
 | **Policy, Fleet & Support** | Loopback only (`127.0.0.1`/`::1`/`localhost`), in-process `mw-wrapper` | Loopback only, in-process `mw-wrapper` | Signed Owner Standing Grants, non-loopback bind, remote `wss://` `mw-wrapper`, SSO/managed keys & SLA |
 
 ---
@@ -144,7 +153,7 @@ ModelWarden is harness-agnostic: run one CLI or mix several agents at the same t
 
 ## Official Binaries, Docker & Portal Links
 
-Official `0.4.0` prebuilt binaries with the embedded Web Dashboard are live at [`modelwarden.ai`](https://modelwarden.ai) for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, alongside multi-arch (`linux/amd64` + `linux/arm64`) official Docker images (signed `.msi` / `.pkg` installers are planned next):
+Official `0.4.1` prebuilt binaries with the embedded Web Dashboard are live at [`modelwarden.ai`](https://modelwarden.ai) for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, alongside multi-arch (`linux/amd64` + `linux/arm64`) official Docker images (signed `.msi` / `.pkg` installers are planned next):
 
 - **Portal, Account Keys (`mwf_` / Pro / Enterprise) & Native Downloads:** [modelwarden.ai](https://modelwarden.ai) · [Docs](https://modelwarden.ai/docs) · [Docker Guide](https://modelwarden.ai/docs/docker) · [Pricing](https://modelwarden.ai/pricing)
 - **Official Docker Images & Templates:** [Docker Hub (`modelwarden/modelwarden`)](https://hub.docker.com/r/modelwarden/modelwarden) · `ghcr.io/modelwarden/modelwarden:latest` · [Docker Compose / Unraid / Kubernetes repo (`modelwarden-docker`)](https://github.com/modelwarden/modelwarden-docker)
@@ -162,7 +171,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace -- --test-threads=2
 ```
 
-- [Frequently Asked Questions (`docs/FAQ.md`)](docs/FAQ.md) — Claude Code & Codex hooks mode, MCP schema pinning (`mw-proxy mcp pins`), Completion Guard, secret & `AGENTS.md` protection, local Ollama judge, OS sandbox boundaries, editions, and HA failover
+- [Frequently Asked Questions (`docs/FAQ.md`)](docs/FAQ.md) — 13 Q&As covering Claude Code, Codex & OpenCode (1 & 2) hooks, MCP schema pinning (`mw-proxy mcp pins`), Completion Guard, secret & `AGENTS.md` protection, local Ollama judge, OS sandboxes, multi-agent `file_leases`, Pro+ HMAC-SHA256 mobile approvals, spend budgets & prompt-cache stabilization, editions, and Pro+ multi-proxy HA failover & peer sync
+- [Reproducible v0.4.0 Benchmarks (`benchmarks/README.md`)](benchmarks/README.md) — zero-dependency harness ([`benchmarks/reproduce_v040_studies.py`](benchmarks/reproduce_v040_studies.py)) measuring deterministic AST latency, Completion Guard, adversarial AST + MCP pinning, and 10-agent concurrency
 - [Configuration reference](docs/configuration.md) — routing, `api_key_ref`, hybrid FIPS 203 ML-KEM-768 TLS / opt-out, approvals, MCP gateway, and DLP
 - [Example configuration](examples/config.example.json) — validated starter config with local approvals, MCP gateway, and BYO judge
 - [Wrapper file inspection & TLS](docs/wrapper-file-access.md) — read-only script inspection and pure-Rust TLS internals

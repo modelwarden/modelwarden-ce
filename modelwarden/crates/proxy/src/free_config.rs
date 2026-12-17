@@ -109,6 +109,14 @@ pub fn effective_config(source: &ModelWardenConfig) -> ModelWardenConfig {
     for hook in &mut config.extensions.hooks {
         hook.callback_secret_ref = None;
     }
+    // Multi-proxy HA failover, load balancing, and peer sync require a unique
+    // paid Professional or Enterprise license on each proxy node (`N` proxies =
+    // `N` unique paid licenses). Keep portable `proxy.peer_cluster` blocks
+    // schema-valid while stripping runtime peer clustering in Community Edition.
+    config.proxy.peer_cluster.enabled = false;
+    config.proxy.peer_cluster.peers.clear();
+    config.proxy.peer_cluster.sync_topology = mw_core::config::PeerSyncTopology::Off;
+    config.proxy.peer_cluster.auto_publish_client_discovery = false;
     config
 }
 
@@ -689,5 +697,92 @@ mod tests {
         assert!(effective.approvals.push_channels.is_empty());
         assert!(effective.approvals.slack_signing_secret_ref.is_none());
         assert!(effective.approvals.slack_allowed_user_ids.is_empty());
+    }
+
+    #[test]
+    fn effective_config_strips_peer_cluster_while_validate_config_accepts_portable_blocks() {
+        use mw_core::config::{PeerNodeConfig, PeerSyncTopology};
+
+        const SEED: u64 = 0x5045_4552_4345_0401;
+        let mut state = SEED;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let topologies = [
+            PeerSyncTopology::Off,
+            PeerSyncTopology::Primary,
+            PeerSyncTopology::Replica,
+            PeerSyncTopology::Bidirectional,
+        ];
+
+        for case in 0..64 {
+            let mut cfg = ModelWardenConfig::default_valid();
+            let peer_count = ((next_u64() % 4) + 1) as usize;
+            let topology = topologies[(next_u64() as usize) % topologies.len()];
+            let enabled = (next_u64() & 1) == 1 || case == 0;
+            let auto_publish = (next_u64() & 1) == 1 || case == 0;
+            let creds_scope = (next_u64() & 1) == 1;
+
+            cfg.proxy.peer_cluster.enabled = enabled;
+            cfg.proxy.peer_cluster.node_id = Some(format!("ce-portable-node-{case}"));
+            cfg.proxy.peer_cluster.sync_topology = topology;
+            cfg.proxy.peer_cluster.auto_publish_client_discovery = auto_publish;
+            cfg.proxy.peer_cluster.scopes.provider_credentials = creds_scope;
+            cfg.proxy.peer_cluster.peers = (0..peer_count)
+                .map(|idx| PeerNodeConfig {
+                    id: format!("peer-{case}-{idx}"),
+                    base_url: format!("https://peer-{idx}.example.test:3758"),
+                    priority: ((next_u64() % 3) as u32) + 1,
+                    enabled: (next_u64() & 1) == 1 || idx == 0,
+                    ca_cert_path: None,
+                    client_api_key_file: None,
+                    pinned_cert_sha256: Some("a".repeat(64)),
+                })
+                .collect();
+
+            // Portable configs carrying peer_cluster blocks must remain 100% schema-valid.
+            assert!(
+                mw_core::config::validate_config(&cfg).is_ok(),
+                "seed={SEED:#x} case={case}: portable peer_cluster config must pass validate_config"
+            );
+            assert!(
+                validate_startup(&cfg, "127.0.0.1").is_ok(),
+                "seed={SEED:#x} case={case}: portable peer_cluster config must pass startup check on loopback"
+            );
+
+            // Runtime CE projection must strip every peer_cluster runtime toggle & peer entry.
+            let projected = effective_config(&cfg);
+            assert!(
+                !projected.proxy.peer_cluster.enabled,
+                "seed={SEED:#x} case={case}: effective_config must force peer_cluster.enabled = false"
+            );
+            assert!(
+                projected.proxy.peer_cluster.peers.is_empty(),
+                "seed={SEED:#x} case={case}: effective_config must clear peer_cluster.peers"
+            );
+            assert_eq!(
+                projected.proxy.peer_cluster.sync_topology,
+                PeerSyncTopology::Off,
+                "seed={SEED:#x} case={case}: effective_config must force sync_topology = Off"
+            );
+            assert!(
+                !projected.proxy.peer_cluster.auto_publish_client_discovery,
+                "seed={SEED:#x} case={case}: effective_config must disable auto_publish_client_discovery"
+            );
+
+            // Source portable config remains unmutated.
+            assert_eq!(cfg.proxy.peer_cluster.enabled, enabled);
+            assert_eq!(cfg.proxy.peer_cluster.peers.len(), peer_count);
+            assert_eq!(cfg.proxy.peer_cluster.sync_topology, topology);
+            assert_eq!(
+                cfg.proxy.peer_cluster.auto_publish_client_discovery,
+                auto_publish
+            );
+        }
     }
 }

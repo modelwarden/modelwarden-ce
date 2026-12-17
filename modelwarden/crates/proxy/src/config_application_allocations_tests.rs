@@ -64,8 +64,11 @@ async fn evaluate_raw_publication_marker(
 
 fn owned_temp() -> tempfile::TempDir {
     let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     directory
 }
 
@@ -216,6 +219,7 @@ async fn watched_enable_loads_existing_sidecar_and_unrelated_edits_do_not_reread
 enum InvalidSidecar {
     Corrupt,
     Future,
+    #[cfg(unix)]
     UnsafePermissions,
 }
 
@@ -224,6 +228,7 @@ impl InvalidSidecar {
         match self {
             Self::Corrupt => "corrupt",
             Self::Future => "future",
+            #[cfg(unix)]
             Self::UnsafePermissions => "unsafe-permissions",
         }
     }
@@ -232,6 +237,7 @@ impl InvalidSidecar {
         match self {
             Self::Corrupt => AllocationError::InvalidDocument.into(),
             Self::Future => AllocationError::UnsupportedSchema.into(),
+            #[cfg(unix)]
             Self::UnsafePermissions => AllocationRuntimeError::StorageRead,
         }
     }
@@ -242,6 +248,7 @@ async fn enable_preparation_rejects_unreadable_or_invalid_sidecars_inertly() {
     let cases = [
         InvalidSidecar::Corrupt,
         InvalidSidecar::Future,
+        #[cfg(unix)]
         InvalidSidecar::UnsafePermissions,
     ];
 
@@ -249,6 +256,7 @@ async fn enable_preparation_rejects_unreadable_or_invalid_sidecars_inertly() {
         let directory = owned_temp();
         let case_dir = directory.path().join(case.label());
         std::fs::create_dir(&case_dir).unwrap();
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&case_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -269,6 +277,7 @@ async fn enable_preparation_rejects_unreadable_or_invalid_sidecars_inertly() {
                 };
                 serde_json::to_vec(&document).unwrap()
             }
+            #[cfg(unix)]
             InvalidSidecar::UnsafePermissions => {
                 serde_json::to_vec(&AllocationDocument::default()).unwrap()
             }
@@ -276,6 +285,7 @@ async fn enable_preparation_rejects_unreadable_or_invalid_sidecars_inertly() {
         mw_core::sensitive_file::write_sensitive_file_async(&sidecar, &bytes)
             .await
             .unwrap();
+        #[cfg(unix)]
         if matches!(case, InvalidSidecar::UnsafePermissions) {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o644)).unwrap();

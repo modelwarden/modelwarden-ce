@@ -13,15 +13,18 @@ use axum::{
     routing::post,
 };
 use mw_core::audit::InMemoryAuditStore;
+#[cfg(unix)]
+use mw_core::config::StdioWorkerMode;
 use mw_core::config::{
     ExtensionHookConfig, ExtensionOnError, ExtensionPoint, ExtensionTransport, ExtensionsConfig,
-    ModelWardenConfig, StdioWorkerMode,
+    ModelWardenConfig,
 };
 use mw_core::credentials::SecretReference;
-use mw_core::types::{
-    FinalAction, HardProtectionReason, HeuristicVerdict, ProviderFormat, ToolCall,
-};
+use mw_core::types::{FinalAction, HardProtectionReason, ProviderFormat};
+#[cfg(unix)]
+use mw_core::types::{HeuristicVerdict, ToolCall};
 use mw_proxy::dlp_runtime::DlpRuntime;
+use mw_proxy::extensions::ExtensionRunner;
 use mw_proxy::extensions::context::{SessionHealthEvent, SessionHealthKind};
 use mw_proxy::extensions::policy::{
     CoreVerdict, LatticeVerdict, PostToolAction, combine_verdict,
@@ -30,9 +33,11 @@ use mw_proxy::extensions::policy::{
 use mw_proxy::extensions::post_tool::{
     apply_post_tool_to_mcp_response, post_tool_result_openai_gate,
 };
+#[cfg(unix)]
+use mw_proxy::extensions::redact::PreToolPayloadMeta;
 use mw_proxy::extensions::transport::build_sanitized_child_env;
-use mw_proxy::extensions::{ExtensionRunner, redact::PreToolPayloadMeta};
 use mw_proxy::free_config::effective_config;
+#[cfg(unix)]
 use mw_proxy::pipeline::SafetyPipeline;
 use mw_proxy::server::build_router_with_config_path_and_kill_switch;
 use mw_proxy::streaming::StreamPipeline;
@@ -44,6 +49,7 @@ fn synthetic_secret() -> String {
     concat!("sk-live-", "ceExtSecretFixture0123456789abcdef").to_string()
 }
 
+#[cfg(unix)]
 fn stdio_hook(
     name: &str,
     point: ExtensionPoint,

@@ -2840,7 +2840,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(health, json!({"status": "ok", "hook_budget_ms": 240000}));
+        assert_eq!(
+            health,
+            json!({"status": "ok", "hook_budget_ms": 240000, "cluster_eligible": false})
+        );
+        assert!(health.get("cluster_license_hash").is_none());
         assert_eq!(models["object"], "list");
         assert_eq!(models["data"][0]["id"], "gpt-*");
         assert_eq!(models["models"][0]["slug"], "gpt-*");
@@ -6582,7 +6586,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(health, json!({"status": "ok", "hook_budget_ms": 240000}));
+        assert_eq!(
+            health,
+            json!({"status": "ok", "hook_budget_ms": 240000, "cluster_eligible": false})
+        );
+        assert!(health.get("cluster_license_hash").is_none());
         assert_eq!(admin_root.status(), reqwest::StatusCode::NOT_FOUND);
         assert_eq!(
             admin_login.status(),

@@ -2435,6 +2435,7 @@ mod tests {
 
     /// JSON pointers at which `left` and `right` differ (objects by key,
     /// everything else by value).
+    #[cfg(unix)]
     fn json_differences(
         pointer: &str,
         left: &serde_json::Value,

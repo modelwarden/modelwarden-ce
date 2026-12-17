@@ -87,53 +87,9 @@ pub(crate) fn register_or_refuse_repeat<'a>(
         registry.record_session_ask_ceiling_audit(&context, &violation);
         return Err(RegisterOrCeilingError::SessionCeiling(violation));
     }
-    let call_digest = request.call_digest;
-    let registered = registry
+    registry
         .register_with_floor(request, class, context, floor_terms(floors))
-        .map_err(RegisterOrCeilingError::PendingRepeat)?;
-    record_registered_call_digest(&registered.token, call_digest);
-    Ok(registered)
-}
-
-#[derive(Default)]
-struct RegisteredDigestCache {
-    by_token: std::collections::HashMap<String, mw_core::approvals::CallDigest>,
-    order: std::collections::VecDeque<String>,
-}
-
-const MAX_REGISTERED_DIGEST_CACHE: usize = 8_192;
-
-fn registered_digest_cache() -> &'static std::sync::Mutex<RegisteredDigestCache> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<RegisteredDigestCache>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(RegisteredDigestCache::default()))
-}
-
-fn record_registered_call_digest(token: &str, call_digest: mw_core::approvals::CallDigest) {
-    let mut cache = registered_digest_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if !cache.by_token.contains_key(token) {
-        while cache.by_token.len() >= MAX_REGISTERED_DIGEST_CACHE {
-            let Some(oldest) = cache.order.pop_front() else {
-                cache.by_token.clear();
-                break;
-            };
-            cache.by_token.remove(&oldest);
-        }
-        cache.order.push_back(token.to_string());
-    }
-    cache.by_token.insert(token.to_string(), call_digest);
-}
-
-/// Retrieve and remove the exact pre-DLP [`mw_core::approvals::CallDigest`]
-/// recorded when `token` was registered (used by peer-cluster pre-grant
-/// replication upon queued approval resolution).
-pub(crate) fn take_registered_call_digest(token: &str) -> Option<mw_core::approvals::CallDigest> {
-    let mut cache = registered_digest_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    cache.by_token.remove(token)
+        .map_err(RegisterOrCeilingError::PendingRepeat)
 }
 
 /// The registry's terms for a card from its evaluations' floor outcomes.

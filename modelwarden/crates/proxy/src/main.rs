@@ -3,9 +3,11 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(unix)]
+use mw_core::kill_switch::KillSwitchSource;
 use mw_core::{
     config::{ConfigManager, ProxyTlsConfig},
-    kill_switch::{KillSwitchSource, KillSwitchState},
+    kill_switch::KillSwitchState,
 };
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -312,14 +314,9 @@ fn install_tls_provider_from_optional_config(path: Option<&std::path::Path>) {
 
 async fn run() -> Result<(), String> {
     let args = Args::parse(std::env::args().skip(1))?;
-    if let Command::Ha(action) = &args.command {
-        // Native local HA ingress: no proxy pipeline, no licence check.
-        init_stderr_tracing();
-        let pqc = mw_proxy::ha_ingress::read_pqc_preference(action.config_path());
-        install_configured_tls_provider(pqc);
-        return mw_proxy::ha_ingress::run(action)
-            .await
-            .map_err(|error| format!("ha {error}"));
+    if matches!(args.command, Command::Ha) {
+        eprintln!("{}", mw_proxy::ha_ingress::HA_LICENSE_REQUIRED_MESSAGE);
+        std::process::exit(1);
     }
     #[cfg(target_os = "macos")]
     if let Command::InstallerRestart(action) = args.command {
@@ -1171,10 +1168,8 @@ enum Command {
     McpPins(McpPinsArgs),
     Approvals(ApprovalsCliArgs),
     ValidateConfig(PathBuf),
-    /// `ha <serve|check> --config <ha.json>`: native local HA ingress reverse
-    /// proxy with active health checks, priority failover/failback, and sticky
-    /// equal-priority load balancing.
-    Ha(mw_proxy::ha_ingress::HaAction),
+    /// `ha ...`: commercial Pro/Enterprise multi-proxy HA ingress (refused in CE).
+    Ha,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2515,51 +2510,15 @@ where
     })
 }
 
-/// `ha <serve|check> --config <path>`: native local HA ingress reverse proxy.
+/// `ha ...`: refused in Community Edition (requires a paid Pro or Enterprise
+/// license per proxy node); `--help` / `-h` still prints usage.
 fn parse_ha_command<I>(args: I) -> Result<Args, String>
 where
     I: IntoIterator<Item = String>,
 {
-    let mut iter = args.into_iter();
-    let sub = iter
-        .next()
-        .ok_or_else(|| "ha requires `serve` or `check`".to_string())?;
-    if matches!(sub.as_str(), "--help" | "-h") {
-        return Ok(Args {
-            command: Command::Serve,
-            config: None,
-            host: None,
-            port: None,
-            help: true,
-            version: false,
-            init: false,
-            tui: false,
-        });
-    }
-    if !matches!(sub.as_str(), "serve" | "check") {
-        return Err(format!("ha accepts `serve` or `check`, not {sub:?}"));
-    }
-    let mut config: Option<PathBuf> = None;
-    let mut help = false;
-    while let Some(arg) = iter.next() {
-        if let Some(raw) = parse_equals_flag(&arg, &["--config=", "-c="])? {
-            if config.is_some() {
-                return Err("ha accepts --config only once".into());
-            }
-            config = Some(PathBuf::from(raw));
-            continue;
-        }
-        match arg.as_str() {
-            "--config" | "-c" => {
-                if config.is_some() {
-                    return Err("ha accepts --config only once".into());
-                }
-                config = Some(PathBuf::from(next_value(&mut iter, &arg)?));
-            }
-            "--help" | "-h" => help = true,
-            other => return Err(format!("unknown ha argument: {other}")),
-        }
-    }
+    let help = args
+        .into_iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"));
     if help {
         return Ok(Args {
             command: Command::Serve,
@@ -2572,14 +2531,8 @@ where
             tui: false,
         });
     }
-    let config = config.ok_or_else(|| "ha requires --config <HA config JSON>".to_string())?;
-    let action = match sub.as_str() {
-        "serve" => mw_proxy::ha_ingress::HaAction::Serve { config },
-        "check" => mw_proxy::ha_ingress::HaAction::Check { config },
-        _ => unreachable!(),
-    };
     Ok(Args {
-        command: Command::Ha(action),
+        command: Command::Ha,
         config: None,
         host: None,
         port: None,
@@ -2626,7 +2579,6 @@ USAGE:
     mw-proxy background <install|start|stop|status|uninstall> --config <ABSOLUTE_PATH>
     mw-proxy models-dev import [--config <PATH>]
     mw-proxy mcp [--config <PATH>] [--server <NAME>] [-- <command...>]
-    mw-proxy ha <serve|check> --config <PATH>
     mw-proxy --check-allocation <COMMAND> [--config <PATH>] [--route <CANONICAL>] [--tool <NAME>]
 OPTIONS:
     -c, --config <PATH>       JSON configuration path [default: platform config dir]
@@ -2688,15 +2640,11 @@ MCP:
                            "default" when present; mcp_gateway.enabled=false runs
                            inert passthrough.
 
-HA:
-    ha serve --config <PATH>
-                           Run the native local High-Availability (HA) reverse-proxy ingress
-                           with active peer health probes, priority failover & automatic
-                           failback, session-sticky equal-priority balancing, SSE/WebSocket
-                           streaming passthrough, and pure-rustls/PQC TLS.
-    ha check --config <PATH>
-                           Validate an HA ingress config, TLS certificates, and per-peer CA
-                           and bearer token files without starting a listener."#,
+HA (Commercial Pro & Enterprise):
+    ha <serve|check> --config <PATH>
+                           Multi-proxy HA failover, load balancing, and peer sync require a
+                           unique paid Professional or Enterprise license on each proxy
+                           (https://modelwarden.ai/pricing)."#,
     );
 }
 
@@ -3714,52 +3662,29 @@ mod linux_installer_restart_boundary_tests {
 #[cfg(test)]
 mod ha_cli_parser_tests {
     use super::*;
-    use mw_proxy::ha_ingress::HaAction;
 
     #[test]
-    fn ha_cli_parses_serve_check_and_rejects_invalid_invocations() {
-        let serve =
-            Args::parse(["ha", "serve", "--config", "/etc/mw/ha.json"].map(String::from)).unwrap();
-        assert!(!serve.help);
-        assert_eq!(
-            serve.command,
-            Command::Ha(HaAction::Serve {
-                config: PathBuf::from("/etc/mw/ha.json"),
-            })
-        );
-
-        let check = Args::parse(["ha", "check", "-c=/etc/mw/ha.json"].map(String::from)).unwrap();
-        assert!(!check.help);
-        assert_eq!(
-            check.command,
-            Command::Ha(HaAction::Check {
-                config: PathBuf::from("/etc/mw/ha.json"),
-            })
-        );
-
-        let help = Args::parse(["ha", "--help"].map(String::from)).unwrap();
-        assert!(help.help);
-
-        for invalid in [
+    fn ha_cli_routes_all_non_help_invocations_to_ce_pro_refusal() {
+        for invocation in [
             vec!["ha"],
             vec!["ha", "serve"],
+            vec!["ha", "serve", "--config", "/etc/mw/ha.json"],
+            vec!["ha", "check"],
+            vec!["ha", "check", "-c=/etc/mw/ha.json"],
             vec!["ha", "status", "--config", "/etc/mw/ha.json"],
-            vec!["ha", "serve", "--config"],
-            vec!["ha", "serve", "--config="],
-            vec![
-                "ha",
-                "serve",
-                "--config",
-                "/etc/mw/ha.json",
-                "--config",
-                "/etc/mw/other.json",
-            ],
-            vec!["ha", "check", "--config", "/etc/mw/ha.json", "--unknown"],
         ] {
-            assert!(
-                Args::parse(invalid.iter().map(|arg| arg.to_string())).is_err(),
-                "{invalid:?}"
-            );
+            let parsed = Args::parse(invocation.iter().map(|arg| arg.to_string())).unwrap();
+            assert!(!parsed.help, "{invocation:?}");
+            assert_eq!(parsed.command, Command::Ha, "{invocation:?}");
+        }
+
+        for help_invocation in [
+            vec!["ha", "--help"],
+            vec!["ha", "-h"],
+            vec!["ha", "serve", "--help"],
+        ] {
+            let help = Args::parse(help_invocation.iter().map(|arg| arg.to_string())).unwrap();
+            assert!(help.help, "{help_invocation:?}");
         }
     }
 

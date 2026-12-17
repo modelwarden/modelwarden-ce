@@ -7000,7 +7000,11 @@ async fn health_serves_only_its_status_and_the_hook_budget() {
         .await
         .unwrap();
     let health: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(health, json!({"status": "ok", "hook_budget_ms": 790_000}));
+    assert_eq!(
+        health,
+        json!({"status": "ok", "hook_budget_ms": 790_000, "cluster_eligible": false})
+    );
+    assert!(health.get("cluster_license_hash").is_none());
 }
 
 #[tokio::test]
