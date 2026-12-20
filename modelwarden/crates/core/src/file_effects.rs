@@ -137,12 +137,26 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
             FileEffect::Truncate,
         ),
         "rm" | "unlink" | "shred" | "rmdir" => each(operands(argv, &[]), FileEffect::Delete),
-        // `find -delete` deletes every match; the leading path operands are
-        // the trees it can reach. A missing path means the current directory.
-        "find" if argv.iter().any(|word| word == "-delete") => {
+        // `find -delete` (or `-exec`/`-execdir`/`-ok`/`-okdir` running a
+        // destructive command) affects the leading path roots it searches. A
+        // missing path means the current directory.
+        "find" if find_is_destructive(argv) => {
             let mut roots = Vec::new();
+            let mut skip_next = false;
             for word in argv {
-                if matches!(word.as_str(), "-L" | "-P" | "-H") {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if word == "-D" {
+                    skip_next = true;
+                    continue;
+                }
+                if matches!(
+                    word.as_str(),
+                    "-L" | "-P" | "-H" | "-O0" | "-O1" | "-O2" | "-O3"
+                ) || word.starts_with("-D")
+                {
                     continue;
                 }
                 if word.starts_with('-') || matches!(word.as_str(), "(" | "!" | ")") {
@@ -197,6 +211,47 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
     }
 }
 
+/// Whether a `find` argv deletes or moves matched entries (`-delete`, or
+/// `-exec`/`-execdir`/`-ok`/`-okdir` invoking `rm`, `unlink`, `shred`, `rmdir`,
+/// or `mv`).
+fn find_is_destructive(argv: &[String]) -> bool {
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "-delete" {
+            return true;
+        }
+        if matches!(word, "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let mut j = i + 1;
+            while j < argv.len() {
+                let candidate = argv[j].as_str();
+                if matches!(candidate, ";" | "+") {
+                    break;
+                }
+                let base = candidate
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(candidate)
+                    .to_ascii_lowercase();
+                if matches!(base.as_str(), "env" | "sudo" | "command" | "nohup" | "nice") {
+                    j += 1;
+                    continue;
+                }
+                if base.contains('=') || base.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                if matches!(base.as_str(), "rm" | "unlink" | "shred" | "rmdir" | "mv") {
+                    return true;
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Destinations of a copy or move, and for a move its sources too. The
 /// destination is the `-t`/`--target-directory` value, else the last operand.
 fn copy_or_move(argv: &[String], moving: bool) -> Vec<FileEffectTarget> {
@@ -209,6 +264,10 @@ fn copy_or_move(argv: &[String], moving: bool) -> Vec<FileEffectTarget> {
             target_directory = Some(value);
         } else if word == "-t" || word == "--target-directory" {
             target_directory = argv.get(index + 1).map(String::as_str);
+        } else if let Some(value) = word.strip_prefix("-t")
+            && !value.is_empty()
+        {
+            target_directory = Some(value);
         }
     }
     let mut words = operands(
@@ -388,6 +447,22 @@ mod tests {
                 ),
                 ("/t/a".into(), FileEffect::MovedAway),
             ]
+        );
+        assert_eq!(
+            effects("mv -t/dest /t/a"),
+            vec![
+                (
+                    "/dest/a".into(),
+                    FileEffect::MovedFrom {
+                        source: "/t/a".into()
+                    }
+                ),
+                ("/t/a".into(), FileEffect::MovedAway),
+            ]
+        );
+        assert!(
+            effects("find -O3 /t/a -exec rm -rf {} +")
+                .contains(&("/t/a".into(), FileEffect::Delete))
         );
         let unknown = file_effects(&FactsCache::new().get(Dialect::PosixShell, "cp /t/a /dest"));
         assert_eq!(unknown[0].destination.as_deref(), Some("/dest"));

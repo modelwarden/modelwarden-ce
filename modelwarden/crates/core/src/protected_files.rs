@@ -1486,6 +1486,7 @@ mod tests {
                 ca_cert_path: None,
                 client_api_key_file: Some(peer_key.clone()),
                 pinned_cert_sha256: None,
+                share_approvals: false,
             });
         let anchored = ProtectedFiles::for_owner_modes(&root.join("client.json"), None, None)
             .with_config_anchored_secrets(&root.join("config.json"), &cfg);

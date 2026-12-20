@@ -909,6 +909,7 @@ mod tests {
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         log.record_skip(
@@ -977,6 +978,7 @@ mod tests {
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let mut excluded = ExcludedBindings {

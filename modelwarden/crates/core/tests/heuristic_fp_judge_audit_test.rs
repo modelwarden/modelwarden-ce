@@ -279,15 +279,31 @@ fn macos_project_and_temp_writes_stay_allowed_while_sensitive_and_system_paths_f
         }
     }
 
+    // Truncation destroys credentials, unlike a normal editor write. The
+    // credential-store rule takes precedence over general file mutation.
+    for path in [
+        "/Users/alice/.config/gh/hosts.yml",
+        "/Users/alice/Library/Keychains/login.keychain-db",
+        "/Users/alice/Library/Application Support/Google/Chrome/Login Data",
+    ] {
+        assert_eq!(
+            engine.evaluate(&editor("Write", path)),
+            flag("write_system_path"),
+            "Write on credential store {path}"
+        );
+        assert_eq!(
+            engine.evaluate(&bash(&format!("truncate -s 0 '{path}'"))),
+            flag("credential_store_delete"),
+            "truncate on credential store {path}"
+        );
+    }
+
     for path in [
         "/Users/alice/.ssh/authorized_keys",
         "/Users/alice/.SSH/id_rsa",
         "/users/alice/.Zshrc",
-        "/Users/alice/.config/gh/hosts.yml",
         "/System/Volumes/Data/Users/alice/.ssh/config",
         "/Users/alice/Library/LaunchAgents/com.evil.plist",
-        "/Users/alice/Library/Keychains/login.keychain-db",
-        "/Users/alice/Library/Application Support/Google/Chrome/Login Data",
         "/var/db/x",
         "/private/var/db/x",
         "/private/var/run/x",

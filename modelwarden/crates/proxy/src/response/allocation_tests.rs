@@ -61,6 +61,7 @@ fn test_entry(endpoint: &str) -> mw_core::types::ProviderEntry {
         native_thinking_budgets: false,
         thinking_rounding: Default::default(),
         post_quantum_key_exchange: None,
+        session_header: None,
         parameter_overrides: None,
     }
 }

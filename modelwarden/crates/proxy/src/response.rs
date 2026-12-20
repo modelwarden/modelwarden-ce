@@ -8818,6 +8818,7 @@ mod tests {
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let trace_id = Uuid::new_v4();
@@ -8938,6 +8939,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let trace_id = Uuid::new_v4();
@@ -9088,6 +9090,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let errors = Arc::new(StdMutex::new(ErrorStore::new()));
@@ -9319,6 +9322,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let context = StreamingProviderResponse {
@@ -9429,6 +9433,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "raw-route-model", "messages": [{"role": "user", "content": "hello"}]});
@@ -9556,6 +9561,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model", "messages": [{"role": "user", "content": "hello"}]});
@@ -9694,6 +9700,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model", "messages": [{"role": "user", "content": "hello"}]});
@@ -9804,6 +9811,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({
@@ -9890,6 +9898,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({
@@ -10002,6 +10011,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         {
@@ -10115,6 +10125,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let record_store = store.clone();
@@ -10191,6 +10202,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "explore"});
@@ -10698,6 +10710,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let arguments = serde_json::to_string(&serde_json::json!({
@@ -10791,6 +10804,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model"});
@@ -10849,6 +10863,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
 
@@ -10904,6 +10919,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = json!({"model": "test-model", "messages": []});
@@ -11093,6 +11109,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
 
@@ -11159,6 +11176,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model", "messages": []});
@@ -11271,6 +11289,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "bailu-2.8-nvfp8", "messages": []});
@@ -11390,6 +11409,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
                 native_thinking_budgets: false,
                 thinking_rounding: Default::default(),
                 post_quantum_key_exchange: None,
+                session_header: None,
                 parameter_overrides: None,
             };
             let error_store = Arc::new(StdMutex::new(ErrorStore::new()));
@@ -11497,6 +11517,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model", "messages": []});
@@ -11595,6 +11616,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model", "messages": []});
@@ -11706,6 +11728,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model", "messages": []});
@@ -11808,6 +11831,7 @@ data: [DONE]
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let trace_id = Uuid::new_v4();
@@ -11901,6 +11925,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model", "messages": []});
@@ -12010,6 +12035,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model", "messages": []});
@@ -12136,6 +12162,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model", "messages": []});
@@ -12253,6 +12280,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model", "messages": []});
@@ -12384,6 +12412,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model", "messages": []});
@@ -12482,6 +12511,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body = serde_json::json!({"model": "test-model", "messages": []});
@@ -12594,6 +12624,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         }
     }
@@ -12829,6 +12860,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         }
     }
@@ -14367,6 +14399,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         }
     }
@@ -14829,6 +14862,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let request_body =
@@ -15385,6 +15419,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let body = json!({
@@ -15856,6 +15891,7 @@ mod legacy_function_call_tests {
             thinking_rounding: Default::default(),
             parameter_overrides: None,
             post_quantum_key_exchange: None,
+            session_header: None,
         };
         let request_body = json!({
             "model": "test-model",

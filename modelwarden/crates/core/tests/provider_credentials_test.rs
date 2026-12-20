@@ -327,6 +327,7 @@ fn transport(auth_style: ProviderAuthStyle) -> ProviderTransportConfig {
         format: ProviderFormat::OpenAI,
         auth_style,
         post_quantum_key_exchange: None,
+        session_header: None,
     }
 }
 

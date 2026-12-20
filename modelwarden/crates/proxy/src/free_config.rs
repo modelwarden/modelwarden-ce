@@ -742,6 +742,7 @@ mod tests {
                     ca_cert_path: None,
                     client_api_key_file: None,
                     pinned_cert_sha256: Some("a".repeat(64)),
+                    share_approvals: false,
                 })
                 .collect();
 

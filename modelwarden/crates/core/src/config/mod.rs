@@ -64,8 +64,9 @@ pub use self::extensions::{
 pub use self::extra::{BuiltinOverride, CacheConfig, LogDrainConfig, LogDrainKind, LoggingConfig};
 pub use self::heuristics::AstBreakdownConfig;
 pub use self::judge::{
-    ContextSinksConfig, JudgeConfig, JudgeInstructionMode, JudgeLicenseProviderRef, JudgeProvider,
-    JudgeReviewPolicy, MAX_JUDGE_CUSTOM_INSTRUCTIONS_CHARS, MAX_TRUSTED_PROGRAM_NOTE_CHARS,
+    ChangedFileAction, ContextSinksConfig, DEFAULT_CHANGED_FILE_REJUDGES, JudgeConfig,
+    JudgeInstructionMode, JudgeLicenseProviderRef, JudgeProvider, JudgeReviewPolicy,
+    MAX_CHANGED_FILE_REJUDGES, MAX_JUDGE_CUSTOM_INSTRUCTIONS_CHARS, MAX_TRUSTED_PROGRAM_NOTE_CHARS,
     MAX_TRUSTED_PROGRAMS, ManagedJudgeConfig, RemoteWrapperPeer, SavedLimits, TrustedProgram,
     WrapperMode, WrapperRuntimeConfig, validate_judge_custom_instructions,
 };
@@ -95,13 +96,15 @@ pub use self::provider::{
     THINKING_OFF_WIRE_KEY, ThinkingOverride, all_route_bindings_disabled, resolve_route_parameters,
 };
 pub use self::provider_inventory::{
-    LEGACY_PROVIDER_STORAGE_ROUTE, OPENCODE_GO_ACCOUNT_ID, OPENCODE_GO_BASE_URL,
-    OPENCODE_GO_CHAT_MODELS, OPENCODE_GO_INFERENCE_ANTHROPIC_BASE,
-    OPENCODE_GO_INFERENCE_MODELS_URL, OPENCODE_GO_INFERENCE_OPENAI_BASE,
-    OPENCODE_GO_MESSAGES_MODELS, OPENCODE_GO_MODELS_URL, OPENCODE_GO_RESPONSES_MODELS,
-    OPENCODE_SESSION_HEADER, OpenCodeGoAddress, ProviderMigrationReport, infer_transport,
-    is_opencode_go_endpoint, opencode_go_address, opencode_go_transport_for_model,
-    opencode_session_header_value,
+    COMMAND_CODE_SESSION_HEADER, LEGACY_PROVIDER_STORAGE_ROUTE, MAX_SESSION_HEADER_NAME_LEN,
+    OPENCODE_GO_ACCOUNT_ID, OPENCODE_GO_BASE_URL, OPENCODE_GO_CHAT_MODELS,
+    OPENCODE_GO_INFERENCE_ANTHROPIC_BASE, OPENCODE_GO_INFERENCE_MODELS_URL,
+    OPENCODE_GO_INFERENCE_OPENAI_BASE, OPENCODE_GO_MESSAGES_MODELS, OPENCODE_GO_MODELS_URL,
+    OPENCODE_GO_RESPONSES_MODELS, OPENCODE_SESSION_HEADER, OpenCodeGoAddress,
+    ProviderMigrationReport, SESSION_HEADER_OFF, default_session_header_for_endpoint,
+    effective_session_header, infer_transport, is_command_code_endpoint, is_opencode_go_endpoint,
+    opencode_go_address, opencode_go_transport_for_model, opencode_session_header_value,
+    session_header_for_endpoint, validate_session_header,
 };
 pub use self::provider_schedules::{
     BindingSchedule, BindingScheduleMode, CompiledBinding, CompiledRule, CompiledSchedules,
@@ -867,6 +870,11 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     if config.judge.max_tokens == 0 {
         errors.push("judge.max_tokens must be greater than 0".into());
     }
+    if !(1..=MAX_CHANGED_FILE_REJUDGES).contains(&config.judge.changed_file_rejudges) {
+        errors.push(format!(
+            "judge.changed_file_rejudges must be between 1 and {MAX_CHANGED_FILE_REJUDGES}"
+        ));
+    }
     errors.extend(tool_category_errors(&config.tool_categories));
     errors.extend(builtin_override_errors(&config.builtin_overrides));
     // pattern_tiers overrides (plan heuristic-tier-softening): unknown names
@@ -1569,6 +1577,13 @@ fn validate_provider_inventory(config: &ModelWardenConfig, errors: &mut Vec<Stri
                     "provider_accounts.{account_id}.transports.{transport_id}.endpoint must be set"
                 ));
             }
+            if let Some(raw_header) = transport.session_header.as_deref()
+                && let Err(err) = validate_session_header(raw_header)
+            {
+                errors.push(format!(
+                    "provider_accounts.{account_id}.transports.{transport_id}.session_header: {err}"
+                ));
+            }
             if let Some(auth) = &account.auth
                 && !auth.is_supported_for(&transport.format)
             {
@@ -1632,6 +1647,11 @@ fn validate_provider_inventory(config: &ModelWardenConfig, errors: &mut Vec<Stri
                 errors.extend(
                     overrides.validate(&format!("route.{route_name}[{index}].parameter_overrides")),
                 );
+            }
+            if let Some(raw_header) = provider.session_header.as_deref()
+                && let Err(err) = validate_session_header(raw_header)
+            {
+                errors.push(format!("route.{route_name}[{index}].session_header: {err}"));
             }
             let Some(provider_ref) = provider.provider_ref.as_deref() else {
                 if provider.validate_key_reference().is_err() {
@@ -1910,6 +1930,32 @@ mod tests {
         }
         let reloaded: ModelWardenConfig = serde_json::from_value(document).unwrap();
         assert!(!reloaded.judge.limit_left_out("context_messages"));
+    }
+
+    #[test]
+    fn changed_file_rejudges_default_and_bounds() {
+        let config = ModelWardenConfig::default_valid();
+        assert_eq!(config.judge.changed_file_action, ChangedFileAction::Rejudge);
+        assert_eq!(
+            config.judge.changed_file_rejudges,
+            DEFAULT_CHANGED_FILE_REJUDGES
+        );
+        // A file written before the setting existed reads the defaults.
+        let old: JudgeConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.changed_file_action, ChangedFileAction::Rejudge);
+        assert_eq!(old.changed_file_rejudges, DEFAULT_CHANGED_FILE_REJUDGES);
+        let ask: JudgeConfig = serde_json::from_str(r#"{"changed_file_action": "ask"}"#).unwrap();
+        assert_eq!(ask.changed_file_action, ChangedFileAction::Ask);
+        for (rejudges, valid) in [(0, false), (1, true), (5, true), (6, false)] {
+            let mut config = ModelWardenConfig::default_valid();
+            config.judge.changed_file_rejudges = rejudges;
+            let rejected = validate_config(&config).is_err_and(|error| {
+                error
+                    .to_string()
+                    .contains("judge.changed_file_rejudges must be between 1 and 5")
+            });
+            assert_eq!(rejected, !valid, "{rejudges}");
+        }
     }
 
     #[test]

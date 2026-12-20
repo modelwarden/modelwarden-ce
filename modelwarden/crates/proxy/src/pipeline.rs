@@ -633,7 +633,18 @@ struct JudgeStage {
     /// BUG-019-13: an executed script or file was modified/dirty from an earlier
     /// call in the same response batch without provable clean full inspection.
     batch_toctou_dirty: bool,
+    /// A file the judge was shown whose bytes differed on the re-read just
+    /// after the judge answered (`ReadCache::first_changed_since_read`).
+    changed_since_read: Option<String>,
 }
+
+// References and plain values only, so a re-judge reuses the same inputs.
+impl<C: ContextSinkCollector> Clone for JudgeStageInput<'_, C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<C: ContextSinkCollector> Copy for JudgeStageInput<'_, C> {}
 
 impl JudgeStage {
     fn not_selected(capacity: CapacityRecord) -> Self {
@@ -646,6 +657,7 @@ impl JudgeStage {
             cut_scripts: Vec::new(),
             rescue_gap: false,
             batch_toctou_dirty: false,
+            changed_since_read: None,
         }
     }
 }
@@ -4325,8 +4337,11 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         // Provenance travels with the outcome (plan T6 hardening): the
         // salvage tag comes from THIS evaluation's result, never from
         // engine-shared state that a concurrent evaluation could overwrite.
+        let mut changed_file_rejudges: u32 = 0;
+        let mut changed_file_stop = crate::judge_context::ChangedFileStop::AskConfigured;
+        let mut last_changed_file: Option<String> = None;
         let stage = if judge_selected {
-            self.judge_stage(JudgeStageInput {
+            let input = JudgeStageInput {
                 session_id,
                 tool_call,
                 config,
@@ -4338,8 +4353,42 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 chain_match: chain_match.as_ref().filter(|_| chain_to_judge),
                 origin,
                 evaluation_start: start,
-            })
-            .await
+            };
+            let mut stage = self.judge_stage(input).await;
+            while stage.changed_since_read.is_some()
+                && config.judge.changed_file_action == mw_core::config::ChangedFileAction::Rejudge
+            {
+                let max_rejudges = config
+                    .judge
+                    .changed_file_rejudges
+                    .clamp(1, mw_core::config::MAX_CHANGED_FILE_REJUDGES);
+                if changed_file_rejudges >= max_rejudges {
+                    changed_file_stop =
+                        crate::judge_context::ChangedFileStop::RejudgesUsed(changed_file_rejudges);
+                    break;
+                }
+                if !self.another_judge_attempt_fits(config) {
+                    changed_file_stop = crate::judge_context::ChangedFileStop::NoTimeLeft;
+                    break;
+                }
+                last_changed_file = stage.changed_since_read.clone();
+                changed_file_rejudges += 1;
+                changed_file_stop =
+                    crate::judge_context::ChangedFileStop::RejudgesUsed(changed_file_rejudges);
+                stage = self.judge_stage(input).await;
+                if stage
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.verdict.as_ref())
+                    .is_none()
+                {
+                    stage.changed_since_read = last_changed_file.clone();
+                    changed_file_stop = crate::judge_context::ChangedFileStop::AskConfigured;
+                    break;
+                }
+            }
+            let _ = last_changed_file;
+            stage
         } else {
             JudgeStage::not_selected(CapacityRecord::new(self.capacity_policy, start))
         };
@@ -4352,6 +4401,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             cut_scripts,
             rescue_gap,
             batch_toctou_dirty,
+            changed_since_read,
         } = stage;
         if let Some(observed) = observation {
             judge_observation = observed;
@@ -4603,6 +4653,19 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 final_action = FinalAction::Ask;
             }
         }
+        // A file the judge was shown changed before this verdict was used,
+        // and was not (or could no longer be) judged again: `Allow -> Ask`.
+        let changed_since_read_capped = changed_since_read.is_some()
+            && (judge_allowed
+                || (!config.audit_only && matches!(final_action, FinalAction::Allow)));
+        if changed_since_read_capped && let Some(path) = changed_since_read.as_deref() {
+            if judge_allowed && let Some(verdict) = judge_verdict.as_mut() {
+                crate::judge_context::cap_allow_on_changed_file(verdict, path, changed_file_stop);
+            }
+            if !config.audit_only && matches!(final_action, FinalAction::Allow) {
+                final_action = FinalAction::Ask;
+            }
+        }
         let arbitration_status = span_status_from_final_action(&format!("{final_action:?}"));
         self.trace_stages
             .push(arbitration_timer.finish(arbitration_status));
@@ -4694,6 +4757,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             &heuristic_verdict,
             capacity.skip == Some(CapacitySkip::KillSwitch),
         );
+        let judge_verdict_present = judge_verdict.is_some();
         let mut evaluation = Evaluation {
             repeat_floor,
             allocation_decision,
@@ -4752,6 +4816,14 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     (capped_kind(true), crate::judge_context::UNPLACED_SCRIPT_CAP),
                     (rescue_capped, crate::judge_context::RESCUE_GAP_CAP),
                     (batch_toctou_capped, "batch_toctou_cap"),
+                    (
+                        changed_since_read_capped,
+                        crate::judge_context::CHANGED_SINCE_READ_CAP,
+                    ),
+                    (
+                        changed_file_rejudges > 0 && judge_verdict_present,
+                        crate::judge_context::CHANGED_FILE_REJUDGED,
+                    ),
                 ]
                 .into_iter()
                 .filter_map(|(capped, label)| capped.then_some(label))
@@ -5284,6 +5356,20 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         }
     }
 
+    /// Whether one more judge attempt fits before this call's hard judge
+    /// deadline: a hook's arrival-anchored deadline must still hold a whole
+    /// judge reserve, so a re-judge never makes the proxy answer after the
+    /// time its plugin waits (`hook_budget_ms`). Other paths bound each
+    /// attempt on its own.
+    fn another_judge_attempt_fits(&self, config: &ModelWardenConfig) -> bool {
+        self.capacity_policy
+            .judge_hard_deadline
+            .is_none_or(|deadline| {
+                deadline.saturating_duration_since(tokio::time::Instant::now())
+                    >= CapacityPolicy::hook_reserve(config.judge.timeout_ms)
+            })
+    }
+
     /// The judge stage of one evaluation (plan §6.4): licence capacity, the
     /// judge context, then the judge call. It is its own heap-allocated
     /// future, so its state and its stack frame exist only while a call is
@@ -5354,6 +5440,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     cut_scripts: Vec::new(),
                     rescue_gap: false,
                     batch_toctou_dirty: false,
+                    changed_since_read: None,
                 };
             }
             #[cfg(test)]
@@ -5751,6 +5838,12 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                         &context.run_scripts,
                         &resolved_paths,
                     );
+                    let changed_since_read = match outcome.verdict.as_ref() {
+                        Some(verdict) if verdict.action != mw_core::types::JudgeAction::Deny => {
+                            reads.first_changed_since_read().await
+                        }
+                        _ => None,
+                    };
                     JudgeStage {
                         outcome: Some(outcome),
                         observation: Some(observed),
@@ -5760,6 +5853,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                         cut_scripts,
                         rescue_gap,
                         batch_toctou_dirty,
+                        changed_since_read,
                     }
                 }
                 None => {
@@ -5793,6 +5887,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                             cut_scripts: Vec::new(),
                             rescue_gap: false,
                             batch_toctou_dirty: false,
+                            changed_since_read: None,
                         }
                     } else {
                         // Non-hook hard-deadline expiry flows through normal
@@ -5810,6 +5905,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                             cut_scripts: Vec::new(),
                             rescue_gap: false,
                             batch_toctou_dirty: false,
+                            changed_since_read: None,
                         }
                     }
                 }
@@ -9302,7 +9398,7 @@ mod tests {
         // Protected system trees are hard-blocked before the judge. Use a
         // destructive project-tree deletion here so this test continues to
         // exercise the separate judge-tier rm policy.
-        let body = openai_tool_response("rm -rf /home/modelwarden-review");
+        let body = openai_tool_response("rm -rf /home/modelwarden-review/project");
         let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
         let config = config_from_json(json!({
             "heuristics_only": false,

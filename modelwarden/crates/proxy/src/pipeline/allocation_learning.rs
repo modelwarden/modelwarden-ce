@@ -57,6 +57,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     source.contains("cap")
                         || source.contains("kill_switch")
                         || source.contains("floor")
+                        || source.contains(crate::judge_context::CHANGED_FILE_REJUDGED)
                 });
         if post_judge_overridden {
             return;
@@ -479,5 +480,68 @@ mod tests {
                 "seed=0x5EED_0002_A110_C001 case={case} cmd={cmd:?} route={route:?} emitted learn_failed"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn changed_file_rejudged_is_never_learned_by_smart_mode() {
+        let config = smart_config();
+        let errors = Arc::new(Mutex::new(ErrorStore::new()));
+        let runtime = AllocationsRuntime::new(None, errors.clone());
+        let prepared = runtime
+            .prepare_config(config.allocations.clone(), chrono::Utc::now())
+            .await
+            .unwrap();
+        runtime.commit_config(prepared).unwrap();
+
+        let mut pipeline = SafetyPipeline::with_stages(
+            FixedHeuristic(HeuristicVerdict::Flag("fixture-flag".into())),
+            FixedJudge(allow_verdict()),
+            Arbitrator,
+            8,
+        );
+        pipeline.evaluation_origin = EvaluationOrigin::Runtime;
+        pipeline.error_store = Some(errors.clone());
+        pipeline.route_model = "route-default".into();
+        let snapshot = runtime
+            .capture_lookup_snapshot(&config.allocations)
+            .await
+            .unwrap();
+        let permit = runtime.begin_evaluation().await.unwrap();
+        let mut call = bash_tool("echo safe-rejudge-check");
+        call.name = "bash".into();
+        // Run with smart_mode=false to capture a real Evaluation without learning.
+        let mut scoped = pipeline.scope_allocations(snapshot, Some(permit), false);
+        let mut evaluation = scoped
+            .evaluate_with_context("trace-rejudge-check", "sess-rejudge", &call, &config, None)
+            .await;
+        drop(scoped);
+        assert!(evaluation.judge_verdict.is_some());
+        assert_eq!(evaluation.final_action, FinalAction::Allow);
+        evaluation.judge_verdict_source = Some(crate::judge_context::CHANGED_FILE_REJUDGED.into());
+
+        // Passing the changed_file_rejudged evaluation into learn_allocation_from_evaluation
+        // with smart_mode=true must never create or record an allocation.
+        let snapshot2 = runtime
+            .capture_lookup_snapshot(&config.allocations)
+            .await
+            .unwrap();
+        let permit2 = runtime.begin_evaluation().await.unwrap();
+        let mut scoped2 = pipeline.scope_allocations(snapshot2, Some(permit2), true);
+        scoped2
+            .learn_allocation_from_evaluation(
+                &evaluation,
+                "sess-rejudge",
+                &config,
+                true,
+                EvaluationOrigin::Runtime,
+                false,
+            )
+            .await;
+        let snap = runtime.snapshot().await;
+        assert!(
+            snap.snapshot.document.learning_candidates.is_empty()
+                && snap.snapshot.document.entries.is_empty(),
+            "changed_file_rejudged must never create a learned allocation"
+        );
     }
 }

@@ -214,6 +214,10 @@ impl ModelWardenConfig {
             post_quantum_key_exchange: transport
                 .post_quantum_key_exchange
                 .or(route_provider.post_quantum_key_exchange),
+            session_header: transport
+                .session_header
+                .clone()
+                .or_else(|| route_provider.session_header.clone()),
         })
     }
 
@@ -528,6 +532,7 @@ fn ensure_account_transport(
                 format: effective_format,
                 auth_style: provider.auth_style.clone().unwrap_or_default(),
                 post_quantum_key_exchange: provider.post_quantum_key_exchange,
+                session_header: provider.session_header.clone(),
             },
         );
         report.transports_created += 1;
@@ -708,9 +713,189 @@ pub fn opencode_go_address(endpoint: &str) -> Option<OpenCodeGoAddress> {
 }
 
 pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+pub const COMMAND_CODE_SESSION_HEADER: &str = "commandcode-session-id";
+pub const SESSION_HEADER_OFF: &str = "off";
+pub const MAX_SESSION_HEADER_NAME_LEN: usize = 64;
+
+const FORBIDDEN_SESSION_HEADER_PREFIXES: &[&str] = &[
+    "x-modelwarden-",
+    "x-mw-",
+    "sec-",
+    "proxy-",
+    "x-forwarded-",
+    "x-amz-",
+    "cf-",
+];
+
+const FORBIDDEN_SESSION_HEADER_NAMES: &[&str] = &[
+    "none",
+    "authorization",
+    "cookie",
+    "cookie2",
+    "set-cookie",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "chatgpt-account-id",
+    "www-authenticate",
+    "host",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "content-length",
+    "content-type",
+    "content-encoding",
+    "accept",
+    "accept-encoding",
+    "origin",
+    "referer",
+    "forwarded",
+    "via",
+    "x-real-ip",
+    "x-original-url",
+    "x-rewrite-url",
+    "anthropic-version",
+    "anthropic-beta",
+    "openai-beta",
+    "openai-organization",
+    "openai-project",
+    "mcp-protocol-version",
+];
 
 pub fn is_opencode_go_endpoint(endpoint: &str) -> bool {
     opencode_go_address(endpoint).is_some()
+}
+
+/// Exact match for Command Code's HTTPS API paths (`/provider/v1` and
+/// `/inference/v1`) on `api.commandcode.ai` without deceptive substrings or
+/// plain HTTP.
+pub fn is_command_code_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if !(url.port().is_none() || url.port() == Some(443)) {
+        return false;
+    }
+    if !url
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.commandcode.ai"))
+    {
+        return false;
+    }
+    let path = url.path();
+    ["/provider/v1", "/inference/v1"]
+        .iter()
+        .any(|base| path == *base || path.starts_with(&format!("{base}/")))
+}
+
+/// Built-in upstream session-ID header table for known providers.
+pub fn default_session_header_for_endpoint(endpoint: &str) -> Option<&'static str> {
+    if is_opencode_go_endpoint(endpoint) {
+        Some(OPENCODE_SESSION_HEADER)
+    } else if is_command_code_endpoint(endpoint) {
+        Some(COMMAND_CODE_SESSION_HEADER)
+    } else {
+        None
+    }
+}
+
+/// Validate and normalize a per-transport `session_header` value.
+/// Returns `Ok(None)` for blank (auto), `Ok(Some("off"))` to disable built-in
+/// defaults, or `Ok(Some(lowercase_name))` for a safe HTTP header name.
+pub fn validate_session_header(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.eq_ignore_ascii_case(SESSION_HEADER_OFF) {
+        return Ok(Some(SESSION_HEADER_OFF.to_string()));
+    }
+    if trimmed.len() > MAX_SESSION_HEADER_NAME_LEN {
+        return Err(format!(
+            "session_header must be at most {MAX_SESSION_HEADER_NAME_LEN} ASCII characters"
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return Err("session_header must start and end with an ASCII letter or digit".to_string());
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
+    {
+        return Err(
+            "session_header may contain only ASCII letters, digits, '-' and '_'".to_string(),
+        );
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if FORBIDDEN_SESSION_HEADER_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        || FORBIDDEN_SESSION_HEADER_NAMES.contains(&lower.as_str())
+    {
+        return Err(format!(
+            "session_header '{trimmed}' is reserved and cannot be used as a session header"
+        ));
+    }
+    Ok(Some(lower))
+}
+
+/// Effective upstream session-ID header name for `endpoint`, combining the
+/// built-in table with an optional operator override (`"off"` disables it;
+/// invalid overrides fail closed to `None`).
+pub fn effective_session_header(endpoint: &str, configured: Option<&str>) -> Option<String> {
+    match configured {
+        Some(raw) => match validate_session_header(raw) {
+            Ok(Some(value)) if value == SESSION_HEADER_OFF => None,
+            Ok(Some(value)) => Some(value),
+            Ok(None) => default_session_header_for_endpoint(endpoint).map(str::to_string),
+            Err(_) => None,
+        },
+        None => default_session_header_for_endpoint(endpoint).map(str::to_string),
+    }
+}
+
+fn sha256_session_digest(header_name: &str, machine_id: &str, session_id: &str) -> String {
+    use sha2::Digest as _;
+    let mut digest = sha2::Sha256::new();
+    if header_name == OPENCODE_SESSION_HEADER {
+        digest.update(b"modelwarden x-opencode-session v1\0");
+    } else {
+        digest.update(b"modelwarden session-header v1\0");
+        digest.update(header_name.as_bytes());
+        digest.update(b"\0");
+    }
+    digest.update(machine_id.as_bytes());
+    digest.update(b"\0");
+    digest.update(session_id.as_bytes());
+    digest.finalize()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Resolve `(header_name, digest_value)` for an upstream endpoint using the
+/// built-in provider table and optional per-transport `session_header` override.
+/// Returns `None` when no session header applies or `machine_id` is empty.
+pub fn session_header_for_endpoint(
+    endpoint: &str,
+    configured: Option<&str>,
+    machine_id: &str,
+    session_id: &str,
+) -> Option<(String, String)> {
+    let machine_id = machine_id.trim();
+    if machine_id.is_empty() {
+        return None;
+    }
+    let header_name = effective_session_header(endpoint, configured)?;
+    let value = sha256_session_digest(&header_name, machine_id, session_id);
+    Some((header_name, value))
 }
 
 /// Deterministic `x-opencode-session` value for an OpenCode Go endpoint:
@@ -723,22 +908,15 @@ pub fn opencode_session_header_value(
     machine_id: &str,
     session_id: &str,
 ) -> Option<String> {
-    use sha2::Digest as _;
     let machine_id = machine_id.trim();
     if machine_id.is_empty() || !is_opencode_go_endpoint(endpoint) {
         return None;
     }
-    let mut digest = sha2::Sha256::new();
-    digest.update(b"modelwarden x-opencode-session v1\0");
-    digest.update(machine_id.as_bytes());
-    digest.update(b"\0");
-    digest.update(session_id.as_bytes());
-    Some(
-        digest.finalize()[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    )
+    Some(sha256_session_digest(
+        OPENCODE_SESSION_HEADER,
+        machine_id,
+        session_id,
+    ))
 }
 
 fn transport_id(format: &ProviderFormat) -> String {
@@ -1573,6 +1751,7 @@ mod judge_chain_tests {
                         format: ProviderFormat::OpenAI,
                         auth_style: ProviderAuthStyle::Bearer,
                         post_quantum_key_exchange: None,
+                        session_header: None,
                     },
                 )]),
                 ..Default::default()
@@ -1611,5 +1790,243 @@ mod judge_chain_tests {
         config.route.get_mut("work").unwrap()[1].enabled = false;
         assert!(config.resolved_route_providers("work").unwrap().is_empty());
         assert_eq!(config.routes_with_all_bindings_disabled(), vec!["work"]);
+    }
+
+    #[test]
+    fn command_code_and_session_header_seeded_invariants() {
+        // Explicit positive and deceptive URL checks.
+        for valid in [
+            "https://api.commandcode.ai/provider/v1",
+            "https://api.commandcode.ai/provider/v1/chat/completions",
+            "https://API.COMMANDCODE.AI:443/provider/v1/responses",
+            "https://api.commandcode.ai/inference/v1",
+            "https://api.commandcode.ai/inference/v1/messages",
+        ] {
+            assert!(
+                is_command_code_endpoint(valid),
+                "expected match for {valid}"
+            );
+            assert_eq!(
+                default_session_header_for_endpoint(valid),
+                Some(COMMAND_CODE_SESSION_HEADER),
+                "expected Command Code header for {valid}"
+            );
+            assert_eq!(
+                effective_session_header(valid, Some("off")),
+                None,
+                "off must disable built-in header for {valid}"
+            );
+            assert_eq!(
+                effective_session_header(valid, Some("  ")),
+                Some(COMMAND_CODE_SESSION_HEADER.to_string()),
+                "blank must fall back to built-in header for {valid}"
+            );
+        }
+        for rejected in [
+            "http://api.commandcode.ai/provider/v1/chat/completions",
+            "https://api.commandcode.ai:8443/provider/v1/chat/completions",
+            "https://api.commandcode.ai.example.test/provider/v1",
+            "https://evil.example.test/api.commandcode.ai/provider/v1",
+            "https://api.commandcode.ai/provider/v10/chat/completions",
+            "https://api.commandcode.ai/other/v1",
+            "https://user@api.commandcode.ai/provider/v1",
+            "not-a-url",
+        ] {
+            assert!(
+                !is_command_code_endpoint(rejected),
+                "must reject {rejected}"
+            );
+            assert_eq!(
+                default_session_header_for_endpoint(rejected),
+                None,
+                "must not assign built-in header to {rejected}"
+            );
+        }
+
+        // OpenCode Go backward compatibility on digest value.
+        assert_eq!(
+            session_header_for_endpoint(
+                OPENCODE_GO_INFERENCE_OPENAI_BASE,
+                None,
+                "machine-alpha",
+                "ses-1",
+            ),
+            opencode_session_header_value(
+                OPENCODE_GO_INFERENCE_OPENAI_BASE,
+                "machine-alpha",
+                "ses-1",
+            )
+            .map(|v| (OPENCODE_SESSION_HEADER.to_string(), v))
+        );
+
+        // Distinct header names produce distinct digests (cross-provider isolation).
+        let (_, d_cc) = session_header_for_endpoint(
+            "https://api.commandcode.ai/provider/v1",
+            None,
+            "machine-alpha",
+            "ses-1",
+        )
+        .unwrap();
+        let (_, d_custom) = session_header_for_endpoint(
+            "https://api.example.test/v1",
+            Some("X-Custom-Session"),
+            "machine-alpha",
+            "ses-1",
+        )
+        .unwrap();
+        assert_ne!(d_cc, d_custom);
+        assert!(
+            session_header_for_endpoint(
+                "https://api.commandcode.ai/provider/v1",
+                None,
+                "   ",
+                "ses-1",
+            )
+            .is_none()
+        );
+
+        // Deterministic seeded property sweep (320 cases).
+        const SEED: u64 = 0x5345_5353_4844_5231;
+        let mut state = SEED;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let forbidden = [
+            "Authorization",
+            "cookie",
+            "Set-Cookie",
+            "x-api-key",
+            "api-key",
+            "x-modelwarden-session",
+            "x-mw-internal",
+            "Sec-Fetch-Site",
+            "Proxy-Authorization",
+            "X-Forwarded-For",
+            "x-amz-security-token",
+            "CF-Connecting-IP",
+            "host",
+            "connection",
+            "content-type",
+            "content-length",
+            "accept-encoding",
+            "origin",
+            "referer",
+            "anthropic-version",
+            "openai-beta",
+            "none",
+        ];
+        let invalid_shapes = [
+            "x-bad\r\nheader",
+            "x-bad\nheader",
+            "x-bad header",
+            "x-bad:val",
+            "-starts-dash",
+            "ends-dash-",
+            "_starts-under",
+            "has.dot",
+            "has/slash",
+        ];
+        let endpoints = [
+            "https://api.example.test/v1",
+            "https://api.commandcode.ai/provider/v1/chat/completions",
+            OPENCODE_GO_INFERENCE_OPENAI_BASE,
+            "http://api.commandcode.ai/provider/v1",
+        ];
+
+        for case in 0..320usize {
+            let pick = next_u64() as usize;
+            let ep = endpoints[pick % endpoints.len()];
+            match pick % 5 {
+                0 => {
+                    let bad = forbidden[(next_u64() as usize) % forbidden.len()];
+                    assert!(
+                        validate_session_header(bad).is_err(),
+                        "seed={SEED:#x} case={case}: forbidden '{bad}' must be rejected"
+                    );
+                    assert!(
+                        session_header_for_endpoint(ep, Some(bad), "machine-x", "sess-y").is_none(),
+                        "seed={SEED:#x} case={case}: invalid header '{bad}' must fail closed"
+                    );
+                }
+                1 => {
+                    let bad = if case % 2 == 0 {
+                        invalid_shapes[(next_u64() as usize) % invalid_shapes.len()].to_string()
+                    } else {
+                        "x".repeat(MAX_SESSION_HEADER_NAME_LEN + 1 + (case % 16))
+                    };
+                    assert!(
+                        validate_session_header(&bad).is_err(),
+                        "seed={SEED:#x} case={case}: invalid shape '{bad}' must be rejected"
+                    );
+                }
+                2 => {
+                    let off_variant = match case % 3 {
+                        0 => "off",
+                        1 => "OFF",
+                        _ => "  Off  ",
+                    };
+                    assert_eq!(
+                        validate_session_header(off_variant).unwrap(),
+                        Some(SESSION_HEADER_OFF.to_string()),
+                        "seed={SEED:#x} case={case}: off variant failed"
+                    );
+                    assert!(
+                        session_header_for_endpoint(ep, Some(off_variant), "machine-x", "sess-y")
+                            .is_none(),
+                        "seed={SEED:#x} case={case}: off must disable {ep}"
+                    );
+                }
+                _ => {
+                    let len = 4 + ((next_u64() as usize) % 24);
+                    let mut raw = String::from("X-");
+                    for i in 0..len {
+                        let c = match (next_u64() as usize) % 4 {
+                            0 => (b'a' + ((i + case) % 26) as u8) as char,
+                            1 => (b'A' + ((i + case) % 26) as u8) as char,
+                            2 => (b'0' + (i % 10) as u8) as char,
+                            _ => {
+                                if i + 1 == len {
+                                    'z'
+                                } else {
+                                    '-'
+                                }
+                            }
+                        };
+                        raw.push(c);
+                    }
+                    let expected = raw.to_ascii_lowercase();
+                    assert_eq!(
+                        validate_session_header(&raw).unwrap(),
+                        Some(expected.clone()),
+                        "seed={SEED:#x} case={case}: valid header '{raw}' failed"
+                    );
+                    let machine = format!("mach-{case}");
+                    let sess = format!("sess-{case}-secret");
+                    let (hdr, digest) =
+                        session_header_for_endpoint(ep, Some(&raw), &machine, &sess).unwrap();
+                    assert_eq!(hdr, expected);
+                    assert_eq!(digest.len(), 32);
+                    assert!(
+                        digest
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    );
+                    assert!(!digest.contains(&machine) && !digest.contains(&sess));
+                    let (_, digest_other_m) =
+                        session_header_for_endpoint(ep, Some(&raw), &format!("{machine}-2"), &sess)
+                            .unwrap();
+                    let (_, digest_other_s) =
+                        session_header_for_endpoint(ep, Some(&raw), &machine, &format!("{sess}-2"))
+                            .unwrap();
+                    assert_ne!(digest, digest_other_m);
+                    assert_ne!(digest, digest_other_s);
+                }
+            }
+        }
     }
 }

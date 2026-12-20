@@ -187,13 +187,15 @@ pub(crate) fn prepare_request(
 
     let mut headers = reqwest::header::HeaderMap::new();
     let _ = config;
-    if let Some(session_value) = mw_core::config::opencode_session_header_value(
+    if let Some((header_name, session_value)) = mw_core::config::session_header_for_endpoint(
         &resolved.endpoint,
+        resolved.session_header.as_deref(),
         "",
         &format!("judge:{}", resolved.model),
-    ) && let Ok(header_value) = reqwest::header::HeaderValue::from_str(&session_value)
+    ) && let Ok(hdr_name) = reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
+        && let Ok(header_value) = reqwest::header::HeaderValue::from_str(&session_value)
     {
-        headers.insert(mw_core::config::OPENCODE_SESSION_HEADER, header_value);
+        headers.insert(hdr_name, header_value);
     }
 
     PreparedJudgeRequest {
@@ -1340,6 +1342,74 @@ mod tests {
             json!({"model": "gpt-6.1-terra", "messages": []}),
         );
         assert!(prepared_openai.headers.is_empty());
+
+        let cc_judge = ProviderConfig {
+            name: "cc_judge".into(),
+            endpoint: "https://api.commandcode.ai/provider/v1/chat/completions".into(),
+            model: "deepseek-v4.1-flash".into(),
+            ..Default::default()
+        };
+        let prepared_cc = prepare_request(
+            &config,
+            &cc_judge,
+            false,
+            cc_judge.endpoint.clone(),
+            json!({"model": "deepseek-v4.1-flash", "messages": []}),
+        );
+        let (_, expected_cc) = mw_core::config::session_header_for_endpoint(
+            &cc_judge.endpoint,
+            None,
+            "ce-machine-test",
+            "judge:deepseek-v4.1-flash",
+        )
+        .expect("command code judge digest");
+        assert_eq!(expected_cc.len(), 32);
+        // Without a configured installation/machine ID, CE omits synthesized headers.
+        assert!(prepared_cc.headers.is_empty());
+
+        let cc_off = ProviderConfig {
+            session_header: Some("off".into()),
+            ..cc_judge.clone()
+        };
+        assert!(
+            mw_core::config::session_header_for_endpoint(
+                &cc_off.endpoint,
+                cc_off.session_header.as_deref(),
+                "ce-machine-test",
+                "judge:deepseek-v4.1-flash",
+            )
+            .is_none()
+        );
+        let prepared_cc_off = prepare_request(
+            &config,
+            &cc_off,
+            false,
+            cc_off.endpoint.clone(),
+            json!({"model": "deepseek-v4.1-flash", "messages": []}),
+        );
+        assert!(prepared_cc_off.headers.is_empty());
+
+        let custom_judge = ProviderConfig {
+            session_header: Some("X-Judge-Session".into()),
+            ..non_opencode
+        };
+        let (custom_name, custom_val) = mw_core::config::session_header_for_endpoint(
+            "https://api.openai.com/v1/chat/completions",
+            custom_judge.session_header.as_deref(),
+            "ce-machine-test",
+            "judge:gpt-6.1-terra",
+        )
+        .expect("custom judge session header");
+        assert_eq!(custom_name, "x-judge-session");
+        assert_eq!(custom_val.len(), 32);
+        let prepared_custom = prepare_request(
+            &config,
+            &custom_judge,
+            false,
+            "https://api.openai.com/v1/chat/completions".into(),
+            json!({"model": "gpt-6.1-terra", "messages": []}),
+        );
+        assert!(prepared_custom.headers.is_empty());
     }
 
     #[test]

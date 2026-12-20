@@ -614,6 +614,7 @@ mod failover_endpoints_tests {
                 ca_cert_path: None,
                 client_api_key_file: None,
                 pinned_cert_sha256: None,
+                share_approvals: false,
             },
             // Duplicate of manual failover with trailing slash -> must be deduplicated
             PeerNodeConfig {
@@ -624,6 +625,7 @@ mod failover_endpoints_tests {
                 ca_cert_path: None,
                 client_api_key_file: None,
                 pinned_cert_sha256: None,
+                share_approvals: false,
             },
             // Priority-1 load-balanced peer
             PeerNodeConfig {
@@ -634,6 +636,7 @@ mod failover_endpoints_tests {
                 ca_cert_path: Some(PathBuf::from("/etc/modelwarden/cluster-ca.pem")),
                 client_api_key_file: Some(peer_key_file.clone()),
                 pinned_cert_sha256: Some("a".repeat(64)),
+                share_approvals: false,
             },
             // Priority-2 standby peer
             PeerNodeConfig {
@@ -644,6 +647,7 @@ mod failover_endpoints_tests {
                 ca_cert_path: None,
                 client_api_key_file: None,
                 pinned_cert_sha256: None,
+                share_approvals: false,
             },
             // Disabled peer -> must be omitted
             PeerNodeConfig {
@@ -654,6 +658,7 @@ mod failover_endpoints_tests {
                 ca_cert_path: None,
                 client_api_key_file: None,
                 pinned_cert_sha256: None,
+                share_approvals: false,
             },
         ];
 
@@ -710,6 +715,7 @@ mod failover_endpoints_tests {
             ca_cert_path: None,
             client_api_key_file: None,
             pinned_cert_sha256: None,
+            share_approvals: false,
         }];
 
         let discovery = ClientDiscovery::default();

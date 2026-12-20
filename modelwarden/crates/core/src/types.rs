@@ -1021,6 +1021,10 @@ pub struct ProviderEntry {
     /// exchange (`X25519MLKEM768`). `None` inherits `proxy.tls.post_quantum_key_exchange`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_quantum_key_exchange: Option<bool>,
+    /// Optional per-transport session-ID header sent upstream (`None` = auto
+    /// built-in table, `"off"` = disabled, otherwise validated header name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_header: Option<String>,
     /// Resolved generation/sampling parameter overrides for this route binding
     /// (`provider_ref` catalog `default_parameters` overlaid by route
     /// `parameter_overrides`).

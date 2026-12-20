@@ -800,7 +800,7 @@ impl JudgeFileRefusal {
 
 /// What kind of read was unavailable, for
 /// [`JudgeContextCounts::unavailable_by_cause`]. Fixed labels only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JudgeUnavailableKind {
     /// A script the command invokes or executes (prompt hydration).
     Script,

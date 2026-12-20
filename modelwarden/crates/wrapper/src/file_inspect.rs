@@ -393,6 +393,11 @@ pub trait WrapperClient: Send + Sync {
         false
     }
 
+    /// Record a `(candidate_spelling, resolved_canonical)` alias observed when
+    /// admitting a path so `ReadCache::first_changed_since_read` can detect a
+    /// symlink or parent-directory swap between read and verdict.
+    fn note_resolved_path_alias(&self, _candidate: &Path, _canonical: &Path) {}
+
     /// Policy only: preserve the original request and do not confer a cached
     /// grant. Unknown/generic/remote implementations retain raw-path policy.
     async fn preflight_judge_request(

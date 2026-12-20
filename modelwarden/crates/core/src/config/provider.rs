@@ -166,6 +166,13 @@ pub struct ProviderTransportConfig {
     /// enterprise middleboxes without weakening any other connector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_quantum_key_exchange: Option<bool>,
+    /// Optional per-transport session-ID header sent upstream. `None` or blank
+    /// uses the built-in table (OpenCode Go -> `x-opencode-session`, Command Code
+    /// -> `commandcode-session-id`); `"off"` disables sending any session header;
+    /// any valid header name forwards the client's value or synthesizes a
+    /// per-machine, per-conversation digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_header: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -724,6 +731,10 @@ pub struct ProviderConfig {
     /// exchange (`X25519MLKEM768`). `None` inherits `proxy.tls.post_quantum_key_exchange`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_quantum_key_exchange: Option<bool>,
+    /// Optional per-provider session-ID header sent upstream (same semantics as
+    /// [`ProviderTransportConfig::session_header`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_header: Option<String>,
 }
 
 /// Written by hand: a derived `Default` would make every new binding disabled.
@@ -754,6 +765,7 @@ impl Default for ProviderConfig {
             parameter_overrides: None,
             models_dev_provider: None,
             post_quantum_key_exchange: None,
+            session_header: None,
         }
     }
 }
@@ -1399,6 +1411,16 @@ mod tests {
                 obj.insert(
                     "post_quantum_key_exchange".to_string(),
                     serde_json::json!(rng.next_bool()),
+                );
+            }
+            if rng.next_bool() {
+                obj.insert(
+                    "session_header".to_string(),
+                    serde_json::json!(if rng.next_bool() {
+                        "x-custom-session"
+                    } else {
+                        "off"
+                    }),
                 );
             }
             if rng.next_bool() {

@@ -278,7 +278,10 @@ fn pe_machine(head: &[u8]) -> Option<String> {
     )
 }
 
-type CacheKey = (u64, u64, u64, i64);
+#[cfg(unix)]
+type CacheKey = (u64, u64, u64, i64, i64, i64, i64);
+#[cfg(not(unix))]
+type CacheKey = (u64, u64, u64, u128);
 
 fn hash_cache() -> &'static Mutex<HashMap<CacheKey, String>> {
     static CACHE: OnceLock<Mutex<HashMap<CacheKey, String>>> = OnceLock::new();
@@ -403,7 +406,21 @@ pub fn facts_from_open_file(file: &File, canonical: &Path) -> io::Result<FileFac
     } else if size > MAX_HASHED_BYTES {
         (None, Some("too large to hash".to_string()))
     } else {
-        let key = identity.map(|(dev, ino)| (dev, ino, size, modified_unix_secs.unwrap_or(-1)));
+        #[cfg(unix)]
+        let key = identity.map(|(dev, ino)| {
+            use std::os::unix::fs::MetadataExt;
+            (
+                dev,
+                ino,
+                size,
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            )
+        });
+        #[cfg(not(unix))]
+        let key: Option<CacheKey> = None;
         let cached = key.and_then(|key| {
             hash_cache()
                 .lock()
@@ -534,5 +551,43 @@ mod tests {
     fn system_programs_have_a_root_owned_chain() {
         let canonical = Path::new("/bin/true").canonicalize().unwrap();
         assert!(root_owned_chain(&canonical), "{}", canonical.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_second_same_size_program_overwrite_updates_sha256() {
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("prog.elf");
+        let mut bytes_a = elf64(2, false);
+        bytes_a.resize(512, b'A');
+        let mut bytes_b = elf64(2, false);
+        bytes_b.resize(512, b'B');
+        assert_eq!(bytes_a.len(), bytes_b.len());
+
+        std::fs::write(&program, &bytes_a).unwrap();
+        let facts_a = facts_from_open_file(&File::open(&program).unwrap(), &program).unwrap();
+        let expected_a: String = Sha256::digest(&bytes_a)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(facts_a.sha256.as_deref(), Some(expected_a.as_str()));
+
+        // Overwrite in place keeping inode and exact byte length within the same second.
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&program)
+            .unwrap();
+        f.write_all(&bytes_b).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        let facts_b = facts_from_open_file(&File::open(&program).unwrap(), &program).unwrap();
+        let expected_b: String = Sha256::digest(&bytes_b)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(facts_b.sha256.as_deref(), Some(expected_b.as_str()));
+        assert_ne!(facts_a.sha256, facts_b.sha256);
     }
 }

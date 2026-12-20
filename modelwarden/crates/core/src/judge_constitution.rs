@@ -271,6 +271,8 @@ mod tests {
                 lists
             },
             share_file_contents: true,
+            changed_file_action: crate::config::ChangedFileAction::default(),
+            changed_file_rejudges: crate::config::DEFAULT_CHANGED_FILE_REJUDGES,
             always_ask_credential_egress: false,
             trusted_programs: Vec::new(),
             managed: None,

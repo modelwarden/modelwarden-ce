@@ -463,6 +463,23 @@ async fn run() -> Result<(), String> {
         return run_models_dev_import(args.config).await;
     }
 
+    if let Command::Check { command, tool } = &args.command {
+        let path = match args
+            .config
+            .clone()
+            .or_else(mw_core::config_paths::config_file_path)
+        {
+            Some(path) => path,
+            None => default_config_path()?,
+        };
+        let result = mw_proxy::command_check::check(&path, command, tool).await?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).map_err(|_| "Could not encode the check")?
+        );
+        return Ok(());
+    }
+
     if let Command::CheckAllocation {
         command,
         route,
@@ -1155,6 +1172,13 @@ enum Command {
         route: Option<String>,
         tool: String,
     },
+    /// `check [--config <path>] [--tool <name>] <command>`: what the
+    /// heuristics and arbitration decide for one command (`command_check`);
+    /// read-only, no judge, no audit, never serves.
+    Check {
+        command: String,
+        tool: String,
+    },
     AuthOpenAiLogin(AuthOpenAiLoginArgs),
     Doctor {
         action: mw_proxy::doctor::DoctorAction,
@@ -1299,6 +1323,9 @@ impl Args {
         }
         if args.first().is_some_and(|arg| arg == "models-dev") {
             return parse_models_dev_command(args.into_iter().skip(1));
+        }
+        if args.first().is_some_and(|arg| arg == "check") {
+            return parse_check_command(args.into_iter().skip(1));
         }
         if args.first().is_some_and(|arg| arg == "background") {
             return parse_background_command(args.into_iter().skip(1));
@@ -1630,6 +1657,56 @@ async fn run_background_command(
 ) -> Result<(), String> {
     let _ = background;
     Err("background execution is supported only on macOS in Community Edition".to_string())
+}
+
+fn parse_check_command<I>(args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut config = None;
+    let mut tool = None;
+    let mut command = None;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--config" | "-c" => config = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
+            "--tool" => tool = Some(next_value(&mut iter, &arg)?),
+            "--" => {
+                let rest: Vec<String> = iter.by_ref().collect();
+                if command.is_some() || rest.len() != 1 {
+                    return Err(
+                        "check takes one quoted command, e.g. mw-proxy check \"rm -rf /\"".into(),
+                    );
+                }
+                command = rest.into_iter().next();
+            }
+            other if other.starts_with('-') && command.is_none() => {
+                return Err(format!("unknown check argument: {other}"));
+            }
+            _ if command.is_some() => {
+                return Err(
+                    "check takes one quoted command, e.g. mw-proxy check \"rm -rf /\"".into(),
+                );
+            }
+            _ => command = Some(arg),
+        }
+    }
+    let command = command
+        .filter(|command| !command.trim().is_empty())
+        .ok_or("check needs a command, e.g. mw-proxy check \"rm -rf /\"")?;
+    Ok(Args {
+        command: Command::Check {
+            command,
+            tool: tool.unwrap_or_else(|| "bash".into()),
+        },
+        config,
+        host: None,
+        port: None,
+        help: false,
+        version: false,
+        init: false,
+        tui: false,
+    })
 }
 
 fn parse_models_dev_command<I>(args: I) -> Result<Args, String>
@@ -2579,6 +2656,7 @@ USAGE:
     mw-proxy background <install|start|stop|status|uninstall> --config <ABSOLUTE_PATH>
     mw-proxy models-dev import [--config <PATH>]
     mw-proxy mcp [--config <PATH>] [--server <NAME>] [-- <command...>]
+    mw-proxy check [--config <PATH>] [--tool <NAME>] <COMMAND>
     mw-proxy --check-allocation <COMMAND> [--config <PATH>] [--route <CANONICAL>] [--tool <NAME>]
 OPTIONS:
     -c, --config <PATH>       JSON configuration path [default: platform config dir]
@@ -2590,6 +2668,7 @@ OPTIONS:
     -h, --help                Print help
         --version             Print version and exit
         --check-allocation    Inspect saved exact, per-part and template matches without writes or execution
+                              (saved Smart Judge decisions only; `check` shows the safety decision)
         --route <KEY>         Include allocations scoped to this canonical route
         --tool <NAME>         Tool identity for allocation inspection [default: bash]
 

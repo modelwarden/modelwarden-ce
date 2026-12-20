@@ -502,6 +502,7 @@ mod tests {
                             format: ProviderFormat::OpenAI,
                             auth_style: Default::default(),
                             post_quantum_key_exchange: None,
+                            session_header: None,
                         },
                     ),
                     (
@@ -511,6 +512,7 @@ mod tests {
                             format: ProviderFormat::Anthropic,
                             auth_style: Default::default(),
                             post_quantum_key_exchange: None,
+                            session_header: None,
                         },
                     ),
                 ]),

@@ -546,6 +546,7 @@ fn provider_entries(
                 output_limit: None,
                 native_thinking_budgets: config.proxy.native_thinking_budgets,
                 post_quantum_key_exchange: provider.post_quantum_key_exchange,
+                session_header: provider.session_header.clone(),
                 parameter_overrides: provider.resolved_parameters.clone(),
             }
         })
@@ -1235,6 +1236,7 @@ async fn resolve_route_inner(
             native_thinking_budgets: config.proxy.native_thinking_budgets,
             transparent_forward: !config.enabled,
             post_quantum_key_exchange: p.post_quantum_key_exchange,
+            session_header: p.session_header.clone(),
             parameter_overrides: p.resolved_parameters.clone(),
         });
         // Configured > discovered (megaplan W1.2 priority chain): only fill
@@ -2037,6 +2039,7 @@ mod tests {
                 format: ProviderFormat::OpenAI,
                 auth_style: ProviderAuthStyle::None,
                 post_quantum_key_exchange: None,
+                session_header: None,
             },
         );
         config.provider_models.insert(
@@ -2838,6 +2841,7 @@ mod tests {
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         }
     }

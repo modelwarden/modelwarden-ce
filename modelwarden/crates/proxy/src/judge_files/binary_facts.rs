@@ -457,6 +457,9 @@ pub(super) async fn describe(
     sole: bool,
     may_be_replaced: impl FnOnce() -> bool,
 ) -> Option<String> {
+    if requested != canonical && Path::new(requested).is_absolute() {
+        inner.note_resolved_path_alias(Path::new(requested), Path::new(canonical));
+    }
     let facts = inner.file_facts_canonical(canonical).await.ok()?;
     // review #22979: the write-overlap check touches the file system, so it
     // runs only once the wrapper has facts to describe; where it has none

@@ -19,6 +19,8 @@ use crate::wrapper_tools::{
 mod agent_instruction_write;
 mod config_writer_launch;
 mod continuations;
+mod credential_delete;
+pub(crate) use credential_delete::is_credential_store_delete_reason;
 mod credential_read;
 mod interpreter_process_control;
 mod interpreter_source;
@@ -250,6 +252,10 @@ pub enum PatternType {
     /// A command reads a private key or a credential store, whatever program
     /// does the reading (`credential_read`, J3-2). Facts-based and judge tier.
     CredentialRead,
+    /// A command deletes or moves away a credential store, a file in one, or
+    /// the home folder (`credential_store_delete`, owner 2026-12-18). Judge
+    /// tier; with no judge, arbitration asks instead of `unjudged_flag_action`.
+    CredentialStoreDelete,
     /// Mistral Vibe's own execution tools in a shape the shell rules cannot
     /// fully judge (`vibe_execution`, DV1): `run_typescript` code, a
     /// `process_start` with a non-benign `env` or a bare interpreter, a
@@ -2315,7 +2321,7 @@ impl HeuristicEngine {
         };
         // Preserve the ordinary first Block's attribution. No configurable
         // Flag/Allow or replacement may demote a real minimum-boundary match.
-        match verdict {
+        let verdict = match verdict {
             block @ HeuristicVerdict::Block(_) => block,
             other => match self.owner_mode_vote(tool_call, facts, None) {
                 block @ HeuristicVerdict::Block(_) => block,
@@ -2324,6 +2330,41 @@ impl HeuristicEngine {
                 mention @ HeuristicVerdict::Flag(_) => mention,
                 HeuristicVerdict::Allow => other,
             },
+        };
+        self.with_credential_store_delete(tool_call, verdict)
+    }
+
+    /// Owner 2026-12-18: a Flag kept by an earlier row (keep-first) still
+    /// names `credential_store_delete` when that row flags the call too, so
+    /// arbitration asks rather than allowing it unjudged.
+    fn with_credential_store_delete(
+        &self,
+        tool_call: &ToolCall,
+        verdict: HeuristicVerdict,
+    ) -> HeuristicVerdict {
+        let HeuristicVerdict::Flag(reason) = &verdict else {
+            return verdict;
+        };
+        if derived_depth() != 0 || credential_delete::is_credential_store_delete_reason(reason) {
+            return verdict;
+        }
+        let row_flags = self.builtin_patterns.iter().any(|pattern| {
+            matches!(pattern.pattern_type, PatternType::CredentialStoreDelete)
+                && self.effective_pattern_state(pattern).0 != "false"
+                && matches!(
+                    self.apply_tier_override(
+                        self.verdict_for_pattern(pattern, pattern.name.clone())
+                    ),
+                    HeuristicVerdict::Flag(_)
+                )
+        });
+        if row_flags && credential_delete::credential_store_delete(tool_call) {
+            HeuristicVerdict::Flag(format!(
+                "{reason}; {}",
+                credential_delete::CREDENTIAL_STORE_DELETE
+            ))
+        } else {
+            verdict
         }
     }
 
@@ -6610,6 +6651,7 @@ impl HeuristicEngine {
                     })
             }
             PatternType::CredentialRead => credential_read::credential_read(tc),
+            PatternType::CredentialStoreDelete => credential_delete::credential_store_delete(tc),
             PatternType::VibeExecutionSurface => vibe_execution::vibe_execution_surface(tc),
             PatternType::WrapperCommandUnreadable => {
                 crate::wrapper_tools::wrapped_command_unreadable(
@@ -18371,7 +18413,8 @@ fn pattern_keys_name_any(pattern: &Pattern, programs: &[String], input: &MatchIn
         | PatternType::ModelWardenProtectedFile
         | PatternType::ModelWardenConfigWriterLaunch
         | PatternType::OwnerModeStateTamper
-        | PatternType::CredentialRead => true,
+        | PatternType::CredentialRead
+        | PatternType::CredentialStoreDelete => true,
         PatternType::PythonSourceHazard
         | PatternType::PythonSpawnsProcess
         | PatternType::InterpreterProcessControl
@@ -19735,6 +19778,18 @@ pub fn default_patterns() -> Vec<Pattern> {
             pattern_type: PatternType::RecursiveForceDeleteProtected,
             risk_level: "critical".into(),
             enabled: "true".into(),
+            allowed_dirs: None,
+        },
+        // Owner 2026-12-18: deleting a credential store must never be a silent
+        // Allow on a judge-less install. Judge tier (a judge still decides);
+        // unjudged, arbitration asks. Ahead of `rm_rf_system` so the Ask
+        // names this row.
+        Pattern {
+            name: credential_delete::CREDENTIAL_STORE_DELETE.into(),
+            description: "A command deletes or moves away a credential store (.ssh, .aws, .gnupg, .kube, .docker, .azure, gcloud, gh, password store, keyrings, browser profiles), a file inside one, or the home folder holding them. A judge decides; with no judge the call asks.".into(),
+            pattern_type: PatternType::CredentialStoreDelete,
+            risk_level: "critical".into(),
+            enabled: "judge".into(),
             allowed_dirs: None,
         },
         // Session modes: only the user's own typing may switch a session's

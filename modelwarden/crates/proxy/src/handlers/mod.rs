@@ -114,17 +114,21 @@ async fn load_or_create_opencode_go_id(config_path: &std::path::Path) -> Option<
         .then(|| stored.to_owned())
 }
 
-/// Supply the installation's derived OpenCode Go session when the client has
-/// left the header unset. Initialize the local identity only when needed.
+/// Supply the installation's derived session-ID header (OpenCode Go, Command
+/// Code, or a custom per-transport `session_header`) when the client has left
+/// it unset. Initialize the local identity only when needed.
 pub(crate) async fn upstream_headers(
     state: &crate::server::AppState,
     entry: &mw_core::types::ProviderEntry,
     headers: axum::http::HeaderMap,
     body: &serde_json::Value,
 ) -> axum::http::HeaderMap {
-    if headers.contains_key(crate::forward::OPENCODE_SESSION_HEADER)
-        || !mw_core::config::is_opencode_go_endpoint(&entry.endpoint)
-    {
+    let Some(header_name) =
+        mw_core::config::effective_session_header(&entry.endpoint, entry.session_header.as_deref())
+    else {
+        return headers;
+    };
+    if headers.contains_key(header_name.as_str()) {
         return headers;
     }
 
@@ -151,7 +155,7 @@ pub(crate) async fn upstream_headers(
         return headers;
     };
     let session_id = crate::response::session_id_from_headers(&headers, &entry.model, body);
-    crate::forward::with_opencode_session(entry, headers, installation_id, &session_id)
+    crate::forward::with_transport_session(entry, headers, installation_id, &session_id)
 }
 
 pub(crate) fn classify_excluded_bindings(

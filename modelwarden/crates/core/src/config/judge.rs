@@ -16,6 +16,27 @@ fn default_review_policy() -> JudgeReviewPolicy {
     JudgeReviewPolicy::FlaggedOnly
 }
 
+/// What happens when a file the judge was shown has changed by the time its
+/// Allow would be used (another writer edited, replaced or deleted it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangedFileAction {
+    /// Judge the call again on the new bytes, at most
+    /// `judge.changed_file_rejudges` times, then ask.
+    #[default]
+    Rejudge,
+    /// Ask at once.
+    Ask,
+}
+
+/// The default and the bounds of `judge.changed_file_rejudges`.
+pub const DEFAULT_CHANGED_FILE_REJUDGES: u32 = 2;
+pub const MAX_CHANGED_FILE_REJUDGES: u32 = 5;
+
+fn default_changed_file_rejudges() -> u32 {
+    DEFAULT_CHANGED_FILE_REJUDGES
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedJudgeConfig {
     #[serde(default)]
@@ -202,6 +223,17 @@ pub struct JudgeConfig {
     /// shared text is redacted either way. Omitted means on.
     #[serde(default = "default_true")]
     pub share_file_contents: bool,
+
+    /// A file the judge was shown changed before its Allow was used: judge
+    /// again ([`ChangedFileAction::Rejudge`], the default) or ask at once.
+    #[serde(default)]
+    pub changed_file_action: ChangedFileAction,
+
+    /// How many times a call is judged again after such a change before it
+    /// becomes an Ask, 1 to [`MAX_CHANGED_FILE_REJUDGES`]. Omitted means
+    /// [`DEFAULT_CHANGED_FILE_REJUDGES`].
+    #[serde(default = "default_changed_file_rejudges")]
+    pub changed_file_rejudges: u32,
 
     /// Always ask before a credential leaves the machine, even after the user
     /// approved it in the conversation (owner 2026-10-27, Reviewer/Judge #3385).
@@ -653,6 +685,8 @@ impl Default for JudgeConfig {
             legacy_allowed_prefixes: Vec::new(),
             read_lists: ReadLists::default(),
             share_file_contents: true,
+            changed_file_action: ChangedFileAction::default(),
+            changed_file_rejudges: default_changed_file_rejudges(),
             always_ask_credential_egress: false,
             trusted_programs: Vec::new(),
             managed: None,

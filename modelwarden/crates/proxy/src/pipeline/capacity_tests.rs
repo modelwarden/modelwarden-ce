@@ -504,7 +504,23 @@ async fn waiting_permit_is_acquired_after_hydration() {
         Some(LicenseCapacityOutcome::GrantedAfterWait)
     );
     assert!(capacity.license_queue_wait_ms.is_some());
-    assert_eq!(wrapper.seen().len(), seen.len(), "no second hydration");
+    // No second hydration: the only reads after the queue are the re-reads
+    // that prove each file the judge was shown is unchanged before its Allow
+    // is used, at most one per hydration read, and they hold no judge permit
+    // (BUG-019-07: no disk I/O under a scarce slot).
+    let after = wrapper.seen();
+    let rechecks = &after[seen.len()..];
+    assert!(
+        !rechecks.is_empty() && rechecks.len() <= seen.len(),
+        "one re-read per file shown: {after:?}"
+    );
+    for snapshot in rechecks {
+        assert_eq!(
+            snapshot.active_permits, 0,
+            "re-read under a permit: {after:?}"
+        );
+        assert_eq!(snapshot.waiting_live, 0, "{after:?}");
+    }
 }
 
 #[tokio::test]

@@ -2599,6 +2599,11 @@ impl JudgeFileGuard<'_> {
                 })
         });
         if contained && additional.is_none() {
+            if let Some(real) = canonical.as_deref()
+                && real != candidate.as_path()
+            {
+                self.inner.note_resolved_path_alias(&candidate, real);
+            }
             #[cfg(windows)]
             if !Path::new(requested).is_absolute() {
                 self.admit_windows_relative(requested)?;
@@ -2657,6 +2662,9 @@ impl JudgeFileGuard<'_> {
             // This exact final spelling is the path the no-follow primitive
             // will open, even if the original alias changed during discovery.
             self.admit(path)?;
+            if canonical.as_path() != candidate.as_path() {
+                self.inner.note_resolved_path_alias(&candidate, canonical);
+            }
             // Round 3, A (review #15361/#15366 (7), review #15363 (1)/#15367
             // (7)): a file in a shared temporary folder that is only passed
             // on (by a shown script to a program, or by the call to a script)

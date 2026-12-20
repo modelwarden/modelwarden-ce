@@ -393,6 +393,10 @@ impl WrapperClient for BatchFileOverlayWrapper<'_> {
         self.inner.is_remote()
     }
 
+    fn note_resolved_path_alias(&self, candidate: &Path, canonical: &Path) {
+        self.inner.note_resolved_path_alias(candidate, canonical);
+    }
+
     async fn preflight_judge_request(
         &self,
         request: &JudgeToolRequest,

@@ -2942,6 +2942,8 @@ pub(crate) fn apply_client_headers_and_auth(
 ) -> reqwest::RequestBuilder {
     let merge_beta = matches!(material, Some(ProviderAuthMaterial::ClaudeSubscription(_)));
     let managed = provider_managed_headers(entry);
+    let allowed_session_header =
+        mw_core::config::effective_session_header(&entry.endpoint, entry.session_header.as_deref());
     let nominated = connection_nominated_headers(client_headers);
     let mut client_betas: Vec<&str> = Vec::new();
     for (name, value) in client_headers {
@@ -2954,7 +2956,19 @@ pub(crate) fn apply_client_headers_and_auth(
             }
             continue;
         }
-        if forwards_client_header_for_format(name, &entry.format, &managed) {
+        let is_transport_session = allowed_session_header
+            .as_deref()
+            .is_some_and(|allowed| name.as_str().eq_ignore_ascii_case(allowed))
+            && !is_modelwarden_header(name)
+            && name != header::AUTHORIZATION
+            && name != header::COOKIE
+            && name != header::SET_COOKIE
+            && name != header::ACCEPT_ENCODING
+            && !managed
+                .iter()
+                .any(|stripped| name.as_str().eq_ignore_ascii_case(stripped));
+        if forwards_client_header_for_format(name, &entry.format, &managed) || is_transport_session
+        {
             request = request.header(name, value);
         }
     }
@@ -3373,35 +3387,55 @@ pub(crate) fn apply_chatgpt_subscription_headers(
 
 /// OpenCode Go routes each request by the client's session and refuses one
 /// without this header (400 `MissingSessionID`).
+#[cfg(test)]
 pub(crate) const OPENCODE_SESSION_HEADER: &str = mw_core::config::OPENCODE_SESSION_HEADER;
 
-/// The headers for an OpenCode Go binding: OpenCode and pi send
-/// `x-opencode-session` only when they talk to opencode.ai directly, and a
-/// client's own value is forwarded unchanged. A request without one gets a
-/// digest of this installation's machine identity and the request's session:
-/// the same for one conversation, different on every machine, and never the
-/// raw session or machine id (ModelWarden's own headers stay local). Without a
-/// machine identity no value is added, since one shared by every installation
-/// is worse than OpenCode's own refusal.
-pub(crate) fn with_opencode_session(
+/// Resolve and attach the transport's effective session-ID header (built-in
+/// table for OpenCode Go / Command Code, or operator-configured
+/// `entry.session_header`; `"off"` disables it). A client's own value for the
+/// resolved header is preserved unchanged; otherwise a deterministic per-machine,
+/// per-conversation SHA-256 hex digest is attached. Without a machine identity
+/// no value is added.
+pub(crate) fn with_transport_session(
     entry: &ProviderEntry,
     mut headers: HeaderMap,
     machine_id: &str,
     session_id: &str,
 ) -> HeaderMap {
-    if headers.contains_key(OPENCODE_SESSION_HEADER) {
-        return headers;
-    }
-    let Some(value) =
-        mw_core::config::opencode_session_header_value(&entry.endpoint, machine_id, session_id)
+    let Some(header_name) =
+        mw_core::config::effective_session_header(&entry.endpoint, entry.session_header.as_deref())
     else {
         return headers;
     };
+    let Ok(hdr_name) = HeaderName::from_bytes(header_name.as_bytes()) else {
+        return headers;
+    };
+    if headers.contains_key(&hdr_name) {
+        return headers;
+    }
+    let Some((_, value)) = mw_core::config::session_header_for_endpoint(
+        &entry.endpoint,
+        entry.session_header.as_deref(),
+        machine_id,
+        session_id,
+    ) else {
+        return headers;
+    };
     headers.insert(
-        OPENCODE_SESSION_HEADER,
+        hdr_name,
         HeaderValue::from_str(&value).expect("hex is a valid header value"),
     );
     headers
+}
+
+#[cfg(test)]
+pub(crate) fn with_opencode_session(
+    entry: &ProviderEntry,
+    headers: HeaderMap,
+    machine_id: &str,
+    session_id: &str,
+) -> HeaderMap {
+    with_transport_session(entry, headers, machine_id, session_id)
 }
 
 /// Header names that the proxy will set itself for the given provider. We
@@ -4670,6 +4704,7 @@ mod tests {
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         }
     }
@@ -4769,6 +4804,123 @@ mod tests {
             "a client without a session header"
         );
         assert_eq!(opencode_session(&first), opencode_session(&again));
+    }
+
+    #[tokio::test]
+    async fn command_code_and_custom_session_headers_are_scoped_per_transport() {
+        let config = mw_core::config::ModelWardenConfig::default_valid();
+        let state = crate::server::test_state(config);
+        let body = serde_json::json!({"model": "deepseek", "messages": []});
+        let cc_hdr = HeaderName::from_static(mw_core::config::COMMAND_CODE_SESSION_HEADER);
+        let custom_hdr = HeaderName::from_static("x-custom-session");
+
+        // Command Code built-in header attached automatically on /provider/v1 and /inference/v1.
+        for ep in [
+            "https://api.commandcode.ai/provider/v1/chat/completions",
+            "https://api.commandcode.ai/inference/v1",
+        ] {
+            let entry = provider_entry(ep.into(), "cc-key");
+            let mut client_hdrs = HeaderMap::new();
+            client_hdrs.insert("x-modelwarden-session", HeaderValue::from_static("ses-cc"));
+            let prepared =
+                crate::handlers::upstream_headers(&state, &entry, client_hdrs, &body).await;
+            let val = prepared
+                .get(&cc_hdr)
+                .and_then(|v| v.to_str().ok())
+                .expect("commandcode-session-id must be set");
+            assert_eq!(val.len(), 32);
+            let built = apply_client_headers_and_auth(
+                reqwest::Client::new().post(ep),
+                &entry,
+                &prepared,
+                None,
+                &[],
+            )
+            .build()
+            .unwrap();
+            assert_eq!(
+                built.headers().get(&cc_hdr).and_then(|v| v.to_str().ok()),
+                Some(val)
+            );
+
+            // Client's own CommandCode-Session-Id is preserved unchanged.
+            let mut own = HeaderMap::new();
+            own.insert(&cc_hdr, HeaderValue::from_static("client-cc-session"));
+            let kept = crate::handlers::upstream_headers(&state, &entry, own, &body).await;
+            let built_kept = apply_client_headers_and_auth(
+                reqwest::Client::new().post(ep),
+                &entry,
+                &kept,
+                None,
+                &[],
+            )
+            .build()
+            .unwrap();
+            assert_eq!(
+                built_kept
+                    .headers()
+                    .get(&cc_hdr)
+                    .and_then(|v| v.to_str().ok()),
+                Some("client-cc-session")
+            );
+
+            // session_header: "off" disables synthesizing commandcode-session-id.
+            let mut disabled = entry.clone();
+            disabled.session_header = Some("off".into());
+            let off_hdrs =
+                crate::handlers::upstream_headers(&state, &disabled, HeaderMap::new(), &body).await;
+            assert!(off_hdrs.get(&cc_hdr).is_none());
+        }
+
+        // Custom session_header reaches ONLY the configured transport, never unrelated providers.
+        let mut custom_entry = provider_entry("https://custom.example.test/v1".into(), "k");
+        custom_entry.session_header = Some("X-Custom-Session".into());
+        let prepared_custom =
+            crate::handlers::upstream_headers(&state, &custom_entry, HeaderMap::new(), &body).await;
+        let built_custom = apply_client_headers_and_auth(
+            reqwest::Client::new().post("https://custom.example.test/v1"),
+            &custom_entry,
+            &prepared_custom,
+            None,
+            &[],
+        )
+        .build()
+        .unwrap();
+        assert!(built_custom.headers().get(&custom_hdr).is_some());
+
+        let unrelated = provider_entry("https://unrelated.example.test/v1".into(), "k");
+        let built_unrelated = apply_client_headers_and_auth(
+            reqwest::Client::new().post("https://unrelated.example.test/v1"),
+            &unrelated,
+            &prepared_custom,
+            None,
+            &[],
+        )
+        .build()
+        .unwrap();
+        assert!(built_unrelated.headers().get(&custom_hdr).is_none());
+        assert!(built_unrelated.headers().get(&cc_hdr).is_none());
+
+        // Forbidden header configured directly on entry must never bypass allowlist.
+        let mut bad_entry = provider_entry("https://custom.example.test/v1".into(), "k");
+        bad_entry.session_header = Some("authorization".into());
+        let mut bad_client = HeaderMap::new();
+        bad_client.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer evil"),
+        );
+        bad_client.insert(header::COOKIE, HeaderValue::from_static("mw_session=evil"));
+        let built_bad = apply_client_headers_and_auth(
+            reqwest::Client::new().post("https://custom.example.test/v1"),
+            &bad_entry,
+            &bad_client,
+            None,
+            &[],
+        )
+        .build()
+        .unwrap();
+        assert!(built_bad.headers().get(header::AUTHORIZATION).is_none());
+        assert!(built_bad.headers().get(header::COOKIE).is_none());
     }
 
     #[test]
@@ -7873,6 +8025,7 @@ mod tests {
             native_thinking_budgets: false,
             thinking_rounding: Default::default(),
             post_quantum_key_exchange: None,
+            session_header: None,
             parameter_overrides: None,
         };
         let test_client = reqwest::Client::new();

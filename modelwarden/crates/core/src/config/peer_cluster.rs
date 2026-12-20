@@ -41,6 +41,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn default_peer_priority() -> u32 {
     2
 }
@@ -149,6 +153,9 @@ pub struct PeerNodeConfig {
     /// leaf certificate DER (populated automatically by `mwpair_...` pairing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_cert_sha256: Option<String>,
+    /// Opt-in flag to mirror pending approval prompts to/from this peer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub share_approvals: bool,
 }
 
 impl PeerNodeConfig {
@@ -178,6 +185,9 @@ pub struct PeerClusterConfig {
     pub scopes: PeerSyncScopes,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<PeerNodeConfig>,
+    /// Inbound-only peer node IDs explicitly opted in for linked pending approvals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub share_approvals_inbound_peers: Vec<String>,
 }
 
 impl Default for PeerClusterConfig {
@@ -191,6 +201,7 @@ impl Default for PeerClusterConfig {
             shared_secret_file: None,
             scopes: PeerSyncScopes::default(),
             peers: Vec::new(),
+            share_approvals_inbound_peers: Vec::new(),
         }
     }
 }
@@ -453,6 +464,49 @@ impl PeerClusterConfig {
         *self == Self::default()
     }
 
+    /// True when this proxy has opted in to linked approvals for the given peer
+    /// (checking enabled outbound peers first, then inbound-only opt-ins).
+    /// Always `false` when `self.enabled` is `false`.
+    pub fn shares_approvals_with(&self, peer_id: Option<&str>, remote_node_id: &str) -> bool {
+        self.shares_approvals_with_alias(peer_id, remote_node_id, None)
+    }
+
+    /// Like [`Self::shares_approvals_with`], also considering a recorded
+    /// `remote_node_id -> local_peer_id` alias.
+    pub fn shares_approvals_with_alias(
+        &self,
+        peer_id: Option<&str>,
+        remote_node_id: &str,
+        alias_peer_id: Option<&str>,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let outbound_match = self.peers.iter().any(|peer| {
+            peer.enabled
+                && peer.share_approvals
+                && (peer_id.is_some_and(|id| peer.id == id)
+                    || alias_peer_id.is_some_and(|id| peer.id == id)
+                    || (!remote_node_id.is_empty() && peer.id == remote_node_id))
+        });
+        if outbound_match {
+            return true;
+        }
+        !remote_node_id.is_empty()
+            && self
+                .share_approvals_inbound_peers
+                .iter()
+                .any(|id| id == remote_node_id)
+    }
+
+    /// True when peer coordination is enabled and at least one outbound or
+    /// inbound-only peer has linked approvals enabled.
+    pub fn any_approval_link_enabled(&self) -> bool {
+        self.enabled
+            && (self.peers.iter().any(|p| p.enabled && p.share_approvals)
+                || !self.share_approvals_inbound_peers.is_empty())
+    }
+
     /// Resolve the shared cluster secret file path: uses `shared_secret_file`
     /// when configured (resolved relative to `config_dir` if relative), or
     /// `config_dir.join(PEER_CLUSTER_SECRET_FILE)` by default.
@@ -563,6 +617,23 @@ impl PeerClusterConfig {
                         "{prefix}.pinned_cert_sha256 requires an https:// base_url"
                     ));
                 }
+            }
+        }
+        if self.share_approvals_inbound_peers.len() > 64 {
+            errors.push(
+                "proxy.peer_cluster.share_approvals_inbound_peers must contain at most 64 entries"
+                    .into(),
+            );
+        }
+        let mut seen_inbound_share = HashSet::new();
+        for (index, inbound_id) in self.share_approvals_inbound_peers.iter().enumerate() {
+            let prefix = format!("proxy.peer_cluster.share_approvals_inbound_peers[{index}]");
+            if !is_valid_peer_node_id(inbound_id) {
+                errors.push(format!(
+                    "{prefix} must be 1..=64 ASCII [A-Za-z0-9._-] characters"
+                ));
+            } else if !seen_inbound_share.insert(inbound_id.as_str()) {
+                errors.push(format!("{prefix} {inbound_id:?} is duplicated"));
             }
         }
         errors
@@ -1562,6 +1633,7 @@ mod tests {
                 format: ProviderFormat::OpenAI,
                 auth_style: ProviderAuthStyle::Bearer,
                 post_quantum_key_exchange: Some(rng.next_bool()),
+                session_header: rng.next_bool().then(|| "x-peer-session".to_string()),
             },
         );
         if use_ref {
@@ -1892,6 +1964,7 @@ mod tests {
                 ca_cert_path: Some(PathBuf::from("/etc/mw/ca.pem")),
                 client_api_key_file: Some(PathBuf::from("/etc/mw/peer1.key")),
                 pinned_cert_sha256: None,
+                share_approvals: false,
             }],
             ..PeerClusterConfig::default()
         };
@@ -1937,6 +2010,7 @@ mod tests {
                 ca_cert_path: None,
                 client_api_key_file: None,
                 pinned_cert_sha256: None,
+                share_approvals: false,
             }];
             assert!(
                 !bad.validate().is_empty(),
@@ -1955,6 +2029,7 @@ mod tests {
                     ca_cert_path: None,
                     client_api_key_file: None,
                     pinned_cert_sha256: None,
+                    share_approvals: false,
                 },
                 PeerNodeConfig {
                     id: "dup".into(),
@@ -1964,6 +2039,7 @@ mod tests {
                     ca_cert_path: None,
                     client_api_key_file: None,
                     pinned_cert_sha256: None,
+                    share_approvals: false,
                 },
             ],
             ..PeerClusterConfig::default()
@@ -1980,6 +2056,7 @@ mod tests {
                 ca_cert_path: None,
                 client_api_key_file: None,
                 pinned_cert_sha256: None,
+                share_approvals: false,
             }],
             ..PeerClusterConfig::default()
         };
@@ -2005,6 +2082,7 @@ mod tests {
                     ca_cert_path: None,
                     client_api_key_file: None,
                     pinned_cert_sha256: None,
+                    share_approvals: false,
                 }],
                 ..PeerClusterConfig::default()
             };
@@ -2531,6 +2609,7 @@ mod tests {
                 ca_cert_path: None,
                 client_api_key_file: None,
                 pinned_cert_sha256: Some(valid_fp.clone()),
+                share_approvals: false,
             }],
             ..PeerClusterConfig::default()
         };
@@ -2544,6 +2623,7 @@ mod tests {
             ca_cert_path: None,
             client_api_key_file: None,
             pinned_cert_sha256: None,
+            share_approvals: false,
         };
         let encoded = serde_json::to_value(&plain).unwrap();
         assert!(encoded.get("pinned_cert_sha256").is_none());
@@ -2562,6 +2642,7 @@ mod tests {
                     ca_cert_path: None,
                     client_api_key_file: None,
                     pinned_cert_sha256: Some(fp),
+                    share_approvals: false,
                 }],
                 ..PeerClusterConfig::default()
             };

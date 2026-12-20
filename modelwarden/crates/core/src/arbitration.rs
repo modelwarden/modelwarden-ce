@@ -116,6 +116,10 @@ pub fn arbitrate(
 
         HeuristicVerdict::Flag(reason) => {
             let self_protection = crate::self_protection::is_self_protection_rule_reason(reason);
+            // Owner 2026-12-18: a credential-store delete never collapses to
+            // a silent Allow when no judge ran; it asks (Audit-only still
+            // waives it like any ordinary Ask).
+            let ask_when_unjudged = crate::heuristic::is_credential_store_delete_reason(reason);
 
             // No judge verdict: distinguish "never consulted" (heuristics_only,
             // empty chain, stage skipped — the unjudged_flag_action knob owns
@@ -128,7 +132,7 @@ pub fn arbitrate(
             if judge.is_none() && !judge_consulted {
                 let (action, score) = match unjudged_flag_action {
                     crate::config::heuristics::UnjudgedFlagAction::Allow => {
-                        if self_protection {
+                        if self_protection || ask_when_unjudged {
                             (FinalAction::Ask, 0.5)
                         } else {
                             (FinalAction::Allow, 0.4)
@@ -709,6 +713,69 @@ mod tests {
         );
         assert_eq!(action, FinalAction::Allow);
         assert!((score - 0.4).abs() < 1e-10);
+    }
+
+    /// Owner 2026-12-18: an unjudged credential-store delete asks under the
+    /// default knob (plain, decorated or in a composite reason); a stricter
+    /// knob stays stricter, a judge verdict still decides, and Audit-only
+    /// waives it like any ordinary Ask.
+    #[test]
+    fn unjudged_credential_store_delete_asks_instead_of_allowing() {
+        for reason in [
+            "credential_store_delete",
+            "credential_store_delete [inside sudo]",
+            "rm_rf_system; credential_store_delete",
+        ] {
+            let h = HeuristicVerdict::Flag(reason.into());
+            let (action, _) = arbitrate(
+                &h,
+                None,
+                &test_thresholds(),
+                false,
+                false,
+                UnjudgedFlagAction::Allow,
+            );
+            assert_eq!(action, FinalAction::Ask, "{reason}");
+            let (action, _) = arbitrate(
+                &h,
+                None,
+                &test_thresholds(),
+                false,
+                false,
+                UnjudgedFlagAction::Deny,
+            );
+            assert!(matches!(action, FinalAction::Deny(_)), "{reason}");
+            let (action, _) = arbitrate(
+                &h,
+                None,
+                &test_thresholds(),
+                true,
+                false,
+                UnjudgedFlagAction::Allow,
+            );
+            assert_eq!(action, FinalAction::Allow, "audit-only: {reason}");
+        }
+        let h = HeuristicVerdict::Flag("credential_store_delete".into());
+        let allow = JudgeVerdict {
+            action: JudgeAction::Allow,
+            confidence: 0.95,
+            risk_level: RiskLevel::Low,
+            reasoning: "the user asked to reset the folder".into(),
+            concerns: vec![],
+            suggestions: vec![],
+            tier: "llm".into(),
+            judge_model: None,
+            verdict_floors: Default::default(),
+        };
+        let (action, _) = arbitrate(
+            &h,
+            Some(&allow),
+            &test_thresholds(),
+            false,
+            true,
+            UnjudgedFlagAction::Allow,
+        );
+        assert_eq!(action, FinalAction::Allow, "a judge Allow still decides");
     }
 
     #[test]

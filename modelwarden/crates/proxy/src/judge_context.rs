@@ -820,6 +820,66 @@ pub(crate) fn cap_allow_on_read_gap(verdict: &mut mw_core::types::JudgeVerdict) 
     true
 }
 
+/// Recorded in the audit's `judge_verdict_source` when a file the judge was
+/// shown changed before its Allow was used, and the Allow became an Ask.
+pub(crate) const CHANGED_SINCE_READ_CAP: &str = "changed_since_read_cap";
+
+/// Recorded in the audit's `judge_verdict_source` when the verdict used came
+/// from judging the call again after such a change.
+pub(crate) const CHANGED_FILE_REJUDGED: &str = "changed_file_rejudged";
+
+/// Why the last change was not judged again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChangedFileStop {
+    /// `judge.changed_file_action` is `ask`.
+    AskConfigured,
+    /// It changed again after this many re-judges.
+    RejudgesUsed(u32),
+    /// The call's time budget no longer fits another judge attempt.
+    NoTimeLeft,
+}
+
+/// The note on an Allow that became an Ask because `path` changed after the
+/// judge read it.
+pub(crate) fn changed_since_read_note(path: &str, stop: ChangedFileStop) -> String {
+    let path = one_line(path);
+    let why = match stop {
+        ChangedFileStop::AskConfigured => String::new(),
+        ChangedFileStop::RejudgesUsed(1) => ", again after 1 re-judge".to_string(),
+        ChangedFileStop::RejudgesUsed(n) => format!(", again after {n} re-judges"),
+        ChangedFileStop::NoTimeLeft => {
+            ", and this call has no time left to judge it again".to_string()
+        }
+    };
+    format!(
+        "[ModelWarden: an ask, not an allow: {path} changed after the judge read it{why}, so \
+the bytes that would run or be read are not the bytes that were judged]"
+    )
+}
+
+/// An Allow judged on a file that has since changed becomes an Ask, with
+/// [`changed_since_read_note`]. A Deny or an Ask stands. Returns whether it
+/// capped. The pipeline also caps the final action after arbitration.
+pub(crate) fn cap_allow_on_changed_file(
+    verdict: &mut mw_core::types::JudgeVerdict,
+    path: &str,
+    stop: ChangedFileStop,
+) -> bool {
+    if verdict.action != mw_core::types::JudgeAction::Allow {
+        return false;
+    }
+    verdict.action = mw_core::types::JudgeAction::Ask;
+    verdict
+        .verdict_floors
+        .insert(mw_core::types::VerdictFloor::ReadGapClamp);
+    verdict.reasoning = format!(
+        "{} {}",
+        changed_since_read_note(path, stop),
+        verdict.reasoning
+    );
+    true
+}
+
 /// Round 3, A (review #15378): why a file the call runs or passes on is not
 /// in the prompt. The prompt names such files, so the judge knows they
 /// exist; the counts key them as `executed/not_shown/<label>`.

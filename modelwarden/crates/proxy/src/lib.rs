@@ -24,6 +24,7 @@ mod bridge_streaming;
 mod builtin_items;
 pub mod client_discovery;
 mod code_mode;
+pub mod command_check;
 mod computer_use;
 mod config_application;
 mod config_file_status;

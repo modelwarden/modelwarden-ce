@@ -225,6 +225,7 @@ impl PreparedProviderCredentials {
             auth: account.auth.clone(),
             auth_style: Some(transport.auth_style.clone()),
             post_quantum_key_exchange: transport.post_quantum_key_exchange,
+            session_header: transport.session_header.clone(),
             ..ProviderConfig::default()
         };
         if transport.auth_style == ProviderAuthStyle::None {

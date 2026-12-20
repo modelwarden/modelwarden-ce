@@ -88,6 +88,7 @@ async fn ce_strips_runtime_peer_cluster_closes_all_peer_routes_and_marks_health_
         ca_cert_path: None,
         client_api_key_file: None,
         pinned_cert_sha256: None,
+        share_approvals: false,
     }];
 
     // Portable config containing peer_cluster must validate cleanly.

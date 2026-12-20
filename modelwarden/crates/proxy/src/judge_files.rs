@@ -2351,6 +2351,11 @@ impl<'a> JudgeFileGuard<'a> {
         })?;
 
         self.verify_admitted_policy(requested, &candidate, was_relative, canonical.as_deref())?;
+        if let Some(real) = canonical.as_deref()
+            && real != candidate.as_path()
+        {
+            self.inner.note_resolved_path_alias(&candidate, real);
+        }
 
         let opened = match open_result {
             Some(Ok(file)) => Some(file),
@@ -2392,6 +2397,11 @@ impl<'a> JudgeFileGuard<'a> {
         let (candidate, was_relative) = self.prepare_candidate(requested)?;
         let canonical = candidate.canonicalize().ok();
         self.verify_admitted_policy(requested, &candidate, was_relative, canonical.as_deref())?;
+        if let Some(real) = canonical.as_deref()
+            && real != candidate.as_path()
+        {
+            self.inner.note_resolved_path_alias(&candidate, real);
+        }
         Ok(candidate.to_string_lossy().into_owned())
     }
 
@@ -3509,6 +3519,10 @@ async fn hydrate_remote_files(
 
 #[async_trait]
 impl WrapperClient for JudgeFileGuard<'_> {
+    fn note_resolved_path_alias(&self, candidate: &Path, canonical: &Path) {
+        self.inner.note_resolved_path_alias(candidate, canonical);
+    }
+
     #[cfg(windows)]
     async fn preflight_judge_request(
         &self,
