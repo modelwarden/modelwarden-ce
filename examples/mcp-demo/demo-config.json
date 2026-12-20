@@ -1,0 +1,44 @@
+{
+  "version": "0.1.0",
+  "enabled": true,
+  "heuristics_only": true,
+  "heuristics": {
+    "unjudged_flag_action": "ask"
+  },
+  "judge": {
+    "review_policy": "flagged_only",
+    "timeout_ms": 15000,
+    "provider_chain": []
+  },
+  "proxy": {
+    "host": "127.0.0.1",
+    "port": 3758,
+    "tls": {
+      "enabled": false,
+      "cert_path": "",
+      "key_path": "",
+      "post_quantum_key_exchange": true
+    }
+  },
+  "approvals": {
+    "mode": "hold",
+    "hold_ttl_secs": 240,
+    "expiry_action": "deny",
+    "max_concurrent_holds": 2,
+    "held_call": "end_turn"
+  },
+  "mcp_gateway": {
+    "enabled": true,
+    "on_error": "deny",
+    "request_timeout_secs": 30,
+    "scan_tool_descriptions": true,
+    "on_poisoned_tool": "drop_and_block",
+    "servers": []
+  },
+  "audit": {
+    "enabled": false,
+    "log_dir": "/tmp/modelwarden-demo-logs",
+    "log_allowed": false,
+    "log_denied": false
+  }
+}
