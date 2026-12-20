@@ -123,14 +123,20 @@ For crate boundaries and internal data flow, see [ARCHITECTURE.md](ARCHITECTURE.
 
 ## Editions at a Glance
 
-| Capability | Community Edition (Source, `FSL-1.1-ALv2`) | Free Official Binary / Docker (`mwf_`) | Commercial Pro & Enterprise (`modelwarden.ai`) |
-| --- | --- | --- | --- |
-| **Distribution** | Source + prebuilt Linux `x86_64` release binary ([Releases](https://github.com/modelwarden/modelwarden-ce/releases)) | Official `0.4.2` binaries (Linux `x86_64`/`ARM64`, macOS `Universal 2`, Windows `x86_64`/`ARM64`) + multi-arch [Docker Hub](https://hub.docker.com/r/modelwarden/modelwarden) image (`mwf_` key) | Commercial `mwlp_` / `mwsp_` / `mwse_` licenses ([pricing](https://modelwarden.ai/pricing)) |
-| **Proxy, AST Heuristics & Basic DLP** | Full engine (HTTP/SSE/WS + Hook Gateway, audit/judge-prompt secret redaction, request secret flagging/blocking) | Full engine | Full engine + outbound request-body redaction, PII & tool-result scanning |
-| **LLM Judge & Verification** | Single-slot BYO Judge (Ollama or API), pre-`Allow` SHA-256 re-check, opt-in Completion Guard | Included | Multi-slot Judge failover, self-consistency, custom prompts, managed Enterprise option |
-| **MCP Gateway & 7 Host Plugins** | `mw-proxy mcp` (`stdio`, `streamable_http`, `sse`), schema pinning, poisoning quarantine, all 7 plugins | Included | Included |
-| **Approvals & Dashboard** | Local CLI (`mw-proxy approvals list`, `approve`, `deny`) + opt-in buffered holds | Embedded Web Dashboard, desktop approval cards & CLI | Remote approvals (Slack/push + signed HMAC-SHA256 callbacks), Replay UI, persistent rotating audit logs & SIEM drains |
-| **Extensions, HA & Fleet** | `pre_tool_evaluate`, `post_tool_result`, `stop_evaluate`, `audit_sink` (loopback) | Loopback | Multi-proxy HA (`mw-proxy ha`), cert-pinned peer cluster sync, remote `wss://` `mw-wrapper`, Standing Grants, SSO & SLA |
+| Capability | Community (Source) | Free | Pro | Enterprise |
+| --- | :---: | :---: | :---: | :---: |
+| Linux, macOS, Windows binaries & multi-arch Docker | Linux x64 | ✓ | ✓ | ✓ |
+| AST rules, MCP gateway, 7 host plugins & CLI approvals | ✓ | ✓ | ✓ | ✓ |
+| Log & judge-prompt secret redaction + request blocking | ✓ | ✓ | ✓ | ✓ |
+| Embedded Web Dashboard & desktop approval cards | — | ✓ | ✓ | ✓ |
+| Outbound request-body redaction, PII & tool-result scan | — | — | ✓ | ✓ |
+| Multi-slot judge, Replay UI, tracing & rotating logs | — | — | ✓ | ✓ |
+| Remote approvals (Slack/push) & Owner Standing Grants | — | — | ✓ | ✓ |
+| Multi-proxy HA (`mw-proxy ha`) & cert-pinned peer sync | — | — | ✓ | ✓ |
+| Remote `wss://` file wrapper (`mw-wrapper`) | — | — | 1 peer | Multi-peer |
+| Managed judge/keys, offline mode, anomaly/SCM & SLA | — | — | — | ✓ |
+
+Full tier comparison, profiles, and pricing: [modelwarden.ai/pricing](https://modelwarden.ai/pricing).
 
 ---
 
