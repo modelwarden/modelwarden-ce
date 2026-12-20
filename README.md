@@ -65,7 +65,7 @@ There is no `openssl`, `libssl-dev`, `aws-lc-sys`, CMake, or NASM in the build c
 
 | Capability | Community Edition (Source, `FSL-1.1-ALv2`) | Free Official Binary / Docker (`mwf_`) | Commercial Pro & Enterprise (`modelwarden.ai`) |
 | --- | --- | --- | --- |
-| **Distribution & License** | Build from source ([`FSL-1.1-ALv2`](LICENSE.md)) + prebuilt Linux x64 release binary | Official `0.4.1` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)** + multi-arch Docker Hub / GHCR images (`linux/amd64` + `linux/arm64`, `mwf_` key); signed `.msi`/`.pkg` installers planned next | Commercial `mwlp_` / `mwsp_` / `mwse_` licenses ([pricing](https://modelwarden.ai/pricing)) |
+| **Distribution & License** | Build from source ([`FSL-1.1-ALv2`](LICENSE.md)) + prebuilt Linux x64 release binary | Official `0.4.2` binaries for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)** + multi-arch Docker Hub / GHCR images (`linux/amd64` + `linux/arm64`, `mwf_` key); signed `.msi`/`.pkg` installers planned next | Commercial `mwlp_` / `mwsp_` / `mwse_` licenses ([pricing](https://modelwarden.ai/pricing)) |
 | **Proxy, AST Heuristics & Basic DLP** | Full engine (HTTP/SSE/WS + Hook Gateway, `dlp.escalate_flag_to_judge`, per-binding `enabled`) | Full engine | Full engine + advanced DLP egress (`block_outbound_responses`, redaction, PII & tool-result scanning) |
 | **LLM Judge, Session Ledger & Completion Guard** | Single-slot BYO Judge, default constitution, Proxy-Verified Session Ledger, `/goal` pinning & Completion Guard | Included | Multi-slot Judge failover, self-consistency, custom prompts, managed Enterprise option |
 | **MCP Gateway (Local & Remote)** | `mw-proxy mcp` (`stdio`, `streamable_http`, legacy `sse`), deep catalog poisoning defense, live holds | Included | Included |
@@ -153,7 +153,7 @@ ModelWarden is harness-agnostic: run one CLI or mix several agents at the same t
 
 ## Official Binaries, Docker & Portal Links
 
-Official `0.4.1` prebuilt binaries with the embedded Web Dashboard are live at [`modelwarden.ai`](https://modelwarden.ai) for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, alongside multi-arch (`linux/amd64` + `linux/arm64`) official Docker images (signed `.msi` / `.pkg` installers are planned next):
+Official `0.4.2` prebuilt binaries with the embedded Web Dashboard are live at [`modelwarden.ai`](https://modelwarden.ai) for **Linux (`x86_64`, `ARM64`), Windows (`x86_64`, `ARM64`), and macOS (`Universal 2`)**, alongside multi-arch (`linux/amd64` + `linux/arm64`) official Docker images (signed `.msi` / `.pkg` installers are planned next):
 
 - **Portal, Account Keys (`mwf_` / Pro / Enterprise) & Native Downloads:** [modelwarden.ai](https://modelwarden.ai) · [Docs](https://modelwarden.ai/docs) · [Docker Guide](https://modelwarden.ai/docs/docker) · [Pricing](https://modelwarden.ai/pricing)
 - **Official Docker Images & Templates:** [Docker Hub (`modelwarden/modelwarden`)](https://hub.docker.com/r/modelwarden/modelwarden) · `ghcr.io/modelwarden/modelwarden:latest` · [Docker Compose / Unraid / Kubernetes repo (`modelwarden-docker`)](https://github.com/modelwarden/modelwarden-docker)
