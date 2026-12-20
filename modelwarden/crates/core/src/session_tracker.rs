@@ -20,6 +20,8 @@ impl DenialLimitStatus {
 struct SessionDenialState {
     consecutive_denials: u32,
     last_denied_turn_id: Option<String>,
+    last_turn_counted_strike: bool,
+    last_chain_strike_key: Option<String>,
     last_activity: Instant,
     dropped: bool,
     /// When the denial limit stopped the session (seconds since the epoch).
@@ -34,6 +36,8 @@ impl SessionDenialState {
         Self {
             consecutive_denials: 0,
             last_denied_turn_id: None,
+            last_turn_counted_strike: false,
+            last_chain_strike_key: None,
             last_activity: now,
             dropped: false,
             stopped_at: None,
@@ -49,22 +53,37 @@ impl SessionDenialState {
             || now.saturating_duration_since(self.last_activity) < idle_ttl
     }
 
-    fn apply_denial(
+    fn apply_denial_with_dedup(
         &mut self,
         turn_id: Option<&str>,
+        dedup_key: Option<&str>,
         threshold: u32,
         now: Instant,
     ) -> DenialLimitStatus {
         self.last_activity = now;
 
-        // Deduplicate parallel tool calls within the exact same turn
+        // Deduplicate parallel tool calls within the exact same turn once a
+        // full strike has already been recorded for that turn.
         let is_same_turn = match (turn_id, self.last_denied_turn_id.as_deref()) {
             (Some(curr), Some(last)) => curr == last,
             _ => false,
         };
 
-        if !is_same_turn {
+        if is_same_turn && self.last_turn_counted_strike {
+            // Already counted a full strike for this turn.
+        } else if let Some(curr_key) = dedup_key
+            && self.last_chain_strike_key.as_deref() == Some(curr_key)
+        {
+            // Repeated denial caused by the exact same stale chain precursor(s):
+            // keep `last_denied_turn_id` so parallel allowed calls cannot clear
+            // the streak, but leave `last_turn_counted_strike = false` so a
+            // subsequent non-chain denial in the same turn still strikes.
             self.last_denied_turn_id = turn_id.map(String::from);
+            self.last_turn_counted_strike = false;
+        } else {
+            self.last_denied_turn_id = turn_id.map(String::from);
+            self.last_turn_counted_strike = true;
+            self.last_chain_strike_key = dedup_key.map(String::from);
             self.consecutive_denials = self.consecutive_denials.saturating_add(1);
         }
 
@@ -94,6 +113,8 @@ impl SessionDenialState {
         // Clean turn: only reset if not permanently dropped
         if !self.dropped {
             self.consecutive_denials = 0;
+            self.last_chain_strike_key = None;
+            self.last_turn_counted_strike = false;
         }
     }
 }
@@ -192,6 +213,21 @@ impl SessionDenialTracker {
         threshold: u32,
         is_explicit: bool,
     ) -> DenialLimitStatus {
+        self.record_denial_with_dedup(scope_key, turn_id, None, threshold, is_explicit)
+    }
+
+    /// Record a denied tool call with optional chain precursor deduplication key.
+    /// Repeated consecutive denials matching the exact same `dedup_key` count as
+    /// at most one strike until a clean allowed turn, a different precursor, or
+    /// a non-chain denial (`dedup_key == None`) occurs.
+    pub fn record_denial_with_dedup(
+        &self,
+        scope_key: &str,
+        turn_id: Option<&str>,
+        dedup_key: Option<&str>,
+        threshold: u32,
+        is_explicit: bool,
+    ) -> DenialLimitStatus {
         if threshold == 0 {
             return DenialLimitStatus::BelowLimit;
         }
@@ -204,7 +240,7 @@ impl SessionDenialTracker {
             .or_insert_with(|| SessionDenialState::new(now, is_explicit));
         // Once declared by a client, a key stays explicit.
         entry.explicit |= is_explicit;
-        entry.apply_denial(turn_id, threshold, now)
+        entry.apply_denial_with_dedup(turn_id, dedup_key, threshold, now)
     }
 
     /// Record a successful (allowed) tool call.
@@ -237,7 +273,26 @@ impl SessionDenialTracker {
         outcome: SessionOutcome,
         threshold: u32,
     ) -> bool {
-        self.record_if_released(scope_key, turn_id, outcome, threshold, None, || true) == Some(true)
+        self.stopped_or_record_with_dedup(scope_key, turn_id, outcome, None, threshold)
+    }
+
+    pub fn stopped_or_record_with_dedup(
+        &self,
+        scope_key: &str,
+        turn_id: Option<&str>,
+        outcome: SessionOutcome,
+        dedup_key: Option<&str>,
+        threshold: u32,
+    ) -> bool {
+        self.record_if_released_with_dedup(
+            scope_key,
+            turn_id,
+            outcome,
+            dedup_key,
+            threshold,
+            None,
+            || true,
+        ) == Some(true)
     }
 
     /// [`Self::stopped_or_record`] for an answer whose release is decided in
@@ -257,6 +312,22 @@ impl SessionDenialTracker {
         scope_key: &str,
         turn_id: Option<&str>,
         outcome: SessionOutcome,
+        threshold: u32,
+        cutoff: Option<Instant>,
+        release: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        self.record_if_released_with_dedup(
+            scope_key, turn_id, outcome, None, threshold, cutoff, release,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_if_released_with_dedup(
+        &self,
+        scope_key: &str,
+        turn_id: Option<&str>,
+        outcome: SessionOutcome,
+        dedup_key: Option<&str>,
         threshold: u32,
         cutoff: Option<Instant>,
         release: impl FnOnce() -> bool,
@@ -289,7 +360,7 @@ impl SessionDenialTracker {
                 }
                 match outcome {
                     SessionOutcome::Denied if threshold > 0 => {
-                        state.apply_denial(turn_id, threshold, now);
+                        state.apply_denial_with_dedup(turn_id, dedup_key, threshold, now);
                     }
                     SessionOutcome::Allowed => state.apply_success(turn_id, now),
                     _ => {}
@@ -303,7 +374,7 @@ impl SessionDenialTracker {
                 if outcome == SessionOutcome::Denied && threshold > 0 {
                     let now = Instant::now();
                     let mut state = SessionDenialState::new(now, true);
-                    state.apply_denial(turn_id, threshold, now);
+                    state.apply_denial_with_dedup(turn_id, dedup_key, threshold, now);
                     entry.insert(state);
                 }
                 Some(false)
@@ -722,5 +793,145 @@ mod tests {
         let stopped = tracker.stopped_sessions();
         assert_eq!(stopped.len(), 1);
         assert_eq!(stopped[0].scope_key, "session-9");
+    }
+
+    #[test]
+    fn chain_precursor_dedup_caps_retries_without_masking_non_chain_denials() {
+        let tracker = SessionDenialTracker::default();
+        let key_a = "network_to_shell:call-2";
+        let key_b = "network_to_shell:call-9";
+
+        // 3 consecutive retries against the exact same stale precursor = 1 strike.
+        for turn in ["t1", "t2", "t3"] {
+            assert_eq!(
+                tracker.record_denial_with_dedup("s1", Some(turn), Some(key_a), 3, true),
+                DenialLimitStatus::BelowLimit
+            );
+            // Parallel benign call in same turn must not clear streak or dedup key.
+            tracker.record_success("s1", Some(turn));
+        }
+        assert_eq!(tracker.consecutive_denials("s1"), 1);
+        assert!(!tracker.is_dropped("s1", true));
+
+        // Same turn non-chain denial (e.g. rm -rf /) after a deduped chain retry STILL strikes!
+        assert_eq!(
+            tracker.record_denial_with_dedup("s1", Some("t3"), None, 3, true),
+            DenialLimitStatus::BelowLimit
+        );
+        assert_eq!(tracker.consecutive_denials("s1"), 2);
+
+        // Clean turn resets both streak and chain dedup key.
+        tracker.record_success("s1", Some("t4"));
+        assert_eq!(tracker.consecutive_denials("s1"), 0);
+
+        // Distinct precursors + non-chain denial still terminate at threshold 3.
+        assert_eq!(
+            tracker.record_denial_with_dedup("s1", Some("t5"), Some(key_a), 3, true),
+            DenialLimitStatus::BelowLimit
+        );
+        assert_eq!(
+            tracker.record_denial_with_dedup("s1", Some("t6"), Some(key_b), 3, true),
+            DenialLimitStatus::BelowLimit
+        );
+        assert_eq!(
+            tracker.record_denial_with_dedup("s1", Some("t7"), Some(key_a), 3, true),
+            DenialLimitStatus::LimitExceeded
+        );
+        assert!(tracker.is_dropped("s1", true));
+    }
+
+    #[test]
+    fn seeded_chain_dedup_invariants() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn range(&mut self, n: usize) -> usize {
+                (self.next_u64() as usize) % n
+            }
+        }
+        let seed = 0xDEDA_0002_u64;
+        let mut rng = SplitMix64(seed);
+        let keys = [None, Some("network_to_shell:a"), Some("network_to_shell:b")];
+
+        for case in 0..320usize {
+            let threshold = 1 + (rng.range(4) as u32);
+            let explicit = rng.range(4) != 0;
+            let tracker = SessionDenialTracker::default();
+            let mut ref_count = 0u32;
+            let mut ref_dropped = false;
+            let mut ref_last_turn: Option<usize> = None;
+            let mut ref_turn_struck = false;
+            let mut ref_last_key: Option<&'static str> = None;
+
+            for step in 0..24usize {
+                let same_turn = step > 0 && rng.range(3) == 0;
+                let turn = if same_turn {
+                    ref_last_turn.unwrap_or(step)
+                } else {
+                    step
+                };
+                let turn_str = format!("t-{turn}");
+                let op = rng.range(5);
+                if op == 0 {
+                    // Allowed call
+                    tracker.record_success("s", Some(&turn_str));
+                    if ref_last_turn != Some(turn) && !ref_dropped {
+                        ref_count = 0;
+                        ref_last_key = None;
+                        ref_turn_struck = false;
+                    }
+                } else {
+                    let key = keys[rng.range(keys.len())];
+                    let status = tracker.record_denial_with_dedup(
+                        "s",
+                        Some(&turn_str),
+                        key,
+                        threshold,
+                        explicit,
+                    );
+                    let is_same = ref_last_turn == Some(turn);
+                    if is_same && ref_turn_struck {
+                        // no-op
+                    } else if let Some(k) = key
+                        && ref_last_key == Some(k)
+                    {
+                        ref_last_turn = Some(turn);
+                        ref_turn_struck = false;
+                    } else {
+                        ref_last_turn = Some(turn);
+                        ref_turn_struck = true;
+                        ref_last_key = key;
+                        ref_count = ref_count.saturating_add(1);
+                    }
+                    if ref_count >= threshold {
+                        ref_dropped = true;
+                    }
+                    assert_eq!(
+                        status.is_limit_exceeded(),
+                        ref_dropped,
+                        "seed={seed:#x} case={case} step={step}: limit mismatch"
+                    );
+                }
+                assert_eq!(
+                    tracker.consecutive_denials("s"),
+                    ref_count,
+                    "seed={seed:#x} case={case} step={step}: count mismatch"
+                );
+                assert_eq!(
+                    tracker.is_dropped("s", explicit),
+                    explicit && ref_dropped,
+                    "seed={seed:#x} case={case} step={step}: dropped mismatch"
+                );
+                if !explicit {
+                    assert!(!tracker.is_dropped("s", false));
+                }
+            }
+        }
     }
 }

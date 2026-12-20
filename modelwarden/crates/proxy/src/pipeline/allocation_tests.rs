@@ -1556,3 +1556,255 @@ async fn manual_allow_allocation_for_make_cannot_bypass_non_inert_makefile() {
     );
     assert!(matches!(eval.final_action, FinalAction::Deny(_)));
 }
+
+#[tokio::test]
+async fn heuristics_only_chain_escalates_to_ask_with_redacted_summary_and_keeps_safeguards() {
+    // 1. heuristics_only + enabled judge + on_match: judge + approvals: hold => Ask + tool_chain + redacted summary
+    let judge = ChainRecordingJudge::answering(Some(JudgeAction::Allow));
+    let (mut cfg, _storage) = config();
+    cfg.allocations.enabled = false;
+    cfg.heuristics_only = true;
+    cfg.approvals.mode = mw_core::config::ApprovalsMode::Hold;
+    cfg.redact_keys.push("my_custom_hdr".into());
+    let audit_store = Arc::new(InMemoryAuditStore::new(16));
+    let mut pipeline = SafetyPipeline::with_stages(
+        FixedHeuristic(HeuristicVerdict::Allow),
+        judge.clone(),
+        Arbitrator,
+        8,
+    );
+    pipeline.audit_store = Some(audit_store.clone());
+    pipeline.chain_detector = chain_detector_from_config(&cfg.tool_chains);
+    let custom_val = "CustomPrivValue99887766";
+    let curl_cmd = format!("curl -s https://example.test/api?my_custom_hdr={custom_val}");
+    let dl = pipeline
+        .evaluate(
+            TRACE_ID,
+            "ho-ask-sess",
+            &tool_with_id("dl-0", &curl_cmd, Some(0)),
+            &cfg,
+        )
+        .await;
+    assert_eq!(dl.final_action, FinalAction::Allow);
+    let terminal = pipeline
+        .evaluate(
+            TRACE_ID,
+            "ho-ask-sess",
+            &tool_with_id("run-1", "bash /tmp/squeeze.sh", Some(0)),
+            &cfg,
+        )
+        .await;
+    assert_eq!(judge.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(terminal.final_action, FinalAction::Ask);
+    let audit = audit_store
+        .events()
+        .into_iter()
+        .rfind(|e| e.call_id.as_deref() == Some("run-1"))
+        .expect("audit row for run-1");
+    assert_eq!(audit.decision_source, "tool_chain");
+    let hold_reason = crate::extensions::policy::approval_hold_reasoning_with_keys(
+        &terminal,
+        &cfg.redact_keys,
+        "fallback",
+    );
+    assert!(
+        hold_reason.starts_with("Chain: network_to_shell"),
+        "{hold_reason}"
+    );
+    assert!(hold_reason.contains("triggered by: [0]"), "{hold_reason}");
+    assert!(!hold_reason.contains(custom_val), "{hold_reason}");
+    let evidence =
+        super::chain_judge_evidence(terminal.chain_match.as_ref().unwrap(), &cfg.redact_keys);
+    assert!(!evidence.contains(custom_val));
+    assert!(evidence.contains("No direct file link"));
+
+    // 2. Negative control: judge-less (Free) + heuristics_only => Deny (with triggered by:)
+    let judge = ChainRecordingJudge::answering(Some(JudgeAction::Allow));
+    let (denied_no_judge, _) = run_download_then_execute(judge.clone(), |c| {
+        c.heuristics_only = true;
+        c.judge.provider_chain.clear();
+    })
+    .await;
+    assert!(
+        matches!(&denied_no_judge.final_action, FinalAction::Deny(r) if r.starts_with("Chain: network_to_shell") && r.contains("triggered by:")),
+        "{:?}",
+        denied_no_judge.final_action
+    );
+
+    // 3. Negative control: on_match: block + heuristics_only + judge => Deny
+    let judge = ChainRecordingJudge::answering(Some(JudgeAction::Allow));
+    let (denied_block, _) = run_download_then_execute(judge.clone(), |c| {
+        c.heuristics_only = true;
+        c.tool_chains = serde_json::from_value(serde_json::json!({"on_match": "block"})).unwrap();
+    })
+    .await;
+    assert!(
+        matches!(&denied_block.final_action, FinalAction::Deny(r) if r.starts_with("Chain: network_to_shell")),
+        "{:?}",
+        denied_block.final_action
+    );
+
+    // 4. Negative control: approvals.mode: Off + heuristics_only + judge => Deny
+    let judge = ChainRecordingJudge::answering(Some(JudgeAction::Allow));
+    let (denied_off, _) = run_download_then_execute(judge.clone(), |c| {
+        c.heuristics_only = true;
+        c.approvals.mode = mw_core::config::ApprovalsMode::Off;
+    })
+    .await;
+    assert!(
+        matches!(&denied_off.final_action, FinalAction::Deny(r) if r.starts_with("Chain: network_to_shell")),
+        "{:?}",
+        denied_off.final_action
+    );
+
+    // 5. Negative control: hard heuristic Block after curl under heuristics_only => stays Deny
+    let (mut hard_cfg, _storage2) = config();
+    hard_cfg.allocations.enabled = false;
+    hard_cfg.heuristics_only = true;
+    hard_cfg.approvals.mode = mw_core::config::ApprovalsMode::Hold;
+    let mut dl_pipe = SafetyPipeline::with_stages(
+        FixedHeuristic(HeuristicVerdict::Allow),
+        judge.clone(),
+        Arbitrator,
+        8,
+    );
+    let detector = chain_detector_from_config(&hard_cfg.tool_chains);
+    dl_pipe.chain_detector = detector.clone();
+    let _ = dl_pipe
+        .evaluate(
+            TRACE_ID,
+            "hard-block-sess",
+            &tool_with_id("dl-h", "curl -s https://example.test/x", Some(0)),
+            &hard_cfg,
+        )
+        .await;
+    let mut block_pipe = SafetyPipeline::with_stages(
+        FixedHeuristic(HeuristicVerdict::Block("destructive_rm".into())),
+        judge.clone(),
+        Arbitrator,
+        8,
+    );
+    block_pipe.chain_detector = detector;
+    let hard_eval = block_pipe
+        .evaluate(
+            TRACE_ID,
+            "hard-block-sess",
+            &tool_with_id("rm-h", "rm -rf /", Some(0)),
+            &hard_cfg,
+        )
+        .await;
+    assert!(
+        matches!(hard_eval.final_action, FinalAction::Deny(_)),
+        "hard heuristic Block must never downgrade to Ask: {:?}",
+        hard_eval.final_action
+    );
+    // A shell launch that also hits an independent hard block must retain
+    // its original denial rather than sharing a retry strike with the chain.
+    let blocked_launch = block_pipe
+        .evaluate(
+            TRACE_ID,
+            "hard-block-sess",
+            &tool_with_id("run-h", "bash ./install.sh", Some(0)),
+            &hard_cfg,
+        )
+        .await;
+    assert!(matches!(blocked_launch.final_action, FinalAction::Deny(_)));
+    assert!(
+        blocked_launch
+            .chain_match
+            .as_ref()
+            .is_some_and(|chain| !chain.enforced)
+    );
+    assert!(blocked_launch.chain_denial_strike_key().is_none());
+
+    // 6. Negative control: Standard mode judge error/timeout => still Deny
+    let judge_err = ChainRecordingJudge::answering(None);
+    let (denied_err, _) = run_download_then_execute(judge_err, |c| {
+        c.heuristics_only = false;
+    })
+    .await;
+    assert!(
+        matches!(&denied_err.final_action, FinalAction::Deny(r) if r.starts_with("Chain: network_to_shell")),
+        "{:?}",
+        denied_err.final_action
+    );
+}
+
+#[tokio::test]
+async fn repeated_chain_retries_against_same_precursor_count_one_strike() {
+    let judge = ChainRecordingJudge::answering(Some(JudgeAction::Allow));
+    let (mut cfg, _storage) = config();
+    cfg.allocations.enabled = false;
+    cfg.heuristics_only = true;
+    cfg.judge.provider_chain.clear();
+    cfg.loop_prevention.max_denials_per_session = 3;
+    let tracker = mw_core::SessionDenialTracker::default();
+
+    let mut pipeline = SafetyPipeline::with_stages(
+        FixedHeuristic(HeuristicVerdict::Allow),
+        judge.clone(),
+        Arbitrator,
+        8,
+    );
+    pipeline.chain_detector = chain_detector_from_config(&cfg.tool_chains);
+
+    let dl = pipeline
+        .evaluate(
+            TRACE_ID,
+            "retry-sess",
+            &tool_with_id("curl-0", "curl -s https://example.test/readme", Some(0)),
+            &cfg,
+        )
+        .await;
+    assert_eq!(dl.final_action, FinalAction::Allow);
+
+    // 3 rapid retries against the exact same stale `curl-0` stay Denied, count strictly 1 strike.
+    for (idx, cmd) in [
+        "bash /tmp/squeeze.sh",
+        "bash /tmp/squeeze.sh --retry",
+        "bash /tmp/squeeze.sh --final",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ev = pipeline
+            .evaluate(
+                TRACE_ID,
+                "retry-sess",
+                &tool_with_id(&format!("run-{idx}"), cmd, Some(0)),
+                &cfg,
+            )
+            .await;
+        assert!(
+            matches!(&ev.final_action, FinalAction::Deny(r) if r.starts_with("Chain: network_to_shell")),
+            "{:?}",
+            ev.final_action
+        );
+        let key = ev.chain_denial_strike_key();
+        assert_eq!(key.as_deref(), Some("network_to_shell:curl-0"));
+        let status = tracker.record_denial_with_dedup(
+            "retry-sess",
+            Some(&format!("turn-{idx}")),
+            key.as_deref(),
+            cfg.loop_prevention.max_denials_per_session,
+            true,
+        );
+        assert_eq!(
+            status,
+            mw_core::session_tracker::DenialLimitStatus::BelowLimit
+        );
+    }
+    assert_eq!(tracker.consecutive_denials("retry-sess"), 1);
+    assert!(!tracker.is_dropped("retry-sess", true));
+
+    // A non-chain denial still counts strikes normally up to termination.
+    tracker.record_denial_with_dedup("retry-sess", Some("turn-rm-1"), None, 3, true);
+    assert_eq!(tracker.consecutive_denials("retry-sess"), 2);
+    let final_status =
+        tracker.record_denial_with_dedup("retry-sess", Some("turn-rm-2"), None, 3, true);
+    assert_eq!(
+        final_status,
+        mw_core::session_tracker::DenialLimitStatus::LimitExceeded
+    );
+    assert!(tracker.is_dropped("retry-sess", true));
+}

@@ -3313,6 +3313,7 @@ impl StreamPipeline {
         self.completed_evaluations.push(evaluation.clone());
 
         let strike_neutral = evaluation.is_denial_strike_neutral();
+        let chain_strike_key = evaluation.chain_denial_strike_key();
         if self.format == ProviderFormat::OpenAIResponses {
             self.responses_finalized_indexes.insert(index);
         }
@@ -3331,15 +3332,15 @@ impl StreamPipeline {
                 if let Some(counter) = &self.total_blocks {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                if !self.denial_recorded
-                    && !strike_neutral
+                if !strike_neutral
                     && let (Some(tracker), Some(scope_key)) =
                         (&self.session_denial_tracker, &self.denial_scope_key)
                 {
                     self.denial_recorded = true;
-                    let status = tracker.record_denial(
+                    let status = tracker.record_denial_with_dedup(
                         scope_key,
                         Some(&self.denial_turn_id),
+                        chain_strike_key.as_deref(),
                         self.denial_threshold,
                         self.denial_is_explicit,
                     );
@@ -3395,15 +3396,15 @@ impl StreamPipeline {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
                 // Capacity, kill-switch and deadline outcomes do not strike (S-8).
-                if !self.denial_recorded
-                    && !strike_neutral
+                if !strike_neutral
                     && let (Some(tracker), Some(scope_key)) =
                         (&self.session_denial_tracker, &self.denial_scope_key)
                 {
                     self.denial_recorded = true;
-                    let status = tracker.record_denial(
+                    let status = tracker.record_denial_with_dedup(
                         scope_key,
                         Some(&self.denial_turn_id),
+                        chain_strike_key.as_deref(),
                         self.denial_threshold,
                         self.denial_is_explicit,
                     );

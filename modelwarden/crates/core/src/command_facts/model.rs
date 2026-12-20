@@ -441,6 +441,10 @@ pub struct UnplacedRun {
 /// Facts derived from the executions (filled from plan task T7.1).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct DerivedFacts {
+    /// Possible output paths already identified by the command walker for
+    /// file transfers. For in-memory correlation only, never serialized.
+    #[serde(skip)]
+    pub download_targets: Vec<String>,
     pub script_files_executed: Vec<String>,
     /// The same scripts spelled as the command writes them, before any
     /// `cd` join (§0a step 9, D-10): a reader passes these and the judge's

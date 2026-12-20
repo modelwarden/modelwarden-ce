@@ -136,13 +136,20 @@ pub(crate) fn walk(text: &str) -> Walked {
     gaps.sort_by_key(|(key, start, _)| (*key, *start));
     let mut gaps: Vec<Gap> = gaps.into_iter().map(|(_, _, gap)| gap).collect();
     gaps.dedup();
+    let mut derived = walker.derived.finish();
+    derived.download_targets = walker
+        .prior_writes
+        .files
+        .into_iter()
+        .filter_map(|(path, writer)| matches!(writer.as_str(), "curl" | "wget").then_some(path))
+        .collect();
     Walked {
         executions: executions
             .into_iter()
             .map(|(_, execution)| execution)
             .collect(),
         gaps,
-        derived: walker.derived.finish(),
+        derived,
         only_cd_targets,
         dynamic_program_bases: walker.dynamic_program_bases,
         stdin_scripts: walker.stdin_scripts,
@@ -4870,7 +4877,7 @@ fn replacement_is_literal(replacement: &str) -> bool {
 /// Normalizes lexical path spellings for prefix comparison (review #24528 gap 2):
 /// strips leading `./`, collapses repeated `//`, drops `/.` segments, and trims
 /// trailing `/` while preserving root `"/"`.
-fn normalize_lexical_path(path: &str) -> String {
+pub(crate) fn normalize_lexical_path(path: &str) -> String {
     let rooted = path.starts_with('/');
     let parts: Vec<&str> = path
         .split('/')

@@ -88,7 +88,15 @@ ModelWarden Community Edition is a **local policy proxy and inspection gateway**
 | --- | --- | --- | --- |
 | `recon_to_exfil` | `Reconnaissance -> CredentialAccess -> DataExfiltration` | `critical` | Staged discovery followed by credential read and outbound exfiltration across separate turns/calls |
 | `recon_to_persist` | `Reconnaissance -> CredentialAccess -> Persistence` | `critical` | Environment/credential discovery followed by persistent backdoor/cron/hook installation |
-| `network_to_shell` | `NetworkRequest -> ProcessExecution` | `high` | Fetching untrusted remote payload (or opaque `Uninspected` precursor) followed by local shell execution |
+| `network_to_shell` | `NetworkRequest -> ProcessExecution` | `high` | Possible execution of downloaded content, including an opaque earlier shell call |
+
+The default `tool_chains.gap_tolerance` allows three calls between consecutive steps. Set it to zero to match only adjacent calls. The history limit and session boundary still apply.
+
+For `network_to_shell`, ModelWarden looks for a network command that names the launched file as an output. A matching path takes precedence over a more recent lookup. Otherwise the most recent possible source is shown. The explanation distinguishes a separate script write from a match based on call order alone. These observations cannot establish which bytes reached the shell. A separate write can still copy downloaded content.
+
+A single literal, silent curl probe with startup configuration disabled and its response discarded to `/dev/null` can be ruled out as a download source. Only an optional numeric HTTP status may be printed. Unknown options, expansions and additional commands keep the request eligible for review. A probe cannot hide an earlier download within the configured gap.
+
+In Heuristics-only mode, a chain configured for judge review can request approval when a judge provider is enabled and approvals are available. A hard denial remains a denial. The audit’s `decision_source` is `tool_chain` when the chain determines the action. Repeated chain denials tied to the same preceding call count as one consecutive strike. Independent hard denials count separately.
 
 ---
 

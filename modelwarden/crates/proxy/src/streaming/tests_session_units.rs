@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, RwLock};
 use tower::ServiceExt;
 
+mod chain_replay;
+
 /// A response path: (client endpoint, model). `fixture` routes to a Chat
 /// upstream, `fixture-responses` to a Responses upstream; a Chat client on
 /// `fixture-responses` is bridged.
@@ -57,6 +59,7 @@ impl Path {
 struct Upstream {
     between: Arc<Notify>,
     resume: Arc<Notify>,
+    next_chat_item: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 fn script(body: &Value) -> Vec<String> {
@@ -120,6 +123,11 @@ async fn upstream(State(state): State<Upstream>, uri: Uri, Json(body): Json<Valu
     let mut hold_next = false;
     let mut index = 0;
     for step in script(&body) {
+        if step == "replay" {
+            assert!(!responses);
+            parts.push((false, state.next_chat_item.lock().unwrap().take().unwrap()));
+            continue;
+        }
         if step == "hold" {
             hold_next = true;
             continue;

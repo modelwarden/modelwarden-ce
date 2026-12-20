@@ -337,13 +337,13 @@ pub fn approval_hold_reasoning_with_keys(
     {
         return mw_core::redaction::redact_text_with_keys(lease_msg, &effective_keys);
     }
-    evaluation
-        .judge_verdict
-        .as_ref()
-        .map(|verdict| {
-            mw_core::redaction::redact_text_with_keys(&verdict.reasoning, &effective_keys)
-        })
-        .unwrap_or_else(|| heuristic_fallback.to_string())
+    if let Some(verdict) = evaluation.judge_verdict.as_ref() {
+        return mw_core::redaction::redact_text_with_keys(&verdict.reasoning, &effective_keys);
+    }
+    if let Some(chain_match) = evaluation.enforced_chain() {
+        return crate::pipeline::chain_reason_with_keys(chain_match, redact_keys);
+    }
+    heuristic_fallback.to_string()
 }
 
 /// Human-readable, redacted reasoning shown in Approval prompts / cards using

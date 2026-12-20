@@ -32,6 +32,10 @@ fn view(name: &str, action: FinalAction, skip: Option<&str>, chained: bool) -> E
             matched_indices: Vec::new(),
             terminal_call_id: format!("view-{name}"),
             session_latched: false,
+            enforced: true,
+            network_evidence: None,
+            prior_call_ids: Vec::new(),
+            prior_call_summaries: Vec::new(),
         }),
         final_action: action,
         latency_ms: 0,
@@ -77,6 +81,26 @@ fn chain_denied(name: &str) -> Evaluation {
         Some(HOOK_DEADLINE_EXCEEDED),
         true,
     )
+}
+
+#[test]
+fn observed_chain_does_not_claim_a_deadline_denial() {
+    let mut budget = deadline_only("budget");
+    let active = chain_denied("active");
+    budget.chain_match = active.chain_match.clone();
+    budget.chain_match.as_mut().unwrap().enforced = false;
+    assert!(budget.is_denial_strike_neutral());
+    assert_eq!(budget_not_reached_views(std::slice::from_ref(&budget)), [0]);
+    assert!(
+        super::VerdictDetails::from_evaluation(&budget, None)
+            .reasoning
+            .is_none()
+    );
+    assert!(
+        super::VerdictDetails::from_evaluation(&active, None)
+            .reasoning
+            .is_some()
+    );
 }
 
 #[test]

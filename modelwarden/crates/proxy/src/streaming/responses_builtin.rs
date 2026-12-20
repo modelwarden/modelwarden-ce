@@ -247,12 +247,19 @@ impl StreamPipeline {
             .iter()
             .filter_map(|timed| timed.evaluation.repeat_floor.clone())
             .collect();
+        let mut combined_dedup_key: Option<Option<String>> = None;
         for (position, timed) in timed_evaluations.into_iter().enumerate() {
             fail_open |= is_fail_open_judge_unavailable(&timed.evaluation, config);
             if matches!(timed.evaluation.final_action, FinalAction::Deny(_)) {
                 denied_views += 1;
                 if !timed.evaluation.is_denial_strike_neutral() {
                     strike_bearing_denied_views += 1;
+                    let key = timed.evaluation.chain_denial_strike_key();
+                    combined_dedup_key = match combined_dedup_key {
+                        None => Some(key),
+                        Some(prev) if prev == key => Some(prev),
+                        Some(_) => Some(None),
+                    };
                 }
             }
             let mut stages = timed.stages;
@@ -284,14 +291,14 @@ impl StreamPipeline {
             // Capacity, kill-switch, deadline, and external `judge_unavailable`
             // denials are strike-neutral for `SessionDenialTracker` (Antinomy #002 Bug #8 / BUG-019-08).
             if strike_bearing_denied_views > 0
-                && !self.denial_recorded
                 && let (Some(tracker), Some(scope_key)) =
                     (&self.session_denial_tracker, &self.denial_scope_key)
             {
                 self.denial_recorded = true;
-                let status = tracker.record_denial(
+                let status = tracker.record_denial_with_dedup(
                     scope_key,
                     Some(&self.denial_turn_id),
+                    combined_dedup_key.flatten().as_deref(),
                     self.denial_threshold,
                     self.denial_is_explicit,
                 );

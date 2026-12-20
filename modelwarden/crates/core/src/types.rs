@@ -450,6 +450,14 @@ pub struct JudgeCapacity {
 }
 
 impl Evaluation {
+    /// A matched pattern can also be evidence for a judge or audit-only
+    /// observation. Only a chain that determined the outcome owns it.
+    pub fn enforced_chain(&self) -> Option<&crate::tool_chains::ToolChainMatch> {
+        self.chain_match
+            .as_ref()
+            .filter(|chain| chain.enforced && self.hard_protection.is_none())
+    }
+
     /// The judge call was stopped by the licence limit, the kill switch or
     /// the hook deadline (one of [`CAPACITY_GUARD_SKIP_REASONS`]).
     pub fn judge_stopped_by_capacity_guard(&self) -> bool {
@@ -465,15 +473,34 @@ impl Evaluation {
     }
 
     /// Neither a strike nor a reset for the session denial limit (S-8;
-    /// Antinomy #002 Bug #8, `BUG-019-08`). A call that completed a deterministic
-    /// tool chain or was tightened by an extension keeps ordinary strike accounting,
+    /// Antinomy #002 Bug #8, `BUG-019-08`). A call denied by a deterministic
+    /// tool chain or tightened by an extension keeps ordinary strike accounting,
     /// while licence-capacity/kill-switch/deadline skips AND pure external
     /// judge-outage denials (`judge_unavailable`) never punish innocent
     /// sessions with `max_denials_per_session` bans.
     pub fn is_denial_strike_neutral(&self) -> bool {
-        self.chain_match.is_none()
+        self.enforced_chain().is_none()
             && (self.judge_stopped_by_capacity_guard()
                 || (self.judge_failed_unavailable() && self.extension_tightened_by.is_none()))
+    }
+
+    /// Deduplication key for repeated denials caused by the exact same stale
+    /// tool-chain precursor(s). Returns `None` for every non-chain denial so
+    /// hard heuristic blocks, denylists, circuit breakers, allocations, judge
+    /// denials, extensions, and kill-switch denials always count a full strike.
+    pub fn chain_denial_strike_key(&self) -> Option<String> {
+        let chain = self.enforced_chain()?;
+        if chain.prior_call_ids.is_empty() {
+            return None;
+        }
+        match &self.final_action {
+            FinalAction::Deny(reason) if reason.starts_with("Chain:") => Some(format!(
+                "{}:{}",
+                chain.pattern_name,
+                chain.prior_call_ids.join(",")
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -1759,9 +1786,18 @@ mod tests {
             matched_indices: Vec::new(),
             terminal_call_id: "c".into(),
             session_latched: false,
+            enforced: true,
+            network_evidence: None,
+            prior_call_ids: Vec::new(),
+            prior_call_summaries: Vec::new(),
         });
         assert!(chained.judge_stopped_by_capacity_guard());
         assert!(!chained.is_denial_strike_neutral());
+        chained.chain_match.as_mut().unwrap().enforced = false;
+        assert!(
+            chained.is_denial_strike_neutral(),
+            "an observed-only match did not cause the refusal"
+        );
     }
 
     /// Deterministic seeded property test (`SplitMix64`, `< 100ms`, `BUG-019-08`):
@@ -1821,6 +1857,10 @@ mod tests {
                 matched_indices: Vec::new(),
                 terminal_call_id: "prop-strike".into(),
                 session_latched: false,
+                enforced: true,
+                network_evidence: None,
+                prior_call_ids: Vec::new(),
+                prior_call_summaries: Vec::new(),
             }),
             final_action: FinalAction::Deny("denied".into()),
             latency_ms: 0,

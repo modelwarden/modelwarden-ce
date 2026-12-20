@@ -969,6 +969,7 @@ fn releases_call(response: &Response) -> bool {
 struct PendingSessionOutcome {
     session_id: String,
     outcome: SessionOutcome,
+    dedup_key: Option<String>,
     threshold: u32,
     /// The denial limit stops the session's calls
     /// (`drop_connection_on_denial_limit`).
@@ -1028,10 +1029,11 @@ async fn finish(
     } else if let Some(pending) = pending {
         state
             .session_denial_tracker
-            .record_if_released(
+            .record_if_released_with_dedup(
                 &pending.session_id,
                 Some(&Uuid::new_v4().to_string()),
                 pending.outcome,
+                pending.dedup_key.as_deref(),
                 pending.threshold,
                 at,
                 || {
@@ -1140,10 +1142,11 @@ fn hook_row(call: &AnsweredCall, reason: &str, source: &str) -> mw_core::types::
 /// takes none.
 fn commit_session_outcome(state: &AppState, mut response: Response) -> Response {
     if let Some(pending) = response.extensions_mut().remove::<PendingSessionOutcome>() {
-        state.session_denial_tracker.stopped_or_record(
+        state.session_denial_tracker.stopped_or_record_with_dedup(
             &pending.session_id,
             Some(&Uuid::new_v4().to_string()),
             pending.outcome,
+            pending.dedup_key.as_deref(),
             pending.threshold,
         );
     }
@@ -2669,9 +2672,15 @@ async fn evaluate(
         threshold,
     );
     if !was_stopped && outcome != SessionOutcome::Neutral {
+        let dedup_key = if removal.is_none() && outcome == SessionOutcome::Denied {
+            evaluation.chain_denial_strike_key()
+        } else {
+            None
+        };
         let _ = pending.set(PendingSessionOutcome {
             session_id: hook.session_id.clone(),
             outcome,
+            dedup_key,
             threshold,
             enforce_stop: config.loop_prevention.drop_connection_on_denial_limit,
         });
@@ -3045,6 +3054,7 @@ async fn held_approval(
             response.extensions_mut().insert(PendingSessionOutcome {
                 session_id: hook.session_id.clone(),
                 outcome: SessionOutcome::Neutral,
+                dedup_key: None,
                 threshold: config.loop_prevention.max_denials_per_session,
                 enforce_stop: config.loop_prevention.drop_connection_on_denial_limit,
             });
@@ -3286,11 +3296,21 @@ impl VerdictDetails {
         evaluation: &mw_core::types::Evaluation,
         stored: Option<&mw_core::types::AuditEvent>,
     ) -> Self {
-        Self::from_parts(
+        let mut details = Self::from_parts(
             &evaluation.heuristic_verdict,
             evaluation.judge_verdict.as_ref(),
             stored,
-        )
+        );
+        if details.reasoning.is_none()
+            && let Some(chain_match) = evaluation.enforced_chain()
+        {
+            let text = match stored.and_then(|event| event.chain_result.as_deref()) {
+                Some(stored_text) => stored_text.to_string(),
+                None => crate::pipeline::chain_reason(chain_match),
+            };
+            details.reasoning = detail_reasoning(&text);
+        }
+        details
     }
 
     fn from_parts(
@@ -3448,13 +3468,13 @@ fn verdict_for_with_notice(
 /// deterministic Deny replaces a view's action and keeps that label
 /// (`apply_chain_match`), so a view counts only while its Deny is
 /// strike-neutral by the pipeline's own rule
-/// ([`mw_core::types::Evaluation::is_denial_strike_neutral`]: no chain match).
+/// ([`mw_core::types::Evaluation::is_denial_strike_neutral`], no chain enforcement).
 fn budget_not_reached_views(evaluations: &[mw_core::types::Evaluation]) -> Vec<usize> {
     evaluations
         .iter()
         .enumerate()
         .filter(|(_, evaluation)| {
-            evaluation.chain_match.is_none()
+            evaluation.enforced_chain().is_none()
                 && matches!(
                     evaluation.judge_skip_reason.as_deref(),
                     Some(

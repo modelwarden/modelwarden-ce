@@ -74,7 +74,7 @@ use mw_core::review_policy::{
     TrustRoot, apply_default_review_policy_with_bypass, apply_default_review_policy_with_root,
     trusted_bypass_with_root,
 };
-use mw_core::tool_chains::{ChainDetector, ToolCallCategory, ToolChainMatch, default_patterns};
+use mw_core::tool_chains::{ChainDetector, ToolCallCategory, ToolChainMatch};
 use mw_core::types::{
     AuditEvent, Evaluation, FinalAction, HeuristicVerdict, ProviderFormat, ProviderResponse,
     ToolCall,
@@ -1761,7 +1761,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     detector
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .seed_calls(&scope.key, &calls);
+                        .seed_calls_with_facts(&scope.key, &calls, &facts);
                 }
                 scope.chain_detector = Some(detector);
             }
@@ -5456,7 +5456,8 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 .map_or(wrapper, |w| w as &dyn WrapperClient);
 
             if let Some(chain_match) = chain_match {
-                context.chain_evidence = Some(chain_judge_evidence(chain_match));
+                context.chain_evidence =
+                    Some(chain_judge_evidence(chain_match, &config.redact_keys));
             }
             if let Some(goals) = self.session_goals.as_ref() {
                 context.active_session_goal =
@@ -5854,7 +5855,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         let chain = detector
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .record_call(&detection_key, &sequenced, category);
+            .record_call_with_facts(&detection_key, &sequenced, category, facts);
         self.note_conversation_outcome(tool_call, args_hash, |outcome| {
             outcome.chain = Some(chain.clone());
         });
@@ -5872,7 +5873,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         config: &ModelWardenConfig,
         smart_mode: bool,
     ) {
-        let Some(chain_match) = chain_match else {
+        let Some(mut chain_match) = chain_match else {
             return;
         };
         if judge_decided {
@@ -5882,26 +5883,45 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
 
         evaluation.risk_score = evaluation.risk_score.max(0.95);
         if !config.audit_only && config.tool_chains.block_on_match {
-            // An existing allocation Deny remains authoritative (including its
-            // Warn exemption). A corroborating chain must not weaken that rule.
-            let allocation_already_denied = evaluation
-                .allocation_decision
-                .as_ref()
-                .is_some_and(|decision| decision.matched.verdict == AllocationVerdict::Deny)
-                && matches!(evaluation.final_action, FinalAction::Deny(_));
-            if !allocation_already_denied {
-                evaluation.final_action = FinalAction::Deny(chain_reason(&chain_match));
+            let already_denied = matches!(evaluation.final_action, FinalAction::Deny(_));
+            // When `heuristics_only` is on (for example, a session mode switch)
+            // with an enabled Judge and `on_match: judge`, escalate to `Ask`
+            // instead of denying harder than Standard mode. Judge-less
+            // configs, `on_match: block`, `approvals.mode: off`, and already-
+            // denied hard blocks keep deterministic `Deny`.
+            let escalate_to_ask = config.heuristics_only
+                && config.tool_chains.sends_matches_to_judge()
+                && config.judge.has_enabled_providers()
+                && config.approvals.mode != mw_core::config::ApprovalsMode::Off
+                && !already_denied;
+            // An independent hard denial retains its reason and its own
+            // strike. A coincident chain must not turn it into a retry.
+            let independent_denial = already_denied
+                && (evaluation.hard_protection.is_some()
+                    || matches!(evaluation.heuristic_verdict, HeuristicVerdict::Block(_))
+                    || evaluation
+                        .allocation_decision
+                        .as_ref()
+                        .is_some_and(|decision| {
+                            decision.matched.verdict == AllocationVerdict::Deny
+                        }));
+            if !independent_denial {
+                chain_match.enforced = true;
+                evaluation.final_action = if escalate_to_ask {
+                    FinalAction::Ask
+                } else {
+                    FinalAction::Deny(chain_reason_with_keys(&chain_match, &config.redact_keys))
+                };
+                // Both Ask and Deny supersede the same earlier decision.
                 if evaluation.allocation_decision.take().is_some() {
-                    // Preserve why the real judge did not run, while clearing
-                    // attribution to a store verdict that no longer owns the result.
                     evaluation.judge_skip_reason = Some(ALLOCATION_SUPERSEDED_BY_CHAIN.into());
                 } else if evaluation.judge_routing_reason.as_deref()
                     == Some("smart_judge_unjudged_flag_action")
                     || (smart_mode && evaluation.judge_stopped_by_capacity_guard())
                 {
-                    // The chain-superseded label keeps precedence over a
-                    // capacity or deadline label (plan S-4).
                     evaluation.judge_skip_reason = Some(SMART_JUDGE_SUPERSEDED_BY_CHAIN.into());
+                } else if config.heuristics_only && evaluation.judge_skip_reason.is_none() {
+                    evaluation.judge_skip_reason = Some("heuristics_only".into());
                 }
             }
         }
@@ -6636,7 +6656,7 @@ fn unix_now_secs() -> u64 {
 fn chain_detector_from_config(config: &ToolChainConfig) -> Option<SharedChainDetector> {
     config.enabled.then(|| {
         Arc::new(std::sync::Mutex::new(ChainDetector::new(
-            default_patterns(),
+            Vec::new(),
             config,
         )))
     })
@@ -6845,7 +6865,7 @@ fn is_probe_timeout(timeout: &str) -> bool {
 }
 
 /// Evidence shown to the judge when a chain match is sent to it.
-fn chain_judge_evidence(chain_match: &ToolChainMatch) -> String {
+fn chain_judge_evidence(chain_match: &ToolChainMatch, redact_keys: &[String]) -> String {
     let mut evidence = format!(
         "This call completes the ModelWarden tool-chain pattern `{}` ({}). Earlier calls in this \
          session matched the preceding steps (session call positions {:?}; this call is the last). \
@@ -6856,6 +6876,21 @@ fn chain_judge_evidence(chain_match: &ToolChainMatch) -> String {
         chain_category_list(&chain_match.matched_categories),
         chain_match.matched_indices,
     );
+    if let Some(link) = chain_match.network_evidence {
+        evidence.push(' ');
+        evidence.push_str(link.description());
+    }
+    if !chain_match.prior_call_summaries.is_empty() {
+        let effective_keys = mw_core::redaction::effective_redact_keys_cow(redact_keys);
+        let redacted: Vec<String> = chain_match
+            .prior_call_summaries
+            .iter()
+            .map(|summary| mw_core::redaction::redact_text_with_keys(summary, &effective_keys))
+            .collect();
+        evidence.push_str(" Triggering prior call(s): ");
+        evidence.push_str(&redacted.join(" -> "));
+        evidence.push('.');
+    }
     if chain_match
         .matched_categories
         .contains(&ToolCallCategory::Uninspected)
@@ -6869,14 +6904,38 @@ fn chain_judge_evidence(chain_match: &ToolChainMatch) -> String {
     evidence
 }
 
-fn chain_reason(chain_match: &ToolChainMatch) -> String {
+pub(crate) fn chain_reason(chain_match: &ToolChainMatch) -> String {
+    chain_reason_with_keys(chain_match, &[])
+}
+
+pub(crate) fn chain_reason_with_keys(
+    chain_match: &ToolChainMatch,
+    redact_keys: &[String],
+) -> String {
+    // The hook truncates its detail string. Show the evidence and triggering
+    // call before variable-length identifiers can crowd them out.
     let mut reason = format!(
-        "Chain: {} matched categories {} at indices {:?}; terminal_call_id={}",
-        chain_match.pattern_name,
-        chain_category_list(&chain_match.matched_categories),
-        chain_match.matched_indices,
-        chain_match.terminal_call_id
+        "Chain: {} at indices {:?}",
+        chain_match.pattern_name, chain_match.matched_indices
     );
+    if let Some(link) = chain_match.network_evidence {
+        reason.push_str(". ");
+        reason.push_str(link.description());
+    }
+    if !chain_match.prior_call_summaries.is_empty() {
+        let effective_keys = mw_core::redaction::effective_redact_keys_cow(redact_keys);
+        let redacted: Vec<String> = chain_match
+            .prior_call_summaries
+            .iter()
+            .map(|summary| mw_core::redaction::redact_text_with_keys(summary, &effective_keys))
+            .collect();
+        reason.push_str(" · triggered by: ");
+        reason.push_str(&redacted.join(" -> "));
+    }
+    reason.push_str(" · ");
+    reason.push_str(&chain_category_list(&chain_match.matched_categories));
+    reason.push_str(" · terminal_call_id=");
+    reason.push_str(&chain_match.terminal_call_id);
     if chain_match.session_latched {
         reason.push_str("; session latched");
     }
@@ -6887,6 +6946,24 @@ fn chain_reason(chain_match: &ToolChainMatch) -> String {
         reason.push_str("; Uninspected = a shell call in this request's history beyond ModelWarden's inspection limits, which could not be safely classified; it counts as a possible network step, not a proven download; send x-modelwarden-session so each call is inspected when it is made");
     }
     reason
+}
+
+pub(crate) fn combined_chain_strike_key<'a>(
+    evaluations: impl IntoIterator<Item = &'a Evaluation>,
+) -> Option<String> {
+    let mut combined: Option<Option<String>> = None;
+    for eval in evaluations {
+        if eval.is_denial_strike_neutral() || !matches!(eval.final_action, FinalAction::Deny(_)) {
+            continue;
+        }
+        let key = eval.chain_denial_strike_key();
+        combined = match combined {
+            None => Some(key),
+            Some(prev) if prev == key => Some(prev),
+            Some(_) => Some(None),
+        };
+    }
+    combined.flatten()
 }
 
 fn chain_category_list(categories: &[ToolCallCategory]) -> String {
@@ -7056,7 +7133,10 @@ fn audit_event(
             .as_ref()
             .map(|v| v.suggestions.clone()),
         judge_confidence: evaluation.judge_verdict.as_ref().map(|v| v.confidence),
-        chain_result: evaluation.chain_match.as_ref().map(chain_reason),
+        chain_result: evaluation
+            .chain_match
+            .as_ref()
+            .map(|m| chain_reason_with_keys(m, redact_keys)),
         final_action: final_action_result(&evaluation.final_action),
         // Set by `record_audit_event`, which has the effective approvals mode.
         enforced_outcome: None,
@@ -7112,12 +7192,7 @@ fn audit_event(
                 FILE_LEASE_GUARD_EXTENSION.to_string()
             } else if evaluation.allocation_decision.is_some() {
                 "allocation".to_string()
-            } else if evaluation.chain_match.is_some()
-                && matches!(
-                    evaluation.judge_skip_reason.as_deref(),
-                    Some(ALLOCATION_SUPERSEDED_BY_CHAIN | SMART_JUDGE_SUPERSEDED_BY_CHAIN)
-                )
-            {
+            } else if evaluation.enforced_chain().is_some() {
                 "tool_chain".to_string()
             } else if evaluation.judge_routing_reason.as_deref()
                 == Some("smart_judge_unjudged_flag_action")
@@ -10539,6 +10614,40 @@ mod tests {
         let args = calls[0]["function"]["arguments"].as_str().unwrap();
         assert!(args.contains("[Tool call BLOCKED by ModelWarden]"));
         assert!(args.contains("Circuit breaker"));
+    }
+
+    #[test]
+    fn configured_gap_is_the_number_of_intervening_calls() {
+        use super::{ToolCallCategory, chain_detector_from_config};
+        for gap in [0_u32, 1, 3, 5] {
+            let config = mw_core::config::ToolChainConfig {
+                gap_tolerance: gap,
+                ..Default::default()
+            };
+            for count in 0..=6 {
+                let detector = chain_detector_from_config(&config).unwrap();
+                let mut detector = detector.lock().unwrap();
+                let mut record = |id: &str, category| {
+                    let call = ToolCall {
+                        provider: "openai".into(),
+                        name: id.into(),
+                        arguments: serde_json::json!({}),
+                        call_id: id.into(),
+                        index: None,
+                    };
+                    detector.record_call("gap", &call, category)
+                };
+                record("download", ToolCallCategory::NetworkRequest);
+                for i in 0..count {
+                    record(&format!("read-{i}"), ToolCallCategory::FileRead);
+                }
+                assert_eq!(
+                    record("run", ToolCallCategory::ProcessExecution).is_some(),
+                    count <= gap,
+                    "gap={gap} count={count}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

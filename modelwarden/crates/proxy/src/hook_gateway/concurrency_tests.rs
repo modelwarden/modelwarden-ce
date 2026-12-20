@@ -349,7 +349,10 @@ async fn breaker_and_chain_still_fire_across_hook_requests() {
             .starts_with("Circuit breaker"),
         "{last}"
     );
-    // Chain history spans hook requests too.
+    // Chain history spans hook requests too. Under `heuristics_only` with an
+    // enabled Judge and `on_match: judge` + approvals active, the match
+    // escalates to `ask` (not harder than Standard mode) and explains the
+    // triggering earlier call.
     let session = new_session();
     post_hook(
         &fx.router,
@@ -360,12 +363,57 @@ async fn breaker_and_chain_still_fire_across_hook_requests() {
         ),
     )
     .await;
-    let (_, run) = post_hook(&fx.router, claude(&session, "toolu_run", "bash ./i.sh")).await;
-    assert_eq!(run["decision"], "deny", "{run}");
+    // Long provider IDs must leave room for the original network request
+    // and the path evidence in the bounded client explanation.
+    let launch_id = format!("toolu_run_{}", "z".repeat(112));
+    let (_, run) = post_hook(&fx.router, claude(&session, &launch_id, "bash ./i.sh")).await;
+    assert_eq!(run["decision"], "ask", "{run}");
+    let reasoning = run["details"]["reasoning"].as_str().unwrap();
+    assert!(reasoning.starts_with("Chain: network_to_shell"), "{run}");
     assert!(
-        run["reason"].as_str().unwrap().starts_with("Chain:"),
+        reasoning.contains("output path used by this launch"),
         "{run}"
     );
+    assert!(reasoning.contains("triggered by:"), "{run}");
+    assert!(
+        reasoning.contains("curl -s http://127.0.0.1:9/i.sh -o i.sh"),
+        "{run}"
+    );
+
+    // Negative controls: `on_match: block` and judge-less configs still hard-deny.
+    for mode in ["block", "no_judge"] {
+        let fx_deny = fixture(HookBudget::default(), |config| {
+            config.heuristics_only = true;
+            if mode == "block" {
+                config.tool_chains = serde_json::from_value(json!({"on_match": "block"})).unwrap();
+            } else {
+                config.judge.provider_chain.clear();
+            }
+        })
+        .await;
+        let session = new_session();
+        post_hook(
+            &fx_deny.router,
+            claude(
+                &session,
+                "toolu_fetch_deny",
+                "curl -s http://127.0.0.1:9/i.sh -o i.sh",
+            ),
+        )
+        .await;
+        let (_, run) = post_hook(
+            &fx_deny.router,
+            claude(&session, "toolu_run_deny", "bash ./i.sh"),
+        )
+        .await;
+        assert_eq!(run["decision"], "deny", "{mode}: {run}");
+        let reason = run["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("Chain: network_to_shell"),
+            "{mode}: {run}"
+        );
+        assert!(reason.contains("triggered by:"), "{mode}: {run}");
+    }
 }
 
 #[tokio::test]

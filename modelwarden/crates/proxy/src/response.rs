@@ -4430,10 +4430,12 @@ async fn provider_buffered_body_with_file_lease(
                     .filter(|eval| !eval.is_denial_strike_neutral())
             };
             if counted().any(|eval| matches!(eval.final_action, FinalAction::Deny(_))) {
+                let dedup_key = crate::pipeline::combined_chain_strike_key(counted());
                 limit_exceeded = tracker
-                    .record_denial(
+                    .record_denial_with_dedup(
                         &scope_key,
                         Some(&denial_turn_id),
+                        dedup_key.as_deref(),
                         threshold,
                         session_is_explicit,
                     )
