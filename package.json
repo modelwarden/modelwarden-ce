@@ -1,0 +1,12 @@
+{
+  "name": "modelwarden-ce",
+  "version": "0.4.2",
+  "private": true,
+  "description": "ModelWarden Proxy Community Edition — local Rust safety proxy and MCP gateway (temporary metadata manifest for MCP registry SPDX license detection)",
+  "license": "FSL-1.1-ALv2",
+  "homepage": "https://modelwarden.ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/modelwarden/modelwarden-ce.git"
+  }
+}
