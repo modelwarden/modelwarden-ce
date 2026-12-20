@@ -36,6 +36,7 @@ pub const PATH_PEER_CONFIG_FORWARD: &str = "/v1/peers/config-forward";
 pub const PATH_PEER_PAIR: &str = "/v1/peers/pair";
 pub const PATH_PEER_REGISTER_RECIPROCAL: &str = "/v1/peers/register-reciprocal";
 pub const PATH_PEER_UNPAIR: &str = "/v1/peers/unpair";
+pub const PATH_PEER_APPROVAL_RESOLVE: &str = "/v1/peers/approvals/resolve";
 
 /// Request extension injected by the TLS listener layer so handlers can detect
 /// whether an inbound request arrived over TLS.
@@ -163,6 +164,10 @@ pub fn routes() -> Router<AppState> {
             post(handle_peer_register_reciprocal),
         )
         .route(PATH_PEER_UNPAIR, post(handle_peer_unpair))
+        .route(
+            PATH_PEER_APPROVAL_RESOLVE,
+            post(handle_peer_approval_resolve),
+        )
 }
 
 /// `GET /v1/peers/status` — fail closed in Community Edition.
@@ -205,6 +210,11 @@ pub async fn handle_peer_unpair() -> Response {
     ce_peer_cluster_forbidden()
 }
 
+/// `POST /v1/peers/approvals/resolve` — fail closed in Community Edition.
+pub async fn handle_peer_approval_resolve() -> Response {
+    ce_peer_cluster_forbidden()
+}
+
 /// Inert no-op in Community Edition: never spawns background peer health probes.
 pub fn spawn_health_prober(_state: AppState) {}
 
@@ -239,6 +249,7 @@ mod tests {
                 handle_peer_register_reciprocal().await,
             ),
             ("unpair", handle_peer_unpair().await),
+            ("approval-resolve", handle_peer_approval_resolve().await),
         ];
 
         for (label, response) in responses {

@@ -302,7 +302,7 @@ async fn protected_operator_bearer_and_cookie_modes_share_admission_without_clie
                 ("cookie", cookie_pair(&cookie)),
             ],
             "bearer",
-            true,
+            false,
         ),
         (
             vec![

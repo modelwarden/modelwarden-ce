@@ -150,7 +150,10 @@ fn operator_refusal(state: &AppState, headers: &HeaderMap) -> Option<Response> {
             "sign in to the dashboard first",
         ));
     };
-    if !(grant.session_id().is_some() && state.authentication.is_protected()) {
+    if !(grant.via() == crate::operator_auth::AuthVia::Session
+        && grant.session_id().is_some()
+        && state.authentication.is_protected())
+    {
         return Some(refused(
             StatusCode::FORBIDDEN,
             "operator_session_required",

@@ -365,8 +365,14 @@ async fn stopped_feed_redacts_identity_and_reasons_and_lift_keeps_the_mixed_sess
     assert!(state.session_denial_tracker.is_dropped(SESSION, true));
     assert_eq!(audit_count(&state, SESSION, "session_stop_lifted"), 0);
 
+    let (status, body) = send(&app, Method::POST, LIFT, &mixed, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["status"], "operator_session_required");
+    assert!(state.session_denial_tracker.is_dropped(SESSION, true));
+    assert_eq!(audit_count(&state, SESSION, "session_stop_lifted"), 0);
+
     assert_eq!(
-        send(&app, Method::POST, LIFT, &mixed, "").await,
+        send(&app, Method::POST, LIFT, &owner, "").await,
         (StatusCode::OK, json!({"lifted": true}))
     );
     assert_eq!(
@@ -442,17 +448,27 @@ async fn queued_lift_rejects_the_original_grant_after_rotation_away_and_back() {
     seed_stop(&state);
     let cookie = session_cookie(&state).await;
     let authorization = format!("Bearer {ADMIN_BEARER}");
-    let headers = [
+    let owner_headers = [("cookie", cookie.as_str())];
+    let mixed_headers = [
         ("cookie", cookie.as_str()),
         ("authorization", authorization.as_str()),
     ];
-    let request = request(Method::POST, LIFT, &headers, "");
+    let mixed_req = request(Method::POST, LIFT, &mixed_headers, "");
+    let mixed_grant = state
+        .authentication
+        .authenticate(mixed_req.headers())
+        .unwrap();
+    assert_eq!(mixed_grant.via(), AuthVia::Bearer);
+    assert!(mixed_grant.session_id().is_none());
+    let mixed_req_headers: HeaderMap = mixed_req.headers().clone();
+
+    let request = request(Method::POST, LIFT, &owner_headers, "");
     let original = state
         .authentication
         .authenticate(request.headers())
         .unwrap();
+    assert_eq!(original.via(), AuthVia::Session);
     assert!(original.session_id().is_some());
-    let request_headers: HeaderMap = request.headers().clone();
     let config = state.config.read().await.clone();
     let restored = state.authentication.prepare_config(&config).await.unwrap();
     let app = router(state.clone(), "127.0.0.1");
@@ -474,7 +490,10 @@ async fn queued_lift_rejects_the_original_grant_after_rotation_away_and_back() {
         .apply(OperatorAuthState::prepare_legacy(None));
     state.authentication.apply(restored);
     assert!(!state.authentication.is_current_grant(&original));
-    let readmitted = state.authentication.authenticate(&request_headers).unwrap();
+    let readmitted = state
+        .authentication
+        .authenticate(&mixed_req_headers)
+        .unwrap();
     assert_eq!(readmitted.via(), AuthVia::Bearer);
     assert!(readmitted.session_id().is_none());
     drop(writer);
@@ -487,14 +506,7 @@ async fn queued_lift_rejects_the_original_grant_after_rotation_away_and_back() {
     assert_eq!(audit_count(&state, SESSION, "session_stop_lifted"), 0);
     let fresh = session_cookie(&state).await;
     assert_eq!(
-        send(
-            &app,
-            Method::POST,
-            LIFT,
-            &[("cookie", &fresh), ("authorization", &authorization)],
-            ""
-        )
-        .await,
+        send(&app, Method::POST, LIFT, &[("cookie", &fresh)], "").await,
         (StatusCode::OK, json!({"lifted": true})),
     );
 }

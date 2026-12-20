@@ -75,7 +75,10 @@ pub(crate) async fn post_lift(
     let Ok(grant) = auth::require_current_authentication(&headers, &state) else {
         return json_error(StatusCode::UNAUTHORIZED, "session required");
     };
-    if !(grant.session_id().is_some() && state.authentication.is_protected()) {
+    if !(grant.via() == crate::operator_auth::AuthVia::Session
+        && grant.session_id().is_some()
+        && state.authentication.is_protected())
+    {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({

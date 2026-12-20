@@ -118,6 +118,11 @@ pub fn effective_config(source: &ModelWardenConfig) -> ModelWardenConfig {
     config.proxy.peer_cluster.sync_topology = mw_core::config::PeerSyncTopology::Off;
     config.proxy.peer_cluster.auto_publish_client_discovery = false;
     config
+        .proxy
+        .peer_cluster
+        .share_approvals_inbound_peers
+        .clear();
+    config
 }
 
 /// Validate the full Core schema and the actual listener selected for startup.

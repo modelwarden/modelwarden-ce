@@ -752,10 +752,10 @@ impl OperatorAuthState {
             _ if session_id.is_some() => AuthVia::Session,
             _ => return None,
         };
-        let session_id = if via == AuthVia::OperatorToken {
-            None
-        } else {
+        let session_id = if via == AuthVia::Session {
             session_id
+        } else {
+            None
         };
         Some(OperatorAuthGrant {
             state: self.clone(),
@@ -1582,6 +1582,52 @@ mod tests {
                                 .authenticate_bearer(&admin_hdr)
                                 .is_some_and(|g| g.via() != AuthVia::OperatorToken),
                             "seed={SEED:#x} case={case}: admin_bearer escalated to OperatorToken"
+                        );
+                        // Mixed Bearer + valid session cookie must strip session_id (Antinomy #007 Bug #2).
+                        let mixed_state = OperatorAuthState::locked(hmac_key);
+                        let verifier = format!("dummy-salt-hash-{case}");
+                        mixed_state.apply(PreparedOperatorAuth {
+                            mode: AuthMode::Protected {
+                                password_verifier: verifier,
+                                admin_bearer: SecretValue::new(admin_bearer.clone()).unwrap(),
+                            },
+                        });
+                        mixed_state
+                            .set_operator_token(Some(SecretValue::new(op_token.clone()).unwrap()))
+                            .unwrap();
+                        let cookie_val = {
+                            let snap = mixed_state.snapshot().unwrap();
+                            protected_session_cookie(snap.generation, &snap.hmac_key).unwrap()
+                        };
+                        let mut mixed_bearer = f3_bearer(&admin_bearer);
+                        mixed_bearer.insert(
+                            axum::http::header::COOKIE,
+                            axum::http::HeaderValue::from_str(&cookie_val).unwrap(),
+                        );
+                        let mbg = mixed_state.authenticate(&mixed_bearer).unwrap();
+                        assert_eq!(
+                            mbg.via(),
+                            AuthVia::Bearer,
+                            "seed={SEED:#x} case={case}: mixed Bearer+cookie did not classify as Bearer"
+                        );
+                        assert!(
+                            mbg.session_id().is_none(),
+                            "seed={SEED:#x} case={case}: mixed Bearer+cookie leaked session_id"
+                        );
+                        let mut mixed_op = f3_bearer(&op_token);
+                        mixed_op.insert(
+                            axum::http::header::COOKIE,
+                            axum::http::HeaderValue::from_str(&cookie_val).unwrap(),
+                        );
+                        let mog = mixed_state.authenticate(&mixed_op).unwrap();
+                        assert_eq!(
+                            mog.via(),
+                            AuthVia::OperatorToken,
+                            "seed={SEED:#x} case={case}: mixed OpToken+cookie did not classify as OperatorToken"
+                        );
+                        assert!(
+                            mog.session_id().is_none(),
+                            "seed={SEED:#x} case={case}: mixed OpToken+cookie leaked session_id"
                         );
                     }
                 }

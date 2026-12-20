@@ -511,6 +511,22 @@ impl RouterBuildResult {
     ) -> std::io::Result<()> {
         self.bind_admin_probe_listener(address, tls)?;
 
+        if let Some(config_path) = self.state.config_file_path.as_deref() {
+            let id = self
+                .state
+                .opencode_go_installation_id
+                .get_or_init(|| async {
+                    crate::handlers::load_or_create_opencode_go_id(config_path)
+                        .await
+                        .or_else(|| Some(uuid::Uuid::new_v4().hyphenated().to_string()))
+                })
+                .await
+                .as_deref();
+            if let Some(id) = id {
+                crate::judge_subscription::seed_installation_id(id);
+            }
+        }
+
         if self.operator_auth_ready
             && self.client_key_ready
             && let Some(config_path) = self.state.config_file_path.as_deref()

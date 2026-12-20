@@ -481,6 +481,9 @@ fn enforce(
     if grant.via() == AuthVia::Bearer || presented.authorization {
         return Err(refusal(StepUpRefusalKind::BearerRefused));
     }
+    if grant.via() != AuthVia::Session {
+        return Err(refusal(StepUpRefusalKind::Required));
+    }
     let (Some(session_id), Some(proof)) = (grant.session_id(), presented.proof.as_ref()) else {
         return Err(refusal(StepUpRefusalKind::Required));
     };

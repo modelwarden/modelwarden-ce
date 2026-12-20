@@ -86,7 +86,7 @@ pub(crate) fn opencode_go_id_path(config_path: &std::path::Path) -> Option<std::
     Some(config_path.with_file_name(name))
 }
 
-async fn load_or_create_opencode_go_id(config_path: &std::path::Path) -> Option<String> {
+pub(crate) async fn load_or_create_opencode_go_id(config_path: &std::path::Path) -> Option<String> {
     use mw_core::sensitive_file::{
         create_sensitive_file_if_absent_async, read_sensitive_file_async,
     };
@@ -154,6 +154,7 @@ pub(crate) async fn upstream_headers(
     else {
         return headers;
     };
+    crate::judge_subscription::seed_installation_id(installation_id);
     let session_id = crate::response::session_id_from_headers(&headers, &entry.model, body);
     crate::forward::with_transport_session(entry, headers, installation_id, &session_id)
 }

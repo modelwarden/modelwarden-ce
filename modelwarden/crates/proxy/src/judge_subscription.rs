@@ -65,6 +65,21 @@ pub(crate) fn actual_transport(resolved: &ProviderConfig, body: &Value) -> Provi
 }
 
 /// Prepare one outgoing Judge request after auth has been resolved.
+static JUDGE_INSTALLATION_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub(crate) fn seed_installation_id(id: &str) {
+    let trimmed = id.trim();
+    if !trimmed.is_empty() {
+        let _ = JUDGE_INSTALLATION_ID.set(trimmed.to_string());
+    }
+}
+
+fn installation_id() -> &'static str {
+    JUDGE_INSTALLATION_ID
+        .get_or_init(|| uuid::Uuid::new_v4().hyphenated().to_string())
+        .as_str()
+}
+
 pub(crate) fn prepare_request(
     config: &ModelWardenConfig,
     resolved: &ProviderConfig,
@@ -190,7 +205,7 @@ pub(crate) fn prepare_request(
     if let Some((header_name, session_value)) = mw_core::config::session_header_for_endpoint(
         &resolved.endpoint,
         resolved.session_header.as_deref(),
-        "",
+        installation_id(),
         &format!("judge:{}", resolved.model),
     ) && let Ok(hdr_name) = reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
         && let Ok(header_value) = reqwest::header::HeaderValue::from_str(&session_value)
@@ -1356,16 +1371,19 @@ mod tests {
             cc_judge.endpoint.clone(),
             json!({"model": "deepseek-v4.1-flash", "messages": []}),
         );
-        let (_, expected_cc) = mw_core::config::session_header_for_endpoint(
-            &cc_judge.endpoint,
-            None,
-            "ce-machine-test",
-            "judge:deepseek-v4.1-flash",
-        )
-        .expect("command code judge digest");
-        assert_eq!(expected_cc.len(), 32);
-        // Without a configured installation/machine ID, CE omits synthesized headers.
-        assert!(prepared_cc.headers.is_empty());
+        let cc_val = prepared_cc
+            .headers
+            .get("commandcode-session-id")
+            .expect("commandcode-session-id header must be emitted")
+            .to_str()
+            .expect("valid header string");
+        assert!(
+            cc_val.len() == 32
+                && cc_val
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "unexpected cc header: {cc_val}"
+        );
 
         let cc_off = ProviderConfig {
             session_header: Some("off".into()),
@@ -1393,15 +1411,6 @@ mod tests {
             session_header: Some("X-Judge-Session".into()),
             ..non_opencode
         };
-        let (custom_name, custom_val) = mw_core::config::session_header_for_endpoint(
-            "https://api.openai.com/v1/chat/completions",
-            custom_judge.session_header.as_deref(),
-            "ce-machine-test",
-            "judge:gpt-6.1-terra",
-        )
-        .expect("custom judge session header");
-        assert_eq!(custom_name, "x-judge-session");
-        assert_eq!(custom_val.len(), 32);
         let prepared_custom = prepare_request(
             &config,
             &custom_judge,
@@ -1409,7 +1418,19 @@ mod tests {
             "https://api.openai.com/v1/chat/completions".into(),
             json!({"model": "gpt-6.1-terra", "messages": []}),
         );
-        assert!(prepared_custom.headers.is_empty());
+        let custom_val = prepared_custom
+            .headers
+            .get("x-judge-session")
+            .expect("x-judge-session header must be emitted")
+            .to_str()
+            .expect("valid header string");
+        assert!(
+            custom_val.len() == 32
+                && custom_val
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "unexpected custom header: {custom_val}"
+        );
     }
 
     #[test]
