@@ -4,6 +4,7 @@
 [![Security CI](https://github.com/modelwarden/modelwarden-ce/actions/workflows/security.yml/badge.svg)](https://github.com/modelwarden/modelwarden-ce/actions/workflows/security.yml)
 [![Rust 1.95.0](https://img.shields.io/badge/rust-1.95.0-orange.svg)](modelwarden/Cargo.toml)
 [![Docker Hub](https://img.shields.io/badge/docker-modelwarden%2Fmodelwarden-2496ED.svg)](https://hub.docker.com/r/modelwarden/modelwarden)
+[![Glama MCP](https://glama.ai/mcp/servers/modelwarden/modelwarden-ce/badges/score.svg)](https://glama.ai/mcp/servers/modelwarden/modelwarden-ce)
 [![Portal](https://img.shields.io/badge/portal-modelwarden.ai-0ea5e9.svg)](https://modelwarden.ai)
 
 **Safe auto-approve and local tool-call inspection for Claude Code, Codex CLI, OpenCode, and MCP.**
@@ -80,6 +81,14 @@ Run one CLI or mix several coding agents behind the same `127.0.0.1:3758` rule s
 - **Pure-Rust hybrid post-quantum TLS:** Runs on `rustls` (`ring` + `fips203`) with **FIPS 203 ML-KEM-768** (`X25519MLKEM768`) enabled by default, zero OpenSSL, and zero RSA key exchange.
 
 ![Real mw-proxy mcp blocking path traversal, SSRF, and poisoned tool descriptions](docs/assets/mw-proxy-mcp.png)
+
+### Glama MCP Directory
+
+<a href="https://glama.ai/mcp/servers/modelwarden/modelwarden-ce">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/modelwarden/modelwarden-ce/badge" alt="ModelWarden MCP Gateway MCP server" />
+</a>
+
+Browse the [ModelWarden MCP Gateway listing on Glama](https://glama.ai/mcp/servers/modelwarden/modelwarden-ce) to inspect metadata, check its quality score, or explore it with [MCP Inspector](https://glama.ai/mcp/inspector).
 
 ---
 
