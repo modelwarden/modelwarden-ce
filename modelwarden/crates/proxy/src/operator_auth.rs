@@ -670,10 +670,7 @@ impl OperatorAuthState {
     }
 
     fn accepts_operator_token(&self, snapshot: &AuthSnapshot, headers: &HeaderMap) -> bool {
-        if matches!(
-            snapshot.mode,
-            AuthMode::Disabled | AuthMode::Uninitialized | AuthMode::Locked
-        ) {
+        if matches!(snapshot.mode, AuthMode::Disabled | AuthMode::Locked) {
             return false;
         }
         let Ok(guard) = self.inner.operator_token.read() else {
@@ -695,6 +692,9 @@ impl OperatorAuthState {
 
     /// Authorize the bearer-only admin API, including deliberately disabled
     /// authentication, using one snapshot. Cookies never authorize this API.
+    /// `AuthMode::Uninitialized` never authorizes bearer-only APIs without a
+    /// valid host-configured `MW_OPERATOR_AUTOMATION_TOKEN` (>= 32 bytes), and
+    /// `AuthMode::Locked` always fails closed.
     pub fn authenticated_bearer(&self, headers: &HeaderMap) -> bool {
         self.authenticate_bearer(headers).is_some()
     }
@@ -703,8 +703,9 @@ impl OperatorAuthState {
         let snapshot = self.snapshot()?;
         let via = match snapshot.mode {
             AuthMode::Disabled => AuthVia::Disabled,
-            AuthMode::Uninitialized | AuthMode::Locked => return None,
+            AuthMode::Locked => return None,
             _ if self.accepts_operator_token(&snapshot, headers) => AuthVia::OperatorToken,
+            AuthMode::Uninitialized => return None,
             _ if snapshot_accepts_bearer(&snapshot, headers) => AuthVia::Bearer,
             _ => return None,
         };
@@ -737,16 +738,24 @@ impl OperatorAuthState {
             // No session exists to correlate: a presented cookie is forged.
             AuthMode::Disabled | AuthMode::Uninitialized | AuthMode::Locked => None,
         };
-        let bearer = snapshot_accepts_bearer(&snapshot, headers);
-        // A valid bearer counts as the bearer even beside a session cookie,
-        // as session-mode End treats it.
+        let operator = self.accepts_operator_token(&snapshot, headers);
+        let bearer = !operator && snapshot_accepts_bearer(&snapshot, headers);
+        // A valid bearer or operator token counts as such even beside a session
+        // cookie and clears session correlation.
         let via = match snapshot.mode {
             AuthMode::Disabled => AuthVia::Disabled,
-            // Whatever cookie or bearer is presented: read-only (finding 3).
+            AuthMode::Locked => return None,
+            _ if operator => AuthVia::OperatorToken,
+            // Whatever cookie or other bearer is presented: read-only (finding 3).
             AuthMode::Uninitialized => AuthVia::Uninitialized,
             _ if bearer => AuthVia::Bearer,
             _ if session_id.is_some() => AuthVia::Session,
             _ => return None,
+        };
+        let session_id = if via == AuthVia::OperatorToken {
+            None
+        } else {
+            session_id
         };
         Some(OperatorAuthGrant {
             state: self.clone(),
@@ -754,7 +763,7 @@ impl OperatorAuthState {
             session_id,
             via,
             client_key_fallback: matches!(snapshot.mode, AuthMode::ClientKeyFallback { .. }),
-            read_only: snapshot.mode.is_read_only(),
+            read_only: via != AuthVia::OperatorToken && snapshot.mode.is_read_only(),
             step_up: crate::step_up::PresentedStepUp::from_headers(headers),
         })
     }
@@ -1388,5 +1397,195 @@ mod tests {
         assert!(after.is_read_only());
         assert!(after.session_id().is_none());
         assert!(state.login(F3_PASSWORD.into()).await.is_none());
+    }
+
+    #[test]
+    fn seeded_operator_token_auth_mode_invariants() {
+        const SEED: u64 = 0x4D57_4345_4F50_5401;
+        fn next_u64(state: &mut u64) -> u64 {
+            let mut x = *state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *state = x;
+            x
+        }
+        fn gen_token(state: &mut u64, len: usize) -> String {
+            const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_";
+            (0..len)
+                .map(|_| {
+                    let idx = (next_u64(state) as usize) % ALPHABET.len();
+                    ALPHABET[idx] as char
+                })
+                .collect()
+        }
+
+        let mut rng = SEED;
+        for case in 0..256usize {
+            let mode_idx = case % 6;
+            let op_len = 32 + ((next_u64(&mut rng) as usize) % 24);
+            let op_token = gen_token(&mut rng, op_len);
+            let short_len = 8 + ((next_u64(&mut rng) as usize) % 23);
+            let short_token = gen_token(&mut rng, short_len);
+            let wrong_bearer = gen_token(&mut rng, 36);
+            let admin_bearer = gen_token(&mut rng, 40);
+            let hmac_key = [((case as u8).wrapping_mul(37)).wrapping_add(1); 32];
+
+            let (mode_name, mode) = match mode_idx {
+                0 => ("Disabled", AuthMode::Disabled),
+                1 => ("Uninitialized", AuthMode::Uninitialized),
+                2 => ("Locked", AuthMode::Locked),
+                3 => (
+                    "ClientKeyFallback",
+                    AuthMode::ClientKeyFallback {
+                        digest: f3_digest(&admin_bearer),
+                    },
+                ),
+                4 => (
+                    "Legacy",
+                    AuthMode::Legacy {
+                        digest: f3_digest(&admin_bearer),
+                    },
+                ),
+                _ => (
+                    "Protected",
+                    AuthMode::Protected {
+                        password_verifier: "unused-verifier".to_string(),
+                        admin_bearer: SecretValue::new(admin_bearer.clone()).unwrap(),
+                    },
+                ),
+            };
+
+            let state = OperatorAuthState::locked(hmac_key);
+            state.apply(PreparedOperatorAuth { mode });
+            state
+                .set_operator_token(Some(SecretValue::new(op_token.clone()).unwrap()))
+                .unwrap();
+
+            assert!(
+                state
+                    .set_operator_token(Some(SecretValue::new(short_token.clone()).unwrap()))
+                    .is_err(),
+                "seed={SEED:#x} case={case} mode={mode_name}: short token accepted"
+            );
+
+            let none_hdr = HeaderMap::new();
+            let wrong_hdr = f3_bearer(&wrong_bearer);
+            let short_hdr = f3_bearer(&short_token);
+            let admin_hdr = f3_bearer(&admin_bearer);
+            let op_hdr = f3_bearer(&op_token);
+
+            match mode_idx {
+                0 => {
+                    for h in [&none_hdr, &wrong_hdr, &short_hdr, &admin_hdr, &op_hdr] {
+                        let b = state.authenticate_bearer(h).unwrap();
+                        assert_eq!(b.via(), AuthVia::Disabled, "seed={SEED:#x} case={case}");
+                    }
+                }
+                1 => {
+                    let bg = state
+                        .authenticate_bearer(&op_hdr)
+                        .expect("Uninitialized must accept valid operator token");
+                    assert_eq!(
+                        bg.via(),
+                        AuthVia::OperatorToken,
+                        "seed={SEED:#x} case={case}"
+                    );
+                    assert!(!bg.is_read_only(), "seed={SEED:#x} case={case}");
+                    assert!(bg.session_id().is_none(), "seed={SEED:#x} case={case}");
+
+                    let ag = state
+                        .authenticate(&op_hdr)
+                        .expect("Uninitialized authenticate must accept valid operator token");
+                    assert_eq!(
+                        ag.via(),
+                        AuthVia::OperatorToken,
+                        "seed={SEED:#x} case={case}"
+                    );
+                    assert!(!ag.is_read_only(), "seed={SEED:#x} case={case}");
+                    assert!(ag.session_id().is_none(), "seed={SEED:#x} case={case}");
+
+                    for h in [&none_hdr, &wrong_hdr, &short_hdr, &admin_hdr] {
+                        assert!(
+                            state.authenticate_bearer(h).is_none(),
+                            "seed={SEED:#x} case={case}: Uninitialized leaked bearer grant"
+                        );
+                        let g = state.authenticate(h).unwrap();
+                        assert_eq!(
+                            g.via(),
+                            AuthVia::Uninitialized,
+                            "seed={SEED:#x} case={case}"
+                        );
+                        assert!(g.is_read_only(), "seed={SEED:#x} case={case}");
+                    }
+                }
+                2 => {
+                    for h in [&none_hdr, &wrong_hdr, &short_hdr, &admin_hdr, &op_hdr] {
+                        assert!(
+                            state.authenticate_bearer(h).is_none(),
+                            "seed={SEED:#x} case={case}: Locked leaked bearer grant"
+                        );
+                        assert!(
+                            state.authenticate(h).is_none(),
+                            "seed={SEED:#x} case={case}: Locked leaked authenticate grant"
+                        );
+                    }
+                }
+                _ => {
+                    let bg = state.authenticate_bearer(&op_hdr).unwrap();
+                    assert_eq!(
+                        bg.via(),
+                        AuthVia::OperatorToken,
+                        "seed={SEED:#x} case={case} mode={mode_name}"
+                    );
+                    assert!(
+                        !bg.is_read_only(),
+                        "seed={SEED:#x} case={case} mode={mode_name}"
+                    );
+
+                    let ag = state.authenticate(&op_hdr).unwrap();
+                    assert_eq!(
+                        ag.via(),
+                        AuthVia::OperatorToken,
+                        "seed={SEED:#x} case={case} mode={mode_name}"
+                    );
+                    assert!(
+                        !ag.is_read_only(),
+                        "seed={SEED:#x} case={case} mode={mode_name}"
+                    );
+
+                    for h in [&none_hdr, &wrong_hdr, &short_hdr] {
+                        assert!(
+                            state.authenticate_bearer(h).is_none(),
+                            "seed={SEED:#x} case={case} mode={mode_name}: accepted invalid bearer"
+                        );
+                    }
+
+                    if mode_idx == 5 {
+                        let collision = OperatorAuthState::locked(hmac_key);
+                        collision.apply(PreparedOperatorAuth {
+                            mode: AuthMode::Uninitialized,
+                        });
+                        collision
+                            .set_operator_token(Some(
+                                SecretValue::new(admin_bearer.clone()).unwrap(),
+                            ))
+                            .unwrap();
+                        collision.apply(PreparedOperatorAuth {
+                            mode: AuthMode::Protected {
+                                password_verifier: "unused-verifier".to_string(),
+                                admin_bearer: SecretValue::new(admin_bearer.clone()).unwrap(),
+                            },
+                        });
+                        assert!(
+                            collision
+                                .authenticate_bearer(&admin_hdr)
+                                .is_some_and(|g| g.via() != AuthVia::OperatorToken),
+                            "seed={SEED:#x} case={case}: admin_bearer escalated to OperatorToken"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
