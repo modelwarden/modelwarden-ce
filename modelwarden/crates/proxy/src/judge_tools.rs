@@ -2842,6 +2842,7 @@ mod tests {
             legacy_items: None,
             run_scripts: Vec::new(),
             active_session_goal: None,
+            session_judge_instructions: None,
             session_ledger_summary: None,
         };
 

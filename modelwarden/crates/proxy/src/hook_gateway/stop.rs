@@ -198,6 +198,18 @@ async fn run_independent_judge_completion_audit(
         dlp,
     );
 
+    let judge_instructions_scope =
+        crate::session_judge_instructions::SessionJudgeInstructionsStore::scope_key(
+            client, session_id,
+        );
+    state
+        .session_judge_instructions
+        .set_idle_ttl_secs(config.judge.session_instructions_idle_ttl_secs);
+    let session_judge_instructions = state.session_judge_instructions.resolve_for_judge(
+        &judge_instructions_scope,
+        u64::try_from(crate::response::current_unix_time()).unwrap_or(0),
+    );
+
     let judge_context = JudgeContext {
         recent_messages,
         mark_newest_request: redacted_user_prompt.is_some(),
@@ -210,6 +222,7 @@ async fn run_independent_judge_completion_audit(
         session_file_notes: Vec::new(),
         verified_delegation: None,
         active_session_goal: None,
+        session_judge_instructions,
         session_ledger_summary: Some(ledger_for_judge),
         disk_facts: Vec::new(),
         not_shown: Vec::new(),

@@ -80,7 +80,7 @@
     ],
     "UserPromptExpansion": [
       {
-        "matcher": "^(modelwarden-cc:)?(audit|heuristics-only|offline|on|status|modelwarden)$",
+        "matcher": "^(modelwarden-cc:)?(audit|heuristics-only|offline|on|status|append-extra-judge-instructions|modelwarden)$",
         "hooks": [
           {
             "type": "command",

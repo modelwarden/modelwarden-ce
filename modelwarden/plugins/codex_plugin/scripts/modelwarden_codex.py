@@ -22,7 +22,7 @@ import tomllib
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 from urllib.parse import urlsplit, urlunsplit
 
 # Native Windows has no fcntl (Codex Windows port, plan codex-hooks-windows.md
@@ -856,6 +856,60 @@ def _toml_lines(text: str) -> list[TomlLine]:
     return records
 
 
+def _append_toml_section(base: str, section: str) -> str:
+    """Append a non-empty TOML section with clean blank-line separation."""
+
+    if not section:
+        return base
+    if not base:
+        return section
+    separator = (
+        ""
+        if base.endswith("\n\n") or base.endswith("\r\n\r\n")
+        else ("\n" if base.endswith("\n") else "\n\n")
+    )
+    return base + separator + section
+
+
+def _evacuate_foreign_tables(
+    block: str,
+    begin_marker: str,
+    end_marker: str,
+    is_managed_header: Callable[[tuple[str, ...]], bool],
+) -> tuple[str, str]:
+    """Split foreign TOML tables placed inside a managed fence out of that fence.
+
+    Lines before the first TOML table header stay inside ``managed_body`` so
+    managed top-level lines and hand-damaged block checks behave unchanged.
+    """
+
+    records = _toml_lines(block)
+    if len(records) < 2:
+        return block, ""
+    if records[0].text.rstrip("\r\n") != begin_marker or records[-1].text.rstrip("\r\n") != end_marker:
+        return block, ""
+
+    managed_body: list[str] = []
+    foreign_body: list[str] = []
+    in_foreign = False
+    for record in records[1:-1]:
+        segments = _header_segments(record)
+        if segments is not None:
+            in_foreign = not is_managed_header(segments)
+        if in_foreign:
+            foreign_body.append(record.text)
+        else:
+            managed_body.append(record.text)
+
+    if not foreign_body:
+        return block, ""
+    foreign_text = "".join(foreign_body).strip("\r\n")
+    if foreign_text:
+        foreign_text += "\n"
+    managed_block = records[0].text + "".join(managed_body) + records[-1].text
+    return managed_block, foreign_text
+
+
 def _managed_block(text: str) -> tuple[str, str | None]:
     records = _toml_lines(text)
     starts = [
@@ -874,7 +928,13 @@ def _managed_block(text: str) -> tuple[str, str | None]:
         raise _error("config_conflict", "Codex config has malformed ModelWarden managed markers")
     start = starts[0]
     end = ends[0]
-    return text[:start] + text[end:], text[start:end]
+    block, foreign = _evacuate_foreign_tables(
+        text[start:end],
+        BEGIN_MARKER,
+        END_MARKER,
+        lambda segs: len(segs) >= 2 and segs[0] == "model_providers" and segs[1] == PROVIDER_ID,
+    )
+    return _append_toml_section(text[:start] + text[end:], foreign), block
 
 
 def _active_marker_block(text: str) -> str | None:
@@ -3059,11 +3119,16 @@ def _split_hooks_block(text: str) -> tuple[str, str | None]:
     if len(begins) != 1 or len(ends) != 1 or ends[0] < begins[0]:
         raise _error("config_conflict", "the managed ModelWarden hooks block in config.toml is damaged; fix it by hand or remove its marker lines")
     start, end = begins[0], ends[0]
-    block = "".join(lines[start : end + 1])
+    block, foreign = _evacuate_foreign_tables(
+        "".join(lines[start : end + 1]),
+        HOOKS_BEGIN_MARKER,
+        HOOKS_END_MARKER,
+        lambda segs: len(segs) >= 2 and segs[0] == "hooks" and segs[1] == "state",
+    )
     # Drop one blank line that separated the block from the content above it.
     if start > 0 and lines[start - 1].strip() == "":
         start -= 1
-    return "".join(lines[:start] + lines[end + 1 :]), block
+    return _append_toml_section("".join(lines[:start] + lines[end + 1 :]), foreign), block
 
 
 def _trusted_hooks(parsed: Mapping[str, Any]) -> dict[str, Any]:

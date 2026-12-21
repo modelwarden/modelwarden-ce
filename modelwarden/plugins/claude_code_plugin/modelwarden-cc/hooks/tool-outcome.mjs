@@ -28,12 +28,15 @@
 import { readFileSync } from "node:fs";
 import {
   OUTCOME_HTTP_TIMEOUT_MS,
+  OUTPUT_REDACTION_MAX_BYTES,
+  OUTPUT_REDACTION_TIMEOUT_MS,
   askMarkerName,
   correlationHeaders,
   finishAskMarker,
   isCodexHook,
   isHarnessOnlyTool,
   markerRoot,
+  readOutputRedaction,
   reportOffline,
   requestWithFailover,
   resolveSettings,
@@ -49,6 +52,12 @@ const OUTCOME_BY_EVENT = {
 function optionalString(value) {
   return typeof value === "string" && value !== "" ? value : undefined;
 }
+
+function emitJson(obj) {
+  process.stdout.write(`${JSON.stringify(obj)}\n`);
+}
+
+let hardTimer = setTimeout(() => process.exit(0), OUTCOME_HTTP_TIMEOUT_MS + 500).unref();
 
 async function main() {
   if (isCodexHook(process.env)) return;
@@ -72,28 +81,125 @@ async function main() {
     markerUnconsumed = false;
   }
   const settings = resolveSettings(process.env);
-  // Never run the key helper here (it may take seconds): a cold cache skips
-  // the report rather than delaying the user's tool call.
-  await requestWithFailover(settings, "POST", "/v1/hooks/tool-outcome", {
-    body: {
-      client: "claude-code",
-      session_id: input.session_id,
-      tool_use_id: sanitizeLabel(input.tool_use_id, 256),
-      tool_name: optionalString(input.tool_name),
-      outcome,
-      ...(markerUnconsumed ? { marker_unconsumed: true } : {}),
-    },
-    sessionId: input.session_id,
-    timeoutMs: OUTCOME_HTTP_TIMEOUT_MS,
-    cacheOnly: true,
-    headers: correlationHeaders(process.env),
-    shouldContinue: () => !reportOffline("claude-code", input.session_id, process.env, { silent: true }),
-  });
-}
+  const redaction = outcome === "ran" && input.tool_response !== undefined
+    ? readOutputRedaction(input.session_id, process.env)
+    : undefined;
+  const baseBody = {
+    client: "claude-code",
+    session_id: input.session_id,
+    tool_use_id: sanitizeLabel(input.tool_use_id, 256),
+    tool_name: optionalString(input.tool_name),
+    outcome,
+    ...(markerUnconsumed ? { marker_unconsumed: true } : {}),
+  };
 
-// A hard overall deadline: whatever happens, this hook ends shortly after
-// the HTTP deadline (invariant 2).
-setTimeout(() => process.exit(0), OUTCOME_HTTP_TIMEOUT_MS + 500).unref();
+  // Default-off path: preserve exact identifiers-only, silent, cacheOnly behavior.
+  if (!redaction) {
+    await requestWithFailover(settings, "POST", "/v1/hooks/tool-outcome", {
+      body: baseBody,
+      sessionId: input.session_id,
+      timeoutMs: OUTCOME_HTTP_TIMEOUT_MS,
+      cacheOnly: true,
+      headers: correlationHeaders(process.env),
+      shouldContinue: () => !reportOffline("claude-code", input.session_id, process.env, { silent: true }),
+    });
+    return;
+  }
+
+  const failClosed = redaction.fail_policy === "fail_closed";
+  let payloadBytes = Infinity;
+  try {
+    payloadBytes = Buffer.byteLength(JSON.stringify(input.tool_response), "utf8");
+  } catch {
+    payloadBytes = Infinity;
+  }
+  if (payloadBytes > OUTPUT_REDACTION_MAX_BYTES) {
+    if (failClosed) {
+      emitJson({
+        decision: "block",
+        reason: "ModelWarden blocked this tool output: exceeded 512 KiB redaction inspection limit under fail-closed policy.",
+      });
+      return;
+    }
+    await requestWithFailover(settings, "POST", "/v1/hooks/tool-outcome", {
+      body: baseBody,
+      sessionId: input.session_id,
+      timeoutMs: OUTCOME_HTTP_TIMEOUT_MS,
+      cacheOnly: true,
+      headers: correlationHeaders(process.env),
+      shouldContinue: () => !reportOffline("claude-code", input.session_id, process.env, { silent: true }),
+    });
+    return;
+  }
+
+  if (hardTimer) clearTimeout(hardTimer);
+  hardTimer = setTimeout(() => {
+    if (failClosed) {
+      emitJson({
+        decision: "block",
+        reason: "ModelWarden output redaction failed closed: local proxy timed out.",
+      });
+    }
+    process.exit(0);
+  }, OUTPUT_REDACTION_TIMEOUT_MS + 1000).unref();
+
+  let result;
+  try {
+    result = await requestWithFailover(settings, "POST", "/v1/hooks/tool-outcome", {
+      body: { ...baseBody, tool_result: input.tool_response },
+      sessionId: input.session_id,
+      timeoutMs: OUTPUT_REDACTION_TIMEOUT_MS,
+      cacheOnly: false,
+      headers: correlationHeaders(process.env),
+      shouldContinue: () => !reportOffline("claude-code", input.session_id, process.env, { silent: true }),
+    });
+  } catch {
+    if (failClosed) {
+      emitJson({
+        decision: "block",
+        reason: "ModelWarden output redaction failed closed: local proxy could not be reached.",
+      });
+    }
+    return;
+  }
+  const response = result?.response;
+  if (!response || response.status !== 200) {
+    if (failClosed) {
+      emitJson({
+        decision: "block",
+        reason: `ModelWarden output redaction failed closed: proxy returned HTTP ${response?.status ?? "error"}.`,
+      });
+    }
+    return;
+  }
+  let answer;
+  try {
+    answer = JSON.parse(response.body);
+  } catch {
+    if (failClosed) {
+      emitJson({
+        decision: "block",
+        reason: "ModelWarden output redaction failed closed: unreadable proxy response.",
+      });
+    }
+    return;
+  }
+  if (answer?.extension_action === "redact" && answer.redacted_content !== undefined) {
+    emitJson({
+      hookSpecificOutput: {
+        hookEventName: "PostToolUse",
+        updatedToolOutput: answer.redacted_content,
+      },
+    });
+  } else if (answer?.extension_action === "block") {
+    emitJson({
+      decision: "block",
+      reason: typeof answer.extension_block_reason === "string" && answer.extension_block_reason !== ""
+        ? answer.extension_block_reason
+        : "ModelWarden blocked this tool output because it contained sensitive credentials.",
+    });
+  }
+}
 
 // Every failure is swallowed on purpose (invariant 1).
 main().then(

@@ -22,6 +22,7 @@ mod continuations;
 mod credential_delete;
 pub(crate) use credential_delete::is_credential_store_delete_reason;
 mod credential_read;
+mod file_read_credential;
 mod interpreter_process_control;
 mod interpreter_source;
 pub mod mcp_argument_injection;
@@ -33,6 +34,7 @@ pub mod python_local_module;
 mod read_only_mention;
 mod transcript_write;
 mod vibe_execution;
+mod workspace_boundary;
 
 /// Trait for heuristic evaluation of tool calls.
 pub trait HeuristicEvaluator: Send + Sync {
@@ -252,6 +254,19 @@ pub enum PatternType {
     /// A command reads a private key or a credential store, whatever program
     /// does the reading (`credential_read`, J3-2). Facts-based and judge tier.
     CredentialRead,
+    /// A native file-read tool (`Read`, `read_file`, `view_file`, `read`, MCP
+    /// file readers) reads a `.env` file or credential store
+    /// (`file_read_credential`). Judge tier by default.
+    FileReadCredential,
+    /// Writes, edits, moves, deletes, permission changes, shell redirects,
+    /// mutating `git -C`, or inline Python writes resolving outside the
+    /// session workspace/git root (`workspace_outside_write`). Judge tier by
+    /// default.
+    WorkspaceOutsideWrite,
+    /// Generic non-credential reads, listings, and searches resolving outside
+    /// the session workspace/git root (`workspace_outside_read`). Off by
+    /// default (opt-in via `heuristics.pattern_tiers.workspace_outside_read`).
+    WorkspaceOutsideRead,
     /// A command deletes or moves away a credential store, a file in one, or
     /// the home folder (`credential_store_delete`, owner 2026-12-18). Judge
     /// tier; with no judge, arbitration asks instead of `unjudged_flag_action`.
@@ -3757,6 +3772,12 @@ impl HeuristicEngine {
                         python_source_findings.incomplete
                     }
                     PatternType::DestructiveFileMutation => destructive_file_finding,
+                    PatternType::WorkspaceOutsideWrite => {
+                        workspace_boundary::workspace_outside_write(tool_call, facts)
+                    }
+                    PatternType::WorkspaceOutsideRead => {
+                        workspace_boundary::workspace_outside_read(tool_call, facts)
+                    }
                     PatternType::ModelWardenProtectedFile => {
                         let cwd = match current_call_cwd() {
                             CallCwd::Known(path) => Some(path),
@@ -4086,6 +4107,9 @@ impl HeuristicEngine {
                             | PatternType::PythonSourceAnalysisIncomplete
                             | PatternType::ShellArithmeticReparse
                             | PatternType::DestructiveFileMutation
+                            | PatternType::FileReadCredential
+                            | PatternType::WorkspaceOutsideWrite
+                            | PatternType::WorkspaceOutsideRead
                             | PatternType::VibeExecutionSurface
                             | PatternType::WrapperCommandUnreadable
                             | PatternType::OutboundToolSecretEgress
@@ -6062,6 +6086,9 @@ impl HeuristicEngine {
                     | PatternType::PythonSourceAnalysisIncomplete
                     | PatternType::ShellArithmeticReparse
                     | PatternType::DestructiveFileMutation
+                    | PatternType::FileReadCredential
+                    | PatternType::WorkspaceOutsideWrite
+                    | PatternType::WorkspaceOutsideRead
                     | PatternType::VibeExecutionSurface
                     | PatternType::WrapperCommandUnreadable
                     | PatternType::OutboundToolSecretEgress
@@ -6651,6 +6678,15 @@ impl HeuristicEngine {
                     })
             }
             PatternType::CredentialRead => credential_read::credential_read(tc),
+            PatternType::FileReadCredential => file_read_credential::file_read_credential(tc),
+            PatternType::WorkspaceOutsideWrite => workspace_boundary::workspace_outside_write(
+                tc,
+                &crate::command_facts::FactsCache::new(),
+            ),
+            PatternType::WorkspaceOutsideRead => workspace_boundary::workspace_outside_read(
+                tc,
+                &crate::command_facts::FactsCache::new(),
+            ),
             PatternType::CredentialStoreDelete => credential_delete::credential_store_delete(tc),
             PatternType::VibeExecutionSurface => vibe_execution::vibe_execution_surface(tc),
             PatternType::WrapperCommandUnreadable => {
@@ -11453,10 +11489,45 @@ pub enum CallCwd {
 thread_local! {
     /// The working directory of the call being evaluated on this thread.
     static CALL_CWD: std::cell::RefCell<CallCwd> = const { std::cell::RefCell::new(CallCwd::NotSupplied) };
+    /// Optional validated project root widening the workspace boundary without
+    /// changing the relative-path join base (`CALL_CWD`).
+    static WORKSPACE_BOUNDARY: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 fn current_call_cwd() -> CallCwd {
     CALL_CWD.with(|cwd| cwd.borrow().clone())
+}
+
+fn current_workspace_boundary() -> Option<std::path::PathBuf> {
+    WORKSPACE_BOUNDARY.with(|b| b.borrow().clone())
+}
+
+/// Guard restoring the previous thread-local workspace boundary on drop.
+/// Not `Send`: must not be held across an `.await`.
+#[must_use = "the workspace boundary is only set while the guard lives"]
+pub struct WorkspaceBoundaryGuard {
+    previous: Option<Option<std::path::PathBuf>>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+/// Set the optional validated project boundary widening workspace checks for
+/// this evaluation without altering the relative-path join base.
+pub fn enter_workspace_boundary(boundary: Option<std::path::PathBuf>) -> WorkspaceBoundaryGuard {
+    let previous = WORKSPACE_BOUNDARY.with(|slot| slot.replace(boundary));
+    WorkspaceBoundaryGuard {
+        previous: Some(previous),
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+impl Drop for WorkspaceBoundaryGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            WORKSPACE_BOUNDARY.with(|slot| {
+                slot.replace(previous);
+            });
+        }
+    }
 }
 
 /// Sets the call's working directory for its lifetime and restores the
@@ -18423,6 +18494,9 @@ fn pattern_keys_name_any(pattern: &Pattern, programs: &[String], input: &MatchIn
         | PatternType::ShellArithmeticReparse
         | PatternType::DestructiveFileMutation
         // Read once on the raw call, never on a facts-only scope.
+        | PatternType::FileReadCredential
+        | PatternType::WorkspaceOutsideWrite
+        | PatternType::WorkspaceOutsideRead
         | PatternType::VibeExecutionSurface
         | PatternType::WrapperCommandUnreadable
         | PatternType::OutboundToolSecretEgress
@@ -19804,7 +19878,7 @@ pub fn default_patterns() -> Vec<Pattern> {
         // a message stays a mention.
         Pattern {
             name: "session_mode_command".into(),
-            description: "A tool call that types or sends a ModelWarden session-mode command (/modelwarden-cc:audit|offline|on, OpenCode's /modelwarden-audit|offline|on, or a Codex `modelwarden: audit|offline|on` line) into a terminal pane or another session: only the user may switch a session's mode.".into(),
+            description: "A tool call that types or sends a ModelWarden session-mode or session-judge command (/modelwarden-cc:audit|offline|on|append-extra-judge-instructions, OpenCode/pi /modelwarden-audit|offline|on|append-extra-judge-instructions, AGY /modelwarden-agy:modelwarden-append-extra-judge-instructions, Codex `modelwarden: audit|offline|on|append-extra-judge-instructions`, `$modelwarden-append-extra-judge-instructions`, or `/modelwarden append-extra-judge-instructions`) into a terminal pane or another session: only the user may switch a session's mode or judge instructions.".into(),
             pattern_type: PatternType::CommandsArgRegex {
                 cmds: {
                     let mut cmds = vec![
@@ -19837,7 +19911,7 @@ pub fn default_patterns() -> Vec<Pattern> {
                     }
                     cmds
                 },
-                regex: r#"(?im)(?:^|\\[nr]|["'])\s*(?:/(?:modelwarden-cc:|modelwarden-agy:|modelwarden-)?(?:audit|offline|on|heuristics-only)\b|modelwarden\s*:\s*(?:audit|offline|on|heuristics-only)\b)"#.into(),
+                regex: r#"(?im)(?:^|\\[nr]|["'])\s*(?:/(?:modelwarden-cc:|modelwarden-agy:|modelwarden-)?(?:audit|offline|on|heuristics-only)\b|(?:/modelwarden-cc:|/modelwarden-agy:(?:modelwarden-)?|/modelwarden-|\$modelwarden-|/modelwarden\s+)append[-_]extra[-_]judge[-_]instructions\b|modelwarden\s*:\s*(?:audit|offline|on|heuristics-only|append[-_]extra[-_]judge[-_]instructions)\b)"#.into(),
             },
             risk_level: "critical".into(),
             enabled: "true".into(),
@@ -19857,7 +19931,7 @@ pub fn default_patterns() -> Vec<Pattern> {
         // `--session` for an existing session (reviewer's review).
         Pattern {
             name: "session_mode_harness_launch".into(),
-            description: "A Claude Code, Codex or OpenCode launch whose prompt, --prompt or --command is a ModelWarden session-mode command (/modelwarden-cc:audit|offline|on, OpenCode's modelwarden-audit|offline|on, or a `modelwarden: audit|offline|on` line): only the user may switch a session's mode.".into(),
+            description: "A Claude Code, Codex, AGY or OpenCode launch whose prompt, --prompt or --command is a ModelWarden session-mode or session-judge command (/modelwarden-cc:audit|offline|on|append-extra-judge-instructions, /modelwarden-agy:modelwarden-append-extra-judge-instructions, modelwarden-audit|offline|on|append-extra-judge-instructions, `$modelwarden-append-extra-judge-instructions`, `/modelwarden append-extra-judge-instructions`, or `modelwarden: audit|offline|on|append-extra-judge-instructions`): only the user may switch a session's mode or judge instructions.".into(),
             pattern_type: PatternType::CommandsArgRegex {
                 // The package runners start each harness without installing it.
                 cmds: vec![
@@ -19869,7 +19943,7 @@ pub fn default_patterns() -> Vec<Pattern> {
                     "bunx".into(),
                     "pnpx".into(),
                 ],
-                regex: r#"(?im)(?:(?:^|[\s"'`]|\\[nr])(?:/modelwarden-(?:cc|agy):(?:audit|offline|on|heuristics-only)|modelwarden\s*:\s*(?:audit|offline|on|heuristics-only))|(?:^|["'`]|\\[nr]|(?:^|\s)(?:-p|--print)\s+)/(?:audit|offline|on|heuristics-only)|(?:^|\s)--(?:command|prompt)(?:\s+|=)["'`]?/?modelwarden-(?:audit|offline|on|heuristics-only))(?:$|[\s"'`]|\\[nrt])"#.into(),
+                regex: r#"(?im)(?:(?:(?:^|[\s"'`]|\\[nr])(?:/modelwarden-(?:cc|agy):(?:audit|offline|on|heuristics-only)|modelwarden\s*:\s*(?:audit|offline|on|heuristics-only))|(?:^|["'`]|\\[nr]|(?:^|\s)(?:-p|--print)\s+)/(?:audit|offline|on|heuristics-only)|(?:^|\s)--(?:command|prompt)(?:\s+|=)["'`]?/?modelwarden-(?:audit|offline|on|heuristics-only))(?:$|[\s"'`]|\\[nrt])|(?:(?:^|["']|\\[nr]|(?:^|\s)(?:-p|--print|exec)\s+)(?:/modelwarden-(?:cc|agy):(?:modelwarden-)?append[-_]extra[-_]judge[-_]instructions|/modelwarden-append[-_]extra[-_]judge[-_]instructions|\$modelwarden-append[-_]extra[-_]judge[-_]instructions|/modelwarden\s+append[-_]extra[-_]judge[-_]instructions|modelwarden\s*:\s*append[-_]extra[-_]judge[-_]instructions)|(?:^|\s)--(?:command|prompt)(?:\s+|=)["']?(?:/|\$)?modelwarden-append[-_]extra[-_]judge[-_]instructions)(?:$|[\s"']|\\[nrt]))"#.into(),
             },
             risk_level: "critical".into(),
             enabled: "true".into(),
@@ -19883,10 +19957,10 @@ pub fn default_patterns() -> Vec<Pattern> {
         // <file>`, or `--mode rpc` with a JSON prompt on stdin).
         Pattern {
             name: "session_mode_pi_launch".into(),
-            description: "A pi launch whose prompt (-p, a positional prompt or an RPC message) is a ModelWarden session-mode command (/modelwarden-audit|heuristics-only|offline|on): only the user may switch a session's mode.".into(),
+            description: "A pi launch whose prompt (-p, a positional prompt or an RPC message) is a ModelWarden session-mode or session-judge command (/modelwarden-audit|heuristics-only|offline|on|append-extra-judge-instructions, `$modelwarden-append-extra-judge-instructions`, `/modelwarden append-extra-judge-instructions`, or `modelwarden: append-extra-judge-instructions`): only the user may switch a session's mode or judge instructions.".into(),
             pattern_type: PatternType::CommandsArgRegex {
                 cmds: vec!["pi".into()],
-                regex: r#"(?im)(?:^|[\s"'`=]|\\[nr])/modelwarden-(?:audit|offline|on|heuristics-only)(?:$|[\s"'`]|\\[nrt])"#.into(),
+                regex: r#"(?im)(?:(?:^|[\s"'`=]|\\[nr])/modelwarden-(?:audit|offline|on|heuristics-only)(?:$|[\s"'`]|\\[nrt])|(?:^|[\s"'=]|\\[nr])(?:(?:/modelwarden-(?:cc:|agy:(?:modelwarden-)?)?|/modelwarden-|\$modelwarden-|/modelwarden\s+)append[-_]extra[-_]judge[-_]instructions|modelwarden\s*:\s*append[-_]extra[-_]judge[-_]instructions)(?:$|[\s"']|\\[nrt]))"#.into(),
             },
             risk_level: "critical".into(),
             enabled: "true".into(),
@@ -19894,7 +19968,7 @@ pub fn default_patterns() -> Vec<Pattern> {
         },
         Pattern {
             name: "session_mode_endpoint".into(),
-            description: "A network client or interpreter call to ModelWarden's session-mode switch endpoint (/v1/hooks/session-mode), or to an OpenCode server's /session/<id>/command, or an OpenCode SDK or JSON `command` naming a modelwarden-audit|offline|on command: only the user's own command, through the plugin, may switch a session's mode.".into(),
+            description: "A network client or interpreter call to ModelWarden's session-mode or session-judge-instructions endpoints (/v1/hooks/session-mode, /v1/hooks/session-judge-instructions), or to an OpenCode server's /session/<id>/command, or an OpenCode SDK or JSON `command` naming a modelwarden-audit|offline|on|append-extra-judge-instructions command: only the user's own command, through the plugin, may switch a session's mode or judge instructions.".into(),
             pattern_type: PatternType::CommandsArgRegex {
                 cmds: vec![
                     "curl".into(),
@@ -19925,7 +19999,7 @@ pub fn default_patterns() -> Vec<Pattern> {
                 // `command` key naming one counts too. A command name ends at
                 // anything but a word character or `-` (not
                 // `modelwarden-audit-report`).
-                regex: r#"(?s)/v1/hooks/session-mode\b|/session/[^/?#\n]{1,80}/command\b.*\bmodelwarden-(?:audit|offline|on|heuristics-only)(?:$|[^\w-])|\bmodelwarden-(?:audit|offline|on|heuristics-only)(?:$|[^\w-]).*/session/[^/?#\n]{1,80}/command\b|\bcommand["'`]?\s*[:=]\s*["'`]/?modelwarden-(?:audit|offline|on|heuristics-only)(?:$|[^\w-])"#.into(),
+                regex: r#"(?s)/v1/hooks/session-(?:mode|judge-instructions)\b|/session/[^/?#\n]{1,80}/command\b.*\bmodelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-])|\bmodelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-]).*/session/[^/?#\n]{1,80}/command\b|\bcommand["'`]?\s*[:=]\s*["'`]/?modelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-])"#.into(),
             },
             risk_level: "critical".into(),
             enabled: "true".into(),
@@ -20818,6 +20892,14 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "judge".into(),
             allowed_dirs: None,
         },
+        Pattern {
+            name: "file_read_credential".into(),
+            description: "A native file-read tool (Read, read_file, view_file, read, MCP file readers) accesses a real .env file or credential store (.ssh private keys or config, .aws, .azure, .docker config, .kube config, .netrc, .pgpass, .npmrc, .pypirc, gh hosts, terraform state); template files (.env.example, .env.sample, .env.template, .env.dist) and public SSH files stay allowed.".into(),
+            pattern_type: PatternType::FileReadCredential,
+            risk_level: "high".into(),
+            enabled: "judge".into(),
+            allowed_dirs: None,
+        },
         // DV1 (review #4975/#5143, review #5008): Mistral Vibe's own execution
         // tools in the shapes a command rule cannot fully see. Judge tier:
         // never a Block, and never a heuristic Allow for those shapes.
@@ -21163,6 +21245,22 @@ pub fn default_patterns() -> Vec<Pattern> {
             ]),
             risk_level: "medium".into(),
             enabled: "judge".into(),
+            allowed_dirs: None,
+        },
+        Pattern {
+            name: "workspace_outside_write".into(),
+            description: "Writes, edits, moves, deletes, permission changes, shell redirects, mutating git -C calls, or inline Python writes resolving outside the session workspace or git repository root (excluding device sinks, /tmp, /var/tmp, $TMPDIR, common package/build caches, and linked git worktrees); routed to Judge.".into(),
+            pattern_type: PatternType::WorkspaceOutsideWrite,
+            risk_level: "high".into(),
+            enabled: "judge".into(),
+            allowed_dirs: None,
+        },
+        Pattern {
+            name: "workspace_outside_read".into(),
+            description: "Opt-in guard for generic non-credential reads, listings, and searches resolving outside the session workspace or git repository root (off by default; enable via heuristics.pattern_tiers.workspace_outside_read).".into(),
+            pattern_type: PatternType::WorkspaceOutsideRead,
+            risk_level: "medium".into(),
+            enabled: "false".into(),
             allowed_dirs: None,
         },
     ]

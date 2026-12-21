@@ -37,6 +37,16 @@ fn default_changed_file_rejudges() -> u32 {
     DEFAULT_CHANGED_FILE_REJUDGES
 }
 
+/// The default and the bounds of `judge.session_instructions_idle_ttl_secs`
+/// (sliding idle expiry before untouched session judge instructions clear).
+pub const DEFAULT_SESSION_INSTRUCTIONS_IDLE_TTL_SECS: u64 = 86_400;
+pub const MIN_SESSION_INSTRUCTIONS_IDLE_TTL_SECS: u64 = 60;
+pub const MAX_SESSION_INSTRUCTIONS_IDLE_TTL_SECS: u64 = 31_536_000;
+
+fn default_session_instructions_idle_ttl_secs() -> u64 {
+    DEFAULT_SESSION_INSTRUCTIONS_IDLE_TTL_SECS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedJudgeConfig {
     #[serde(default)]
@@ -240,6 +250,11 @@ pub struct JudgeConfig {
     /// Adds that rule to the judge's instructions. Omitted means off.
     #[serde(default)]
     pub always_ask_credential_egress: bool,
+
+    /// Sliding idle TTL in seconds before untouched per-session judge
+    /// instructions expire (`60..=31_536_000`, default `86_400` / 24h).
+    #[serde(default = "default_session_instructions_idle_ttl_secs")]
+    pub session_instructions_idle_ttl_secs: u64,
 
     /// Programs the owner pinned by path and SHA-256 ([`TrustedProgram`]).
     /// Empty by default: the product trusts no program by name.
@@ -688,6 +703,7 @@ impl Default for JudgeConfig {
             changed_file_action: ChangedFileAction::default(),
             changed_file_rejudges: default_changed_file_rejudges(),
             always_ask_credential_egress: false,
+            session_instructions_idle_ttl_secs: DEFAULT_SESSION_INSTRUCTIONS_IDLE_TTL_SECS,
             trusted_programs: Vec::new(),
             managed: None,
         }

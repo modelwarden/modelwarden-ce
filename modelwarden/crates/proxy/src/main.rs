@@ -429,6 +429,22 @@ async fn run() -> Result<(), String> {
         };
     }
 
+    if let Command::Init {
+        preset,
+        non_interactive,
+        force,
+    } = &args.command
+    {
+        let path = args.config.map(Ok).unwrap_or_else(default_config_path)?;
+        let options = mw_proxy::init_wizard::InitOptions {
+            config_path: path,
+            preset: *preset,
+            non_interactive: *non_interactive,
+            force: *force,
+        };
+        return mw_proxy::init_wizard::run_init(&options);
+    }
+
     if let Command::AuthOpenAiLogin(login) = args.command.clone() {
         return run_openai_auth_login(login).await;
     }
@@ -1180,6 +1196,11 @@ enum Command {
         tool: String,
     },
     AuthOpenAiLogin(AuthOpenAiLoginArgs),
+    Init {
+        preset: Option<mw_core::config::PresetId>,
+        non_interactive: bool,
+        force: bool,
+    },
     Doctor {
         action: mw_proxy::doctor::DoctorAction,
         password_stdin: bool,
@@ -1320,6 +1341,9 @@ impl Args {
                     .cloned()
                     .chain(args[storage_index + 1..].iter().cloned()),
             );
+        }
+        if args.first().is_some_and(|arg| arg == "init") {
+            return parse_init_command(args.into_iter().skip(1));
         }
         if args.first().is_some_and(|arg| arg == "models-dev") {
             return parse_models_dev_command(args.into_iter().skip(1));
@@ -1657,6 +1681,68 @@ async fn run_background_command(
 ) -> Result<(), String> {
     let _ = background;
     Err("background execution is supported only on macOS in Community Edition".to_string())
+}
+
+/// `init [--config <PATH>] [--preset <recommended|relaxed|paranoid>] [--non-interactive] [--force]`
+fn parse_init_command<I>(args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut config = None;
+    let mut preset = None;
+    let mut non_interactive = false;
+    let mut force = false;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if let Some(raw) = parse_equals_flag(&arg, &["--config=", "-c="])? {
+            config = Some(PathBuf::from(raw));
+        } else if let Some(raw) = parse_equals_flag(&arg, &["--preset="])? {
+            preset = Some(mw_core::config::PresetId::parse(&raw).ok_or_else(|| {
+                format!("unknown preset '{raw}': expected recommended, relaxed, or paranoid")
+            })?);
+        } else {
+            match arg.as_str() {
+                "--config" | "-c" => config = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
+                "--preset" => {
+                    let raw = next_value(&mut iter, &arg)?;
+                    preset = Some(mw_core::config::PresetId::parse(&raw).ok_or_else(|| {
+                        format!(
+                            "unknown preset '{raw}': expected recommended, relaxed, or paranoid"
+                        )
+                    })?);
+                }
+                "--non-interactive" => non_interactive = true,
+                "--force" => force = true,
+                "--help" | "-h" => {
+                    return Ok(Args {
+                        command: Command::Serve,
+                        config: None,
+                        host: None,
+                        port: None,
+                        help: true,
+                        version: false,
+                        init: false,
+                        tui: false,
+                    });
+                }
+                other => return Err(format!("unknown init argument: {other}")),
+            }
+        }
+    }
+    Ok(Args {
+        command: Command::Init {
+            preset,
+            non_interactive,
+            force,
+        },
+        config,
+        host: None,
+        port: None,
+        help: false,
+        version: false,
+        init: false,
+        tui: false,
+    })
 }
 
 fn parse_check_command<I>(args: I) -> Result<Args, String>
@@ -2646,6 +2732,7 @@ fn print_help() {
         r#"ModelWarden Community Edition (mw-proxy)
 USAGE:
     mw-proxy [--config <PATH>] [--host <HOST>] [--port <PORT>] [--init] [--tui]
+    mw-proxy init [--config <PATH>] [--preset <recommended|relaxed|paranoid>] [--non-interactive] [--force]
     mw-proxy --validate-config <PATH>
     mw-proxy [--config <PATH>] approvals [list] [--json] [--operator-token-stdin]
     mw-proxy [--config <PATH>] approve <ID_OR_TOKEN> [--reason <TEXT>] [--once] [--json] [--operator-token-stdin]

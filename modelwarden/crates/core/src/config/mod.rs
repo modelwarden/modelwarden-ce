@@ -17,12 +17,14 @@ pub mod dlp;
 pub mod extensions;
 mod extra;
 pub mod heuristics;
+pub mod hooks;
 mod judge;
 pub mod legacy_keys;
 pub mod mcp_gateway;
 mod model_aliases;
 pub mod output_leakage;
 pub mod peer_cluster;
+pub mod presets;
 mod pricing;
 mod prompt_caching;
 mod provider;
@@ -63,12 +65,15 @@ pub use self::extensions::{
 };
 pub use self::extra::{BuiltinOverride, CacheConfig, LogDrainConfig, LogDrainKind, LoggingConfig};
 pub use self::heuristics::AstBreakdownConfig;
+pub use self::hooks::{HookOutputRedactionFailPolicy, HookOutputRedactionMode, HooksConfig};
 pub use self::judge::{
-    ChangedFileAction, ContextSinksConfig, DEFAULT_CHANGED_FILE_REJUDGES, JudgeConfig,
-    JudgeInstructionMode, JudgeLicenseProviderRef, JudgeProvider, JudgeReviewPolicy,
-    MAX_CHANGED_FILE_REJUDGES, MAX_JUDGE_CUSTOM_INSTRUCTIONS_CHARS, MAX_TRUSTED_PROGRAM_NOTE_CHARS,
-    MAX_TRUSTED_PROGRAMS, ManagedJudgeConfig, RemoteWrapperPeer, SavedLimits, TrustedProgram,
-    WrapperMode, WrapperRuntimeConfig, validate_judge_custom_instructions,
+    ChangedFileAction, ContextSinksConfig, DEFAULT_CHANGED_FILE_REJUDGES,
+    DEFAULT_SESSION_INSTRUCTIONS_IDLE_TTL_SECS, JudgeConfig, JudgeInstructionMode,
+    JudgeLicenseProviderRef, JudgeProvider, JudgeReviewPolicy, MAX_CHANGED_FILE_REJUDGES,
+    MAX_JUDGE_CUSTOM_INSTRUCTIONS_CHARS, MAX_SESSION_INSTRUCTIONS_IDLE_TTL_SECS,
+    MAX_TRUSTED_PROGRAM_NOTE_CHARS, MAX_TRUSTED_PROGRAMS, MIN_SESSION_INSTRUCTIONS_IDLE_TTL_SECS,
+    ManagedJudgeConfig, RemoteWrapperPeer, SavedLimits, TrustedProgram, WrapperMode,
+    WrapperRuntimeConfig, validate_judge_custom_instructions,
 };
 pub use self::mcp_gateway::{
     McpDriftAction, McpGatewayConfig, McpPinMode, McpPoisonAction, McpSchemaPinningConfig,
@@ -85,6 +90,11 @@ pub use self::peer_cluster::{
     PortableRoutesProviders, PortableSafetyJudge, bundle_digest, evaluate_inbound_sync,
     extract_portable_bundle, generate_peer_hex_secret, is_valid_peer_node_id, is_valid_sha256_hex,
     merge_portable_bundle, portable_digest,
+};
+pub use self::presets::{
+    FILE_READ_CREDENTIAL_PATTERN, PresetDefinition, PresetFieldSpec, PresetGroupSpec, PresetId,
+    PresetValues, all_presets, apply_group_patch, apply_preset, detect_matching_preset,
+    preset_groups, snapshot_preset_values,
 };
 pub use self::pricing::PricingConfig;
 pub use self::prompt_caching::{AnthropicCacheTtl, PromptCachingConfig};
@@ -376,6 +386,10 @@ pub struct ModelWardenConfig {
     #[serde(default)]
     pub file_leases: FileLeaseConfig,
 
+    /// Hook gateway runtime configuration (post-tool output redaction).
+    #[serde(default)]
+    pub hooks: HooksConfig,
+
     #[serde(default)]
     pub locale: Option<String>,
 }
@@ -462,6 +476,7 @@ impl ModelWardenConfig {
             computer_use: ComputerUseConfig::default(),
             completion_guard: CompletionGuardConfig::default(),
             file_leases: FileLeaseConfig::default(),
+            hooks: HooksConfig::default(),
             egress: crate::egress_policy::EgressPolicyConfig::default(),
             extensions: ExtensionsConfig::default(),
             locale: None,
@@ -873,6 +888,13 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     if !(1..=MAX_CHANGED_FILE_REJUDGES).contains(&config.judge.changed_file_rejudges) {
         errors.push(format!(
             "judge.changed_file_rejudges must be between 1 and {MAX_CHANGED_FILE_REJUDGES}"
+        ));
+    }
+    if !(MIN_SESSION_INSTRUCTIONS_IDLE_TTL_SECS..=MAX_SESSION_INSTRUCTIONS_IDLE_TTL_SECS)
+        .contains(&config.judge.session_instructions_idle_ttl_secs)
+    {
+        errors.push(format!(
+            "judge.session_instructions_idle_ttl_secs must be between {MIN_SESSION_INSTRUCTIONS_IDLE_TTL_SECS} and {MAX_SESSION_INSTRUCTIONS_IDLE_TTL_SECS}"
         ));
     }
     errors.extend(tool_category_errors(&config.tool_categories));

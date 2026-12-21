@@ -142,7 +142,13 @@ test("Claude and inert Codex views have one host-specific identity", () => {
   assert.equal(codex.version, claude.version);
   assert.equal(codex.hooks, "./hooks/codex-hooks.json");
   assert.deepEqual(read(path.join(PLUGIN, codex.hooks)), { hooks: {} });
-  for (const key of ["mcpServers", "skills"]) assert.ok(!(key in codex));
+  assert.equal(codex.mcpServers, "./.codex-plugin/empty-mcp.json");
+  assert.deepEqual(read(path.join(PLUGIN, codex.mcpServers)), { mcpServers: {} });
+  assert.ok(!("skills" in codex));
+  const codexMarketplace = read(path.join(PACKAGE, ".agents", "plugins", "marketplace.json"));
+  assert.equal(codexMarketplace.name, "modelwarden-cc-local");
+  assert.equal(codexMarketplace.plugins[0].name, "modelwarden-cc");
+  assert.equal(codexMarketplace.plugins[0].policy.installation, "NOT_AVAILABLE");
   assert.ok(!existsSync(path.join(PLUGIN, ".mcp.json")));
   assert.ok(!existsSync(path.join(PACKAGE, "modelwarden")));
   const hooks = read(path.join(HOOKS, "hooks.json")).hooks;

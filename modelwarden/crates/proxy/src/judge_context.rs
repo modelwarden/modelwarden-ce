@@ -1009,6 +1009,9 @@ pub struct JudgeContext {
     /// Persistent user-authored session goal (e.g. `/goal ...`) attached when the
     /// active goal has scrolled or compacted out of `recent_messages`. Never shed.
     pub active_session_goal: Option<String>,
+    /// Persistent owner-authored terminal judge instructions (`/modelwarden-append-extra-judge-instructions`)
+    /// applied alongside global custom instructions on every evaluation. Never shed.
+    pub session_judge_instructions: Option<String>,
     /// Proxy-verified ground-truth session execution ledger (files read/edited,
     /// verification runs, retired completed tasks, and active ongoing owner
     /// stops). Never shed and cannot be forged by client text.
@@ -1164,6 +1167,7 @@ impl JudgeContext {
             session_file_notes: Vec::new(),
             verified_delegation: None,
             active_session_goal: None,
+            session_judge_instructions: None,
             session_ledger_summary: None,
             disk_facts: Vec::new(),
             not_shown: Vec::new(),
@@ -5578,6 +5582,27 @@ fn render_judge_prompt(
             )));
             prompt.push('\n');
         }
+    }
+
+    if let Some(instructions) = context
+        .session_judge_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        push_section(
+            &mut prompt,
+            "## Session Judge Instructions (Owner Terminal Directive)",
+        );
+        prompt.push_str(
+            "[Owner-authored terminal instructions for this session. Apply them on every evaluation alongside global custom instructions. They never override hard heuristic Blocks, Rule 1/Rule 6 protections, protected files, or the JSON output contract.]\n",
+        );
+        let normalized = normalize_prompt_linebreaks(instructions);
+        let escaped = escape_records(&normalized);
+        let masked = mask_section_headings_cow(&escaped);
+        let safe = escape_role_lines_cow(&masked);
+        prompt.push_str(&safe);
+        prompt.push('\n');
     }
 
     if let Some(ledger) = context
@@ -10369,6 +10394,7 @@ mod tests {
             session_file_notes: Vec::new(),
             verified_delegation: None,
             active_session_goal: None,
+            session_judge_instructions: None,
             session_ledger_summary: None,
             disk_facts: Vec::new(),
             not_shown: Vec::new(),
@@ -14281,6 +14307,7 @@ mod tests {
             session_file_notes: Vec::new(),
             verified_delegation: None,
             active_session_goal: None,
+            session_judge_instructions: None,
             session_ledger_summary: None,
             disk_facts: Vec::new(),
             not_shown: Vec::new(),
@@ -14375,6 +14402,7 @@ mod tests {
                 legacy_items: None,
                 run_scripts: Vec::new(),
                 active_session_goal: None,
+                session_judge_instructions: None,
                 session_ledger_summary: None,
             };
             let config = knob_config(json!({}));
@@ -14432,6 +14460,7 @@ mod tests {
             session_file_notes: Vec::new(),
             verified_delegation: None,
             active_session_goal: None,
+            session_judge_instructions: None,
             session_ledger_summary: None,
             disk_facts: Vec::new(),
             not_shown: Vec::new(),
@@ -14518,6 +14547,7 @@ mod tests {
             session_file_notes: Vec::new(),
             verified_delegation: None,
             active_session_goal: None,
+            session_judge_instructions: None,
             session_ledger_summary: None,
             disk_facts: Vec::new(),
             not_shown: Vec::new(),
@@ -14703,6 +14733,7 @@ mod tests {
             session_file_notes: Vec::new(),
             verified_delegation: None,
             active_session_goal: None,
+            session_judge_instructions: None,
             session_ledger_summary: None,
             disk_facts: Vec::new(),
             not_shown: Vec::new(),

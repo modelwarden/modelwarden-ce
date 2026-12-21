@@ -32,6 +32,11 @@ pub const JUDGE_USER_MEMORY_FILE: &str = "judge-user-memory.json";
 /// a protected secret so evaluated tool calls can neither read nor forge goals.
 pub const SESSION_GOALS_FILE: &str = "session-goals.json";
 
+/// Persistent per-session owner-authored `/modelwarden-append-extra-judge-instructions` directives kept
+/// beside the client discovery file as a protected secret so evaluated tool
+/// calls can neither read nor forge judge instructions.
+pub const SESSION_JUDGE_INSTRUCTIONS_FILE: &str = "session-judge-instructions.json";
+
 /// Dashboard sign-ins that survive a proxy restart (U1), kept beside the
 /// client discovery file. It holds only digests of the session tokens, never
 /// a cookie or a signing key, but an agent that could write it could add a
@@ -111,6 +116,7 @@ impl ProtectedFiles {
         // sessions' messages, so it is read and written only by ModelWarden.
         set.add_secret(&ledger_dir.join(JUDGE_USER_MEMORY_FILE));
         set.add_secret(&ledger_dir.join(SESSION_GOALS_FILE));
+        set.add_secret(&ledger_dir.join(SESSION_JUDGE_INSTRUCTIONS_FILE));
         set.add_secret(&ledger_dir.join(DASHBOARD_SESSIONS_FILE));
         // The plugins' hook-check reports (Codex stale-trust B3): deleting it would silently clear
         // red reports, so it is kept like the sessions file (review #23675).
@@ -142,6 +148,7 @@ impl ProtectedFiles {
             // Judge user memory holds cross-session owner prompts (Bug #8).
             set.add_secret(&directory.join(JUDGE_USER_MEMORY_FILE));
             set.add_secret(&directory.join(SESSION_GOALS_FILE));
+            set.add_secret(&directory.join(SESSION_JUDGE_INSTRUCTIONS_FILE));
             // Always on, unlike the broad install set: a written entry signs
             // an agent in to the dashboard.
             set.add_secret(&directory.join(DASHBOARD_SESSIONS_FILE));

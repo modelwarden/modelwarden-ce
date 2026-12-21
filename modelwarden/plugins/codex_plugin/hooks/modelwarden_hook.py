@@ -1422,6 +1422,86 @@ def write_hook_budget(env: Mapping[str, str], session_id: Any, value: Any, now: 
     return True
 
 
+OUTPUT_REDACTION_DIR = "output-redaction"
+OUTPUT_REDACTION_FILE_MAX_BYTES = 256
+OUTPUT_REDACTION_MAX_BYTES = 512 * 1024
+OUTPUT_REDACTION_TIMEOUT_SECONDS = 5.0
+
+
+def normalize_output_redaction(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    mode = value.get("mode")
+    if mode not in ("redact", "block"):
+        return None
+    fail_policy = "fail_closed" if value.get("fail_policy") == "fail_closed" else "fail_open"
+    return {
+        "mode": mode,
+        "fail_policy": fail_policy,
+        "codex_block_on_secret_leak": value.get("codex_block_on_secret_leak") is True,
+    }
+
+
+def output_redaction_file(env: Mapping[str, str], session_id: Any) -> Path | None:
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    try:
+        root = codex_home(env) / "modelwarden" / OUTPUT_REDACTION_DIR
+    except HookFailure:
+        return None
+    return root / f"{hashlib.sha256(session_id.encode('utf-8')).hexdigest()[:32]}.json"
+
+
+def read_output_redaction(env: Mapping[str, str], session_id: Any) -> dict[str, Any] | None:
+    path = output_redaction_file(env, session_id)
+    if path is None:
+        return None
+    try:
+        document = json.loads(_owned_private_text(path, OUTPUT_REDACTION_FILE_MAX_BYTES, private=True))
+        return normalize_output_redaction(document)
+    except (HookFailure, ValueError, AttributeError):
+        return None
+
+
+def write_output_redaction(env: Mapping[str, str], session_id: Any, value: Any, now: float | None = None) -> bool:
+    path = output_redaction_file(env, session_id)
+    if path is None:
+        return False
+    normalized = normalize_output_redaction(value)
+    if normalized is None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            return False
+        return True
+    if read_output_redaction(env, session_id) == normalized:
+        return True
+    now = time.time() if now is None else now
+    temporary = path.parent / f".tmp-{os.getpid()}-{int(now * 1000)}-{os.urandom(4).hex()}"
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if _on_windows():
+            if windows_directory_refusal(path.parent, private=True) is not None:
+                return False
+        else:
+            info = os.lstat(path.parent)
+            if not stat.S_ISDIR(info.st_mode):
+                return False
+            if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                return False
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(normalized))
+        os.replace(temporary, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        return False
+
+
 def _sweep_hook_budgets(directory: Path, now: float) -> None:
     """Remove T files (and left-over temporaries) of sessions idle for 7 days. At most 1,000
     entries are read, so a huge folder can't keep the writer busy."""
@@ -1896,6 +1976,13 @@ SESSION_MODE_LINE = re.compile(
     r"^\s*(?:modelwarden\s*:\s*|/modelwarden-codex:(?:modelwarden-)?|/modelwarden(?:-|\s+))(heuristics[-_]only|audit|offline|on|status)\b\s*(\S.*)?$",
     re.IGNORECASE | re.DOTALL,
 )
+SESSION_JUDGE_LINE = re.compile(
+    r"^\s*(?:modelwarden\s*:\s*|/modelwarden-codex:(?:modelwarden-)?|/modelwarden(?:-|\s+)|\$modelwarden-)append[-_]extra[-_]judge[-_]instructions(?:\s+(.*))?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+SESSION_JUDGE_USAGE = (
+    "ModelWarden: usage: /modelwarden-append-extra-judge-instructions [instructions | + more instructions | add more instructions | show | clear]. Nothing changed."
+)
 SESSION_MODE_TIMEOUT_SECONDS = 5.0
 SESSION_START_TIMEOUT_SECONDS = 3.0
 SESSION_MODE_DEFAULT_SECS = 7_200
@@ -2084,8 +2171,27 @@ def parse_session_mode_duration(text: str | None) -> tuple[int | None, str | Non
     return secs, None
 
 
+def parse_judge_directive(text: str | None) -> tuple[dict[str, str] | None, str | None]:
+    """Parse arguments to `/modelwarden-append-extra-judge-instructions` / `modelwarden: append-extra-judge-instructions`."""
+    trimmed = (text or "").strip()
+    if not trimmed or re.fullmatch(r"show", trimmed, re.IGNORECASE):
+        return {"action": "get"}, None
+    if re.fullmatch(r"clear|off|reset|none", trimmed, re.IGNORECASE):
+        return {"action": "clear"}, None
+    if re.fullmatch(r"\+|add", trimmed, re.IGNORECASE):
+        return None, SESSION_JUDGE_USAGE
+    add_match = re.fullmatch(r"(?:\+|add)\s+(.+)", trimmed, re.IGNORECASE | re.DOTALL)
+    if add_match:
+        instructions = add_match.group(1).strip()
+        if not instructions:
+            return None, SESSION_JUDGE_USAGE
+        return {"action": "add", "instructions": instructions}, None
+    return {"action": "set", "instructions": trimmed}, None
+
+
 def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
-    """UserPromptSubmit: a `modelwarden: audit|heuristics-only|offline|on [time]` line switches this session.
+    """UserPromptSubmit: a `modelwarden: audit|heuristics-only|offline|on [time]` or
+    `modelwarden: append-extra-judge-instructions [text|+ text|show|clear]` line handles this session.
     The line is reported to the proxy and the prompt is blocked, so it never reaches the
     model; anything else passes unchanged."""
     try:
@@ -2094,8 +2200,10 @@ def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | Non
         return None
     if not isinstance(data, dict) or not isinstance(data.get("prompt"), str):
         return None
-    match = SESSION_MODE_LINE.match(data["prompt"])
-    if not match:
+    prompt_text = data["prompt"]
+    judge_match = SESSION_JUDGE_LINE.match(prompt_text)
+    match = None if judge_match else SESSION_MODE_LINE.match(prompt_text)
+    if not judge_match and not match:
         return None
 
     def blocked(reason: str) -> dict[str, Any]:
@@ -2103,16 +2211,64 @@ def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | Non
 
     # A subagent's prompt is written by a model, never typed by the owner.
     if data.get("agent_id") or data.get("agent_type"):
+        if judge_match:
+            return blocked("ModelWarden: a subagent's prompt cannot change judge instructions; type the line in the main session.")
         return blocked("ModelWarden: a subagent's prompt cannot switch modes; type the line in the main session.")
     session_id = data.get("session_id")
     if not isinstance(session_id, str) or not session_id:
+        if judge_match:
+            return blocked("ModelWarden: Codex sent no session id, so judge instructions were not changed.")
         return blocked("ModelWarden: Codex sent no session id, so the mode was not changed.")
     try:
         state = load_state(env)
     except HookFailure as failure:
+        if judge_match:
+            return blocked(f"ModelWarden could not update judge instructions ({failure}).")
         return blocked(f"ModelWarden could not switch the mode ({failure}).")
     if state is None:
+        if judge_match:
+            return blocked("ModelWarden hooks mode is not set up for Codex, so judge instructions were not changed.")
         return blocked("ModelWarden hooks mode is not set up for Codex, so the mode was not changed.")
+    if judge_match:
+        directive, error = parse_judge_directive(judge_match.group(1))
+        if error or directive is None:
+            return blocked(error or SESSION_JUDGE_USAGE)
+        judge_body: dict[str, Any] = {
+            "client": "codex",
+            "session_id": session_id,
+            "action": directive["action"],
+            "origin": "user_prompt_submit",
+        }
+        if "instructions" in directive:
+            judge_body["instructions"] = directive["instructions"]
+        try:
+            status, response, _ep = request_with_failover(
+                state,
+                env,
+                "POST",
+                "/v1/hooks/session-judge-instructions",
+                body=judge_body,
+                session_id=session_id,
+                timeout=SESSION_MODE_TIMEOUT_SECONDS,
+                extra_headers=correlation_headers(env, state=state),
+            )
+        except (HookFailure, OSError, http.client.HTTPException) as error_exc:
+            return blocked(
+                f"ModelWarden at {display_base_url(state['base_url'])} could not be reached ({describe_network_error(error_exc)}), so judge instructions were not changed."
+            )
+        try:
+            answer = json.loads(response.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            answer = None
+        if status == 200 and isinstance(answer, dict) and answer.get("ok") is True:
+            message = answer.get("message")
+            return blocked(message if isinstance(message, str) and message else "ModelWarden: done.")
+        if status == 401:
+            return blocked(
+                "ModelWarden rejected the client key (HTTP 401), so judge instructions were not changed; check MODELWARDEN_CLIENT_API_KEY or MODELWARDEN_CLIENT_KEY_HELPER."
+            )
+        why = answer.get("error") if isinstance(answer, dict) and isinstance(answer.get("error"), str) else f"HTTP {status}"
+        return blocked(f"ModelWarden did not update judge instructions: {why}.")
     mode = match.group(1).lower().replace("-", "_")
     if mode == "status":
         if (match.group(2) or "").strip():
@@ -2151,7 +2307,7 @@ def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | Non
                     f"client key: {key_state}",
                     f"if unreachable: {fail_policy}",
                     f"session mode: {session_mode}",
-                    "commands: /modelwarden-on | /modelwarden-audit [2h] | /modelwarden-heuristics-only [2h] | /modelwarden-offline [2h] | /modelwarden-status",
+                    "commands: /modelwarden-on | /modelwarden-audit [2h] | /modelwarden-heuristics-only [2h] | /modelwarden-offline [2h] | /modelwarden-append-extra-judge-instructions [text|+ text|show|clear] | /modelwarden-status",
                     "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
                 ]
             )
@@ -2710,6 +2866,7 @@ def pre_tool_use(
     if received is not None and isinstance(verdict, dict):
         received["session_id"] = data["session_id"]
         received["hook_budget_ms"] = verdict.get("hook_budget_ms")
+        received["output_redaction"] = normalize_output_redaction(verdict.get("output_redaction"))
     verdict_state = dict(state, base_url=active_base_url) if active_base_url != state["base_url"] else state
     return verdict_output(verdict, verdict_state)
 
@@ -2748,37 +2905,115 @@ def session_start(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
     return None
 
 
-def tool_outcome(raw: str, env: Mapping[str, str]) -> None:
-    """PostToolUse: report that the call ran. Informational; every failure is swallowed."""
+def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
+    """PostToolUse: report that the call ran. When output redaction is enabled with
+    ``codex_block_on_secret_leak``, also inspect tool output and emit ``decision: block``
+    on high-confidence secret leaks (or on failure under ``fail_closed``)."""
     try:
         state = load_state(env)
         if state is None:
-            return
+            return None
         data = json.loads(raw)
         if not isinstance(data, dict) or not isinstance(data.get("session_id"), str) or not data["session_id"]:
-            return
+            return None
         if offline_mode("codex", data["session_id"], env):
-            return
-        body = {
+            return None
+        base_body = {
             "client": "codex",
             "session_id": data["session_id"],
             "tool_use_id": sanitize_label(data.get("tool_use_id"), 256),
             "tool_name": _optional(data.get("tool_name")),
             "outcome": "ran",
         }
-        body = {name: value for name, value in body.items() if value is not None}
-        request_with_failover(
-            state,
-            env,
-            "POST",
-            "/v1/hooks/tool-outcome",
-            body=body,
-            session_id=data["session_id"],
-            timeout=OUTCOME_TIMEOUT_SECONDS,
-            extra_headers=correlation_headers(env, state=state),
+        base_body = {name: value for name, value in base_body.items() if value is not None}
+        redaction = read_output_redaction(env, data["session_id"])
+        has_output = "tool_response" in data or "tool_output" in data
+        tool_output = data.get("tool_response") if "tool_response" in data else data.get("tool_output")
+        inspect_output = (
+            redaction is not None
+            and redaction.get("codex_block_on_secret_leak") is True
+            and has_output
+            and tool_output is not None
         )
-    except Exception:  # noqa: BLE001 - informational report, never alters or delays the tool
-        return
+        if not inspect_output:
+            request_with_failover(
+                state,
+                env,
+                "POST",
+                "/v1/hooks/tool-outcome",
+                body=base_body,
+                session_id=data["session_id"],
+                timeout=OUTCOME_TIMEOUT_SECONDS,
+                extra_headers=correlation_headers(env, state=state),
+            )
+            return None
+
+        fail_closed = redaction.get("fail_policy") == "fail_closed"
+        try:
+            encoded_len = len(json.dumps(tool_output, ensure_ascii=False).encode("utf-8"))
+        except (TypeError, ValueError):
+            encoded_len = OUTPUT_REDACTION_MAX_BYTES + 1
+        if encoded_len > OUTPUT_REDACTION_MAX_BYTES:
+            if fail_closed:
+                return {
+                    "decision": "block",
+                    "reason": "ModelWarden blocked this tool output: exceeded 512 KiB redaction inspection limit under fail-closed policy.",
+                }
+            request_with_failover(
+                state,
+                env,
+                "POST",
+                "/v1/hooks/tool-outcome",
+                body=base_body,
+                session_id=data["session_id"],
+                timeout=OUTCOME_TIMEOUT_SECONDS,
+                extra_headers=correlation_headers(env, state=state),
+            )
+            return None
+
+        body = dict(base_body, tool_result=tool_output)
+        try:
+            status, resp_body, _ep = request_with_failover(
+                state,
+                env,
+                "POST",
+                "/v1/hooks/tool-outcome",
+                body=body,
+                session_id=data["session_id"],
+                timeout=OUTPUT_REDACTION_TIMEOUT_SECONDS,
+                extra_headers=correlation_headers(env, state=state),
+            )
+        except Exception:  # noqa: BLE001
+            if fail_closed:
+                return {
+                    "decision": "block",
+                    "reason": "ModelWarden output redaction failed closed: local proxy could not be reached.",
+                }
+            return None
+        if status != 200:
+            if fail_closed:
+                return {
+                    "decision": "block",
+                    "reason": f"ModelWarden output redaction failed closed: proxy returned HTTP {status}.",
+                }
+            return None
+        try:
+            answer = json.loads(resp_body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            if fail_closed:
+                return {
+                    "decision": "block",
+                    "reason": "ModelWarden output redaction failed closed: unreadable proxy response.",
+                }
+            return None
+        if isinstance(answer, dict) and answer.get("extension_action") == "block":
+            reason = answer.get("extension_block_reason")
+            if not isinstance(reason, str) or not reason:
+                reason = "ModelWarden blocked this tool output because it contained sensitive credentials."
+            return {"decision": "block", "reason": reason}
+        return None
+    except Exception:  # noqa: BLE001 - informational report unless fail-closed redaction triggered
+        return None
 
 
 def resolve_stop_timeout_seconds(env: Mapping[str, str]) -> float:
@@ -2945,7 +3180,9 @@ def main(
         else:
             mode = argv[0].strip().lower()
     if mode == "tool-outcome":
-        tool_outcome(stdin.read(), env)
+        output = tool_outcome(stdin.read(), env)
+        if output is not None:
+            stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
         return 0
     if mode == "session-start":
         output = session_start(stdin.read(), env)
@@ -3062,10 +3299,13 @@ def main(
         # in a daemon thread; a stalled filesystem then ends with the process,
         # never with Codex's own timeout. The answer is already flushed, so that exit is a hard
         # one that touches no stream.
+        def _persist_session_caches() -> None:
+            write_hook_budget(env, received["session_id"], received["hook_budget_ms"])
+            if "output_redaction" in received:
+                write_output_redaction(env, received["session_id"], received["output_redaction"])
+
         try:
-            writer = threading.Thread(
-                target=write_hook_budget, args=(env, received["session_id"], received["hook_budget_ms"]), daemon=True
-            )
+            writer = threading.Thread(target=_persist_session_caches, daemon=True)
             writer.start()
         except RuntimeError:
             return 0

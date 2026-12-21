@@ -230,6 +230,9 @@ pub struct SafetyPipeline<
     session_files: Option<Arc<crate::session_files::SessionFiles>>,
     /// Persistent per-session user-authored `/goal` directives pinned across compaction.
     pub(crate) session_goals: Option<Arc<crate::session_goal::SessionGoalStore>>,
+    /// Persistent per-session owner-authored `/modelwarden-append-extra-judge-instructions` directives.
+    pub(crate) session_judge_instructions:
+        Option<Arc<crate::session_judge_instructions::SessionJudgeInstructionsStore>>,
     pub(crate) session_ledger: Option<Arc<mw_core::session_ledger::SessionLedgerStore>>,
     pub(crate) file_leases: Option<Arc<mw_core::file_leases::FileLeaseStore>>,
     pub(crate) peer_cluster: Option<Arc<crate::peer_cluster::PeerClusterRuntime>>,
@@ -854,6 +857,7 @@ impl SafetyPipeline {
             remote_peer_ip: None,
             session_files: None,
             session_goals: None,
+            session_judge_instructions: None,
             session_ledger: None,
             file_leases: None,
             peer_cluster: None,
@@ -931,6 +935,7 @@ impl SafetyPipeline {
             remote_peer_ip: None,
             session_files: None,
             session_goals: None,
+            session_judge_instructions: None,
             session_ledger: None,
             file_leases: None,
             peer_cluster: None,
@@ -1008,6 +1013,7 @@ impl SafetyPipeline {
             remote_peer_ip: None,
             session_files: None,
             session_goals: None,
+            session_judge_instructions: None,
             session_ledger: None,
             file_leases: None,
             peer_cluster: None,
@@ -3978,6 +3984,12 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             // block-scoped: it is not `Send` and never crosses an await.
             let raw_verdict = {
                 let _cwd = mw_core::heuristic::enter_call_cwd(call_cwd);
+                let _boundary = mw_core::heuristic::enter_workspace_boundary(
+                    self.judge_client_root
+                        .as_ref()
+                        .and_then(|root| root.boundary())
+                        .map(std::path::Path::to_path_buf),
+                );
                 // Plan judge-codex-patch-call-view r1 (review #24797): the
                 // whole-patch view of a patch split into per-file views reads
                 // its own hunk paths; a bare string elsewhere does not. r3
@@ -5579,6 +5591,47 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                             )
                             .1
                     };
+            }
+            if let Some(judge_instructions) = self.session_judge_instructions.as_ref() {
+                judge_instructions
+                    .set_idle_ttl_secs(config.judge.session_instructions_idle_ttl_secs);
+                let now_secs = unix_now_secs();
+                context.session_judge_instructions = if let Some(client) =
+                    self.session_goal_client.as_deref()
+                {
+                    let scope =
+                        crate::session_judge_instructions::SessionJudgeInstructionsStore::scope_key(
+                            client, session_id,
+                        );
+                    if self.is_subagent {
+                        judge_instructions.get_active(&scope, now_secs)
+                    } else {
+                        judge_instructions.resolve_for_judge(&scope, now_secs)
+                    }
+                } else {
+                    let upstream = if self.upstream_provider_name.is_empty() {
+                        "proxy"
+                    } else {
+                        self.upstream_provider_name.as_str()
+                    };
+                    let named = self.allocation_session_explicit && !session_id.is_empty();
+                    let scope = crate::session_judge_instructions::SessionJudgeInstructionsStore::proxy_scope_key(
+                            named,
+                            upstream,
+                            session_id,
+                            request_body,
+                        );
+                    judge_instructions.observe_and_resolve(
+                        &scope,
+                        upstream,
+                        session_id,
+                        request_body,
+                        named,
+                        !self.is_subagent,
+                        config,
+                        now_secs,
+                    )
+                };
             }
             if let Some(ledger) = self.session_ledger.as_ref()
                 && let Some(snap) = ledger.snapshot(session_id)

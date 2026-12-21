@@ -1,0 +1,217 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import http from "node:http";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const HOOKS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../modelwarden-cc/hooks");
+const common = await import(pathToFileURL(path.join(HOOKS, "common.mjs")).href);
+const OUTCOME_SCRIPT = path.join(HOOKS, "tool-outcome.mjs");
+
+const TMP = mkdtempSync(path.join(os.tmpdir(), "mw-cc-redact-"));
+after(() => rmSync(TMP, { recursive: true, force: true }));
+
+function startServer(handler) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? JSON.parse(raw) : undefined;
+      requests.push({ method: req.method, url: req.url, body });
+      handler(req, res, body);
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      resolve({
+        url: `http://127.0.0.1:${server.address().port}`,
+        requests,
+        close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }),
+      });
+    });
+  });
+}
+
+function runOutcome(payload, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [OUTCOME_SCRIPT], {
+      env: { ...process.env, ...env },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("tool-outcome.mjs timed out"));
+    }, 8000);
+    child.stdout.on("data", (c) => { stdout += c; });
+    child.stderr.on("data", (c) => { stderr += c; });
+    child.on("error", (err) => { clearTimeout(timer); reject(err); });
+    child.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+    child.stdin.end(JSON.stringify(payload));
+  });
+}
+
+function baseEnv(url, dataDir) {
+  return {
+    MODELWARDEN_BASE_URL: url,
+    CLAUDE_PLUGIN_DATA: dataDir,
+    MODELWARDEN_CLIENT_API_KEY: "test-key",
+    MODELWARDEN_OFFLINE: "",
+  };
+}
+
+describe("claude-code PostToolUse output redaction", () => {
+  test("off/absent mode stays silent and sends no tool_result", async () => {
+    const srv = await startServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ recorded: true }));
+    });
+    const dataDir = mkdtempSync(path.join(TMP, "off-"));
+    try {
+      const r = await runOutcome({
+        hook_event_name: "PostToolUse",
+        session_id: "ses-off",
+        tool_name: "Read",
+        tool_use_id: "tu-1",
+        tool_response: { type: "text", file: { content: "sk-proj-secret1234567890" } },
+      }, baseEnv(srv.url, dataDir));
+      assert.equal(r.status, 0);
+      assert.equal(r.stdout, "");
+      assert.equal(r.stderr, "");
+      assert.equal(srv.requests.length, 1);
+      assert.equal("tool_result" in srv.requests[0].body, false);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("redact mode preserves Read object shape and emits updatedToolOutput", async () => {
+    const srv = await startServer((_req, res, body) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        recorded: true,
+        extension_action: "redact",
+        redacted_content: {
+          ...body.tool_result,
+          file: { ...body.tool_result.file, content: "TOKEN=[redacted]" },
+        },
+      }));
+    });
+    const dataDir = mkdtempSync(path.join(TMP, "redact-"));
+    const env = baseEnv(srv.url, dataDir);
+    assert.equal(common.writeOutputRedaction("ses-redact", {
+      mode: "redact",
+      fail_policy: "fail_open",
+      codex_block_on_secret_leak: true,
+    }, env), true);
+    try {
+      const r = await runOutcome({
+        hook_event_name: "PostToolUse",
+        session_id: "ses-redact",
+        tool_name: "Read",
+        tool_use_id: "tu-2",
+        tool_response: { type: "text", file: { filePath: "/app/.env", content: "TOKEN=secret" } },
+      }, env);
+      assert.equal(r.status, 0);
+      const out = JSON.parse(r.stdout);
+      assert.equal(out.hookSpecificOutput.hookEventName, "PostToolUse");
+      assert.equal(out.hookSpecificOutput.updatedToolOutput.file.filePath, "/app/.env");
+      assert.equal(out.hookSpecificOutput.updatedToolOutput.file.content, "TOKEN=[redacted]");
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("block action emits decision: block", async () => {
+    const srv = await startServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        recorded: true,
+        extension_action: "block",
+        extension_block_reason: "Blocked secret",
+      }));
+    });
+    const dataDir = mkdtempSync(path.join(TMP, "block-"));
+    const env = baseEnv(srv.url, dataDir);
+    common.writeOutputRedaction("ses-block", {
+      mode: "block",
+      fail_policy: "fail_open",
+      codex_block_on_secret_leak: false,
+    }, env);
+    try {
+      const r = await runOutcome({
+        hook_event_name: "PostToolUse",
+        session_id: "ses-block",
+        tool_name: "Bash",
+        tool_response: { stdout: "secret" },
+      }, env);
+      assert.equal(r.status, 0);
+      assert.deepEqual(JSON.parse(r.stdout), { decision: "block", reason: "Blocked secret" });
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("unreachable proxy honors fail_open vs fail_closed and oversize cap", async () => {
+    const closedUrl = "http://127.0.0.1:1";
+    const dataOpen = mkdtempSync(path.join(TMP, "open-"));
+    const envOpen = baseEnv(closedUrl, dataOpen);
+    common.writeOutputRedaction("ses-open", {
+      mode: "redact",
+      fail_policy: "fail_open",
+      codex_block_on_secret_leak: false,
+    }, envOpen);
+    const rOpen = await runOutcome({
+      hook_event_name: "PostToolUse",
+      session_id: "ses-open",
+      tool_name: "Bash",
+      tool_response: { stdout: "ok" },
+    }, envOpen);
+    assert.equal(rOpen.status, 0);
+    assert.equal(rOpen.stdout, "");
+
+    const dataClosed = mkdtempSync(path.join(TMP, "closed-"));
+    const envClosed = baseEnv(closedUrl, dataClosed);
+    common.writeOutputRedaction("ses-closed", {
+      mode: "redact",
+      fail_policy: "fail_closed",
+      codex_block_on_secret_leak: false,
+    }, envClosed);
+    const rClosed = await runOutcome({
+      hook_event_name: "PostToolUse",
+      session_id: "ses-closed",
+      tool_name: "Bash",
+      tool_response: { stdout: "ok" },
+    }, envClosed);
+    assert.equal(rClosed.status, 0);
+    assert.equal(JSON.parse(rClosed.stdout).decision, "block");
+
+    const rBig = await runOutcome({
+      hook_event_name: "PostToolUse",
+      session_id: "ses-closed",
+      tool_name: "Bash",
+      tool_response: "x".repeat(512 * 1024 + 32),
+    }, envClosed);
+    assert.equal(rBig.status, 0);
+    assert.match(JSON.parse(rBig.stdout).reason, /512 KiB/);
+  });
+
+  test("writeOutputRedaction removes cache file when mode becomes off/absent", () => {
+    const dataDir = mkdtempSync(path.join(TMP, "clear-"));
+    const env = baseEnv("http://127.0.0.1:3758", dataDir);
+    assert.equal(common.writeOutputRedaction("ses-clear", {
+      mode: "redact",
+      fail_policy: "fail_open",
+      codex_block_on_secret_leak: true,
+    }, env), true);
+    assert.ok(common.readOutputRedaction("ses-clear", env));
+    assert.equal(common.writeOutputRedaction("ses-clear", undefined, env), true);
+    assert.equal(common.readOutputRedaction("ses-clear", env), undefined);
+  });
+});

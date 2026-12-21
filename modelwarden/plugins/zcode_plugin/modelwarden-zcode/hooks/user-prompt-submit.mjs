@@ -27,6 +27,7 @@ import { readFileSync } from "node:fs";
 import {
   CLIENT,
   PLUGIN_VERSION,
+  SESSION_JUDGE_USAGE,
   SESSION_MODE_HTTP_TIMEOUT_MS,
   boundedReason,
   contextEnabled,
@@ -39,6 +40,7 @@ import {
   notYourPrompt,
   offlineGrant,
   parseDuration,
+  parseJudgeDirective,
   parseModeLine,
   pluginDataDir,
   requestWithFailover,
@@ -95,7 +97,7 @@ async function reportStatus(input) {
       `client key: ${settings.key ? "found" : "missing (no client key discovered)"}`,
       `if unreachable: ${settings.failOpen ? "allow (MODELWARDEN_FAIL_OPEN is set)" : "block (fail-closed)"}`,
       `session mode: ${sessionMode}`,
-      "commands: /modelwarden-zcode:on | /modelwarden-zcode:audit [2h] | /modelwarden-zcode:heuristics-only [2h] | /modelwarden-zcode:offline [2h] | /modelwarden-zcode:status",
+      "commands: /modelwarden-zcode:on | /modelwarden-zcode:audit [2h] | /modelwarden-zcode:heuristics-only [2h] | /modelwarden-zcode:offline [2h] | /modelwarden-zcode:append-extra-judge-instructions [text|+ text|show|clear] | /modelwarden-zcode:status",
       "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
     ].join("\n"),
   );
@@ -109,6 +111,67 @@ async function switchMode(input, line) {
       return;
     }
     await reportStatus(input);
+    return;
+  }
+  if (line.mode === "judge") {
+    const sessionId = sessionIdOf(input);
+    const foreign = notYourPrompt(input, sessionId);
+    if (foreign !== undefined) {
+      block(`ModelWarden: ${foreign}, so it cannot change judge instructions. Type the line yourself in your ZCode session. Nothing changed.`);
+      return;
+    }
+    if (sessionId === undefined) {
+      block("ModelWarden: ZCode sent no session id, so judge instructions were not changed.");
+      return;
+    }
+    const directive = parseJudgeDirective(line.rest);
+    if (directive.error) {
+      block(directive.error || SESSION_JUDGE_USAGE);
+      return;
+    }
+    const judgeBody = {
+      client: CLIENT,
+      session_id: sessionId,
+      action: directive.action,
+      ...(directive.instructions !== undefined ? { instructions: directive.instructions } : {}),
+      origin: "user_prompt_submit",
+    };
+    let settings;
+    let safeBase = "the configured proxy";
+    let response;
+    try {
+      settings = resolveSettings(process.env);
+      for (const note of settings.notes) log(note);
+      safeBase = displayBaseUrl(settings.baseUrl);
+      ({ response } = await requestWithFailover(settings, "POST", "/v1/hooks/session-judge-instructions", {
+        body: judgeBody,
+        sessionId,
+        timeoutMs: SESSION_MODE_HTTP_TIMEOUT_MS,
+        headers: correlationHeaders(process.env),
+        env: process.env,
+      }));
+    } catch (error) {
+      block(`ModelWarden at ${safeBase} could not be reached (${describeNetworkError(error)}), so judge instructions were not changed.`);
+      return;
+    }
+    let answer;
+    try {
+      answer = JSON.parse(response.body);
+    } catch {
+      answer = undefined;
+    }
+    if (response.status === 200 && answer?.ok === true) {
+      block(typeof answer.message === "string" && answer.message !== "" ? answer.message : "ModelWarden: done.");
+      return;
+    }
+    if (response.status === 401) {
+      block(
+        "ModelWarden rejected the client key (HTTP 401), so judge instructions were not changed; check MODELWARDEN_CLIENT_API_KEY or your modelwarden provider entry.",
+      );
+      return;
+    }
+    const why = typeof answer?.error === "string" && answer.error !== "" ? answer.error : `HTTP ${response.status}`;
+    block(`ModelWarden did not update judge instructions: ${why}.`);
     return;
   }
   const sessionId = sessionIdOf(input);

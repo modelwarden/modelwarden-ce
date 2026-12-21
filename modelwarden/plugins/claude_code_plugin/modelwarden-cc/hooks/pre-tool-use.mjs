@@ -87,13 +87,18 @@ import {
   fitContextToBody,
   hookBudgetFile,
   keepHookBudgetLater,
+  keepOutputRedactionLater,
+  normalizeOutputRedaction,
+  outputRedactionFile,
   preToolUseWaitMs,
   prepareRequest,
   readHookBudget,
+  readOutputRedaction,
   reportOffline,
   readTranscriptContext,
   requestWithFailover,
   resolveSettings,
+  sameOutputRedaction,
   sanitizeLabel,
   sweepAskMarkers,
   unreachableKind,
@@ -340,7 +345,17 @@ async function main() {
   }
   // The proxy's time for a call, kept for this session's next check once the
   // answer is written (below main), never before it.
-  received = { sessionId: input.session_id, budget: verdict?.hook_budget_ms, kept };
+  // The proxy's time for a call and optional output-redaction capability,
+  // kept for this session's next check once the answer is written (below main).
+  const keptRedaction = readOutputRedaction(input.session_id);
+  const nextRedaction = normalizeOutputRedaction(verdict?.output_redaction);
+  received = {
+    sessionId: input.session_id,
+    budget: verdict?.hook_budget_ms,
+    kept,
+    outputRedaction: nextRedaction,
+    keptRedaction,
+  };
   // `details` is optional (older proxies send none): without it the dialog shows
   // the verdict's `reason` exactly as before.
   const { summary, link } = explainDetails(verdict?.details, activeBaseUrl);
@@ -419,6 +434,10 @@ main().then(() => {
   const budget = validHookBudget(received.budget);
   const file = hookBudgetFile(received.sessionId);
   if (budget !== undefined && budget !== received.kept && file) keepHookBudgetLater(file, budget);
+  if (!sameOutputRedaction(received.keptRedaction, received.outputRedaction)) {
+    const redactionFile = outputRedactionFile(received.sessionId);
+    if (redactionFile) keepOutputRedactionLater(redactionFile, received.outputRedaction);
+  }
 }, (error) => {
   if (belt !== undefined) clearTimeout(belt);
   // Last resort: an unexpected exception must still honour the fail policy.

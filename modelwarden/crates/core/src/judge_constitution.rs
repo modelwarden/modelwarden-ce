@@ -274,6 +274,8 @@ mod tests {
             changed_file_action: crate::config::ChangedFileAction::default(),
             changed_file_rejudges: crate::config::DEFAULT_CHANGED_FILE_REJUDGES,
             always_ask_credential_egress: false,
+            session_instructions_idle_ttl_secs:
+                crate::config::DEFAULT_SESSION_INSTRUCTIONS_IDLE_TTL_SECS,
             trusted_programs: Vec::new(),
             managed: None,
         }

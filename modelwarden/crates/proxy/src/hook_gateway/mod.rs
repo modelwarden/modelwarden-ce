@@ -280,6 +280,7 @@ pub(crate) mod operator_audit;
 mod outcome;
 mod permission_hold;
 pub(crate) mod session_goal;
+pub(crate) mod session_judge_instructions;
 pub(crate) mod session_modes;
 pub(crate) mod session_stops;
 pub(crate) mod stop;
@@ -1294,25 +1295,32 @@ pub(crate) async fn current_hook_budget_ms(state: &AppState) -> u64 {
     u64::try_from(state.hook_budget.time_for_timeout(timeout_ms).as_millis()).unwrap_or(u64::MAX)
 }
 
-/// T without waiting: `None` while a config writer holds the snapshot (a
-/// hook answer never waits for it; the plugin keeps its last T).
-fn hook_budget_ms_now(state: &AppState) -> Option<u64> {
-    let timeout_ms = state.config.try_read().ok()?.judge.timeout_ms;
-    Some(
-        u64::try_from(state.hook_budget.time_for_timeout(timeout_ms).as_millis())
-            .unwrap_or(u64::MAX),
+/// T and optional `output_redaction` capability without waiting: `None` while
+/// a config writer holds the snapshot (a hook answer never waits for it; the
+/// plugin keeps its last values).
+fn hook_response_metadata_now(state: &AppState) -> Option<(u64, Option<Value>)> {
+    let config = state.config.try_read().ok()?;
+    let budget_ms = u64::try_from(
+        state
+            .hook_budget
+            .time_for_timeout(config.judge.timeout_ms)
+            .as_millis(),
     )
+    .unwrap_or(u64::MAX);
+    let output_redaction = config.hooks.wire_capability();
+    Some((budget_ms, output_redaction))
 }
 
 /// Add `hook_budget_ms` (T) to a 200 JSON answer, whatever the decision
-/// (wire contract v1, #21034): a plugin keeps the latest value per session.
-/// It never waits: while the config is being written the answer goes out
-/// without T (review #21088).
+/// (wire contract v1, #21034), and `output_redaction` ONLY when
+/// `hooks.output_redaction` is enabled: a plugin keeps the latest values per
+/// session. It never waits: while the config is being written the answer goes
+/// out without them (review #21088).
 async fn with_hook_budget(state: &AppState, response: Response) -> Response {
     if response.status() != StatusCode::OK {
         return response;
     }
-    let Some(budget_ms) = hook_budget_ms_now(state) else {
+    let Some((budget_ms, output_redaction)) = hook_response_metadata_now(state) else {
         return response;
     };
     let (mut parts, body) = response.into_parts();
@@ -1330,6 +1338,9 @@ async fn with_hook_budget(state: &AppState, response: Response) -> Response {
         _ => return Response::from_parts(parts, axum::body::Body::from(bytes)),
     };
     value.insert("hook_budget_ms".into(), json!(budget_ms));
+    if let Some(cap) = output_redaction {
+        value.insert("output_redaction".into(), cap);
+    }
     let bytes = serde_json::to_vec(&Value::Object(value)).unwrap_or_else(|_| bytes.to_vec());
     parts.headers.remove(axum::http::header::CONTENT_LENGTH);
     Response::from_parts(parts, axum::body::Body::from(bytes))

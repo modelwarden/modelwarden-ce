@@ -2789,5 +2789,69 @@ class TestStopHook(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 4.0)
 
 
+class ManagedFencePreservationTests(unittest.TestCase):
+    def test_hooks_refresh_and_remove_preserve_foreign_mcp_server_inside_fence(self):
+        digest_a = "sha256:" + "a" * 64
+        digest_b = "sha256:" + "b" * 64
+        config_text = (
+            'model = "gpt-test"\n\n'
+            f"{controller.HOOKS_BEGIN_MARKER}\n"
+            '[hooks.state."old-hook"]\n'
+            f'trusted_hash = "{digest_a}"\n\n'
+            "[mcp_servers.example]\n"
+            'command = "example-mcp"\n'
+            'args = ["--socket", "/run/example/control"]\n'
+            f"{controller.HOOKS_END_MARKER}\n"
+        )
+
+        # Refresh keeps [mcp_servers.example] intact and outside the managed fence.
+        refreshed = controller._render_hooks_config(config_text, [("new-hook", digest_b)])
+        parsed_refreshed = tomllib.loads(refreshed)
+        self.assertEqual(
+            parsed_refreshed["mcp_servers"]["example"],
+            {"command": "example-mcp", "args": ["--socket", "/run/example/control"]},
+        )
+        self.assertIn('[hooks.state."new-hook"]', refreshed)
+        begin_idx = refreshed.index(controller.HOOKS_BEGIN_MARKER)
+        end_idx = refreshed.index(controller.HOOKS_END_MARKER)
+        mcp_idx = refreshed.index("[mcp_servers.example]")
+        self.assertTrue(mcp_idx < begin_idx or mcp_idx > end_idx)
+
+        # Remove/disable also preserves [mcp_servers.example].
+        stripped, old_block = controller._split_hooks_block(config_text)
+        self.assertIsNotNone(old_block)
+        self.assertNotIn("[mcp_servers.example]", old_block)
+        parsed_stripped = tomllib.loads(stripped)
+        self.assertEqual(
+            parsed_stripped["mcp_servers"]["example"],
+            {"command": "example-mcp", "args": ["--socket", "/run/example/control"]},
+        )
+        self.assertNotIn("old-hook", parsed_stripped.get("hooks", {}).get("state", {}))
+
+    def test_proxy_fence_preserves_foreign_mcp_server_inside_fence(self):
+        config_text = (
+            'model = "gpt-test"\n\n'
+            f"{controller.BEGIN_MARKER}\n"
+            'model_provider = "modelwarden"\n\n'
+            f"[model_providers.{controller.PROVIDER_ID}]\n"
+            'name = "ModelWarden"\n'
+            'base_url = "http://127.0.0.1:3758/v1"\n\n'
+            "[mcp_servers.example]\n"
+            'command = "example-mcp"\n'
+            'args = ["--socket", "/run/example/control"]\n'
+            f"{controller.END_MARKER}\n"
+        )
+
+        without_block, managed_block = controller._managed_block(config_text)
+        self.assertIsNotNone(managed_block)
+        self.assertNotIn("[mcp_servers.example]", managed_block)
+        parsed_without = tomllib.loads(without_block)
+        self.assertEqual(
+            parsed_without["mcp_servers"]["example"],
+            {"command": "example-mcp", "args": ["--socket", "/run/example/control"]},
+        )
+        self.assertNotIn("model_providers", parsed_without)
+
+
 if __name__ == "__main__":
     unittest.main()

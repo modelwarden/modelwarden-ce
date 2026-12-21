@@ -505,6 +505,9 @@ pub(crate) async fn finish_config_publication(
         .unwrap_or_else(|error| error.into_inner())
         .set_redact_keys(effective.redact_keys.clone());
     state.audit_store.set_redact_keys(&effective.redact_keys);
+    state
+        .session_judge_instructions
+        .set_idle_ttl_secs(effective.judge.session_instructions_idle_ttl_secs);
     state.config_version.fetch_add(1, Ordering::Relaxed);
     // Multi-proxy peer config sync is Pro/Enterprise-only and inert in CE.
 }

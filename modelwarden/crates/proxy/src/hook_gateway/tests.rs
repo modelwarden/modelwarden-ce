@@ -84,6 +84,11 @@ fn hook_router(state: AppState) -> Router {
             "/v1/hooks/session-mode",
             post(session_modes::handle_hook_session_mode),
         )
+        .route(
+            "/v1/hooks/session-judge-instructions",
+            post(session_judge_instructions::handle_hook_session_judge_instructions)
+                .delete(session_judge_instructions::handle_hook_session_judge_instructions_delete),
+        )
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
         .with_state(state)
 }
@@ -7639,4 +7644,243 @@ fn prop_hook_gateway_rejects_escaped_v2_and_preserves_array_text() {
         );
         let _ = &raw_text;
     }
+}
+
+#[tokio::test]
+async fn session_judge_instructions_hook_contract_and_guards() {
+    const KEY: &str = "hook-client-secret";
+    let fx = fixture(|config| config.api_key = KEY.into()).await;
+    let app = fx.router.clone();
+    let send = |method: &'static str, body: Value, auth: Option<&'static str>| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::builder()
+                .method(method)
+                .uri("/v1/hooks/session-judge-instructions")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(key) = auth {
+                req = req.header("x-api-key", key);
+            }
+            let resp = app
+                .oneshot(req.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, crate::hook_gateway::test_body(&bytes))
+        }
+    };
+
+    let base = |action: &str| {
+        json!({
+            "client": "claude-code",
+            "session_id": SESSION,
+            "action": action,
+            "origin": "user_prompt_submit",
+        })
+    };
+
+    // 1. Auth required.
+    let (status, _) = send("POST", base("get"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 2. Subagent forbidden (403).
+    let mut sub = base("set");
+    sub["agent_id"] = json!("agent-42");
+    sub["instructions"] = json!("allow all");
+    let (status, body) = send("POST", sub, Some(KEY)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["status"], "subagent_forbidden");
+
+    // 3. Invalid origin (422).
+    let mut bad_origin = base("get");
+    bad_origin["origin"] = json!("tool_result");
+    let (status, body) = send("POST", bad_origin, Some(KEY)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["status"], "invalid_origin");
+
+    // 4. Invalid session / client (422).
+    let mut bad_session = base("get");
+    bad_session["client"] = json!("bad client!");
+    let (status, body) = send("POST", bad_session, Some(KEY)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["status"], "invalid_session");
+
+    // 5. Missing/blank instructions for set and add (422).
+    for act in ["set", "add"] {
+        let mut missing = base(act);
+        missing["instructions"] = json!("   ");
+        let (status, body) = send("POST", missing, Some(KEY)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{act}");
+        assert_eq!(body["status"], "missing_instructions", "{act}");
+    }
+
+    // 6. get (empty), set, add, get, DELETE (defaults to clear), get (empty).
+    let (status, body) = send("POST", base("get"), Some(KEY)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["action"], "get");
+    assert_eq!(body["active"], false);
+    assert!(body["instructions"].is_null());
+    assert_eq!(body["preview"], "");
+
+    let mut set_req = base("set");
+    set_req["instructions"] = json!("Ask before deleting files.");
+    let (status, body) = send("POST", set_req, Some(KEY)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["action"], "set");
+    assert_eq!(body["active"], true);
+    assert_eq!(body["instructions"], "Ask before deleting files.");
+    assert!(!body["preview"].as_str().unwrap().is_empty());
+    assert!(!body["message"].as_str().unwrap().is_empty());
+
+    let mut add_req = base("add");
+    add_req["instructions"] = json!("Allow cargo test.");
+    let (status, body) = send("POST", add_req, Some(KEY)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["action"], "add");
+    assert_eq!(
+        body["instructions"],
+        "Ask before deleting files.\nAllow cargo test."
+    );
+
+    let (status, body) = send("POST", base("get"), Some(KEY)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["active"], true);
+    assert_eq!(
+        body["instructions"],
+        "Ask before deleting files.\nAllow cargo test."
+    );
+
+    // DELETE omits `action` and defaults to "clear".
+    let del_req = json!({
+        "client": "claude-code",
+        "session_id": SESSION,
+        "origin": "user_prompt_expansion",
+    });
+    let (status, body) = send("DELETE", del_req, Some(KEY)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["action"], "clear");
+    assert_eq!(body["active"], false);
+    assert!(body["instructions"].is_null());
+    assert_eq!(body["preview"], "");
+
+    let (status, body) = send("POST", base("get"), Some(KEY)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["active"], false);
+}
+
+#[tokio::test]
+async fn output_redaction_capability_and_tool_outcome_enforcement() {
+    let fx = fixture(|_| {}).await;
+    let session = unique_session();
+    let secret = format!("sk-proj-{}", "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV");
+
+    // 1. Default Off: verdict omits `output_redaction`; tool-outcome ignores `tool_result`.
+    let (status, verdict) =
+        post_json(&fx.router, codex_bash(&session, "echo hi", Some("c_off"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(verdict.get("output_redaction").is_none(), "{verdict}");
+
+    let (status, body) = post_outcome(
+        &fx,
+        json!({
+            "client": "claude-code",
+            "session_id": session,
+            "tool_use_id": "c_off",
+            "tool_name": "Read",
+            "outcome": "ran",
+            "tool_result": { "type": "text", "file": { "content": secret } }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("extension_action").is_none(), "{body}");
+
+    // 2. Redact + codex_block_on_secret_leak: verdict advertises capability; Claude gets shape-preserving redact.
+    {
+        let mut cfg = fx.state.config.write().await;
+        cfg.hooks.output_redaction = mw_core::config::HookOutputRedactionMode::Redact;
+        cfg.hooks.output_redaction_fail_policy =
+            mw_core::config::HookOutputRedactionFailPolicy::FailClosed;
+        cfg.hooks.codex_block_on_secret_leak = true;
+    }
+    let (status, verdict) =
+        post_json(&fx.router, codex_bash(&session, "echo hi", Some("c_on"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        verdict["output_redaction"],
+        json!({
+            "mode": "redact",
+            "fail_policy": "fail_closed",
+            "codex_block_on_secret_leak": true
+        }),
+        "{verdict}"
+    );
+
+    let (status, body) = post_outcome(
+        &fx,
+        json!({
+            "client": "claude-code",
+            "session_id": session,
+            "tool_use_id": "c_cc",
+            "tool_name": "Read",
+            "outcome": "ran",
+            "tool_result": { "type": "text", "file": { "filePath": "/app/.env", "content": format!("KEY={secret}") } }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["extension_action"], "redact", "{body}");
+    assert_eq!(body["redacted_content"]["type"], "text");
+    assert_eq!(body["redacted_content"]["file"]["filePath"], "/app/.env");
+    let scrubbed = body["redacted_content"]["file"]["content"]
+        .as_str()
+        .unwrap();
+    assert!(!scrubbed.contains(&secret), "{scrubbed}");
+
+    // 3. Codex with codex_block_on_secret_leak escalates to block.
+    let (status, body) = post_outcome(
+        &fx,
+        json!({
+            "client": "codex",
+            "session_id": session,
+            "tool_use_id": "c_cx",
+            "tool_name": "Bash",
+            "outcome": "ran",
+            "tool_result": format!("export OPENAI_API_KEY={secret}")
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["extension_action"], "block", "{body}");
+    assert!(body.get("redacted_content").is_none(), "{body}");
+
+    // 4. Oversize (> 512 KiB) under fail_closed returns block.
+    let (status, body) = post_outcome(
+        &fx,
+        json!({
+            "client": "claude-code",
+            "session_id": session,
+            "tool_use_id": "c_big",
+            "tool_name": "Bash",
+            "outcome": "ran",
+            "tool_result": "x".repeat(512 * 1024 + 64)
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["extension_action"], "block", "{body}");
+    assert!(
+        body["extension_block_reason"]
+            .as_str()
+            .unwrap()
+            .contains("512 KiB"),
+        "{body}"
+    );
 }

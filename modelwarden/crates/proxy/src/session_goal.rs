@@ -1024,10 +1024,10 @@ fn is_explicit_user_goal_cancel(text: &str) -> bool {
 }
 
 #[derive(Debug)]
-struct ExtractedTurn {
-    is_verified_user: bool,
-    is_assistant: bool,
-    text: String,
+pub(crate) struct ExtractedTurn {
+    pub(crate) is_verified_user: bool,
+    pub(crate) is_assistant: bool,
+    pub(crate) text: String,
 }
 
 fn extract_system_fingerprint(body: &Value) -> Option<String> {
@@ -1094,7 +1094,7 @@ fn prefix_chars(s: &str, max: usize) -> String {
 /// Strictly excludes `tool_result`, `functionResponse`, `function_call_output`,
 /// `system`, `developer`, `tool`, workspace wake notices, and agent relays from
 /// `is_verified_user` so untrusted content can NEVER set or widen a goal.
-fn extract_conversation_turns(body: &Value) -> Vec<ExtractedTurn> {
+pub(crate) fn extract_conversation_turns(body: &Value) -> Vec<ExtractedTurn> {
     let mut out = Vec::new();
 
     // 1. OpenAI Chat Completions, Anthropic Messages, and Hook Gateway context.

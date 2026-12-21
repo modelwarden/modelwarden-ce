@@ -95,6 +95,9 @@ pub(crate) struct TemplateParts {
     pub(crate) session_files: Option<Arc<crate::session_files::SessionFiles>>,
     /// Persistent per-session user-authored `/goal` directives pinned across compaction.
     pub(crate) session_goals: Option<Arc<crate::session_goal::SessionGoalStore>>,
+    /// Persistent per-session owner-authored `/modelwarden-append-extra-judge-instructions` directives.
+    pub(crate) session_judge_instructions:
+        Option<Arc<crate::session_judge_instructions::SessionJudgeInstructionsStore>>,
     /// Proxy-verified ground-truth per-session execution ledger (`user05`).
     pub(crate) session_ledger: Option<Arc<mw_core::session_ledger::SessionLedgerStore>>,
     /// Cross-harness concurrent file-edit lease guard (`file_leases`).
@@ -200,6 +203,7 @@ impl PipelineTemplate {
         pipeline.trace_store = self.parts.trace_store.clone();
         pipeline.session_files = self.parts.session_files.clone();
         pipeline.session_goals = self.parts.session_goals.clone();
+        pipeline.session_judge_instructions = self.parts.session_judge_instructions.clone();
         pipeline.session_ledger = self.parts.session_ledger.clone();
         pipeline.file_leases = self.parts.file_leases.clone();
         pipeline.repeat_floor = self.parts.repeat_floor.clone();

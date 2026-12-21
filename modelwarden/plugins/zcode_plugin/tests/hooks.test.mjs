@@ -1510,4 +1510,76 @@ describe("Package", () => {
     assert.equal(common.hasModeLine("please run\n/modelwarden-offline 2h"), true);
     assert.equal(common.hasModeLine("please run\n/modelwarden-status"), false);
   });
+
+  test("modelwarden-append-extra-judge-instructions / modelwarden: append-extra-judge-instructions parses, blocks, posts, and handles errors safely", async () => {
+    assert.deepEqual(common.parseJudgeDirective(""), { action: "get" });
+    assert.deepEqual(common.parseJudgeDirective("show"), { action: "get" });
+    assert.deepEqual(common.parseJudgeDirective("clear"), { action: "clear" });
+    assert.deepEqual(common.parseJudgeDirective("+ be strict"), { action: "add", instructions: "be strict" });
+    assert.deepEqual(common.parseJudgeDirective("add line1\nline2"), { action: "add", instructions: "line1\nline2" });
+    assert.deepEqual(common.parseJudgeDirective("block rm"), { action: "set", instructions: "block rm" });
+    assert.ok(common.parseJudgeDirective("+").error);
+    assert.ok(common.parseJudgeDirective("add ").error);
+
+    assert.deepEqual(common.parseModeLine("/modelwarden-append-extra-judge-instructions"), { mode: "judge", rest: "" });
+    assert.deepEqual(common.parseModeLine("modelwarden: append-extra-judge-instructions show"), { mode: "judge", rest: "show" });
+    assert.deepEqual(common.parseModeLine("/modelwarden-zcode:append-extra-judge-instructions + allow tests"), { mode: "judge", rest: "+ allow tests" });
+    assert.deepEqual(common.parseModeLine("/modelwarden append-extra-judge-instructions clear"), { mode: "judge", rest: "clear" });
+    assert.equal(common.parseModeLine("explain modelwarden: append-extra-judge-instructions"), undefined);
+    assert.equal(common.parseModeLine("/modelwarden-append-extra-judge-instructions-notes"), undefined);
+    assert.equal(common.hasModeLine("check\nmodelwarden: append-extra-judge-instructions clear"), true);
+    assert.equal(common.hasModeLine("check\n/modelwarden-append-extra-judge-instructions strict"), true);
+
+    const h = home();
+    handler = () => ({
+      status: 200,
+      body: { ok: true, action: "set", active: true, instructions: "strict", preview: "strict", message: "ZCode judge updated." },
+    });
+    const cases = [
+      ["/modelwarden-append-extra-judge-instructions", { client: "zcode", session_id: SESSION, action: "get", origin: "user_prompt_submit" }],
+      ["modelwarden: append-extra-judge-instructions show", { client: "zcode", session_id: SESSION, action: "get", origin: "user_prompt_submit" }],
+      ["/modelwarden-append-extra-judge-instructions block curl", { client: "zcode", session_id: SESSION, action: "set", instructions: "block curl", origin: "user_prompt_submit" }],
+      ["modelwarden: append-extra-judge-instructions + allow tests", { client: "zcode", session_id: SESSION, action: "add", instructions: "allow tests", origin: "user_prompt_submit" }],
+      ["/modelwarden-append-extra-judge-instructions add line1\nline2", { client: "zcode", session_id: SESSION, action: "add", instructions: "line1\nline2", origin: "user_prompt_submit" }],
+      ["/modelwarden-append-extra-judge-instructions clear", { client: "zcode", session_id: SESSION, action: "clear", origin: "user_prompt_submit" }],
+    ];
+    for (const [promptText, expected] of cases) {
+      const { out } = await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: promptText }), env(h));
+      assert.equal(out.decision, "block", promptText);
+      assert.equal(out.reason, "ZCode judge updated.", promptText);
+      assert.equal(requests.at(-1).url, "/v1/hooks/session-judge-instructions", promptText);
+      assert.deepEqual(requests.at(-1).body, expected, promptText);
+    }
+
+    const beforeNoOp = requests.length;
+    const usage = await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: "/modelwarden-append-extra-judge-instructions +" }), env(h));
+    assert.equal(usage.out.decision, "block");
+    assert.match(usage.out.reason, /usage: \/modelwarden-append-extra-judge-instructions/i);
+    const sub = await hook(
+      "user-prompt-submit",
+      zcodeInput("UserPromptSubmit", { prompt: "modelwarden: append-extra-judge-instructions clear", agentName: "zcode-workflow" }),
+      env(h),
+    );
+    assert.equal(sub.out.decision, "block");
+    assert.match(sub.out.reason, /cannot change judge instructions/i);
+    assert.equal(requests.length, beforeNoOp);
+
+    handler = () => ({ status: 401, body: { error: "unauthorized" } });
+    const unauth = await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: "/modelwarden-append-extra-judge-instructions show" }), env(h));
+    assert.equal(unauth.out.decision, "block");
+    assert.match(unauth.out.reason, /HTTP 401/);
+    assert.ok(!unauth.out.reason.includes(CLIENT_KEY));
+
+    const down = await hook(
+      "user-prompt-submit",
+      zcodeInput("UserPromptSubmit", { prompt: "/modelwarden-append-extra-judge-instructions show" }),
+      env(home({ baseURL: `${closedBase}/v1` })),
+    );
+    assert.equal(down.out.decision, "block");
+    assert.match(down.out.reason, /could not be reached/);
+
+    handler = () => ({ status: 200, body: { status: "ok" } });
+    const status = await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: "/modelwarden-status" }), env(h));
+    assert.match(status.out.reason, /\/modelwarden-zcode:append-extra-judge-instructions/);
+  });
 });

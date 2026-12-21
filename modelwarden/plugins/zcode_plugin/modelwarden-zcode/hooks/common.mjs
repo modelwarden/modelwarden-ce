@@ -2077,9 +2077,13 @@ function sweepHookBudgets(dir, now) {
  *  the duration (ignored for `on` / `status`). */
 const SESSION_MODE_LINE =
   /^\s*(?:modelwarden\s*:\s*|\/modelwarden-zcode:(?:modelwarden-)?|\/modelwarden(?:-|\s+))(heuristics[-_]only|audit|offline|on|status)(?![\p{L}\p{N}_])\s*(\S[\s\S]*)?$/iu;
+const SESSION_JUDGE_LINE =
+  /^\s*(?:modelwarden\s*:\s*|\/modelwarden-zcode:(?:modelwarden-)?|\/modelwarden(?:-|\s+))append[-_]extra[-_]judge[-_]instructions(?:\s+([\s\S]*))?\s*$/i;
+export const SESSION_JUDGE_USAGE =
+  "ModelWarden: usage: /modelwarden-append-extra-judge-instructions [instructions | + more instructions | add more instructions | show | clear]. Nothing changed.";
 /** A mode line at the start of any line of a text (an automation's prompt). */
 const SESSION_MODE_ANY_LINE =
-  /(?:^|[\r\n])\s*(?:modelwarden\s*:\s*|\/modelwarden-zcode:(?:modelwarden-)?|\/modelwarden(?:-|\s+))(?:heuristics[-_]only|audit|offline|on)(?![\p{L}\p{N}_])/iu;
+  /(?:^|[\r\n])\s*(?:modelwarden\s*:\s*|\/modelwarden-zcode:(?:modelwarden-)?|\/modelwarden(?:-|\s+))(?:heuristics[-_]only|audit|offline|on|append[-_]extra[-_]judge[-_]instructions)(?![\p{L}\p{N}_])/iu;
 export const SESSION_MODE_DEFAULT_SECS = 7_200;
 const SESSION_MODE_MIN_SECS = 60;
 const SESSION_MODE_MAX_SECS = 31_536_000_000;
@@ -2092,10 +2096,27 @@ const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
  *  for the `x-session-id` of its model requests (and the proxy for a hook). */
 const ZCODE_SESSION_PREFIXES = ["sess_", "subagent_agent_"];
 
+/** Parse arguments to `/modelwarden-append-extra-judge-instructions` / `modelwarden: append-extra-judge-instructions`. */
+export function parseJudgeDirective(text) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (trimmed === "" || /^show$/i.test(trimmed)) return { action: "get" };
+  if (/^(clear|off|reset|none)$/i.test(trimmed)) return { action: "clear" };
+  if (/^(?:\+|add)$/i.test(trimmed)) return { error: SESSION_JUDGE_USAGE };
+  const addMatch = /^(?:\+|add)\s+([\s\S]+)$/i.exec(trimmed);
+  if (addMatch) {
+    const instructions = addMatch[1].trim();
+    if (instructions === "") return { error: SESSION_JUDGE_USAGE };
+    return { action: "add", instructions };
+  }
+  return { action: "set", instructions: trimmed };
+}
+
 /** The mode line in `text`: `{ mode, rest }` with the proxy's mode id
- *  (`heuristics_only`), or undefined. */
+ *  (`heuristics_only`, `status`, `judge`), or undefined. */
 export function parseModeLine(text) {
   if (typeof text !== "string") return undefined;
+  const judgeMatch = SESSION_JUDGE_LINE.exec(text);
+  if (judgeMatch) return { mode: "judge", rest: judgeMatch[1] ?? "" };
   const match = SESSION_MODE_LINE.exec(text);
   if (!match) return undefined;
   return { mode: match[1].toLowerCase().replace("-", "_"), rest: match[2] ?? "" };

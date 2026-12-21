@@ -1902,6 +1902,32 @@ function rememberHookBudget(origin: string, value: unknown): void {
 	hookBudgets.set(origin, budget);
 	if (hookBudgets.size > 16) hookBudgets.delete(hookBudgets.keys().next().value as string);
 }
+type OutputRedactionCapability = { mode: "redact" | "block"; fail_policy: "fail_open" | "fail_closed"; codex_block_on_secret_leak: boolean };
+const OUTPUT_REDACTION_MAX_BYTES = 512 * 1024;
+const outputRedactionPolicies = new Map<string, OutputRedactionCapability>();
+function normalizeOutputRedaction(value: unknown): OutputRedactionCapability | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const rec = value as Record<string, unknown>;
+	const mode = rec.mode === "redact" || rec.mode === "block" ? rec.mode : undefined;
+	if (!mode) return undefined;
+	return {
+		mode,
+		fail_policy: rec.fail_policy === "fail_closed" ? "fail_closed" : "fail_open",
+		codex_block_on_secret_leak: rec.codex_block_on_secret_leak === true,
+	};
+}
+function rememberOutputRedaction(origin: string, value: unknown): void {
+	const parsed = normalizeOutputRedaction(value);
+	if (!parsed) {
+		outputRedactionPolicies.delete(origin);
+		return;
+	}
+	outputRedactionPolicies.delete(origin);
+	outputRedactionPolicies.set(origin, parsed);
+	if (outputRedactionPolicies.size > 16) {
+		outputRedactionPolicies.delete(outputRedactionPolicies.keys().next().value as string);
+	}
+}
 function hookTimeoutMs(env: Record<string, string | undefined> = process.env, budgetMs?: number): number {
 	const configured = env.MODELWARDEN_HOLD_SECS ? holdSeconds(env) : undefined;
 	const judge = Math.max(JUDGE_BUDGET_MS, validHookBudget(budgetMs) ?? JUDGE_BUDGET_MS);
@@ -2956,6 +2982,122 @@ function reportTerminalResult(event: { toolCallId?: unknown; isError?: unknown }
 	reportOutcome(resolveProxy(), asked.sessionId, toolUseId, asked.tool, event?.isError === true ? "failed" : "ran");
 }
 
+// Post-tool secret output redaction. Inert when off/absent.
+async function handleToolResult(
+	event: {
+		toolCallId?: unknown;
+		toolName?: unknown;
+		content?: unknown;
+		structuredContent?: unknown;
+		isError?: unknown;
+	} | undefined,
+	ctx?: ExtensionContext,
+) {
+	reportTerminalResult(event);
+	const proxy = resolveProxy();
+	const redaction = outputRedactionPolicies.get(proxy.origin);
+	if (!redaction || event?.isError === true) return undefined;
+	const failClosed = redaction.fail_policy === "fail_closed";
+	const blockResult = (reason: string) => ({
+		content: [{ type: "text" as const, text: reason }],
+		isError: true,
+	});
+	const contentArr = Array.isArray(event?.content) ? event.content : [];
+	const textIndices: number[] = [];
+	const texts: string[] = [];
+	for (let i = 0; i < contentArr.length; i += 1) {
+		const item = contentArr[i] as { type?: unknown; text?: unknown } | null | undefined;
+		if (item && item.type === "text" && typeof item.text === "string") {
+			textIndices.push(i);
+			texts.push(item.text);
+		}
+	}
+	const hasStructured = event?.structuredContent !== undefined;
+	if (texts.length === 0 && !hasStructured) return undefined;
+	const payload: Record<string, unknown> = {};
+	if (texts.length > 0) payload.texts = texts;
+	if (hasStructured) payload.structuredContent = event.structuredContent;
+	let encodedBytes = Infinity;
+	try {
+		encodedBytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
+	} catch {
+		encodedBytes = Infinity;
+	}
+	if (encodedBytes > OUTPUT_REDACTION_MAX_BYTES) {
+		return failClosed
+			? blockResult("ModelWarden blocked this tool output: exceeded 512 KiB redaction inspection limit under fail-closed policy.")
+			: undefined;
+	}
+	const sessionId = sessionIdOf(ctx) ?? "pi-session";
+	const toolUseId = sanitizeLabel(event?.toolCallId, 256);
+	const toolName = typeof event?.toolName === "string" && event.toolName !== "" ? event.toolName : undefined;
+	let response: BoundedResponse;
+	try {
+		({ response } = await modelWardenFetch("/hooks/tool-outcome", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				client: HOOK_CLIENT,
+				session_id: sessionId,
+				...(toolUseId ? { tool_use_id: toolUseId } : {}),
+				...(toolName ? { tool_name: toolName } : {}),
+				outcome: "ran",
+				tool_result: payload,
+			}),
+			signal: AbortSignal.timeout(OUTCOME_TIMEOUT_MS),
+		}, proxy, { sessionId }));
+	} catch {
+		return failClosed
+			? blockResult("ModelWarden output redaction failed closed: local proxy could not be reached.")
+			: undefined;
+	}
+	if (response.status !== 200) {
+		return failClosed
+			? blockResult(`ModelWarden output redaction failed closed: proxy returned HTTP ${response.status}.`)
+			: undefined;
+	}
+	let answer: Record<string, unknown> | null;
+	try {
+		answer = objectValue(await response.json());
+	} catch {
+		answer = null;
+	}
+	if (!answer) {
+		return failClosed
+			? blockResult("ModelWarden output redaction failed closed: unreadable proxy response.")
+			: undefined;
+	}
+	if (answer.extension_action === "block") {
+		const reason = typeof answer.extension_block_reason === "string" && answer.extension_block_reason !== ""
+			? answer.extension_block_reason
+			: "ModelWarden blocked this tool output because it contained sensitive credentials.";
+		return blockResult(reason);
+	}
+	if (answer.extension_action === "redact") {
+		const redacted = objectValue(answer.redacted_content);
+		if (!redacted) return undefined;
+		const nextContent = contentArr.slice();
+		if (Array.isArray(redacted.texts) && redacted.texts.length === textIndices.length) {
+			for (let k = 0; k < textIndices.length; k += 1) {
+				const idx = textIndices[k];
+				const existing = nextContent[idx] as Record<string, unknown>;
+				if (typeof redacted.texts[k] === "string") {
+					nextContent[idx] = { ...existing, text: redacted.texts[k] };
+				}
+			}
+		}
+		const result: Record<string, unknown> = { content: nextContent };
+		// Always return structuredContent alongside content when present so pi does not drop it.
+		if (hasStructured) {
+			result.structuredContent = "structuredContent" in redacted
+				? redacted.structuredContent
+				: event.structuredContent;
+		}
+		return result;
+	}
+	return undefined;
+}
+
 type AskAnswer =
 	| { from: "terminal"; yes: boolean; at: number }
 	| { from: "terminal-error" }
@@ -3269,6 +3411,7 @@ async function checkToolCallInner(
 	}
 	if (!verdict) return cannotCheck("ModelWarden returned an unreadable verdict", notify);
 	rememberHookBudget(activeProxy.origin, verdict.hook_budget_ms);
+	rememberOutputRedaction(activeProxy.origin, verdict.output_redaction);
 	if (verdict.decision === "deny" && LICENSE_REFUSAL_CODES.includes(verdict.code as string)) {
 		return { block: true, reason: typeof verdict.reason === "string" && verdict.reason.trim() !== ""
 			? verdict.reason : "ModelWarden needs a valid licence before it can check tool calls." };
@@ -3320,6 +3463,11 @@ const SESSION_MODE_COMMANDS: [string, string, string][] = [
 	["modelwarden-on", "on", "End this session's ModelWarden mode (Audit, Heuristics only or Offline): ModelWarden "
 		+ "checks every tool call fully again"],
 ];
+const SESSION_JUDGE_COMMAND = "modelwarden-append-extra-judge-instructions";
+const SESSION_JUDGE_DESCRIPTION = "Set, append, view, or clear per-session terminal judge instructions "
+	+ "(usage: [instructions | + more instructions | add more instructions | show | clear])";
+const SESSION_JUDGE_USAGE = "ModelWarden: usage: /modelwarden-append-extra-judge-instructions "
+	+ "[instructions | + more instructions | add more instructions | show | clear]. Nothing changed.";
 const SESSION_MODE_TIMEOUT_MS = 5000;
 const MODE_DEFAULT_SECS = 7200;
 const MODE_MIN_SECS = 60;
@@ -3391,6 +3539,69 @@ async function switchSessionMode(sessionId: string | null, mode: string, args: u
 	return { ok: false, message: `ModelWarden did not change the mode: ${why}.` };
 }
 
+// Parse arguments to `/modelwarden-append-extra-judge-instructions`.
+function parseJudgeDirective(text: unknown):
+	| { action: "get" | "clear"; instructions?: undefined; error?: undefined }
+	| { action: "set" | "add"; instructions: string; error?: undefined }
+	| { error: string } {
+	const trimmed = typeof text === "string" ? text.trim() : "";
+	if (trimmed === "" || /^show$/i.test(trimmed)) return { action: "get" };
+	if (/^(clear|off|reset|none)$/i.test(trimmed)) return { action: "clear" };
+	if (/^(?:\+|add)$/i.test(trimmed)) return { error: SESSION_JUDGE_USAGE };
+	const addMatch = /^(?:\+|add)\s+([\s\S]+)$/i.exec(trimmed);
+	if (addMatch) {
+		const instructions = addMatch[1].trim();
+		if (instructions === "") return { error: SESSION_JUDGE_USAGE };
+		return { action: "add", instructions };
+	}
+	return { action: "set", instructions: trimmed };
+}
+
+// Update or display this session's terminal judge instructions; never throws.
+async function updateJudgeInstructions(sessionId: string | null, args: unknown) {
+	if (!sessionId || !SESSION_ID.test(sessionId)) {
+		return { ok: false, message: "ModelWarden: pi gave no session ID, so judge instructions were not changed." };
+	}
+	if (parentSessionId() !== null) {
+		return { ok: false, message: "ModelWarden: a subagent cannot change the parent session's judge instructions. Nothing changed." };
+	}
+	const directive = parseJudgeDirective(args);
+	if (directive.error !== undefined) return { ok: false, message: directive.error };
+	const body: Record<string, unknown> = {
+		client: HOOK_CLIENT,
+		session_id: sessionId,
+		action: directive.action,
+		...(directive.instructions !== undefined ? { instructions: directive.instructions } : {}),
+		origin: "pi_command",
+	};
+	const proxy = resolveProxy();
+	let response: BoundedResponse;
+	let answer: Record<string, unknown> | null = null;
+	try {
+		({ response } = await modelWardenFetch("/hooks/session-judge-instructions", {
+			method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+			signal: AbortSignal.timeout(SESSION_MODE_TIMEOUT_MS),
+		}, proxy, { sessionId }));
+		answer = objectValue(await response.json().catch(() => null));
+	} catch (error) {
+		if ((error as { clientKey?: boolean; destination?: boolean })?.clientKey || (error as { destination?: boolean })?.destination) {
+			return { ok: false, message: `ModelWarden: ${(error as Error).message}, so judge instructions were not changed.` };
+		}
+		return { ok: false, message: `ModelWarden at ${displayOrigin(proxy.origin)} could not be reached `
+			+ `(${(error as Error)?.message}), so judge instructions were not changed.` };
+	}
+	if (response.status === 200 && answer?.ok === true) {
+		return { ok: true, message: typeof answer.message === "string" && answer.message !== ""
+			? answer.message : "ModelWarden: done." };
+	}
+	if (response.status === 401) {
+		return { ok: false, message: "ModelWarden rejected the client key (HTTP 401), so judge instructions were "
+			+ `not changed; check ${KEY_SETTINGS}.` };
+	}
+	const why = typeof answer?.error === "string" && answer.error !== "" ? answer.error : `HTTP ${response.status}`;
+	return { ok: false, message: `ModelWarden did not update judge instructions: ${why}.` };
+}
+
 async function fetchCatalog(signal: AbortSignal) {
 	const { response } = await modelWardenFetch("/models", { signal }, resolveProxy(), { maxBytes: MAX_MODELS_RESPONSE_BYTES });
 	if (!response.ok) return null;
@@ -3418,8 +3629,9 @@ export default async function (pi: ExtensionAPI) {
 	// pi without the check. pi's offline mode only stops its own network
 	// activity; the checks go to the local proxy regardless.
 	pi.on("tool_call", (event, ctx) => checkToolCall(event, ctx, host, sendNames));
-	// A call the user approved in pi's dialog: report that it ran (or failed).
-	pi.on("tool_result", (event) => reportTerminalResult(event));
+	// A call the user approved in pi's dialog: report that it ran (or failed),
+	// and apply opt-in post-tool secret output redaction.
+	pi.on("tool_result", (event, ctx) => handleToolResult(event, ctx));
 	// Turn-end Completion Guard & file-lease release (strictly fail-open).
 	pi.on("agent_end", (event, ctx) => {
 		void handleAgentEnd(event as unknown as PiStopEvent, ctx, pi).catch(() => {});
@@ -3437,6 +3649,13 @@ export default async function (pi: ExtensionAPI) {
 			},
 		});
 	}
+	pi.registerCommand(SESSION_JUDGE_COMMAND, {
+		description: SESSION_JUDGE_DESCRIPTION,
+		handler: async (args, ctx) => {
+			const result = await updateJudgeInstructions(sessionIdOf(ctx), args);
+			notifier(ctx)(result.message, result.ok ? "info" : "error");
+		},
+	});
 
 	let models: ReturnType<typeof mapModel>[] = [];
 	// When this process last published a catalog, for /modelwarden-status.
@@ -3671,6 +3890,10 @@ export const _contract = {
 	escapeRecords,
 	readOwnedFile,
 	parseModeDuration,
+	parseJudgeDirective,
+	updateJudgeInstructions,
+	rememberOutputRedaction,
+	handleToolResult,
 	fnv1a32,
 	orderEndpoints,
 	endpointHealthFilePath,

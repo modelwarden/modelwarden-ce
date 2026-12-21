@@ -1749,6 +1749,32 @@ function validHookBudget(value) {
 function hookBudgets() {
     return (REGISTRY.hookBudgets ??= new Map());
 }
+const OUTPUT_REDACTION_MAX_BYTES = 512 * 1024;
+const OUTCOME_TIMEOUT_MS = 5000;
+function outputRedactionPolicies() {
+    return (REGISTRY.outputRedactionPolicies ??= new Map());
+}
+function normalizeOutputRedaction(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const mode = value.mode === "redact" || value.mode === "block" ? value.mode : undefined;
+    if (!mode) return undefined;
+    return {
+        mode,
+        fail_policy: value.fail_policy === "fail_closed" ? "fail_closed" : "fail_open",
+        codex_block_on_secret_leak: value.codex_block_on_secret_leak === true,
+    };
+}
+function rememberOutputRedaction(origin, value) {
+    const policies = outputRedactionPolicies();
+    const parsed = normalizeOutputRedaction(value);
+    if (!parsed) {
+        policies.delete(origin);
+        return;
+    }
+    policies.delete(origin);
+    policies.set(origin, parsed);
+    if (policies.size > 16) policies.delete(policies.keys().next().value);
+}
 // Keep the T a proxy said (in a verdict or /health); anything else changes nothing.
 function rememberHookBudget(origin, value) {
     const budget = validHookBudget(value);
@@ -2069,6 +2095,14 @@ const SESSION_MODE_COMMANDS = new Map([
     ["modelwarden-on", { mode: "on", description: "End this session's ModelWarden mode (Audit, Heuristics only or "
         + "Offline): ModelWarden checks every tool call fully again" }],
 ]);
+const SESSION_JUDGE_COMMAND = "modelwarden-append-extra-judge-instructions";
+const SESSION_JUDGE_DESCRIPTION = "Set, append, view, or clear per-session terminal judge instructions "
+    + "(usage: [instructions | + more instructions | add more instructions | show | clear])";
+const SESSION_JUDGE_TEMPLATE = "This command is handled by ModelWarden's plugin, which updates or displays this "
+    + "session's judge instructions and stops the command before it reaches you. If you can read this, the plugin did "
+    + "not run and nothing was changed; tell the user that ModelWarden's session judge instructions could not be updated.";
+const SESSION_JUDGE_USAGE = "ModelWarden: usage: /modelwarden-append-extra-judge-instructions "
+    + "[instructions | + more instructions | add more instructions | show | clear]. Nothing changed.";
 const SESSION_MODE_TEMPLATE = "This command is handled by ModelWarden's plugin, which switches the session "
     + "and stops the command before it reaches you. If you can read this, the plugin did not run and nothing "
     + "was changed; tell the user that ModelWarden's session mode could not be switched.";
@@ -2137,6 +2171,71 @@ async function switchSessionMode(client, sessionID, mode, args) {
     }
     const why = typeof answer?.error === "string" && answer.error ? answer.error : `HTTP ${res.status}`;
     return { ok: false, message: `ModelWarden did not change the mode: ${why}.` };
+}
+
+// Parse arguments to `/modelwarden-append-extra-judge-instructions`.
+function parseJudgeDirective(text) {
+    const trimmed = typeof text === "string" ? text.trim() : "";
+    if (trimmed === "" || /^show$/i.test(trimmed)) return { action: "get" };
+    if (/^(clear|off|reset|none)$/i.test(trimmed)) return { action: "clear" };
+    if (/^(?:\+|add)$/i.test(trimmed)) return { error: SESSION_JUDGE_USAGE };
+    const addMatch = /^(?:\+|add)\s+([\s\S]+)$/i.exec(trimmed);
+    if (addMatch) {
+        const instructions = addMatch[1].trim();
+        if (instructions === "") return { error: SESSION_JUDGE_USAGE };
+        return { action: "add", instructions };
+    }
+    return { action: "set", instructions: trimmed };
+}
+
+// Update or display this session's terminal judge instructions; never throws.
+async function updateJudgeInstructions(client, sessionID, args) {
+    if (typeof sessionID !== "string" || sessionID === "") {
+        return { ok: false, message: "ModelWarden: OpenCode sent no session id, so judge instructions were not changed." };
+    }
+    const directive = parseJudgeDirective(args);
+    if (directive.error) return { ok: false, message: directive.error };
+    const root = await rootSessionOf(client, sessionID);
+    const body = {
+        client: HOOK_CLIENT,
+        session_id: root,
+        action: directive.action,
+        ...(directive.instructions !== undefined ? { instructions: directive.instructions } : {}),
+        origin: "opencode_command",
+    };
+    const proxy = resolveProxy();
+    let res;
+    let answer;
+    try {
+        ({ response: res } = await modelWardenFetch("/hooks/session-judge-instructions", {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+            signal: AbortSignal.timeout(SESSION_MODE_TIMEOUT_MS),
+        }, proxy, { sessionId: root }));
+        answer = await res.json().catch(() => undefined);
+    } catch (error) {
+        if (error?.clientKey || error?.destination) {
+            return { ok: false, message: `ModelWarden: ${error.message}, so judge instructions were not changed.` };
+        }
+        return { ok: false, message: `ModelWarden at ${displayOrigin(proxy.origin)} could not be reached `
+            + `(${error?.message}), so judge instructions were not changed.` };
+    }
+    if (res.status === 200 && answer?.ok === true) {
+        return { ok: true, message: typeof answer.message === "string" && answer.message
+            ? answer.message : "ModelWarden: done." };
+    }
+    if (res.status === 401) {
+        return { ok: false, message: "ModelWarden rejected the client key (HTTP 401), so judge instructions were "
+            + `not changed; check ${KEY_SETTINGS}.` };
+    }
+    const why = typeof answer?.error === "string" && answer.error ? answer.error : `HTTP ${res.status}`;
+    return { ok: false, message: `ModelWarden did not update judge instructions: ${why}.` };
+}
+
+async function stopJudgeCommand(client, input) {
+    let result = { ok: false, message: "ModelWarden: the judge instructions update failed, so nothing changed." };
+    try { result = await updateJudgeInstructions(client, input?.sessionID, input?.arguments); } catch {}
+    notify(client, result.message, result.ok ? "success" : "error").catch(() => {});
+    throw new Error(result.message);
 }
 
 // This plugin's own commands: report the switch, toast the answer and always
@@ -3129,6 +3228,7 @@ async function checkToolCall(context, input, output) {
     try { verdict = JSON.parse(response.body); } catch { return cannotCheck("ModelWarden returned an unreadable verdict", context.client); }
     const activeOrigin = response.proxy?.origin ?? proxy.origin;
     rememberHookBudget(activeOrigin, verdict?.hook_budget_ms);
+    rememberOutputRedaction(activeOrigin, verdict?.output_redaction);
     if (verdict?.decision === "deny" && LICENSE_REFUSAL_CODES.includes(verdict.code)) {
         throw new Error(typeof verdict.reason === "string" && verdict.reason.trim() !== ""
             ? verdict.reason : "ModelWarden needs a valid licence before it can check tool calls.");
@@ -3261,6 +3361,8 @@ export async function ModelWardenPlugin(pluginInput) {
         },
         // Every tool call, on any provider, is checked before it runs.
         "tool.execute.before": async (input, output) => checkToolCall(toolContext, input, output),
+        // Opt-in post-tool secret output redaction.
+        "tool.execute.after": async (input, output) => handleToolExecuteAfterV1(toolContext, input, output),
         // Every shell command carries the launch marker (OpenCode 1's hook).
         "shell.env": async (_input, output) => markLaunchEnv(output?.env),
         // A /command's template is stored like typed text: remember which it was.
@@ -3269,6 +3371,7 @@ export async function ModelWardenPlugin(pluginInput) {
         "command.execute.before": async (input, output) => {
             const own = SESSION_MODE_COMMANDS.get(input?.command);
             if (own) return stopModeCommand(pluginInput?.client, input, own.mode);
+            if (input?.command === SESSION_JUDGE_COMMAND) return stopJudgeCommand(pluginInput?.client, input);
             if (PLUGIN_COMMANDS.has(input?.command)) return answerPluginCommand(pluginInput?.client, input.command);
             rememberCommand(input, output);
         },
@@ -3278,6 +3381,10 @@ export async function ModelWardenPlugin(pluginInput) {
             for (const [name, { description }] of SESSION_MODE_COMMANDS) {
                 config.command[name] = { template: SESSION_MODE_TEMPLATE, description };
             }
+            config.command[SESSION_JUDGE_COMMAND] = {
+                template: SESSION_JUDGE_TEMPLATE,
+                description: SESSION_JUDGE_DESCRIPTION,
+            };
             for (const [name, { description }] of PLUGIN_COMMANDS) {
                 config.command[name] = { template: PLUGIN_COMMAND_TEMPLATE, description };
             }
@@ -3767,6 +3874,7 @@ async function setup(ctx) {
     await ctx.tool.hook("execute.before", (event) => checkToolCall(toolContext,
         { tool: event?.tool, sessionID: event?.sessionID, callID: event?.id, agent: event?.agent },
         { args: event?.input }));
+    await ctx.tool.hook("execute.after", (event) => handleToolExecuteAfterV2(toolContext, event));
     // The provider, conversation headers and session-mode commands come after
     // the safety check, and a failure there never undoes it.
     try { await registerV2Provider(ctx); } catch (error) { console.warn(LOG_PREFIX, "provider:", error?.message); }
@@ -3795,10 +3903,136 @@ async function registerV2SessionModes(ctx) {
                 },
             });
         }
+        editor.add({
+            name: SESSION_JUDGE_COMMAND,
+            description: SESSION_JUDGE_DESCRIPTION,
+            execute: async (input) => {
+                let result = { ok: false, message: "ModelWarden: the judge instructions update failed, so nothing changed." };
+                try { result = await updateJudgeInstructions(v2Client(ctx), input?.sessionID, input?.prompt?.text); } catch {}
+                console.warn(LOG_PREFIX, result.message);
+                throw new Error(result.message);
+            },
+        });
         for (const [name, { description }] of PLUGIN_COMMANDS) {
             editor.add({ name, description, execute: async () => answerPluginCommand(v2Client(ctx), name) });
         }
     });
+}
+
+// Opt-in post-tool secret output redaction. Inert when off/absent.
+async function requestOutputRedaction(sessionID, toolCallID, toolName, payload, redaction) {
+    const failClosed = redaction.fail_policy === "fail_closed";
+    let encodedBytes = Infinity;
+    try { encodedBytes = Buffer.byteLength(JSON.stringify(payload), "utf8"); } catch { encodedBytes = Infinity; }
+    if (encodedBytes > OUTPUT_REDACTION_MAX_BYTES) {
+        return failClosed
+            ? { action: "block", reason: "ModelWarden blocked this tool output: exceeded 512 KiB redaction inspection limit under fail-closed policy." }
+            : { action: "allow" };
+    }
+    const proxy = resolveProxy();
+    const safeSession = typeof sessionID === "string" && sessionID !== "" ? sessionID : "opencode-session";
+    const safeCallId = sanitizeLabel(toolCallID, 256);
+    const safeTool = typeof toolName === "string" && toolName !== "" ? toolName : undefined;
+    let res;
+    try {
+        ({ response: res } = await modelWardenFetch("/hooks/tool-outcome", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                client: HOOK_CLIENT,
+                session_id: safeSession,
+                ...(safeCallId ? { tool_use_id: safeCallId } : {}),
+                ...(safeTool ? { tool_name: safeTool } : {}),
+                outcome: "ran",
+                tool_result: payload,
+            }),
+            signal: AbortSignal.timeout(OUTCOME_TIMEOUT_MS),
+        }, proxy, { sessionId: safeSession }));
+    } catch {
+        return failClosed
+            ? { action: "block", reason: "ModelWarden output redaction failed closed: local proxy could not be reached." }
+            : { action: "allow" };
+    }
+    if (!res || res.status !== 200) {
+        return failClosed
+            ? { action: "block", reason: `ModelWarden output redaction failed closed: proxy returned HTTP ${res?.status ?? "error"}.` }
+            : { action: "allow" };
+    }
+    let answer;
+    try { answer = await res.json(); } catch { answer = null; }
+    if (!answer || typeof answer !== "object") {
+        return failClosed
+            ? { action: "block", reason: "ModelWarden output redaction failed closed: unreadable proxy response." }
+            : { action: "allow" };
+    }
+    if (answer.extension_action === "block") {
+        return {
+            action: "block",
+            reason: typeof answer.extension_block_reason === "string" && answer.extension_block_reason !== ""
+                ? answer.extension_block_reason
+                : "ModelWarden blocked this tool output because it contained sensitive credentials.",
+        };
+    }
+    if (answer.extension_action === "redact" && answer.redacted_content && typeof answer.redacted_content === "object") {
+        return { action: "redact", content: answer.redacted_content };
+    }
+    return { action: "allow" };
+}
+
+async function handleToolExecuteAfterV1(_context, input, output) {
+    const redaction = outputRedactionPolicies().get(resolveProxy().origin);
+    if (!redaction || !output || typeof output !== "object") return;
+    const payload = {};
+    if (typeof output.output === "string") payload.output = output.output;
+    if (output.metadata !== undefined) payload.metadata = output.metadata;
+    if (Object.keys(payload).length === 0) return;
+    const verdict = await requestOutputRedaction(input?.sessionID, input?.callID, input?.tool, payload, redaction);
+    if (verdict.action === "block") {
+        output.output = verdict.reason;
+        if (output.metadata !== undefined) output.metadata = {};
+    } else if (verdict.action === "redact") {
+        if (typeof verdict.content.output === "string") output.output = verdict.content.output;
+        if ("metadata" in verdict.content && output.metadata !== undefined) output.metadata = verdict.content.metadata;
+    }
+}
+
+async function handleToolExecuteAfterV2(_context, event) {
+    const redaction = outputRedactionPolicies().get(resolveProxy().origin);
+    if (!redaction || !event || event.status !== "completed" || !event.result || typeof event.result !== "object") return;
+    const result = event.result;
+    const payload = {};
+    if (typeof result.output === "string") payload.output = result.output;
+    const contentArr = Array.isArray(result.content) ? result.content : null;
+    const textIndices = [];
+    const texts = [];
+    if (contentArr) {
+        for (let i = 0; i < contentArr.length; i += 1) {
+            const item = contentArr[i];
+            if (item && item.type === "text" && typeof item.text === "string") {
+                textIndices.push(i);
+                texts.push(item.text);
+            }
+        }
+        if (texts.length > 0) payload.texts = texts;
+    }
+    if (result.metadata !== undefined) payload.metadata = result.metadata;
+    if (Object.keys(payload).length === 0) return;
+    const verdict = await requestOutputRedaction(event.sessionID, event.id, event.tool, payload, redaction);
+    if (verdict.action === "block") {
+        result.output = verdict.reason;
+        if (contentArr) result.content = [{ type: "text", text: verdict.reason }];
+        if (result.metadata !== undefined) result.metadata = {};
+    } else if (verdict.action === "redact") {
+        if (typeof verdict.content.output === "string") result.output = verdict.content.output;
+        if (contentArr && Array.isArray(verdict.content.texts) && verdict.content.texts.length === textIndices.length) {
+            for (let k = 0; k < textIndices.length; k += 1) {
+                if (typeof verdict.content.texts[k] === "string") {
+                    contentArr[textIndices[k]] = { ...contentArr[textIndices[k]], text: verdict.content.texts[k] };
+                }
+            }
+        }
+        if ("metadata" in verdict.content && result.metadata !== undefined) result.metadata = verdict.content.metadata;
+    }
 }
 
 // Exposed for the discovery fixture as a property, not a module export:
@@ -3811,6 +4045,11 @@ ModelWardenPlugin._contract = {
     escapeRecords,
     readOwnedFile,
     parseModeDuration,
+    parseJudgeDirective,
+    updateJudgeInstructions,
+    rememberOutputRedaction,
+    handleToolExecuteAfterV1,
+    handleToolExecuteAfterV2,
     fnv1a32,
     orderEndpoints,
     endpointHealthFilePath,

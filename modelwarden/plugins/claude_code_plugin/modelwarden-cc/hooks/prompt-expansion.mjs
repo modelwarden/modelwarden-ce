@@ -32,7 +32,9 @@ import {
   writeJson,
 } from "./common.mjs";
 
-const COMMANDS = new Set(["audit", "heuristics-only", "offline", "on", "status"]);
+const COMMANDS = new Set(["audit", "heuristics-only", "offline", "on", "status", "append-extra-judge-instructions"]);
+const JUDGE_USAGE =
+  "ModelWarden: usage: /modelwarden-cc:append-extra-judge-instructions [instructions | + more instructions | add more instructions | show | clear]. Nothing changed.";
 const PLUGIN_NAMESPACE = "modelwarden-cc";
 const SESSION_MODE_HTTP_TIMEOUT_MS = 5_000;
 const STATUS_HEALTH_TIMEOUT_MS = 2_000;
@@ -95,7 +97,7 @@ export async function buildStatusMessage(sessionId, env = process.env) {
     `client key: ${describeKeySource(settings.keySource)}`,
     `if unreachable: ${settings.failOpen ? "allow (MODELWARDEN_FAIL_OPEN is set)" : "block (fail-closed)"}`,
     `session mode: ${sessionMode}`,
-    "commands: /modelwarden-cc:on | /modelwarden-cc:audit [2h] | /modelwarden-cc:heuristics-only [2h] | /modelwarden-cc:offline [2h] | /modelwarden-cc:status",
+    "commands: /modelwarden-cc:on | /modelwarden-cc:audit [2h] | /modelwarden-cc:heuristics-only [2h] | /modelwarden-cc:offline [2h] | /modelwarden-cc:append-extra-judge-instructions [text|+ text|show|clear] | /modelwarden-cc:status",
     "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
   ].join("\n");
 }
@@ -128,6 +130,25 @@ export function parseDuration(text) {
 }
 
 /**
+ * Parse arguments to `/modelwarden-cc:append-extra-judge-instructions`.
+ * Returns `{ action: "get" | "clear" }`, `{ action: "set" | "add", instructions }`,
+ * or `{ error }` when `+` / `add` has no text.
+ */
+export function parseJudgeDirective(text) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (trimmed === "" || /^show$/i.test(trimmed)) return { action: "get" };
+  if (/^(clear|off|reset|none)$/i.test(trimmed)) return { action: "clear" };
+  if (/^(?:\+|add)$/i.test(trimmed)) return { error: JUDGE_USAGE };
+  const addMatch = /^(?:\+|add)\s+([\s\S]+)$/i.exec(trimmed);
+  if (addMatch) {
+    const instructions = addMatch[1].trim();
+    if (instructions === "") return { error: JUDGE_USAGE };
+    return { action: "add", instructions };
+  }
+  return { action: "set", instructions: trimmed };
+}
+
+/**
  * Parse the plugin's session-mode command and remaining arguments from a
  * UserPromptExpansion hook payload, or undefined for unrelated commands.
  * Supports:
@@ -147,9 +168,9 @@ export function parseSessionModeInvocation(input) {
       if (colon < 0 && input?.command_source !== undefined && input.command_source !== "plugin") {
         return undefined;
       }
-      const m = /^\s*(audit|heuristics[-_]only|offline|on|status)(?:\s+([\s\S]*))?$/i.exec(rawArgs);
+      const m = /^\s*(audit|heuristics[-_]only|offline|on|status|append[-_]extra[-_]judge[-_]instructions)(?:\s+([\s\S]*))?$/i.exec(rawArgs);
       if (!m) return undefined;
-      return { command: m[1].toLowerCase().replace("_", "-"), args: (m[2] ?? "").trim() };
+      return { command: m[1].toLowerCase().replace(/_/g, "-"), args: (m[2] ?? "").trim() };
     }
     const stripped = leaf.startsWith("modelwarden-") ? leaf.slice("modelwarden-".length) : leaf;
     if (!COMMANDS.has(stripped)) return undefined;
@@ -158,10 +179,16 @@ export function parseSessionModeInvocation(input) {
   }
   if (typeof input?.prompt === "string") {
     const line = input.prompt.trim();
-    if (line !== "" && !line.includes("\n") && !line.includes("\r")) {
-      const m = /^\/modelwarden(?:\s+|-)(audit|heuristics[-_]only|offline|on|status)(?:\s+(.*))?$/i.exec(line);
-      if (m) {
-        return { command: m[1].toLowerCase().replace("_", "-"), args: (m[2] ?? "").trim() };
+    if (line !== "") {
+      const jm = /^\/modelwarden(?:\s+|-)append[-_]extra[-_]judge[-_]instructions(?:\s+([\s\S]*))?$/i.exec(line);
+      if (jm) {
+        return { command: "append-extra-judge-instructions", args: (jm[1] ?? "").trim() };
+      }
+      if (!line.includes("\n") && !line.includes("\r")) {
+        const m = /^\/modelwarden(?:\s+|-)(audit|heuristics[-_]only|offline|on|status)(?:\s+(.*))?$/i.exec(line);
+        if (m) {
+          return { command: m[1].toLowerCase().replace("_", "-"), args: (m[2] ?? "").trim() };
+        }
       }
     }
   }
@@ -189,8 +216,8 @@ export function typedExpansion(input) {
   return input?.expansion_type === "slash_command";
 }
 
-async function post(settings, body) {
-  const { response } = await requestWithFailover(settings, "POST", "/v1/hooks/session-mode", {
+async function post(settings, body, endpoint = "/v1/hooks/session-mode") {
+  const { response } = await requestWithFailover(settings, "POST", endpoint, {
     body,
     sessionId: body?.session_id,
     timeoutMs: SESSION_MODE_HTTP_TIMEOUT_MS,
@@ -242,7 +269,11 @@ async function main() {
   // This gate owns every local mutation AND every session-mode POST, including
   // the reachable-proxy path. Plugin provenance alone is not person intent.
   if (!typedExpansion(input)) {
-    block("ModelWarden: only a typed slash command changes a session mode. Nothing changed.");
+    block(
+      command === "append-extra-judge-instructions"
+        ? "ModelWarden: only a typed slash command can access or change session judge instructions. Nothing changed."
+        : "ModelWarden: only a typed slash command changes a session mode. Nothing changed.",
+    );
     return;
   }
   const sessionId = typeof input.session_id === "string" ? input.session_id : "";
@@ -252,6 +283,56 @@ async function main() {
       return;
     }
     block(await buildStatusMessage(sessionId || undefined, process.env));
+    return;
+  }
+  if (command === "append-extra-judge-instructions") {
+    if (sessionId === "") {
+      block("ModelWarden: Claude Code sent no session id, so judge instructions were not changed.");
+      return;
+    }
+    const directive = parseJudgeDirective(commandArgs);
+    if (directive.error) {
+      block(directive.error);
+      return;
+    }
+    const judgeBody = {
+      client: "claude-code",
+      session_id: sessionId,
+      action: directive.action,
+      ...(directive.instructions !== undefined ? { instructions: directive.instructions } : {}),
+      origin: "user_prompt_expansion",
+    };
+    let judgeSettings;
+    let judgeResponse;
+    try {
+      judgeSettings = resolveSettings(process.env);
+      judgeResponse = await post(judgeSettings, judgeBody, "/v1/hooks/session-judge-instructions");
+    } catch (error) {
+      const target = judgeSettings ? displayProxyAddress(judgeSettings) : "the configured proxy";
+      block(
+        `${isDestinationError(error) ? error.message : `ModelWarden at ${target} could not be reached (${error.message})`}, so judge instructions were not changed.`,
+      );
+      return;
+    }
+    let judgeAnswer;
+    try {
+      judgeAnswer = JSON.parse(judgeResponse.body);
+    } catch {
+      judgeAnswer = undefined;
+    }
+    if (judgeResponse.status === 200 && judgeAnswer?.ok === true) {
+      block(typeof judgeAnswer.message === "string" && judgeAnswer.message !== "" ? judgeAnswer.message : "ModelWarden: done.");
+      return;
+    }
+    if (judgeResponse.status === 401) {
+      block(
+        "ModelWarden rejected the client key (HTTP 401), so judge instructions were not changed; check MODELWARDEN_CLIENT_API_KEY or MODELWARDEN_CLIENT_KEY_HELPER.",
+      );
+      return;
+    }
+    const why =
+      typeof judgeAnswer?.error === "string" && judgeAnswer.error !== "" ? judgeAnswer.error : `HTTP ${judgeResponse.status}`;
+    block(`ModelWarden did not update judge instructions: ${why}.`);
     return;
   }
   if (sessionId === "") {

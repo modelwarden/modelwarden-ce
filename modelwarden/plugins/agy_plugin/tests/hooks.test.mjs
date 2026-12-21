@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { PLUGIN_VERSION } from "../modelwarden-agy/hooks/common.mjs";
-import { transcriptCommandState } from "../modelwarden-agy/hooks/pre-invocation.mjs";
+import { parseJudgeDirective, parseSessionModePrompt, transcriptCommandState } from "../modelwarden-agy/hooks/pre-invocation.mjs";
 
 const HOOKS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../modelwarden-agy/hooks");
 
@@ -533,10 +533,24 @@ test("SessionStart, PostToolUse, and PreInvocation session-mode switches work en
         // Proto3 omitted default invocationNum (undefined -> 0) is also intercepted.
         const omittedNum = await runHook(
           "pre-invocation.mjs",
-          { conversationId: "conv-life", executionId: "owner-event-1", lastUserInput: "modelwarden: audit 30m" },
+          { conversationId: "conv-omitted", executionId: "owner-event-1", lastUserInput: "modelwarden: audit 30m" },
           env,
         );
         assert.equal(JSON.parse(omittedNum.stdout).terminationBehavior, "terminate");
+
+        // Defense-in-depth: 20 rapid replays with distinct executionIds and no
+        // transcriptPath terminate once and stay silent on repeats 2..20.
+        let terminatedFlood = 0;
+        for (let i = 0; i < 20; i += 1) {
+          const floodRes = await runHook(
+            "pre-invocation.mjs",
+            { conversationId: "conv-flood", executionId: `flood-${i}`, invocationNum: 0, lastUserInput: "modelwarden: heuristics-only 24h" },
+            env,
+          );
+          const floodOut = JSON.parse(floodRes.stdout);
+          if (floodOut.terminationBehavior === "terminate") terminatedFlood += 1;
+        }
+        assert.equal(terminatedFlood, 1, "expected no-transcriptPath retry flood to coalesce to 1");
 
         // PreInvocation switches Audit mode and terminates before model call.
         const auditRes = await runHook(
@@ -703,6 +717,7 @@ test("PreInvocation: /modelwarden-* slash commands and /modelwarden-status work 
         assert.match(msg, /proxy: answers/);
         assert.match(msg, /config: local config\.json/);
         assert.match(msg, /mw-proxy approvals/);
+        assert.match(msg, /\/modelwarden-append-extra-judge-instructions/);
         assert.doesNotMatch(msg, /\/admin\/judge/);
         assert.doesNotMatch(msg, /\/admin\/approvals/);
         assert.ok(!msg.includes("test-key"), "status must never leak client key");
@@ -803,6 +818,122 @@ test("PreToolUse and PostToolUse send identical sanitized mw_<sha256> tool_use_i
         }
       },
     );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PreInvocation: /modelwarden-append-extra-judge-instructions handles all forms, sub-verbs, retry cooldown, subagent, 401 and unreachable", async () => {
+  assert.deepEqual(parseJudgeDirective(""), { action: "get" });
+  assert.deepEqual(parseJudgeDirective("show"), { action: "get" });
+  assert.deepEqual(parseJudgeDirective("clear"), { action: "clear" });
+  assert.deepEqual(parseJudgeDirective("+ be strict"), { action: "add", instructions: "be strict" });
+  assert.deepEqual(parseJudgeDirective("add line1\nline2"), { action: "add", instructions: "line1\nline2" });
+  assert.deepEqual(parseJudgeDirective("block rm"), { action: "set", instructions: "block rm" });
+  assert.ok(parseJudgeDirective("+").error);
+  assert.ok(parseJudgeDirective("add ").error);
+  assert.equal(parseSessionModePrompt("explain modelwarden: append-extra-judge-instructions"), undefined);
+  assert.equal(parseSessionModePrompt("/modelwarden-append-extra-judge-instructions-extra"), undefined);
+
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "mw-agy-judge-"));
+  try {
+    let statusCode = 200;
+    let bodyObj = { ok: true, action: "set", active: true, instructions: "strict", preview: "strict", message: "Judge instructions saved." };
+    await withMockProxy(
+      ({ res }) => {
+        res.writeHead(statusCode, { "content-type": "application/json" });
+        res.end(JSON.stringify(bodyObj));
+      },
+      async ({ baseUrl, requests }) => {
+        const env = {
+          HOME: tmp,
+          PLUGIN_DATA: path.join(tmp, "data"),
+          MODELWARDEN_BASE_URL: baseUrl,
+          MODELWARDEN_CLIENT_API_KEY: "secret-agy-key",
+        };
+        const cases = [
+          ["/modelwarden-append-extra-judge-instructions", "j-1", { client: "antigravity", session_id: "conv-j", action: "get", origin: "user_prompt_submit" }],
+          ["/modelwarden-agy:modelwarden-append-extra-judge-instructions show", "j-2", { client: "antigravity", session_id: "conv-j", action: "get", origin: "user_prompt_submit" }],
+          ["modelwarden: append-extra-judge-instructions block curl", "j-3", { client: "antigravity", session_id: "conv-j", action: "set", instructions: "block curl", origin: "user_prompt_submit" }],
+          ["/modelwarden-append-extra-judge-instructions + allow tests", "j-4", { client: "antigravity", session_id: "conv-j", action: "add", instructions: "allow tests", origin: "user_prompt_submit" }],
+          ["/modelwarden-append-extra-judge-instructions add line1\nline2", "j-5", { client: "antigravity", session_id: "conv-j", action: "add", instructions: "line1\nline2", origin: "user_prompt_submit" }],
+          ["/modelwarden-append-extra-judge-instructions clear", "j-6", { client: "antigravity", session_id: "conv-j", action: "clear", origin: "user_prompt_submit" }],
+        ];
+        for (const [text, execId, expected] of cases) {
+          const res = await runHook(
+            "pre-invocation.mjs",
+            { conversationId: "conv-j", executionId: execId, invocationNum: 0, lastUserInput: text },
+            env,
+          );
+          const out = JSON.parse(res.stdout);
+          assert.equal(out.terminationBehavior, "terminate", text);
+          assert.equal(out.injectSteps[0].errorMessage.userMessage, "Judge instructions saved.", text);
+          assert.equal(requests.at(-1).url, "/v1/hooks/session-judge-instructions", text);
+          assert.deepEqual(requests.at(-1).body, expected, text);
+        }
+
+        // Replaying the exact same command without transcriptPath and with a fresh executionId
+        // must be suppressed by claimNoTranscriptCooldown.
+        const countBeforeReplay = requests.length;
+        const replay = await runHook(
+          "pre-invocation.mjs",
+          { conversationId: "conv-j", executionId: "j-3-replay", invocationNum: 0, lastUserInput: "modelwarden: append-extra-judge-instructions block curl" },
+          env,
+        );
+        assert.deepEqual(JSON.parse(replay.stdout), {});
+        assert.equal(requests.length, countBeforeReplay);
+
+        // Bare + / add reports usage without contacting proxy.
+        const usageRes = await runHook(
+          "pre-invocation.mjs",
+          { conversationId: "conv-j", executionId: "j-usage", invocationNum: 0, lastUserInput: "/modelwarden-append-extra-judge-instructions add" },
+          env,
+        );
+        const usageOut = JSON.parse(usageRes.stdout);
+        assert.equal(usageOut.terminationBehavior, "terminate");
+        assert.match(usageOut.injectSteps[0].errorMessage.userMessage, /usage: \/modelwarden-append-extra-judge-instructions/i);
+
+        // Subagent cannot modify parent session judge instructions.
+        const subRes = await runHook(
+          "pre-invocation.mjs",
+          { conversationId: "conv-child", executionId: "j-sub", invocationNum: 0, lastUserInput: "/modelwarden-append-extra-judge-instructions clear" },
+          { ...env, MODELWARDEN_PARENT_SESSION: "conv-parent" },
+        );
+        assert.match(JSON.parse(subRes.stdout).injectSteps[0].errorMessage.userMessage, /subagent/);
+        assert.equal(requests.length, countBeforeReplay);
+
+        // HTTP 401 returns clear error without leaking client key.
+        statusCode = 401;
+        bodyObj = { error: "unauthorized" };
+        const unauthRes = await runHook(
+          "pre-invocation.mjs",
+          { conversationId: "conv-j-401", executionId: "j-401", invocationNum: 0, lastUserInput: "/modelwarden-append-extra-judge-instructions show" },
+          env,
+        );
+        const unauthMsg = JSON.parse(unauthRes.stdout).injectSteps[0].errorMessage.userMessage;
+        assert.match(unauthMsg, /HTTP 401/);
+        assert.ok(!unauthMsg.includes("secret-agy-key"));
+      },
+    );
+
+    // Unreachable proxy terminates with clear error.
+    const probe = http.createServer();
+    await new Promise((r) => probe.listen(0, "127.0.0.1", r));
+    const deadPort = probe.address().port;
+    await new Promise((r) => probe.close(r));
+    const downRes = await runHook(
+      "pre-invocation.mjs",
+      { conversationId: "conv-j-down", executionId: "j-down", invocationNum: 0, lastUserInput: "/modelwarden-append-extra-judge-instructions show" },
+      {
+        HOME: tmp,
+        PLUGIN_DATA: path.join(tmp, "data"),
+        MODELWARDEN_BASE_URL: `http://127.0.0.1:${deadPort}`,
+        MODELWARDEN_CLIENT_API_KEY: "secret-agy-key",
+      },
+    );
+    const downOut = JSON.parse(downRes.stdout);
+    assert.equal(downOut.terminationBehavior, "terminate");
+    assert.match(downOut.injectSteps[0].errorMessage.userMessage, /could not be reached/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

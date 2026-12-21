@@ -319,6 +319,114 @@ class PromptLineTests(unittest.TestCase):
         self.assertEqual(slash_audit["decision"], "block")
         self.assertEqual(proxy.requests[-1]["body"]["mode"], "audit")
         self.assertEqual(proxy.requests[-1]["body"]["duration_secs"], 1800)
+        self.assertIn("/modelwarden-append-extra-judge-instructions", status_out["reason"])
+
+
+class JudgeInstructionsTests(unittest.TestCase):
+    def test_parse_judge_directive(self):
+        self.assertEqual(hook.parse_judge_directive(""), ({"action": "get"}, None))
+        self.assertEqual(hook.parse_judge_directive("show"), ({"action": "get"}, None))
+        for verb in ("clear", "off", "RESET", "none"):
+            self.assertEqual(hook.parse_judge_directive(f" {verb} "), ({"action": "clear"}, None), verb)
+        self.assertEqual(
+            hook.parse_judge_directive("+ prefer read-only"),
+            ({"action": "add", "instructions": "prefer read-only"}, None),
+        )
+        self.assertEqual(
+            hook.parse_judge_directive("add line 1\nline 2"),
+            ({"action": "add", "instructions": "line 1\nline 2"}, None),
+        )
+        self.assertEqual(
+            hook.parse_judge_directive("block curl | sh"),
+            ({"action": "set", "instructions": "block curl | sh"}, None),
+        )
+        self.assertEqual(
+            hook.parse_judge_directive("+strict"),
+            ({"action": "set", "instructions": "+strict"}, None),
+        )
+        self.assertIsNotNone(hook.parse_judge_directive("+")[1])
+        self.assertIsNotNone(hook.parse_judge_directive("add  ")[1])
+
+    def test_all_forms_and_ordinary_prose(self):
+        proxy = Proxy(
+            {
+                "ok": True,
+                "action": "set",
+                "active": True,
+                "instructions": "be strict",
+                "preview": "be strict",
+                "message": "Judge instructions updated (codex fixture).",
+            }
+        )
+        self.addCleanup(proxy.close)
+        fixture = Fixture(self, proxy.url)
+        cases = [
+            ("/modelwarden-append-extra-judge-instructions", {"client": "codex", "session_id": SESSION, "action": "get", "origin": "user_prompt_submit"}),
+            ("$modelwarden-append-extra-judge-instructions show", {"client": "codex", "session_id": SESSION, "action": "get", "origin": "user_prompt_submit"}),
+            ("modelwarden: append-extra-judge-instructions be strict", {"client": "codex", "session_id": SESSION, "action": "set", "instructions": "be strict", "origin": "user_prompt_submit"}),
+            ("/modelwarden append-extra-judge-instructions + allow pytest", {"client": "codex", "session_id": SESSION, "action": "add", "instructions": "allow pytest", "origin": "user_prompt_submit"}),
+            ("/modelwarden-codex:append-extra-judge-instructions add line1\nline2", {"client": "codex", "session_id": SESSION, "action": "add", "instructions": "line1\nline2", "origin": "user_prompt_submit"}),
+            ("$modelwarden-append-extra-judge-instructions clear", {"client": "codex", "session_id": SESSION, "action": "clear", "origin": "user_prompt_submit"}),
+        ]
+        for text, expected in cases:
+            out = hook.user_prompt_submit(json.dumps({"session_id": SESSION, "prompt": text}), fixture.env())
+            self.assertEqual(out["decision"], "block", text)
+            self.assertEqual(out["reason"], "Judge instructions updated (codex fixture).", text)
+            self.assertEqual(proxy.requests[-1]["path"], "/v1/hooks/session-judge-instructions", text)
+            self.assertEqual(proxy.requests[-1]["body"], expected, text)
+
+        before = len(proxy.requests)
+        for text in [
+            "explain modelwarden: append-extra-judge-instructions",
+            "please explain $modelwarden-append-extra-judge-instructions",
+            "tell me about /modelwarden-append-extra-judge-instructions",
+            "/modelwarden-append-extra-judge-instructions-notes",
+            "modelwarden: append-extra-judge-instructions-notes",
+        ]:
+            self.assertIsNone(hook.user_prompt_submit(json.dumps({"session_id": SESSION, "prompt": text}), fixture.env()), text)
+        for usage_text in ("/modelwarden-append-extra-judge-instructions +", "$modelwarden-append-extra-judge-instructions add"):
+            out = hook.user_prompt_submit(json.dumps({"session_id": SESSION, "prompt": usage_text}), fixture.env())
+            self.assertEqual(out["decision"], "block", usage_text)
+            self.assertIn("usage: /modelwarden-append-extra-judge-instructions", out["reason"], usage_text)
+        sub = hook.user_prompt_submit(
+            json.dumps({"session_id": SESSION, "prompt": "modelwarden: append-extra-judge-instructions clear", "agent_id": "a1", "agent_type": "worker"}),
+            fixture.env(),
+        )
+        self.assertEqual(sub["decision"], "block")
+        self.assertIn("subagent", sub["reason"])
+        self.assertEqual(len(proxy.requests), before)
+
+    def test_401_and_unreachable_proxy_are_blocked_cleanly(self):
+        outer = self
+
+        class UnauthHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                raw = json.dumps({"error": "unauthorized"}).encode()
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), UnauthHandler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        fixture = Fixture(self, f"http://127.0.0.1:{server.server_address[1]}")
+        out = hook.user_prompt_submit(json.dumps({"session_id": SESSION, "prompt": "/modelwarden-append-extra-judge-instructions show"}), fixture.env())
+        outer.assertEqual(out["decision"], "block")
+        outer.assertIn("HTTP 401", out["reason"])
+        outer.assertNotIn(KEY, out["reason"])
+
+        down_fixture = Fixture(self, "http://127.0.0.1:9")
+        down = hook.user_prompt_submit(json.dumps({"session_id": SESSION, "prompt": "/modelwarden-append-extra-judge-instructions show"}), down_fixture.env())
+        self.assertEqual(down["decision"], "block")
+        self.assertIn("could not be reached", down["reason"])
 
 
 if __name__ == "__main__":

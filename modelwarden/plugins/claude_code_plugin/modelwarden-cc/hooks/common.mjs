@@ -3513,6 +3513,124 @@ function sweepHookBudgets(dir, now) {
 }
 
 // ---------------------------------------------------------------------------
+// Per-session output-redaction capability cache.
+// Kept in a sibling directory (`output-redaction/<sha256(session)[:32]>.json`)
+// so `hook-budget/<hash>.json` stays strictly `{"hook_budget_ms": <int>}`.
+// ---------------------------------------------------------------------------
+
+export const OUTPUT_REDACTION_DIR = "output-redaction";
+export const OUTPUT_REDACTION_MAX_BYTES = 512 * 1024;
+export const OUTPUT_REDACTION_TIMEOUT_MS = 5_000;
+const OUTPUT_REDACTION_FILE_MAX_BYTES = 256;
+
+export function normalizeOutputRedaction(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const mode = value.mode === "redact" || value.mode === "block" ? value.mode : undefined;
+  if (!mode) return undefined;
+  const fail_policy = value.fail_policy === "fail_closed" ? "fail_closed" : "fail_open";
+  const codex_block_on_secret_leak = value.codex_block_on_secret_leak === true;
+  return { mode, fail_policy, codex_block_on_secret_leak };
+}
+
+export function sameOutputRedaction(a, b) {
+  if (a === undefined && b === undefined) return true;
+  if (!a || !b) return false;
+  return a.mode === b.mode
+    && a.fail_policy === b.fail_policy
+    && a.codex_block_on_secret_leak === b.codex_block_on_secret_leak;
+}
+
+export function outputRedactionFile(sessionId, env = process.env, platform = process.platform) {
+  if (typeof sessionId !== "string" || sessionId === "") return "";
+  const root = stateRoot(env, platform);
+  if (!root) return "";
+  const digest = createHash("sha256").update(sessionId, "utf8").digest("hex").slice(0, 32);
+  return stateFile(stateFile(root, OUTPUT_REDACTION_DIR, platform), `${digest}.json`, platform);
+}
+
+export function readOutputRedaction(sessionId, env = process.env, platform = process.platform) {
+  const file = outputRedactionFile(sessionId, env, platform);
+  return file ? readOutputRedactionAt(file, platform) : undefined;
+}
+
+function readOutputRedactionAt(file, platform) {
+  let fd;
+  try {
+    fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+  } catch {
+    return undefined;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > OUTPUT_REDACTION_FILE_MAX_BYTES) return undefined;
+    if (platform !== "win32" && typeof process.getuid === "function") {
+      if (stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o600) return undefined;
+    }
+    const buffer = Buffer.alloc(Math.max(stat.size, 1));
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    return normalizeOutputRedaction(JSON.parse(buffer.subarray(0, length).toString("utf8")));
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function writeOutputRedactionFile(dir, name, rawValue, { platform = process.platform, now = Date.now() } = {}) {
+  const pathOf = platform === "win32" ? path.win32 : path.posix;
+  if (typeof dir !== "string" || !pathOf.isAbsolute(dir)
+    || pathOf.basename(dir) !== OUTPUT_REDACTION_DIR || typeof name !== "string" || !/^[0-9a-f]{32}$/.test(name)) return false;
+  const file = stateFile(dir, `${name}.json`, platform);
+  const parsed = normalizeOutputRedaction(rawValue);
+  if (parsed === undefined) {
+    try { unlinkSync(file); } catch { /* absent */ }
+    return true;
+  }
+  if (sameOutputRedaction(readOutputRedactionAt(file, platform), parsed)) return true;
+  const temporary = `${file}.${process.pid}.${now}.tmp`;
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!isPrivateOwnedEntry(dir, platform, { directory: true })) return false;
+    writeFileSync(temporary, JSON.stringify(parsed), { mode: 0o600, flag: "wx" });
+    renameSync(temporary, file);
+    return true;
+  } catch {
+    try { rmSync(temporary, { force: true }); } catch { /* best effort */ }
+    return false;
+  }
+}
+
+export function writeOutputRedaction(sessionId, value, env = process.env, { platform = process.platform, now = Date.now() } = {}) {
+  const file = outputRedactionFile(sessionId, env, platform);
+  if (!file) return false;
+  const pathOf = platform === "win32" ? path.win32 : path.posix;
+  return writeOutputRedactionFile(pathOf.dirname(file), pathOf.basename(file, ".json"), value, { platform, now });
+}
+
+export const OUTPUT_REDACTION_WRITER = 'import { join } from "node:path"; import { pathToFileURL } from "node:url"; '
+  + "const [hooks, dir, name, raw] = process.argv.slice(1); "
+  + 'const { writeOutputRedactionFile } = await import(pathToFileURL(join(hooks, "common.mjs")).href); '
+  + 'writeOutputRedactionFile(dir, name, raw === "" ? undefined : JSON.parse(raw));';
+
+export function keepOutputRedactionLater(file, value) {
+  try {
+    const env = process.platform === "win32" ? { SystemRoot: process.env.SystemRoot ?? "" } : {};
+    const serialized = value === undefined ? "" : JSON.stringify(value);
+    const child = spawn(
+      process.execPath,
+      ["--input-type=module", "-e", OUTPUT_REDACTION_WRITER, "--", path.dirname(fileURLToPath(import.meta.url)),
+        path.dirname(file), path.basename(file, ".json"), serialized],
+      { detached: true, stdio: "ignore", windowsHide: true, env },
+    );
+    child.on("error", () => {});
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Ask markers: link a PreToolUse `ask` to its PermissionRequest hook.
 // ---------------------------------------------------------------------------
 //

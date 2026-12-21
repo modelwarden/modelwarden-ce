@@ -86,6 +86,8 @@ pub struct AppState {
     pub(crate) session_files: Arc<crate::session_files::SessionFiles>,
     /// Persistent per-session user-authored `/goal` directives pinned across compaction.
     pub session_goals: Arc<crate::session_goal::SessionGoalStore>,
+    pub session_judge_instructions:
+        Arc<crate::session_judge_instructions::SessionJudgeInstructionsStore>,
     /// Proxy-verified per-session execution ledger (files read/edited, tests,
     /// completed-task retirement, ongoing owner stops, and context telemetry).
     pub session_ledger: Arc<mw_core::session_ledger::SessionLedgerStore>,
@@ -234,6 +236,7 @@ pub(crate) fn pipeline_template_parts(
         kill_switch: Some(state.kill_switch.clone()),
         session_files: Some(state.session_files.clone()),
         session_goals: Some(state.session_goals.clone()),
+        session_judge_instructions: Some(state.session_judge_instructions.clone()),
         session_ledger: Some(state.session_ledger.clone()),
         file_leases: Some(state.file_leases.clone()),
         repeat_floor: state.repeat_floor.clone(),
@@ -891,6 +894,17 @@ fn build_router_inner(
             })
             .unwrap_or_default(),
     );
+    let session_judge_instructions = Arc::new(
+        config_file_path
+            .as_deref()
+            .and_then(|path| {
+                let cfg = config.try_read().ok()?;
+                crate::client_discovery::discovery_path(&cfg, path)
+                    .parent()
+                    .map(crate::session_judge_instructions::SessionJudgeInstructionsStore::open)
+            })
+            .unwrap_or_default(),
+    );
     {
         let weak_config = Arc::downgrade(&config);
         let weak_peer_cluster = Arc::downgrade(&peer_cluster);
@@ -934,6 +948,7 @@ fn build_router_inner(
                 kill_switch: Some(kill_switch.clone()),
                 session_files: Some(session_files.clone()),
                 session_goals: Some(session_goals.clone()),
+                session_judge_instructions: Some(session_judge_instructions.clone()),
                 session_ledger: Some(session_ledger.clone()),
                 file_leases: Some(file_leases.clone()),
                 repeat_floor: repeat_floor.clone(),
@@ -1034,6 +1049,7 @@ fn build_router_inner(
         session_modes,
         session_files,
         session_goals,
+        session_judge_instructions,
         session_ledger: session_ledger.clone(),
         file_leases: file_leases.clone(),
         repeat_floor,
@@ -1326,6 +1342,11 @@ fn build_router_inner(
                 .delete(crate::hook_gateway::session_goal::handle_hook_session_goal_delete),
         )
         .route(
+            "/v1/hooks/session-judge-instructions",
+            post(crate::hook_gateway::session_judge_instructions::handle_hook_session_judge_instructions)
+                .delete(crate::hook_gateway::session_judge_instructions::handle_hook_session_judge_instructions_delete),
+        )
+        .route(
             "/v1/hooks/stop",
             post(crate::hook_gateway::handle_hook_stop),
         )
@@ -1556,6 +1577,8 @@ pub(crate) fn config_write_state(
         config_file_path.clone(),
     )));
     let session_goals = Arc::new(crate::session_goal::SessionGoalStore::default());
+    let session_judge_instructions =
+        Arc::new(crate::session_judge_instructions::SessionJudgeInstructionsStore::default());
     {
         let weak_config = Arc::downgrade(&config);
         let weak_peer_cluster = Arc::downgrade(&peer_cluster);
@@ -1640,6 +1663,7 @@ pub(crate) fn config_write_state(
                 trace_store: Some(trace_store.clone()),
                 session_files: Some(session_files.clone()),
                 session_goals: Some(session_goals.clone()),
+                session_judge_instructions: Some(session_judge_instructions.clone()),
                 session_ledger: Some(session_ledger.clone()),
                 file_leases: Some(file_leases.clone()),
                 repeat_floor: repeat_floor.clone(),
@@ -1696,6 +1720,7 @@ pub(crate) fn config_write_state(
         session_modes: Default::default(),
         session_files,
         session_goals,
+        session_judge_instructions,
         session_ledger,
         file_leases,
         repeat_floor,

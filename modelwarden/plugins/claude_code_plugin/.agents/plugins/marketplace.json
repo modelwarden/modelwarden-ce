@@ -1,0 +1,20 @@
+{
+  "name": "modelwarden-cc-local",
+  "interface": {
+    "displayName": "ModelWarden for Claude Code (Claude-only)"
+  },
+  "plugins": [
+    {
+      "name": "modelwarden-cc",
+      "source": {
+        "source": "local",
+        "path": "./modelwarden-cc"
+      },
+      "policy": {
+        "installation": "NOT_AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Security"
+    }
+  ]
+}

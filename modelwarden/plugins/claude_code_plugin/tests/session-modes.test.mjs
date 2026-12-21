@@ -20,7 +20,7 @@ const PACKAGE = process.env.MODELWARDEN_TEST_PACKAGE_ROOT
   : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOKS = path.join(PACKAGE, "modelwarden-cc", "hooks");
 const { offlineMode } = await import(pathToFileURL(path.join(HOOKS, "common.mjs")).href);
-const { parseDuration, sessionModeCommand } = await import(
+const { parseDuration, parseJudgeDirective, sessionModeCommand } = await import(
   pathToFileURL(path.join(HOOKS, "prompt-expansion.mjs")).href
 );
 
@@ -239,9 +239,11 @@ describe("mode commands", () => {
       "modelwarden-cc:offline",
       "modelwarden-cc:on",
       "modelwarden-cc:status",
+      "modelwarden-cc:append-extra-judge-instructions",
       "audit",
       "on",
       "status",
+      "append-extra-judge-instructions",
     ]) {
       assert.ok(fires(name), `${name} must run the hook (matcher ${matcher})`);
     }
@@ -251,6 +253,7 @@ describe("mode commands", () => {
       "modelwarden-cc:unknown",
       "modelwarden-cc:audit-log",
       "modelwarden-cc:heuristics-only-report",
+      "modelwarden-cc:judge-log",
     ]) {
       assert.ok(!fires(name), `${name} must not run the hook (matcher ${matcher})`);
     }
@@ -395,8 +398,95 @@ describe("mode commands", () => {
     assert.match(answer.reason, /proxy: answers/);
     assert.match(answer.reason, /config: local config\.json/);
     assert.match(answer.reason, /mw-proxy approvals/);
+    assert.match(answer.reason, /\/modelwarden-cc:append-extra-judge-instructions/);
     assert.doesNotMatch(answer.reason, /\/admin\/judge/);
     assert.doesNotMatch(answer.reason, /\/admin\/approvals/);
     assert.ok(!answer.reason.includes(SECRET), "status must never leak client key");
+  });
+
+  test("parseJudgeDirective and sessionModeCommand parse append-extra-judge-instructions safely", () => {
+    assert.deepEqual(parseJudgeDirective(""), { action: "get" });
+    assert.deepEqual(parseJudgeDirective("show"), { action: "get" });
+    assert.deepEqual(parseJudgeDirective("clear"), { action: "clear" });
+    assert.deepEqual(parseJudgeDirective("+ be strict"), { action: "add", instructions: "be strict" });
+    assert.deepEqual(parseJudgeDirective("add line1\nline2"), { action: "add", instructions: "line1\nline2" });
+    assert.deepEqual(parseJudgeDirective("block rm"), { action: "set", instructions: "block rm" });
+    assert.ok(parseJudgeDirective("+").error);
+    assert.ok(parseJudgeDirective("add").error);
+    assert.equal(sessionModeCommand({ command_name: "modelwarden-cc:append-extra-judge-instructions", command_source: "plugin" }), "append-extra-judge-instructions");
+    assert.equal(sessionModeCommand({ command_name: "append-extra-judge-instructions", command_source: "plugin" }), "append-extra-judge-instructions");
+    assert.equal(sessionModeCommand({ command_name: "append-extra-judge-instructions", command_source: "user" }), undefined);
+    assert.equal(sessionModeCommand({ command_name: "judge", command_source: "plugin" }), undefined);
+    assert.equal(sessionModeCommand({ command_name: "other-plugin:append-extra-judge-instructions" }), undefined);
+    assert.equal(sessionModeCommand({ command_name: "modelwarden-cc:modelwarden", command_args: "append-extra-judge-instructions show" }), "append-extra-judge-instructions");
+    assert.equal(sessionModeCommand({ prompt: "/modelwarden append-extra-judge-instructions be strict" }), "append-extra-judge-instructions");
+    assert.equal(sessionModeCommand({ prompt: "/modelwarden-append-extra-judge-instructions clear" }), "append-extra-judge-instructions");
+    assert.equal(sessionModeCommand({ prompt: "explain /modelwarden-append-extra-judge-instructions" }), undefined);
+    assert.equal(sessionModeCommand({ prompt: "/modelwarden-append-extra-judge-instructions-notes" }), undefined);
+  });
+
+  test("set, add, get, clear, bare add, mcp_prompt, 401 and unreachable all block expansion safely", async () => {
+    let statusCode = 200;
+    let bodyObj = { ok: true, action: "set", active: true, instructions: "x", preview: "x", message: "Judge instructions updated." };
+    const server = await startServer((_req, res) => {
+      res.writeHead(statusCode, { "content-type": "application/json" });
+      res.end(JSON.stringify(bodyObj));
+    });
+    const env = {
+      MODELWARDEN_DISCOVERY_FILE: path.join(HOME, "no-discovery.json"),
+      MODELWARDEN_BASE_URL: server.url,
+      MODELWARDEN_CLIENT_API_KEY: SECRET,
+    };
+    const base = {
+      session_id: SESSION,
+      hook_event_name: "UserPromptExpansion",
+      expansion_type: "slash_command",
+      command_name: "modelwarden-cc:append-extra-judge-instructions",
+      command_source: "plugin",
+    };
+    try {
+      for (const [args, expected] of [
+        ["", { client: "claude-code", session_id: SESSION, action: "get", origin: "user_prompt_expansion" }],
+        ["show", { client: "claude-code", session_id: SESSION, action: "get", origin: "user_prompt_expansion" }],
+        ["block rm -rf", { client: "claude-code", session_id: SESSION, action: "set", instructions: "block rm -rf", origin: "user_prompt_expansion" }],
+        ["+ line1\nline2", { client: "claude-code", session_id: SESSION, action: "add", instructions: "line1\nline2", origin: "user_prompt_expansion" }],
+        ["add extra check", { client: "claude-code", session_id: SESSION, action: "add", instructions: "extra check", origin: "user_prompt_expansion" }],
+        ["clear", { client: "claude-code", session_id: SESSION, action: "clear", origin: "user_prompt_expansion" }],
+      ]) {
+        const res = await run("prompt-expansion.mjs", { ...base, command_args: args, prompt: `/modelwarden-cc:append-extra-judge-instructions ${args}` }, env);
+        const answer = JSON.parse(res.stdout.trim());
+        assert.equal(answer.decision, "block", args);
+        assert.equal(answer.reason, "Judge instructions updated.", args);
+        assert.equal(server.requests.at(-1).url, "/v1/hooks/session-judge-instructions");
+        assert.deepEqual(JSON.parse(server.requests.at(-1).body), expected, args);
+      }
+
+      const beforeNoOp = server.requests.length;
+      for (const args of ["+", "add"]) {
+        const res = await run("prompt-expansion.mjs", { ...base, command_args: args, prompt: `/modelwarden-cc:append-extra-judge-instructions ${args}` }, env);
+        const answer = JSON.parse(res.stdout.trim());
+        assert.equal(answer.decision, "block", args);
+        assert.match(answer.reason, /usage: \/modelwarden-cc:append-extra-judge-instructions/i, args);
+      }
+      const mcp = await run("prompt-expansion.mjs", { ...base, expansion_type: "mcp_prompt", command_args: "clear" }, env);
+      assert.equal(JSON.parse(mcp.stdout.trim()).decision, "block");
+      assert.match(JSON.parse(mcp.stdout.trim()).reason, /only a typed slash command/i);
+      assert.equal(server.requests.length, beforeNoOp);
+
+      statusCode = 401;
+      bodyObj = { error: "unauthorized" };
+      const unauth = await run("prompt-expansion.mjs", { ...base, command_args: "show" }, env);
+      const unauthAns = JSON.parse(unauth.stdout.trim());
+      assert.equal(unauthAns.decision, "block");
+      assert.match(unauthAns.reason, /HTTP 401/);
+      assert.ok(!unauthAns.reason.includes(SECRET));
+    } finally {
+      await server.close();
+    }
+
+    const down = await run("prompt-expansion.mjs", { ...base, command_args: "show" }, env);
+    const downAns = JSON.parse(down.stdout.trim());
+    assert.equal(downAns.decision, "block");
+    assert.match(downAns.reason, /could not be reached/);
   });
 });

@@ -8,6 +8,7 @@
 //   /modelwarden-heuristics-only [duration]  (or `modelwarden: heuristics-only [duration]`)
 //   /modelwarden-offline [duration]          (or `modelwarden: offline [duration]`)
 //   /modelwarden-on                          (or `modelwarden: on`)
+//   /modelwarden-append-extra-judge-instructions [text|+ text|show|clear] (or `modelwarden: append-extra-judge-instructions ...`)
 //   /modelwarden-status                      (or `modelwarden: status`)
 // (plus the namespaced `/modelwarden-agy:<cmd>` and `/modelwarden-agy:modelwarden-<cmd>` forms).
 //
@@ -16,7 +17,7 @@
 // Ordinary prompts return `{}` immediately without network or disk I/O.
 
 import { createHash } from "node:crypto";
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -39,7 +40,9 @@ import {
   writeJson,
 } from "./common.mjs";
 
-const COMMANDS = new Set(["audit", "heuristics-only", "offline", "on", "status"]);
+const COMMANDS = new Set(["audit", "heuristics-only", "offline", "on", "status", "append-extra-judge-instructions"]);
+const JUDGE_USAGE =
+  "ModelWarden: usage: /modelwarden-append-extra-judge-instructions [instructions | + more instructions | add more instructions | show | clear]. Nothing changed.";
 const SESSION_MODE_HTTP_TIMEOUT_MS = 5_000;
 const SESSION_GOAL_HTTP_TIMEOUT_MS = 1_000;
 const STATUS_HEALTH_TIMEOUT_MS = 2_000;
@@ -75,9 +78,25 @@ export function parseDuration(text) {
 }
 
 /**
- * Parse a standalone session-mode or status command from `lastUserInput`, or
- * undefined for any ordinary prompt. Only matches an entire single-line user
- * message:
+ * Parse arguments to `/modelwarden-append-extra-judge-instructions` / `modelwarden: append-extra-judge-instructions`.
+ */
+export function parseJudgeDirective(text) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (trimmed === "" || /^show$/i.test(trimmed)) return { action: "get" };
+  if (/^(clear|off|reset|none)$/i.test(trimmed)) return { action: "clear" };
+  if (/^(?:\+|add)$/i.test(trimmed)) return { error: JUDGE_USAGE };
+  const addMatch = /^(?:\+|add)\s+([\s\S]+)$/i.exec(trimmed);
+  if (addMatch) {
+    const instructions = addMatch[1].trim();
+    if (instructions === "") return { error: JUDGE_USAGE };
+    return { action: "add", instructions };
+  }
+  return { action: "set", instructions: trimmed };
+}
+
+/**
+ * Parse a standalone session-mode, append-extra-judge-instructions, or status command from
+ * `lastUserInput`, or undefined for any ordinary prompt.
  *   modelwarden: <cmd>[ <args>]
  *   /modelwarden-<cmd>[ <args>]
  *   /modelwarden-agy:<cmd>[ <args>]
@@ -86,7 +105,15 @@ export function parseDuration(text) {
 export function parseSessionModePrompt(rawInput) {
   if (typeof rawInput !== "string") return undefined;
   const text = unwrapUserRequest(rawInput).trim();
-  if (text === "" || text.includes("\n") || text.includes("\r")) return undefined;
+  if (text === "") return undefined;
+  const judgeMatch =
+    /^(?:modelwarden:\s*|\/modelwarden-agy:(?:modelwarden-)?|\/modelwarden(?:-|\s+))append[-_]extra[-_]judge[-_]instructions(?:\s+([\s\S]*))?$/i.exec(
+      text,
+    );
+  if (judgeMatch) {
+    return { command: "append-extra-judge-instructions", args: (judgeMatch[1] ?? "").trim() };
+  }
+  if (text.includes("\n") || text.includes("\r")) return undefined;
   const match =
     /^(?:modelwarden:\s*|\/modelwarden-agy:(?:modelwarden-)?|\/modelwarden(?:-|\s+))(audit|heuristics[-_]only|offline|on|status)(?:\s+(.*))?$/i.exec(
       text,
@@ -151,7 +178,7 @@ export async function buildStatusMessage(sessionId, env = process.env) {
     `client key: ${describeKeySource(settings.keySource)}`,
     `if unreachable: ${settings.failOpen ? "allow (MODELWARDEN_FAIL_OPEN is set)" : "block (fail-closed)"}`,
     `session mode: ${sessionMode}`,
-    "commands: /modelwarden-on | /modelwarden-audit [2h] | /modelwarden-heuristics-only [2h] | /modelwarden-offline [2h] | /modelwarden-status",
+    "commands: /modelwarden-on | /modelwarden-audit [2h] | /modelwarden-heuristics-only [2h] | /modelwarden-offline [2h] | /modelwarden-append-extra-judge-instructions [text|+ text|show|clear] | /modelwarden-status",
     "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
   ].join("\n");
 }
@@ -163,8 +190,8 @@ function terminateWithMessage(message) {
   });
 }
 
-async function post(settings, body) {
-  const { response } = await requestWithFailover(settings, "POST", "/v1/hooks/session-mode", {
+async function post(settings, body, endpoint = "/v1/hooks/session-mode") {
+  const { response } = await requestWithFailover(settings, "POST", endpoint, {
     body,
     sessionId: body?.session_id,
     timeoutMs: SESSION_MODE_HTTP_TIMEOUT_MS,
@@ -293,6 +320,35 @@ function claimCommand(sessionId, identity) {
   }
 }
 
+// Defense-in-depth when a host omits transcriptPath and replays the same stale
+// mode command with fresh executionIds: coalesce identical commands inside a
+// short cooldown window so automated retry loops cannot spam ERROR_MESSAGE steps.
+const NO_TRANSCRIPT_COOLDOWN_MS = 5_000;
+function claimNoTranscriptCooldown(sessionId, normalized, nowMs = Date.now()) {
+  const root = stateRoot();
+  if (!root || !path.isAbsolute(root)) return true;
+  const dir = path.join(root, "command-receipts");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(dir);
+  if (!stat.isDirectory() || (process.platform !== "win32" && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))) {
+    throw new Error("unsafe command receipt directory");
+  }
+  const key = createHash("sha256").update(JSON.stringify([sessionId, "cooldown", normalized])).digest("hex");
+  const target = path.join(dir, `${key}.ts`);
+  try {
+    const prev = Number(readFileSync(target, "utf8").trim());
+    if (Number.isFinite(prev) && nowMs >= prev && nowMs - prev < NO_TRANSCRIPT_COOLDOWN_MS) {
+      return false;
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT") return true;
+  }
+  const tmp = `${target}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${nowMs}\n`, { mode: 0o600 });
+  renameSync(tmp, target);
+  return true;
+}
+
 async function reportSessionGoalBestEffort(sessionId, directive) {
   try {
     const settings = resolveSettings(process.env);
@@ -366,6 +422,12 @@ async function main() {
     writeJson({});
     return;
   }
+  if (!input.transcriptPath && ownSessionId && attribution && attribution.agentId === undefined && command !== "status") {
+    if (!claimNoTranscriptCooldown(ownSessionId, normalized)) {
+      writeJson({});
+      return;
+    }
+  }
   if (command === "status") {
     if (!identity && invocationNum !== 0) {
       writeJson({});
@@ -383,12 +445,80 @@ async function main() {
     return;
   }
   // A subagent running under MODELWARDEN_PARENT_SESSION must never mutate the
-  // parent session's local or proxy mode.
+  // parent session's local or proxy mode or judge instructions.
   if (attribution.agentId !== undefined) {
-    terminateWithMessage("ModelWarden: a subagent cannot change the parent session's mode. Nothing changed.");
+    terminateWithMessage(
+      command === "append-extra-judge-instructions"
+        ? "ModelWarden: a subagent cannot change the parent session's judge instructions. Nothing changed."
+        : "ModelWarden: a subagent cannot change the parent session's mode. Nothing changed.",
+    );
     return;
   }
   const sessionId = ownSessionId;
+  if (command === "append-extra-judge-instructions") {
+    const directive = parseJudgeDirective(args);
+    if (!identity && directive.action !== "get") {
+      if (claimCommand(sessionId, "notice:missing-owner-occurrence")) {
+        terminateWithMessage("ModelWarden could not identify a new Antigravity input. Judge instructions were not changed. Send the command in a session that supplies a transcript or execution ID.");
+      } else {
+        writeJson({});
+      }
+      return;
+    }
+    if (!identity && directive.action === "get" && invocationNum !== 0) {
+      writeJson({});
+      return;
+    }
+    if (directive.error) {
+      terminateWithMessage(directive.error);
+      return;
+    }
+    const judgeBody = {
+      client: HOOK_CLIENT,
+      session_id: sessionId,
+      action: directive.action,
+      ...(directive.instructions !== undefined ? { instructions: directive.instructions } : {}),
+      origin: "user_prompt_submit",
+    };
+    let judgeSettings;
+    let judgeResponse;
+    try {
+      judgeSettings = resolveSettings(process.env);
+      judgeResponse = await post(judgeSettings, judgeBody, "/v1/hooks/session-judge-instructions");
+    } catch (error) {
+      const target = judgeSettings ? displayProxyAddress(judgeSettings) : "the configured proxy";
+      terminateWithMessage(
+        `${
+          isDestinationError(error)
+            ? error.message
+            : `ModelWarden at ${target} could not be reached (${error.message})`
+        }, so judge instructions were not changed.`,
+      );
+      return;
+    }
+    let judgeAnswer;
+    try {
+      judgeAnswer = JSON.parse(judgeResponse.body);
+    } catch {
+      judgeAnswer = undefined;
+    }
+    if (judgeResponse.status === 200 && judgeAnswer?.ok === true) {
+      terminateWithMessage(
+        typeof judgeAnswer.message === "string" && judgeAnswer.message !== "" ? judgeAnswer.message : "ModelWarden: done.",
+      );
+      return;
+    }
+    if (judgeResponse.status === 401) {
+      terminateWithMessage(
+        "ModelWarden rejected the client key (HTTP 401), so judge instructions were not changed; check MODELWARDEN_CLIENT_API_KEY or MODELWARDEN_CLIENT_KEY_HELPER.",
+      );
+      return;
+    }
+    const why =
+      typeof judgeAnswer?.error === "string" && judgeAnswer.error !== "" ? judgeAnswer.error : `HTTP ${judgeResponse.status}`;
+    terminateWithMessage(`ModelWarden did not update judge instructions: ${why}.`);
+    return;
+  }
   if (!identity && command !== "on") {
     // Text alone survives a resume. Without a distinct owner occurrence it
     // cannot authorize a fresh grant. This receipt only limits the notice.

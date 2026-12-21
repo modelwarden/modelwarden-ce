@@ -1,0 +1,4 @@
+interface:
+  short_description: "Type modelwarden: append-extra-judge-instructions to configure per-session judge instructions."
+policy:
+  allow_implicit_invocation: false

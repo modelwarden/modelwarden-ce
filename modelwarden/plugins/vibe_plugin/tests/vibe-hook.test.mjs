@@ -1747,6 +1747,153 @@ describe("post_agent / stop hook", () => {
   });
 });
 
+describe("multi-endpoint client.json failover", () => {
+  test("parses multi-endpoint client.json even when local pid is dead and keeps single-endpoint strict", () => {
+    const dir = path.join(tmp, "vibe-failover-disc");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const disc = path.join(dir, "client.json");
+
+    writeFileSync(
+      disc,
+      JSON.stringify({
+        version: 1,
+        base_url: closedUrl,
+        pid: 999999,
+        endpoints: [
+          { base_url: closedUrl, priority: 1 },
+          { base_url: proxy.url, priority: 2 },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    const multi = hook.resolveSettings(
+      hookEnv({ MODELWARDEN_BASE_URL: undefined, MODELWARDEN_CLIENT_API_KEY: undefined, MODELWARDEN_DISCOVERY_FILE: disc }),
+      { isAlive: () => false },
+    );
+    assert.equal(multi.endpoints.length, 2);
+    assert.equal(multi.endpoints[0].baseUrl, closedUrl);
+    assert.equal(multi.endpoints[0].priority, 1);
+    assert.equal(multi.endpoints[1].baseUrl, proxy.url);
+    assert.equal(multi.endpoints[1].priority, 2);
+
+    writeFileSync(
+      disc,
+      JSON.stringify({
+        version: 1,
+        base_url: closedUrl,
+        pid: 999999,
+        endpoints: [{ base_url: closedUrl, priority: 1 }],
+      }),
+      { mode: 0o600 },
+    );
+    const singleDead = hook.readDiscovery(
+      hookEnv({ MODELWARDEN_BASE_URL: undefined, MODELWARDEN_DISCOVERY_FILE: disc }),
+      { isAlive: () => false },
+    );
+    assert.equal(singleDead.endpoints, undefined);
+    assert.match(singleDead.note ?? "", /not running/);
+  });
+
+  test("seeded property sweep: orderEndpoints always places ready endpoints before cooling ones sorted by priority", () => {
+    let seed = 0x5f3759df >>> 0;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const nowMs = 1_000_000;
+    for (let trial = 0; trial < 128; trial += 1) {
+      const count = 2 + (next() % 5);
+      const eps = [];
+      const unhealthy = {};
+      for (let i = 0; i < count; i += 1) {
+        const baseUrl = `http://127.0.0.1:${20000 + trial * 10 + i}`;
+        const priority = 1 + (next() % 3);
+        eps.push({ baseUrl, priority });
+        if ((next() & 1) === 1) {
+          unhealthy[baseUrl] = { unhealthy_until_ms: nowMs + 1000 + (next() % 5000) };
+        }
+      }
+      const ordered = hook.orderEndpoints(eps, {
+        sessionId: `sess-${trial}`,
+        healthState: { unhealthy },
+        nowMs,
+      });
+      assert.equal(ordered.length, count, `seed trial ${trial}`);
+      let seenCooling = false;
+      let prevPriority = 0;
+      for (const ep of ordered) {
+        const isCooling = Boolean(unhealthy[ep.baseUrl]);
+        if (!isCooling && seenCooling) {
+          assert.fail(`ready endpoint appeared after cooling endpoint on trial ${trial}`);
+        }
+        if (isCooling && !seenCooling) {
+          seenCooling = true;
+          prevPriority = 0;
+        }
+        assert.ok(ep.priority >= prevPriority, `priority out of order on trial ${trial}`);
+        prevPriority = ep.priority;
+      }
+    }
+  });
+
+  test("pre_tool fails over from dead primary to live secondary via client.json and fails closed when all fail", async () => {
+    const dir = path.join(tmp, "vibe-failover-live");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const disc = path.join(dir, "client.json");
+    writeFileSync(
+      disc,
+      JSON.stringify({
+        version: 1,
+        base_url: closedUrl,
+        pid: 999999,
+        endpoints: [
+          { base_url: closedUrl, priority: 1 },
+          { base_url: proxy.url, priority: 2 },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    proxy.reset();
+    proxy.respondWith(() => ({ status: 200, body: JSON.stringify({ decision: "none" }) }));
+    const res = await runHook("pre_tool", preEvent(), {
+      MODELWARDEN_BASE_URL: undefined,
+      MODELWARDEN_CLIENT_API_KEY: undefined,
+      MODELWARDEN_DISCOVERY_FILE: disc,
+    });
+    assert.deepEqual([res.code, res.stdout, res.stderr], [0, "", ""]);
+    assert.equal(proxy.requests.length, 1);
+
+    // Health file should mark dead primary cooling down.
+    const health = JSON.parse(readFileSync(path.join(dir, "endpoint-health.json"), "utf8"));
+    assert.ok(health.unhealthy[closedUrl]?.unhealthy_until_ms > Date.now());
+
+    // Fail-closed when every endpoint is unreachable.
+    const dead2 = await closedPortUrl();
+    writeFileSync(
+      disc,
+      JSON.stringify({
+        version: 1,
+        base_url: closedUrl,
+        pid: 999999,
+        endpoints: [
+          { base_url: closedUrl, priority: 1 },
+          { base_url: dead2, priority: 2 },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    const closedRes = await runHook("pre_tool", preEvent(), {
+      MODELWARDEN_BASE_URL: undefined,
+      MODELWARDEN_CLIENT_API_KEY: undefined,
+      MODELWARDEN_DISCOVERY_FILE: disc,
+    });
+    assert.equal(closedRes.code, 0);
+    const out = JSON.parse(closedRes.stdout);
+    assert.equal(out.decision, "deny");
+    assert.match(out.reason, /unreachable/);
+  });
+});
+
 describe("secrets", () => {
   test("no key or tool output text in any hook stdout/stderr", () => {
     assert.ok(transcripts.length > 20, "ran after the other tests");

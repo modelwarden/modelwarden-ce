@@ -25,6 +25,11 @@ pub async fn check(config_path: &Path, command: &str, tool: &str) -> Result<Valu
         .map_err(|_| format!("could not read the configuration {}", config_path.display()))?;
     let config: ModelWardenConfig = serde_json::from_slice(bytes.as_slice())
         .map_err(|_| format!("the configuration {} is not valid", config_path.display()))?;
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|dir| dir.canonicalize().ok());
+    let _cwd = cwd
+        .map(|path| mw_core::heuristic::enter_call_cwd(mw_core::heuristic::CallCwd::Known(path)));
     Ok(evaluate(&config, command, tool))
 }
 

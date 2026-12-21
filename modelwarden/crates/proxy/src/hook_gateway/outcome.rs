@@ -432,6 +432,16 @@ impl Outcome {
     }
 }
 
+/// Maximum serialized size of a `PostToolUse` `tool_result` scanned by built-in
+/// output redaction (512 KiB).
+pub(crate) const MAX_TOOL_RESULT_REDACT_BYTES: usize = 512 * 1024;
+const MAX_REDACT_JSON_DEPTH: usize = 64;
+const HOOK_OUTPUT_REDACTED_NOTICE: &str =
+    "ModelWarden redacted sensitive credentials from this tool result.";
+const HOOK_OUTPUT_BLOCKED_REASON: &str =
+    "ModelWarden blocked this tool result because it contained sensitive credentials or secrets.";
+const HOOK_OUTPUT_OVERSIZE_BLOCK_REASON: &str = "ModelWarden blocked this tool result because it exceeded the 512 KiB redaction inspection limit under fail-closed policy.";
+
 struct ParsedOutcome {
     client: String,
     session_id: String,
@@ -440,6 +450,7 @@ struct ParsedOutcome {
     outcome: Outcome,
     marker_unconsumed: bool,
     tool_result: Option<String>,
+    tool_result_raw: Option<Value>,
     exit_code: Option<i32>,
 }
 
@@ -477,8 +488,9 @@ fn parse_outcome(body: &[u8]) -> Result<ParsedOutcome, &'static str> {
         Some(_) => return Err("tool_name must be a non-empty name without control characters"),
         None => None,
     };
-    let tool_result = request.tool_result.map(|v| match v {
-        Value::String(s) => s,
+    let tool_result_raw = request.tool_result;
+    let tool_result = tool_result_raw.as_ref().map(|v| match v {
+        Value::String(s) => s.clone(),
         other => other.to_string(),
     });
     Ok(ParsedOutcome {
@@ -489,6 +501,7 @@ fn parse_outcome(body: &[u8]) -> Result<ParsedOutcome, &'static str> {
         outcome,
         marker_unconsumed: request.marker_unconsumed,
         tool_result,
+        tool_result_raw,
         exit_code: request.exit_code,
     })
 }
@@ -571,30 +584,102 @@ pub(crate) async fn handle_hook_tool_outcome(
             parsed.exit_code,
         );
     }
+    let builtin_redaction = if config.enabled
+        && parsed.outcome == Outcome::Ran
+        && config.hooks.output_redaction != mw_core::config::HookOutputRedactionMode::Off
+        && let Some(raw_val) = parsed.tool_result_raw.as_ref()
+    {
+        let serialized_len = serde_json::to_vec(raw_val)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        if serialized_len > MAX_TOOL_RESULT_REDACT_BYTES {
+            if config.hooks.output_redaction_fail_policy
+                == mw_core::config::HookOutputRedactionFailPolicy::FailClosed
+            {
+                Some(BuiltinRedactionOutcome::Block {
+                    reason: HOOK_OUTPUT_OVERSIZE_BLOCK_REASON.to_string(),
+                })
+            } else {
+                None
+            }
+        } else {
+            let dlp = state.dlp_engine.for_config(&config.dlp);
+            let keys = mw_core::redaction::effective_redact_keys_cow(&config.redact_keys);
+            let include_pii = config.dlp.enabled
+                && config.dlp.actions.pii != mw_core::config::dlp::DlpAction::Off;
+            let (redacted_val, modified) = redact_hook_tool_result(
+                raw_val,
+                parsed.tool_name.as_deref(),
+                keys.as_ref(),
+                dlp.as_ref(),
+                include_pii,
+            );
+            if modified {
+                let should_block = config.hooks.output_redaction
+                    == mw_core::config::HookOutputRedactionMode::Block
+                    || (parsed.client == "codex" && config.hooks.codex_block_on_secret_leak);
+                if should_block {
+                    Some(BuiltinRedactionOutcome::Block {
+                        reason: HOOK_OUTPUT_BLOCKED_REASON.to_string(),
+                    })
+                } else {
+                    Some(BuiltinRedactionOutcome::Redact {
+                        content: redacted_val,
+                        notice: HOOK_OUTPUT_REDACTED_NOTICE.to_string(),
+                    })
+                }
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let post_tool_outcome = if config.enabled
         && parsed.outcome == Outcome::Ran
-        && let Some(result_text) = parsed.tool_result.as_deref()
+        && !matches!(
+            builtin_redaction,
+            Some(BuiltinRedactionOutcome::Block { .. })
+        )
         && state
             .extension_runner
             .has_enabled_hooks(mw_core::config::ExtensionPoint::PostToolResult)
     {
-        let tool_name = parsed.tool_name.as_deref().unwrap_or("tool");
-        Some(
-            state
-                .extension_runner
-                .evaluate_post_tool(
-                    crate::extensions::post_tool::SOURCE_HOOK_POST_TOOL_USE,
-                    &parsed.session_id,
-                    tool_name,
-                    parsed.tool_use_id.as_deref(),
-                    result_text,
-                    false,
-                )
-                .await,
-        )
+        let ext_input = match &builtin_redaction {
+            Some(BuiltinRedactionOutcome::Redact { content, .. }) => Some(match content {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }),
+            _ => parsed.tool_result.clone(),
+        };
+        if let Some(result_text) = ext_input.as_deref() {
+            let tool_name = parsed.tool_name.as_deref().unwrap_or("tool");
+            Some(
+                state
+                    .extension_runner
+                    .evaluate_post_tool(
+                        crate::extensions::post_tool::SOURCE_HOOK_POST_TOOL_USE,
+                        &parsed.session_id,
+                        tool_name,
+                        parsed.tool_use_id.as_deref(),
+                        result_text,
+                        false,
+                    )
+                    .await,
+            )
+        } else {
+            None
+        }
     } else {
         None
     };
+
+    let combined_post_tool = combine_post_tool_outcomes(
+        builtin_redaction,
+        post_tool_outcome,
+        parsed.tool_result_raw.as_ref(),
+    );
 
     let resolved = asks().resolve(
         &parsed.session_id,
@@ -603,10 +688,10 @@ pub(crate) async fn handle_hook_tool_outcome(
         Instant::now(),
     );
     let Some((ask, matched)) = resolved else {
-        if let Some(ext) = post_tool_outcome {
+        if let Some(outcome) = combined_post_tool {
             let mut recorded_unmatched = false;
-            if ext.action != crate::extensions::policy::PostToolAction::Allow {
-                let event = unmatched_post_tool_event(&parsed, &ext, header_client_context.clone());
+            if outcome.should_audit() {
+                let event = outcome.unmatched_audit_event(&parsed, header_client_context.clone());
                 let persisted = record_outcome_events(&state, &config, &[event]).await;
                 if !persisted && config.audit.enabled && config.audit.fail_closed {
                     return error(
@@ -616,20 +701,11 @@ pub(crate) async fn handle_hook_tool_outcome(
                 }
                 recorded_unmatched = true;
             }
-            let mut body = json!({
-                "recorded": recorded_unmatched,
-                "extension_action": ext.action.as_str(),
-            });
-            if let Some(notice) = ext.notice {
-                body["extension_notice"] = Value::String(notice);
-            }
-            if let Some(reason) = ext.block_reason {
-                body["extension_block_reason"] = Value::String(reason);
-            }
-            if ext.action == crate::extensions::policy::PostToolAction::Redact {
-                body["redacted_content"] = Value::String(ext.content);
-            }
-            return (StatusCode::OK, Json(body)).into_response();
+            return (
+                StatusCode::OK,
+                Json(outcome.to_response_body(recorded_unmatched)),
+            )
+                .into_response();
         }
         return recorded(false);
     };
@@ -670,15 +746,16 @@ pub(crate) async fn handle_hook_tool_outcome(
             _ => vec![outcome_event(&ask, &parsed)],
         }
     };
-    if let Some(ext) = &post_tool_outcome {
+    if let Some(outcome) = &combined_post_tool {
         if let Some(first) = events.first_mut() {
-            if !ext.annotations.is_empty() {
+            if let Some(ext) = &outcome.extension
+                && !ext.annotations.is_empty()
+            {
                 first.extension_annotations.extend(ext.annotations.clone());
             }
-        } else if ext.action != crate::extensions::policy::PostToolAction::Allow {
-            let mut event = unmatched_post_tool_event(
+        } else if outcome.should_audit() {
+            let mut event = outcome.unmatched_audit_event(
                 &parsed,
-                ext,
                 ask.base
                     .client_context
                     .clone()
@@ -688,7 +765,7 @@ pub(crate) async fn handle_hook_tool_outcome(
             events.push(event);
         }
     }
-    if events.is_empty() && post_tool_outcome.is_none() {
+    if events.is_empty() && combined_post_tool.is_none() {
         return recorded(false);
     }
     let was_recorded = !events.is_empty();
@@ -701,21 +778,8 @@ pub(crate) async fn handle_hook_tool_outcome(
             );
         }
     }
-    if let Some(ext) = post_tool_outcome {
-        let mut body = json!({
-            "recorded": was_recorded,
-            "extension_action": ext.action.as_str(),
-        });
-        if let Some(notice) = ext.notice {
-            body["extension_notice"] = Value::String(notice);
-        }
-        if let Some(reason) = ext.block_reason {
-            body["extension_block_reason"] = Value::String(reason);
-        }
-        if ext.action == crate::extensions::policy::PostToolAction::Redact {
-            body["redacted_content"] = Value::String(ext.content);
-        }
-        return (StatusCode::OK, Json(body)).into_response();
+    if let Some(outcome) = combined_post_tool {
+        return (StatusCode::OK, Json(outcome.to_response_body(was_recorded))).into_response();
     }
     recorded(true)
 }
@@ -890,4 +954,462 @@ fn superseded_event(
 
 fn recorded(value: bool) -> Response {
     (StatusCode::OK, Json(json!({"recorded": value}))).into_response()
+}
+
+enum BuiltinRedactionOutcome {
+    Redact { content: Value, notice: String },
+    Block { reason: String },
+}
+
+struct CombinedPostToolOutcome {
+    action: crate::extensions::policy::PostToolAction,
+    notice: Option<String>,
+    block_reason: Option<String>,
+    redacted_content: Option<Value>,
+    builtin_triggered: bool,
+    extension: Option<crate::extensions::post_tool::PostToolResultOutcome>,
+}
+
+impl CombinedPostToolOutcome {
+    fn should_audit(&self) -> bool {
+        self.action != crate::extensions::policy::PostToolAction::Allow
+    }
+
+    fn unmatched_audit_event(
+        &self,
+        parsed: &ParsedOutcome,
+        client_context: Option<mw_core::types::ClientContext>,
+    ) -> AuditEvent {
+        if self.builtin_triggered && self.extension.is_none() {
+            return unmatched_builtin_redaction_event(parsed, self.action, client_context);
+        }
+        if let Some(ext) = &self.extension {
+            let mut event = unmatched_post_tool_event(parsed, ext, client_context);
+            if self.builtin_triggered {
+                event.decision_source = format!("hook_output_redaction+{}", event.decision_source);
+            }
+            return event;
+        }
+        unmatched_builtin_redaction_event(parsed, self.action, client_context)
+    }
+
+    fn to_response_body(&self, recorded_flag: bool) -> Value {
+        let mut body = json!({
+            "recorded": recorded_flag,
+            "extension_action": self.action.as_str(),
+        });
+        if let Some(notice) = &self.notice {
+            body["extension_notice"] = Value::String(notice.clone());
+        }
+        if let Some(reason) = &self.block_reason {
+            body["extension_block_reason"] = Value::String(reason.clone());
+        }
+        if self.action == crate::extensions::policy::PostToolAction::Redact
+            && let Some(content) = &self.redacted_content
+        {
+            body["redacted_content"] = content.clone();
+        }
+        body
+    }
+}
+
+fn unmatched_builtin_redaction_event(
+    parsed: &ParsedOutcome,
+    action: crate::extensions::policy::PostToolAction,
+    client_context: Option<mw_core::types::ClientContext>,
+) -> AuditEvent {
+    let (final_action, risk_level) = match action {
+        crate::extensions::policy::PostToolAction::Block => (
+            "Deny (hook output blocked: secret detected)".to_string(),
+            "high",
+        ),
+        crate::extensions::policy::PostToolAction::Redact => {
+            ("Flag (hook output redacted)".to_string(), "medium")
+        }
+        crate::extensions::policy::PostToolAction::Warn => {
+            ("Flag (hook output warned on secret)".to_string(), "medium")
+        }
+        crate::extensions::policy::PostToolAction::Allow => ("Allow".to_string(), "low"),
+    };
+    AuditEvent {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        event_id: Uuid::new_v4(),
+        session_id: parsed.session_id.clone(),
+        provider: "hook".into(),
+        model: "hook".into(),
+        wire_format: AUDIT_WIRE_LABEL.to_string(),
+        tool_name: parsed
+            .tool_name
+            .clone()
+            .unwrap_or_else(|| "tool".to_string()),
+        call_id: parsed.tool_use_id.clone(),
+        heuristic_result: "Allow".into(),
+        final_action,
+        risk_level: risk_level.into(),
+        decision_source: "hook_output_redaction".to_string(),
+        client_context,
+        ..Default::default()
+    }
+}
+
+fn json_same_shape(original: &Value, candidate: &Value) -> bool {
+    match (original, candidate) {
+        (Value::Null, Value::Null)
+        | (Value::Bool(_), Value::Bool(_))
+        | (Value::Number(_), Value::Number(_))
+        | (Value::String(_), Value::String(_)) => true,
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| json_same_shape(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|w| json_same_shape(v, w)))
+        }
+        _ => false,
+    }
+}
+
+fn combine_post_tool_outcomes(
+    builtin: Option<BuiltinRedactionOutcome>,
+    extension: Option<crate::extensions::post_tool::PostToolResultOutcome>,
+    raw_input: Option<&Value>,
+) -> Option<CombinedPostToolOutcome> {
+    use crate::extensions::policy::PostToolAction;
+
+    match (builtin, extension) {
+        (None, None) => None,
+        (Some(BuiltinRedactionOutcome::Block { reason }), ext) => Some(CombinedPostToolOutcome {
+            action: PostToolAction::Block,
+            notice: None,
+            block_reason: Some(reason),
+            redacted_content: None,
+            builtin_triggered: true,
+            extension: ext,
+        }),
+        (Some(BuiltinRedactionOutcome::Redact { content, notice }), None) => {
+            Some(CombinedPostToolOutcome {
+                action: PostToolAction::Redact,
+                notice: Some(notice),
+                block_reason: None,
+                redacted_content: Some(content),
+                builtin_triggered: true,
+                extension: None,
+            })
+        }
+        (None, Some(ext)) => {
+            let redacted_content = if ext.action == PostToolAction::Redact {
+                Some(Value::String(ext.content.clone()))
+            } else {
+                None
+            };
+            Some(CombinedPostToolOutcome {
+                action: ext.action,
+                notice: ext.notice.clone(),
+                block_reason: ext.block_reason.clone(),
+                redacted_content,
+                builtin_triggered: false,
+                extension: Some(ext),
+            })
+        }
+        (Some(BuiltinRedactionOutcome::Redact { content, notice }), Some(ext)) => {
+            match ext.action {
+                PostToolAction::Block => Some(CombinedPostToolOutcome {
+                    action: PostToolAction::Block,
+                    notice: ext.notice.clone().or(Some(notice)),
+                    block_reason: ext
+                        .block_reason
+                        .clone()
+                        .or_else(|| Some(HOOK_OUTPUT_BLOCKED_REASON.to_string())),
+                    redacted_content: None,
+                    builtin_triggered: true,
+                    extension: Some(ext),
+                }),
+                PostToolAction::Redact => {
+                    let chosen = match raw_input {
+                        Some(Value::String(_)) => Value::String(ext.content.clone()),
+                        Some(orig) => serde_json::from_str::<Value>(&ext.content)
+                            .ok()
+                            .filter(|parsed| json_same_shape(orig, parsed))
+                            .unwrap_or(content),
+                        None => Value::String(ext.content.clone()),
+                    };
+                    Some(CombinedPostToolOutcome {
+                        action: PostToolAction::Redact,
+                        notice: ext.notice.clone().or(Some(notice)),
+                        block_reason: None,
+                        redacted_content: Some(chosen),
+                        builtin_triggered: true,
+                        extension: Some(ext),
+                    })
+                }
+                PostToolAction::Warn | PostToolAction::Allow => Some(CombinedPostToolOutcome {
+                    action: PostToolAction::Redact,
+                    notice: Some(match &ext.notice {
+                        Some(ext_notice) => format!("{notice} {ext_notice}"),
+                        None => notice,
+                    }),
+                    block_reason: None,
+                    redacted_content: Some(content),
+                    builtin_triggered: true,
+                    extension: Some(ext),
+                }),
+            }
+        }
+    }
+}
+
+fn is_file_read_tool(tool_name: Option<&str>) -> bool {
+    let Some(name) = tool_name else {
+        return false;
+    };
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "read"
+            | "read_file"
+            | "view_file"
+            | "view_file_outline"
+            | "cat"
+            | "get_file_contents"
+            | "open_file"
+            | "fs_read"
+    )
+}
+
+fn redact_leaf_string(
+    input: &str,
+    file_read: bool,
+    keys: &[String],
+    dlp: &mw_core::dlp::DlpEngine,
+    include_pii: bool,
+) -> String {
+    let mut out = mw_core::redaction::redact_text_with_keys_and_dlp(input, keys, dlp, include_pii);
+    out = mw_core::redaction::redact_egress_text(&out, keys);
+    if file_read {
+        out = mw_core::redaction::redact_file_text_with_keys(&out, keys);
+    }
+    out
+}
+
+fn redact_value_preserving_shape(
+    value: &Value,
+    file_read: bool,
+    keys: &[String],
+    dlp: &mw_core::dlp::DlpEngine,
+    include_pii: bool,
+    depth: usize,
+) -> (Value, bool) {
+    if depth > MAX_REDACT_JSON_DEPTH {
+        return (value.clone(), false);
+    }
+    match value {
+        Value::String(s) => {
+            let redacted = redact_leaf_string(s, file_read, keys, dlp, include_pii);
+            let changed = redacted != *s;
+            (Value::String(redacted), changed)
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let (next, item_changed) = redact_value_preserving_shape(
+                    item,
+                    file_read,
+                    keys,
+                    dlp,
+                    include_pii,
+                    depth + 1,
+                );
+                changed |= item_changed;
+                out.push(next);
+            }
+            (Value::Array(out), changed)
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let (next, val_changed) =
+                    redact_value_preserving_shape(v, file_read, keys, dlp, include_pii, depth + 1);
+                changed |= val_changed;
+                out.insert(k.clone(), next);
+            }
+            (Value::Object(out), changed)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => (value.clone(), false),
+    }
+}
+
+/// Shape-preserving built-in secret redaction for `PostToolUse` `tool_result`
+/// payloads. Walks only `Value::String` leaves so object keys, array lengths,
+/// and non-string primitives stay identical for strict host schema validators.
+pub(crate) fn redact_hook_tool_result(
+    value: &Value,
+    tool_name: Option<&str>,
+    keys: &[String],
+    dlp: &mw_core::dlp::DlpEngine,
+    include_pii: bool,
+) -> (Value, bool) {
+    redact_value_preserving_shape(
+        value,
+        is_file_read_tool(tool_name),
+        keys,
+        dlp,
+        include_pii,
+        0,
+    )
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use mw_core::config::DlpConfig;
+    use mw_core::dlp::DlpEngine;
+
+    fn test_dlp() -> DlpEngine {
+        DlpEngine::from_config(&DlpConfig::default())
+    }
+
+    fn test_keys() -> &'static [String] {
+        mw_core::redaction::default_effective_redact_keys()
+    }
+
+    #[test]
+    fn redacts_secrets_and_env_file_content_while_preserving_read_shape() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+        let fake_openai = format!("sk-proj-{}", "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV");
+        let fake_gh = format!("ghp_{}", "1234567890abcdefghijklmnopqrstuvwxyz");
+        let fake_env = format!("STRIPE_SECRET_KEY=sk_live_{}", "9876543210abcdefghijklmno");
+        let payload = json!({
+            "type": "text",
+            "file": {
+                "filePath": "/home/user/app/.env",
+                "numLines": 3,
+                "startLine": 1,
+                "totalLines": 3,
+                "content": format!("OPENAI={fake_openai}\nGH={fake_gh}\n{fake_env}")
+            }
+        });
+        let (redacted, modified) =
+            redact_hook_tool_result(&payload, Some("Read"), keys, &dlp, false);
+        assert!(modified);
+        assert!(json_same_shape(&payload, &redacted));
+        assert_eq!(redacted["type"], "text");
+        assert_eq!(redacted["file"]["filePath"], "/home/user/app/.env");
+        assert_eq!(redacted["file"]["numLines"], 3);
+        let content = redacted["file"]["content"].as_str().unwrap();
+        assert!(!content.contains(&fake_openai), "{content}");
+        assert!(!content.contains(&fake_gh), "{content}");
+        assert!(!content.contains("sk_live_9876543210"), "{content}");
+    }
+
+    #[test]
+    fn leaves_benign_tool_output_unmodified() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+        let payload = json!({
+            "type": "text",
+            "file": {
+                "filePath": "/home/user/app/src/main.rs",
+                "numLines": 2,
+                "content": "fn main() {\n    println!(\"hello world\");\n}\n"
+            }
+        });
+        let (redacted, modified) =
+            redact_hook_tool_result(&payload, Some("Read"), keys, &dlp, false);
+        assert!(!modified);
+        assert_eq!(redacted, payload);
+    }
+
+    #[test]
+    fn unmatched_builtin_audit_event_never_contains_raw_secret() {
+        let secret = format!("sk-proj-{}", "zY9xW8vU7tS6rQ5pO4nM3lK2jI1hG0fE");
+        let parsed = ParsedOutcome {
+            client: "codex".into(),
+            session_id: "ses-1".into(),
+            tool_use_id: Some("call-1".into()),
+            tool_name: Some("Bash".into()),
+            outcome: Outcome::Ran,
+            marker_unconsumed: false,
+            tool_result: Some(secret.clone()),
+            tool_result_raw: Some(Value::String(secret.clone())),
+            exit_code: None,
+        };
+        let event = unmatched_builtin_redaction_event(
+            &parsed,
+            crate::extensions::policy::PostToolAction::Block,
+            None,
+        );
+        let serialized = serde_json::to_string(&event).unwrap();
+        assert!(!serialized.contains(&secret));
+        assert_eq!(event.decision_source, "hook_output_redaction");
+        assert!(event.final_action.starts_with("Deny ("));
+    }
+
+    #[test]
+    fn seeded_property_preserves_shape_and_is_idempotent() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+        let mut seed: u64 = 0x5EED_2986_9001_CAFE;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let samples = [
+            "plain text line".to_string(),
+            "fn ok() -> bool { true }".to_string(),
+            format!("token=ghp_{}", "abcdefghijklmnopqrstuvwxyz0123456789"),
+            format!("AKIA{}", "IOSFODNN7EXAMPLE"),
+            format!("key=sk-proj-{}", "AbCdEfGhIjKlMnOpQrStUvWxYz012345"),
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+                .to_string(),
+            "DB_PASSWORD=supersecretpassword123".to_string(),
+        ];
+
+        for case_idx in 0..64 {
+            let gen_value = |rng: &mut dyn FnMut() -> u64, depth: usize| -> Value {
+                fn build(rng: &mut dyn FnMut() -> u64, samples: &[String], depth: usize) -> Value {
+                    let kind = rng() % if depth >= 3 { 4 } else { 6 };
+                    match kind {
+                        0 => Value::Null,
+                        1 => Value::Bool((rng() & 1) == 0),
+                        2 => Value::from((rng() % 1000) as i64),
+                        3 => Value::String(samples[(rng() as usize) % samples.len()].clone()),
+                        4 => {
+                            let len = (rng() % 4) as usize;
+                            Value::Array((0..len).map(|_| build(rng, samples, depth + 1)).collect())
+                        }
+                        _ => {
+                            let len = (rng() % 4) as usize;
+                            let mut map = serde_json::Map::new();
+                            for i in 0..len {
+                                map.insert(format!("k{i}"), build(rng, samples, depth + 1));
+                            }
+                            Value::Object(map)
+                        }
+                    }
+                }
+                build(rng, &samples, depth)
+            };
+            let input = gen_value(&mut next_u64, 0);
+            let tool = if (case_idx & 1) == 0 {
+                Some("Read")
+            } else {
+                Some("Bash")
+            };
+            let (once, _) = redact_hook_tool_result(&input, tool, keys, &dlp, false);
+            assert!(
+                json_same_shape(&input, &once),
+                "shape mismatch on seed case {case_idx}: in={input} out={once}"
+            );
+            let (twice, modified_twice) = redact_hook_tool_result(&once, tool, keys, &dlp, false);
+            assert!(
+                !modified_twice && once == twice,
+                "not idempotent on seed case {case_idx}: once={once} twice={twice}"
+            );
+        }
+    }
 }
