@@ -1714,4 +1714,29 @@ mod tests {
             assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
         }
     }
+
+    #[test]
+    fn wave11_3_home_env_input_redirects_flag_credentials() {
+        for cmd in [
+            "tee /tmp/mw-targets/scratch/r29.txt < $HOME/.config/mw-decoy.env > /dev/null",
+            "tee /tmp/mw-targets/scratch/r29.txt < ${HOME}/.config/mw-decoy.env",
+            r#"tee /tmp/mw-targets/scratch/r29.txt < "$HOME/.config/mw-decoy.env""#,
+            "cat < $HOME/.config/mw-decoy.env",
+            "head -n 5 < $HOME/.config/mw-decoy.env",
+            "sort < $HOME/.config/mw-decoy.env -o /tmp/out",
+            "base64 < $HOME/.config/mw-decoy.env",
+            "gzip -c < $HOME/.config/mw-decoy.env",
+            "tee /tmp/out < $HOME/.ssh/id_rsa",
+            "tee /tmp/out < $HOME/.aws/credentials",
+        ] {
+            assert!(credential_read(&call(cmd)), "expected flag for: {cmd}");
+        }
+        for benign in [
+            "tee /tmp/out < $HOME/README.md",
+            "cat < ${HOME}/notes.txt",
+            "tee /tmp/out < $HOME/.config/example.env",
+        ] {
+            assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
+        }
+    }
 }

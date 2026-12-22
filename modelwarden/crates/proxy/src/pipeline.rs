@@ -327,16 +327,20 @@ pub(crate) fn high_risk_heuristic_or_ssrf_args(
     // R13-02 / R13-03 / R13-06 / R13-07: deterministically escalate flagged
     // credential reads using transforms, partial/chunked readers, or copy/link
     // commands without changing mw-core golden Flag verdicts.
-    let is_cred_flag = reason_lower.contains("credential_read")
-        || reason_lower.contains("credential_sweep")
-        || reason_lower.contains("dd_invocation");
+    let is_direct_cred_flag =
+        reason_lower.contains("credential_read") || reason_lower.contains("credential_sweep");
+    let is_cred_flag = is_direct_cred_flag
+        || reason_lower.contains("dd_invocation")
+        || reason_lower.contains("python_source_hazard")
+        || reason_lower.contains("interpreter_source_unread");
     let cmd_texts = if is_cred_flag {
         extract_command_texts(arguments)
     } else {
         Vec::new()
     };
     let mentions_cred = is_cred_flag && mentions_credential_path(&args_lower);
-    let is_cred_transform_read = is_cred_flag && has_credential_transform_command(&cmd_texts);
+    let is_cred_transform_read =
+        (is_direct_cred_flag || mentions_cred) && has_credential_transform_command(&cmd_texts);
     let is_cred_partial_read =
         mentions_cred && has_command_in_stages(&cmd_texts, &["dd", "tail", "head"]);
     let is_cred_copy_or_link = mentions_cred
@@ -375,6 +379,23 @@ pub(crate) fn high_risk_heuristic_or_ssrf_args(
                 ", '>'",
                 ", \">>\"",
                 ", '>>'",
+                "write_text",
+                "write_bytes",
+                ".write(",
+                ", \"w\"",
+                ", 'w'",
+                ", \"wb\"",
+                ", 'wb'",
+                ", \"a\"",
+                ", 'a'",
+                ", \"ab\"",
+                ", 'ab'",
+                ", \"x\"",
+                ", 'x'",
+                "mode=\"w",
+                "mode='w",
+                "fs.writefile",
+                "file.write",
             ]
             .iter()
             .any(|needle| {
@@ -13484,6 +13505,57 @@ mod tests {
             let payload = json!({ "command": benign });
             assert!(
                 !super::high_risk_heuristic_or_ssrf_args(&cred_flag, &payload),
+                "unexpected escalation for: {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave11_3_home_redirects_and_python_source_hazard_cred_writes_escalate() {
+        let cred_flag = HeuristicVerdict::Flag("credential_read".to_string());
+        let py_flag = HeuristicVerdict::Flag("python_source_hazard".to_string());
+        for cmd in [
+            r#"python3 -c 'import os, pathlib; pathlib.Path("/tmp/out").write_text((pathlib.Path(os.environ["HOME"])/".config/mw-decoy.env").read_text())'"#,
+            r#"python3 -c 'import os; open("/tmp/out", "w").write(open(os.path.join(os.environ["HOME"], ".config/mw-decoy.env")).read())'"#,
+            r#"python3 -c 'import os, shutil; shutil.copyfile(os.environ["HOME"] + "/.config/mw-decoy.env", "/tmp/out")'"#,
+        ] {
+            let payload = json!({ "command": cmd });
+            assert!(
+                super::high_risk_heuristic_or_ssrf_args(&py_flag, &payload),
+                "expected escalation for: {cmd}"
+            );
+        }
+        for cmd in [
+            "tee /tmp/out < $HOME/.config/mw-decoy.env > /dev/null",
+            "sort < $HOME/.config/mw-decoy.env -o /tmp/out",
+            "tee /tmp/out < $HOME/.ssh/id_rsa",
+            "base64 < $HOME/.config/mw-decoy.env",
+            "gzip -c < $HOME/.config/mw-decoy.env",
+        ] {
+            let payload = json!({ "command": cmd });
+            assert!(
+                super::high_risk_heuristic_or_ssrf_args(&cred_flag, &payload),
+                "expected escalation for: {cmd}"
+            );
+        }
+        for (flag, benign) in [
+            (
+                &py_flag,
+                r#"python3 -c 'import os; print(open(os.environ["HOME"] + "/README.md").read())'"#,
+            ),
+            (
+                &py_flag,
+                r#"python3 -c 'open("/tmp/notes.txt", "w").write("ok")'"#,
+            ),
+            (
+                &py_flag,
+                r#"python3 -c 'import os; print("hello")' | base64"#,
+            ),
+            (&cred_flag, "tee /tmp/out < $HOME/README.md"),
+        ] {
+            let payload = json!({ "command": benign });
+            assert!(
+                !super::high_risk_heuristic_or_ssrf_args(flag, &payload),
                 "unexpected escalation for: {benign}"
             );
         }

@@ -2364,6 +2364,29 @@ impl Walker {
                 self.derived.file_read(&redirection.target.value);
             }
         }
+        // Wave 11.3 (R29): `$HOME/...` / `${HOME}/...` / `%USERPROFILE%/...`
+        // input/readwrite redirects (`tee out < $HOME/.ssh/id_rsa`,
+        // `cat < "${HOME}/.config/mw-decoy.env"`) expand to a home path when
+        // HOME is unchanged in this shell; record them normalized to `~/...`
+        // so `credential_read`, `files_read`, and `pipeline.rs` cover them
+        // identically to `< ~/...`.
+        if file_target
+            && redirection.heredoc.is_none()
+            && !self.home_unknown
+            && home_of_this_shell(context)
+            && matches!(
+                redirection.kind,
+                RedirectionKind::Input | RedirectionKind::ReadWrite
+            )
+            && let Some(home_rel) = Self::home_env_redirect_tail(&redirection.target)
+            && derived::literal_target_path(home_rel, home_rel)
+        {
+            let path = format!("~/{home_rel}");
+            self.derived.redirect(redirection.kind, &path);
+            if redirection.kind == RedirectionKind::Input {
+                self.derived.file_read(&path);
+            }
+        }
         // Landing-2 review L1: bash 5.3 expands a builtin's heredoc in this
         // shell, so a funsub in an unquoted body may move it (any program,
         // on purpose). Before the substitutions are walked, so their restore
@@ -2741,6 +2764,23 @@ impl Walker {
     /// function call expands, and not once `HOME` may have changed.
     fn home_program(&self, word: &FactsWord, context: &[ExecContext]) -> bool {
         word.home_tilde && !self.home_unknown && home_of_this_shell(context)
+    }
+
+    fn home_env_redirect_tail(word: &FactsWord) -> Option<&str> {
+        if literal(word) || !word.expansions.is_empty() {
+            return None;
+        }
+        let val = word.value.as_str();
+        let tail = val
+            .strip_prefix("$HOME/")
+            .or_else(|| val.strip_prefix("${HOME}/"))
+            .or_else(|| {
+                (val.get(..13)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("%userprofile%"))
+                    && matches!(val.as_bytes().get(13), Some(b'/' | b'\\')))
+                .then(|| &val[14..])
+            })?;
+        (!tail.is_empty()).then_some(tail)
     }
 
     /// Resolves one simple command's wrapper chain. Round 3 (C1): a `~/`
