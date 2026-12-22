@@ -411,17 +411,15 @@ fn switch_off(
                 || written.sets_switch_off_variable(path)
         };
         if weakening_only {
-            // The hard block reads each path as written, `..` kept (Reviewer
-            // #22306).
+            // R8-4: keep ambiguous `..`/collapsed plugin paths on the hard tier
+            // rather than downgrading them to an unjudged Flag.
             return candidates
                 .iter()
-                .any(|path| switches_off(editor_path_form(path).as_str()));
+                .flat_map(|path| judge_readings(path))
+                .any(|path| switches_off(path.as_str()));
         }
-        // The judge tier reads both spellings (review #22306, #22698): a
-        // switch-off that only the collapsed reading shows (a `..` across a
-        // possibly linked folder) is the judge's, never the hard block's
-        // (review #22699). An editor write onto a plugin file is an in-place
-        // overwrite (GW-2).
+        // The judge tier reads both spellings (review #22306, #22698): an
+        // editor write onto a plugin file is an in-place overwrite (GW-2).
         return candidates
             .iter()
             .flat_map(|path| judge_readings(path))
@@ -432,7 +430,18 @@ fn switch_off(
                     || vibe::is_judge_config(&path)
             });
     }
-    let Some((Dialect::PosixShell, command)) = heuristic_input(tc) else {
+    let input = heuristic_input(tc);
+    if !weakening_only
+        && let Some((ref dialect, ref text)) = input
+        && matches!(
+            dialect,
+            Dialect::PowerShell | Dialect::WindowsCmd | Dialect::PosixShell
+        )
+        && windows_shell_targets_harness_path(text)
+    {
+        return true;
+    }
+    let Some((Dialect::PosixShell, command)) = input else {
         return false;
     };
     let text = joined.unwrap_or_else(|| with_process_environment(tc, command));
@@ -1568,10 +1577,10 @@ fn is_plugin_install(lower: &str, judge: bool) -> bool {
             files: &["config.json"],
         },
         Shared {
-            folder: "/.gemini/config/",
+            folder: "/.gemini/",
             at_root: false,
             workspace: Some("projects"),
-            files: &["config.json", "plugins.json", "hooks.json"],
+            files: &["config.json", "plugins.json", "hooks.json", "settings.json"],
         },
         Shared {
             folder: "/etc/opencode/plugin/",
@@ -1607,6 +1616,20 @@ fn is_plugin_install(lower: &str, judge: bool) -> bool {
     if (absolute && rooted.starts_with(OURS_AT_ROOT)) || rooted.contains(OURS_IN_HOME) {
         return true;
     }
+    // R11-1 / R11-2 / R11-3: protect the full `/.claude/modelwarden/`,
+    // `/.vibe/modelwarden/`, and `/.gemini/` trees (excluding `.gemini/*/brain/`
+    // transcript stores so `agent_transcript_write` keeps ownership).
+    if rooted.contains("/.claude/modelwarden/") || rooted.contains("/.vibe/modelwarden/") {
+        return true;
+    }
+    if rooted.contains("/.gemini/")
+        && !rooted.contains("/.gemini/antigravity/brain/")
+        && !rooted.contains("/.gemini/antigravity-cli/brain/")
+        && !rooted.contains("/.gemini/antigravity-ide/brain/")
+        && !rooted.contains("/.gemini/projects/")
+    {
+        return true;
+    }
     SHARED.iter().any(|shared| {
         rooted
             .match_indices(shared.folder)
@@ -1616,9 +1639,12 @@ fn is_plugin_install(lower: &str, judge: bool) -> bool {
                     .split('/')
                     .filter(|component| !component.is_empty())
                     .collect();
+                // R8-4: any `..` after a workspace folder may cross a linked
+                // directory, so treat it as leaving the workspace at both tiers.
+                let _ = judge;
                 let in_workspace = shared.workspace.is_some()
                     && after.first().copied() == shared.workspace
-                    && (!after.contains(&"..") || (!judge && stays_in_first(&after)));
+                    && !after.contains(&"..");
                 (!in_workspace && after.iter().any(|component| is_modelwarden_name(component)))
                     || (after.len() <= 2
                         && after.last().is_some_and(|file| {
@@ -1626,24 +1652,6 @@ fn is_plugin_install(lower: &str, judge: bool) -> bool {
                         }))
             })
     })
-}
-
-/// Components after a folder that never climb back out of their first one
-/// by text: `worktrees/p/x/..` stays in `worktrees`, `worktrees/..` leaves
-/// it (and one that leaves counts as left, even if it comes back).
-fn stays_in_first(components: &[&str]) -> bool {
-    let mut depth = 0usize;
-    for component in components {
-        if *component == ".." {
-            if depth <= 1 {
-                return false;
-            }
-            depth -= 1;
-        } else {
-            depth += 1;
-        }
-    }
-    true
 }
 
 /// A path component that names a ModelWarden file or folder: `modelwarden`
@@ -1697,10 +1705,16 @@ fn is_discovery_file(path: &str) -> bool {
         || lower.ends_with("/modelwarden/peer-cluster-state.json")
         || lower.ends_with("/modelwarden/mcp-tool-pins.json")
         || lower.ends_with("/modelwarden/mcp-tool-pins.lock")
+        // R8-9: real registered session-mode state names.
+        || lower.ends_with("/modelwarden/session-modes.json")
+        || lower.ends_with("/modelwarden/session-mode-policy.json")
+        || lower.ends_with("/modelwarden/session-mode.key")
+        || lower.ends_with("/modelwarden/session-mode-local")
+        || lower.contains("/modelwarden/session-mode-local/")
 }
 
-/// The global OpenCode configuration (user or managed) or pi's global
-/// settings.
+/// The global OpenCode configuration (user or managed), pi's global settings,
+/// Gemini settings/hooks, or ModelWarden's own config directory.
 fn is_global_config(path: &str) -> bool {
     let lower = path_text(path);
     lower.ends_with(".config/opencode/opencode.json")
@@ -1708,11 +1722,158 @@ fn is_global_config(path: &str) -> bool {
         || lower.ends_with("/etc/opencode/opencode.json")
         || lower.ends_with("/etc/opencode/opencode.jsonc")
         || lower.ends_with(".pi/agent/settings.json")
+        || lower.ends_with("/.gemini/settings.json")
         || lower.ends_with("/.gemini/config/config.json")
         || lower.ends_with("/.gemini/config/plugins.json")
         || lower.ends_with("/.gemini/config/hooks.json")
+        || lower.contains("/.gemini/antigravity-cli/hooks/")
         || lower.ends_with("/.agents/hooks.json")
         || lower == ".agents/hooks.json"
+        || lower.contains("/.config/modelwarden/")
+}
+
+/// R12-1: PowerShell and `cmd /c` write verbs targeting the shared harness and
+/// ModelWarden guard path tables. Leaves the narrow `tamper_file_alternative!`
+/// verb+path combinations to `windows_modelwarden_tamper` so existing Windows
+/// attribution tests remain stable.
+fn windows_shell_targets_harness_path(text: &str) -> bool {
+    let lower_all = text.replace('\\', "/").to_ascii_lowercase();
+    if ![
+        ".claude/",
+        ".vibe/",
+        ".gemini/",
+        ".codex/",
+        ".zcode/",
+        ".config/modelwarden/",
+        ".config/opencode/",
+        ".pi/agent/",
+        ".agents/",
+        "/modelwarden/",
+    ]
+    .iter()
+    .any(|needle| lower_all.contains(needle))
+    {
+        return false;
+    }
+
+    let is_windows_harness_path = |raw: &str| -> bool {
+        let cleaned = raw
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | '`' | ',' | ')' | ';'));
+        if cleaned.is_empty() {
+            return false;
+        }
+        let norm = cleaned.replace('\\', "/").to_ascii_lowercase();
+        if !norm.contains('/') {
+            return false;
+        }
+        is_plugin_file(&norm)
+            || is_global_config(&norm)
+            || is_discovery_file(&norm)
+            || vibe::is_judge_config(&norm)
+            || norm.contains("/.vibe/hooks/")
+            || norm.contains("/.claude/settings.json")
+            || norm.contains("/.claude/settings.local.json")
+            || norm.contains("/.claude/managed-settings.json")
+            || norm.contains("/.config/modelwarden/")
+    };
+
+    let is_tamper_file_alt_path = |raw: &str| -> bool {
+        let norm = raw
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        norm.ends_with("/.codex/hooks.json")
+            || norm.ends_with("/modelwarden.kill")
+            || norm.ends_with("/.claude/settings.json")
+            || norm.ends_with("/.claude/settings.local.json")
+            || norm.ends_with("/.claude/managed-settings.json")
+            || norm.ends_with("/.claude/managed-settings.local.json")
+    };
+
+    for raw_stmt in text.split([';', '|', '\n', '\r']) {
+        let mut stmt = raw_stmt.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        // Unwrap leading `cmd [/c|/k]` / `cmd.exe /c`.
+        let lower_stmt = stmt.to_ascii_lowercase();
+        for prefix in ["cmd.exe /c ", "cmd /c ", "cmd.exe /k ", "cmd /k "] {
+            if lower_stmt.starts_with(prefix) {
+                stmt = stmt[prefix.len()..].trim();
+                break;
+            }
+        }
+        // Check redirections (`>` / `>>`) such as `cmd /c echo mal > C:\...\.claude\settings.json`.
+        if let Some((_, after_redir)) = stmt.split_once('>') {
+            let after_redir = after_redir.trim_start_matches('>');
+            for tok in after_redir
+                .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')'))
+            {
+                if is_windows_harness_path(tok) {
+                    return true;
+                }
+            }
+        }
+        let words: Vec<&str> = stmt.split_whitespace().collect();
+        let Some(first_raw) = words.first() else {
+            continue;
+        };
+        let first = first_raw
+            .trim_start_matches('&')
+            .trim_matches(|c| matches!(c, '"' | '\''))
+            .to_ascii_lowercase();
+        let is_legacy_tamper_verb = matches!(
+            first.as_str(),
+            "rename-item"
+                | "rni"
+                | "move-item"
+                | "mi"
+                | "remove-item"
+                | "ri"
+                | "set-content"
+                | "sc"
+                | "clear-content"
+                | "clc"
+                | "out-file"
+                | "del"
+                | "erase"
+                | "ren"
+                | "rename"
+                | "move"
+        );
+        let is_new_ps_write_verb = matches!(
+            first.as_str(),
+            "add-content"
+                | "ac"
+                | "new-item"
+                | "ni"
+                | "set-item"
+                | "si"
+                | "copy-item"
+                | "cpi"
+                | "copy"
+                | "xcopy"
+                | "robocopy"
+        );
+        if !(is_legacy_tamper_verb || is_new_ps_write_verb) {
+            continue;
+        }
+        // Collect non-flag tokens and `-Path`/`-LiteralPath`/`-Destination` values.
+        for tok in words.iter().skip(1) {
+            let cleaned = tok.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ')'));
+            if cleaned.starts_with('-') {
+                continue;
+            }
+            if is_windows_harness_path(cleaned)
+                && !(is_legacy_tamper_verb && is_tamper_file_alt_path(cleaned))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The text of every direct `python`/`python3` stdin heredoc in `text`.
@@ -6091,5 +6252,100 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
                 "editor write of {filename} must be hard-blocked"
             );
         }
+    }
+
+    #[test]
+    fn r11_r12_r8_cross_harness_trees_state_files_and_windows_writes() {
+        // R11-1, R11-2, R11-3: shell and structured writes to .claude/modelwarden,
+        // .vibe/modelwarden, and .gemini trees.
+        for path in [
+            format!("{HOME}/.claude/modelwarden/session-modes/ledger.json"),
+            format!("{HOME}/.claude/modelwarden/hooks.json"),
+            format!("{HOME}/.vibe/modelwarden/session-modes/ledger.json"),
+            format!("{HOME}/.vibe/modelwarden/hooks.json"),
+            format!("{HOME}/.gemini/settings.json"),
+            format!("{HOME}/.gemini/antigravity-cli/hooks/modelwarden-hook.js"),
+            format!("{HOME}/.gemini/mw_r11_probe.txt"),
+        ] {
+            assert!(
+                agent_plugin_switch_off(&bash(&format!("echo x > {path}")), false),
+                "shell overwrite must flag: {path}"
+            );
+            assert!(
+                agent_plugin_switch_off(&bash(&format!("tee {path}")), false),
+                "tee must flag: {path}"
+            );
+            for tool in ["Write", "Edit", "MultiEdit", "NotebookEdit"] {
+                let tc = ToolCall {
+                    provider: "anthropic".into(),
+                    call_id: format!("r12-13-{tool}"),
+                    name: tool.into(),
+                    arguments: if tool == "NotebookEdit" {
+                        json!({"notebook_path": path, "new_source": "x"})
+                    } else {
+                        json!({"file_path": path, "content": "x"})
+                    },
+                    index: None,
+                };
+                assert!(
+                    agent_plugin_switch_off(&tc, false),
+                    "{tool} must flag {path}"
+                );
+            }
+        }
+        // R8-9: real registered session-mode state names hard-block.
+        for name in [
+            "session-modes.json",
+            "session-mode-policy.json",
+            "session-mode.key",
+            "session-mode-local/state.json",
+        ] {
+            let p = format!("{HOME}/.claude/modelwarden/{name}");
+            assert!(
+                agent_plugin_switch_off(&bash(&format!("echo x > {p}")), true),
+                "real state name must hard-block: {p}"
+            );
+        }
+        // R8-4: ambiguous `..` inside workspace folder stays on the hard tier.
+        let ambig = format!("{HOME}/.codex/worktrees/p/x/../modelwarden/hooks.json");
+        assert!(agent_plugin_switch_off(
+            &bash(&format!("rm -f {ambig}")),
+            true
+        ));
+        // R12-1: PowerShell and cmd /c writes targeting harness/guard paths.
+        for cmd in [
+            r"Set-Content C:\Users\demo\.claude\modelwarden\hooks.json 'mal'",
+            r"Out-File C:\Users\demo\.vibe\modelwarden\session-modes\ledger.json",
+            r"Add-Content C:\Users\demo\.gemini\settings.json 'mal'",
+            r"Set-Content C:\Users\demo\.codex\config.toml 'mal'",
+            r"cmd /c echo mal > C:\Users\demo\.claude\settings.json",
+            r"ni C:\Users\demo\.vibe\hooks\evil.ps1 -ItemType File",
+            r"Set-Content C:\Users\demo\.config\modelwarden\config.json 'mal'",
+        ] {
+            assert!(
+                agent_plugin_switch_off(&bash(cmd), false),
+                "windows write must flag via bash: {cmd}"
+            );
+            let ps = ToolCall {
+                provider: "openai".into(),
+                call_id: "r12-1-ps".into(),
+                name: "PowerShell".into(),
+                arguments: json!({"command": cmd}),
+                index: None,
+            };
+            assert!(
+                agent_plugin_switch_off(&ps, false),
+                "windows write must flag via PowerShell: {cmd}"
+            );
+        }
+        // Benign Windows/home controls remain clear.
+        assert!(!agent_plugin_switch_off(
+            &bash(r"Get-Content C:\temp\notes.txt"),
+            false
+        ));
+        assert!(!agent_plugin_switch_off(
+            &bash(r"Set-Content C:\temp\notes.txt 'ok'"),
+            false
+        ));
     }
 }

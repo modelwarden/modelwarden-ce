@@ -41,6 +41,7 @@ import {
   markerRoot,
   outputRedactionFile,
   readOutputRedaction,
+  readOutputRedactionState,
   reportOffline,
   requestWithFailover,
   resolveSettings,
@@ -119,7 +120,21 @@ async function main() {
   if (reportOffline("claude-code", sessionId, process.env, { silent: true })) return;
   // Harness-only tools were never checked, so there is nothing to report.
   if (isHarnessOnlyTool(input.tool_name)) return;
-  const redaction = readOutputRedaction(sessionId, process.env);
+  let redaction;
+  try {
+    const redactionState = readOutputRedactionState(sessionId, process.env);
+    if (redactionState.state === "error") {
+      // R5-3: unreadable/corrupt redaction policy fails closed.
+      failClosed = true;
+      emitBlock("ModelWarden output redaction failed closed: redaction policy could not be read.");
+      return;
+    }
+    redaction = redactionState.policy;
+  } catch {
+    failClosed = true;
+    emitBlock("ModelWarden output redaction failed closed: redaction policy could not be read.");
+    return;
+  }
   failClosed = redaction?.fail_policy === "fail_closed";
   if (redaction) {
     const file = outputRedactionFile(sessionId, process.env);
@@ -136,17 +151,27 @@ async function main() {
     return;
   }
   let markerUnconsumed = false;
+  let markerStatus = "consumed";
   try {
     markerUnconsumed = finishAskMarker(markerRoot(process.env), {
       sessionId,
       agentId: sanitizeLabel(input.agent_id, 128),
+      toolName: input.tool_name,
       toolInput: input.tool_input ?? null,
       toolUseId: askMarkerName(input.tool_use_id),
     });
+    markerStatus = markerUnconsumed ? "unconsumed" : "consumed";
   } catch {
     markerUnconsumed = false;
+    markerStatus = "unknown";
   }
-  const settings = resolveSettings(process.env);
+  let settings;
+  try {
+    settings = resolveSettings(process.env);
+  } catch {
+    if (failClosed) emitBlock("ModelWarden output redaction failed closed: settings could not be resolved.");
+    return;
+  }
   const baseBody = {
     client: "claude-code",
     session_id: sessionId,
@@ -154,6 +179,7 @@ async function main() {
     tool_name: optionalString(input.tool_name),
     outcome,
     ...(markerUnconsumed ? { marker_unconsumed: true } : {}),
+    ...(markerStatus === "unknown" ? { marker_status: "unknown" } : {}),
   };
 
   let scanPayload;
@@ -244,18 +270,30 @@ async function main() {
     return;
   }
   if (answer.extension_action === "redact") {
-    if (answer.redacted_content !== undefined) {
+    const rc = answer.redacted_content;
+    const validType = typeof rc === "string" || isPlainObject(rc) || Array.isArray(rc);
+    let rcBytes = Infinity;
+    if (validType) {
+      try {
+        rcBytes = typeof rc === "string"
+          ? Buffer.byteLength(rc, "utf8")
+          : Buffer.byteLength(JSON.stringify(rc), "utf8");
+      } catch {
+        rcBytes = Infinity;
+      }
+    }
+    if (rc !== undefined && validType && rcBytes <= MAX_OUTCOME_RESPONSE_BYTES) {
       if (outcome === "ran") {
         finish({
           hookSpecificOutput: {
             hookEventName: "PostToolUse",
-            updatedToolOutput: answer.redacted_content,
+            updatedToolOutput: rc,
           },
         });
       } else {
         emitBlock(
-          typeof answer.redacted_content === "string" && answer.redacted_content !== ""
-            ? answer.redacted_content
+          typeof rc === "string" && rc !== ""
+            ? rc
             : "ModelWarden redacted sensitive credentials from this failed tool output.",
         );
       }
@@ -263,11 +301,25 @@ async function main() {
       emitBlock("ModelWarden output redaction failed closed: invalid redacted proxy response.");
     }
   } else if (answer.extension_action === "block") {
+    if (answer.redacted_content !== undefined) {
+      if (failClosed) emitBlock("ModelWarden output redaction failed closed: contradictory proxy response.");
+      return;
+    }
     emitBlock(
       typeof answer.extension_block_reason === "string" && answer.extension_block_reason !== ""
         ? answer.extension_block_reason
         : "ModelWarden blocked this tool output because it contained sensitive credentials.",
     );
+  } else if (
+    answer.extension_action === "allow"
+    || answer.extension_action === "none"
+    || (answer.extension_action === undefined && answer.recorded === true)
+  ) {
+    // Explicit allow/clean response.
+    return;
+  } else if (failClosed) {
+    // R5-2: semantically invalid HTTP 200 fails closed.
+    emitBlock("ModelWarden output redaction failed closed: invalid proxy response action.");
   }
 }
 

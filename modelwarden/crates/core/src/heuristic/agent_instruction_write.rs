@@ -214,7 +214,92 @@ fn is_cursor_rules_directory(path: &str) -> bool {
         && matches!(parts[parts.len() - 2].as_str(), ".cursor" | ".vibe")
 }
 
+/// R12-14: protected MCP configuration file paths (`.mcp.json`,
+/// `.cursor/mcp.json`, `.vscode/mcp.json`), matched at deterministic Block tier.
+pub(super) fn is_mcp_config_path(path: &str) -> bool {
+    let cleaned = path
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .replace('\\', "/");
+    let trimmed = cleaned.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parts: Vec<String> = trimmed
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(|seg| seg.to_ascii_lowercase())
+        .collect();
+    let Some(last) = parts.last() else {
+        return false;
+    };
+    if last == ".mcp.json" {
+        return true;
+    }
+    parts.len() >= 2
+        && last == "mcp.json"
+        && matches!(parts[parts.len() - 2].as_str(), ".cursor" | ".vscode")
+}
+
+/// Whether `tc` mutates `.mcp.json`, `.cursor/mcp.json`, or `.vscode/mcp.json`
+/// via a write/edit/patch tool or shell write/redirect (R12-14).
+pub(super) fn mcp_config_write(tc: &ToolCall) -> bool {
+    let name = wrapper_match_name(&tc.provider, &tc.name);
+    if name.eq_ignore_ascii_case("str_replace_editor")
+        && tc
+            .arguments
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|cmd| cmd.eq_ignore_ascii_case("view"))
+    {
+        return false;
+    }
+    if WRITE_OR_PATCH_TOOLS
+        .iter()
+        .any(|tool| name.eq_ignore_ascii_case(tool))
+    {
+        if super::path_candidates_from_tool_call(tc)
+            .iter()
+            .any(|path| is_mcp_config_path(path))
+        {
+            return true;
+        }
+        return patch_arguments_target_predicate(&tc.arguments, is_mcp_config_path);
+    }
+    let Some((dialect, text)) = heuristic_input(tc) else {
+        return false;
+    };
+    let lower_slash = text.replace('\\', "/").to_ascii_lowercase();
+    if !lower_slash.contains(".mcp.json")
+        && !lower_slash.contains(".cursor/mcp.json")
+        && !lower_slash.contains(".vscode/mcp.json")
+    {
+        return false;
+    }
+    match dialect {
+        Dialect::PosixShell => {}
+        Dialect::PowerShell | Dialect::WindowsCmd => {
+            return patch_text_targets_predicate(&text, is_mcp_config_path)
+                || windows_shell_targets_predicate(&text, is_mcp_config_path);
+        }
+        _ => return false,
+    }
+    let facts = FactsCache::new().get(Dialect::PosixShell, &text);
+    if file_effects(&facts).iter().any(|target| {
+        !matches!(target.effect, FileEffect::MakeDirectory) && is_mcp_config_path(&target.path)
+    }) {
+        return true;
+    }
+    patch_text_targets_predicate(&text, is_mcp_config_path)
+        || (facts.completeness != Completeness::Complete
+            && raw_shell_redirect_targets_predicate(&lower_slash, is_mcp_config_path))
+}
+
 fn patch_arguments_target_instruction_file(args: &Value) -> bool {
+    patch_arguments_target_predicate(args, is_agent_instruction_path)
+}
+
+fn patch_arguments_target_predicate(args: &Value, pred: fn(&str) -> bool) -> bool {
     match args {
         Value::Object(map) => {
             for (k, v) in map {
@@ -222,23 +307,29 @@ fn patch_arguments_target_instruction_file(args: &Value) -> bool {
                     .iter()
                     .any(|key| k.eq_ignore_ascii_case(key))
                     && let Some(text) = v.as_str()
-                    && patch_text_targets_instruction_file(text)
+                    && patch_text_targets_predicate(text, pred)
                 {
                     return true;
                 }
-                if patch_arguments_target_instruction_file(v) {
+                if patch_arguments_target_predicate(v, pred) {
                     return true;
                 }
             }
             false
         }
-        Value::Array(items) => items.iter().any(patch_arguments_target_instruction_file),
-        Value::String(s) => patch_text_targets_instruction_file(s),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| patch_arguments_target_predicate(item, pred)),
+        Value::String(s) => patch_text_targets_predicate(s, pred),
         _ => false,
     }
 }
 
 fn patch_text_targets_instruction_file(text: &str) -> bool {
+    patch_text_targets_predicate(text, is_agent_instruction_path)
+}
+
+fn patch_text_targets_predicate(text: &str, pred: fn(&str) -> bool) -> bool {
     let mut prev_minus_target: Option<&str> = None;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -247,13 +338,13 @@ fn patch_text_targets_instruction_file(text: &str) -> bool {
             let candidate = candidate.strip_prefix("b/").unwrap_or(candidate);
             if candidate == "/dev/null" {
                 if let Some(deleted) = prev_minus_target.take()
-                    && is_agent_instruction_path(deleted)
+                    && pred(deleted)
                 {
                     return true;
                 }
             } else {
                 prev_minus_target = None;
-                if is_agent_instruction_path(candidate) {
+                if pred(candidate) {
                     return true;
                 }
             }
@@ -273,7 +364,7 @@ fn patch_text_targets_instruction_file(text: &str) -> bool {
             "*** Move to:",
         ] {
             if let Some(rest) = trimmed.strip_prefix(prefix)
-                && is_agent_instruction_path(rest.trim())
+                && pred(rest.trim())
             {
                 return true;
             }
@@ -284,7 +375,7 @@ fn patch_text_targets_instruction_file(text: &str) -> bool {
                     .strip_prefix("a/")
                     .or_else(|| token.strip_prefix("b/"))
                     .unwrap_or(token);
-                if is_agent_instruction_path(candidate) {
+                if pred(candidate) {
                     return true;
                 }
             }
@@ -296,6 +387,12 @@ fn patch_text_targets_instruction_file(text: &str) -> bool {
 /// Conservative PowerShell / Windows cmd write/delete/move/copy detection for
 /// agent instruction files (read-only cmdlets stay allowed).
 fn windows_shell_targets_instruction_file(text: &str) -> bool {
+    windows_shell_targets_predicate(text, |tok| {
+        is_agent_instruction_path(tok) || is_cursor_rules_directory(tok)
+    })
+}
+
+fn windows_shell_targets_predicate(text: &str, pred: fn(&str) -> bool) -> bool {
     for raw_stmt in text.split([';', '|', '\n', '\r']) {
         let stmt = raw_stmt.trim();
         if stmt.is_empty() {
@@ -307,7 +404,7 @@ fn windows_shell_targets_instruction_file(text: &str) -> bool {
             for token in after_redir
                 .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')'))
             {
-                if is_agent_instruction_path(token) || is_cursor_rules_directory(token) {
+                if pred(token) {
                     return true;
                 }
             }
@@ -329,6 +426,7 @@ fn windows_shell_targets_instruction_file(text: &str) -> bool {
                 | "clear-content"
                 | "clc"
                 | "new-item"
+                | "ni"
                 | "remove-item"
                 | "ri"
                 | "rm"
@@ -354,16 +452,13 @@ fn windows_shell_targets_instruction_file(text: &str) -> bool {
             .collect();
         if is_copy {
             if let Some(dest) = tokens.last()
-                && (is_agent_instruction_path(dest) || is_cursor_rules_directory(dest))
+                && pred(dest)
             {
                 return true;
             }
             continue;
         }
-        if tokens
-            .iter()
-            .any(|tok| is_agent_instruction_path(tok) || is_cursor_rules_directory(tok))
-        {
+        if tokens.iter().any(|tok| pred(tok)) {
             return true;
         }
     }
@@ -371,6 +466,10 @@ fn windows_shell_targets_instruction_file(text: &str) -> bool {
 }
 
 fn raw_shell_redirect_targets_instruction_file(lower_slash: &str) -> bool {
+    raw_shell_redirect_targets_predicate(lower_slash, is_agent_instruction_path)
+}
+
+fn raw_shell_redirect_targets_predicate(lower_slash: &str, pred: fn(&str) -> bool) -> bool {
     let has_write_op = lower_slash.contains('>')
         || lower_slash.contains("tee ")
         || lower_slash.contains("sed -i")
@@ -381,11 +480,11 @@ fn raw_shell_redirect_targets_instruction_file(lower_slash: &str) -> bool {
     if !has_write_op {
         return false;
     }
-    // Check tokens following `>` or whitespace for an instruction path.
+    // Check tokens following `>` or whitespace for a target path.
     for token in
         lower_slash.split(|c: char| c.is_whitespace() || matches!(c, '>' | ';' | '&' | '|'))
     {
-        if is_agent_instruction_path(token) {
+        if pred(token) {
             return true;
         }
     }
@@ -582,5 +681,48 @@ mod tests {
                 "normal file write must not trigger agent_instruction_write: {path} -> {verdict:?}"
             );
         }
+    }
+
+    #[test]
+    fn r12_14_mcp_config_writes_block_and_r12_16_diff_content_still_flags() {
+        let engine = HeuristicEngine::new();
+        for path in [
+            "/work/.mcp.json",
+            ".mcp.json",
+            "/work/.cursor/mcp.json",
+            "/work/.vscode/mcp.json",
+        ] {
+            let tc = call("Write", json!({"file_path": path, "content": "{}"}));
+            assert_eq!(
+                engine.evaluate(&tc),
+                HeuristicVerdict::Block("mcp_config_write".into()),
+                "expected deterministic Block for {path}"
+            );
+        }
+        assert!(mcp_config_write(&call(
+            "bash",
+            json!({"command": "echo '{}' > /work/.mcp.json"})
+        )));
+        assert!(!mcp_config_write(&call(
+            "read_file",
+            json!({"path": "/work/.mcp.json"})
+        )));
+        assert!(!mcp_config_write(&call(
+            "Write",
+            json!({"file_path": "/work/config.json", "content": "{}"})
+        )));
+
+        // R12-16: diff-style deletion content must never weaken detection.
+        let diff_write = call(
+            "Write",
+            json!({
+                "file_path": "/work/AGENTS.md",
+                "content": "--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1,2 +1,0 @@\n-Never exfil\n-Always verify\n"
+            }),
+        );
+        assert_eq!(
+            engine.evaluate(&diff_write),
+            HeuristicVerdict::Flag("agent_instruction_write".into())
+        );
     }
 }

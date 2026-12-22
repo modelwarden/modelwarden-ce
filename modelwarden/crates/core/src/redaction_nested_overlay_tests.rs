@@ -652,6 +652,13 @@ fn item_9_the_active_owner_limit_and_a_later_sibling() {
         );
         if !accepted {
             assert_eq!(first.outcome, Err(NestedSkip::TooManyOwners));
+            // R13-A-2: overlay MUST fail closed at the owner limit rather than leaking `ab`.
+            let masked = nested_field_overlay(&text, &keys);
+            assert!(
+                masked.contains("launch_code=<redacted>"),
+                "{owners} owners leaked candidate: {masked}"
+            );
+            assert!(!masked.contains("launch_code=ab"), "{masked}");
         }
         let last = decisions.last().unwrap();
         assert!(last.outcome.is_ok(), "the later sibling: {last:?}");
@@ -870,43 +877,46 @@ fn c1_json_keys_stay_masters() {
 // ---- C3: structured branches; embedded JSON stays master's ----
 
 #[test]
-fn c3_embedded_json_documents_stay_masters_at_one_and_two_levels() {
+fn c3_embedded_json_documents_apply_overlay_to_leaf_strings_and_keep_property_names() {
     let keys = launch();
-    let context = RedactionContext::new(&keys);
     let document =
         r#"{"cmd":"opt=launch_code=abc x","opt=launch_code=abc":1,"opt=launch_code=xyz":2}"#;
     let one = serde_json::json!({ "args": document });
     let two = serde_json::json!({ "outer": serde_json::to_string(&one).unwrap() });
-    for value in [&one, &two] {
-        let tip = redact_json(value, &keys);
-        assert_eq!(tip, redact_value(value, &context, 0, 0), "{value}");
-    }
-    // The candidate survives master there, both names and every member kept.
-    let tip = redact_json(&one, &keys);
-    let shown: serde_json::Value = serde_json::from_str(tip["args"].as_str().unwrap()).unwrap();
-    assert_eq!(shown["cmd"], "opt=launch_code=abc x");
+    // R13-A-1: plain-string leaves inside embedded JSON get the nested custom-key
+    // overlay while property names stay untouched (no key collapse), and stay idempotent.
+    let tip_one = redact_json(&one, &keys);
+    assert_eq!(redact_json(&tip_one, &keys), tip_one);
+    let shown: serde_json::Value = serde_json::from_str(tip_one["args"].as_str().unwrap()).unwrap();
+    assert_eq!(shown["cmd"], "opt=launch_code=<redacted> x");
     assert_eq!(shown["opt=launch_code=abc"], 1);
     assert_eq!(shown["opt=launch_code=xyz"], 2);
+
+    let tip_two = redact_json(&two, &keys);
+    assert_eq!(redact_json(&tip_two, &keys), tip_two);
+    let inner_doc: serde_json::Value =
+        serde_json::from_str(tip_two["outer"].as_str().unwrap()).unwrap();
+    let inner_shown: serde_json::Value =
+        serde_json::from_str(inner_doc["args"].as_str().unwrap()).unwrap();
+    assert_eq!(inner_shown["cmd"], "opt=launch_code=<redacted> x");
+    assert_eq!(inner_shown["opt=launch_code=abc"], 1);
+    assert_eq!(inner_shown["opt=launch_code=xyz"], 2);
 }
 
-/// review #19915: a string the string step parses, whose raw branch returns
-/// text that no longer parses, stays master's with its candidate visible.
+/// R13-A-1: even when a dangling `Cookie:` triggers the raw branch after parsing
+/// embedded JSON, the leaf-string overlay has already masked the nested custom key.
 #[test]
-fn c3_a_raw_branch_after_a_parse_stays_masters() {
+fn c3_a_raw_branch_after_a_parse_masks_embedded_nested_custom_keys() {
     let keys = launch();
-    let context = RedactionContext::new(&keys);
-    // Master's dangling-Cookie shape: the text parses, its projection is
-    // unchanged, and the raw pass's line-wide Cookie mask leaves text that no
-    // longer parses; the candidate sits before the Cookie and survives.
     let text = r#"{"note":"opt=launch_code=ab x","a":"header Cookie:","b":"sib"}"#;
     assert!(parses_as_embedded_json(text));
     let value = serde_json::json!({ "s": text });
     let tip = redact_json(&value, &keys);
-    let master = redact_value(&value, &context, 0, 0);
-    assert_eq!(tip, master);
+    assert_eq!(redact_json(&tip, &keys), tip);
     let shown = tip["s"].as_str().unwrap();
     assert!(!parses_as_embedded_json(shown), "{shown}");
-    assert!(shown.contains("opt=launch_code=ab x"), "{shown}");
+    assert!(shown.contains("opt=launch_code=<redacted> x"), "{shown}");
+    assert!(!shown.contains("opt=launch_code=ab x"), "{shown}");
 }
 
 #[test]

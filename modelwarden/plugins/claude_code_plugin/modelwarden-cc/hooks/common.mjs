@@ -20,6 +20,7 @@ import {
   readFileSync,
   readSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   rmdirSync,
@@ -177,11 +178,35 @@ export const LAUNCH_MARKER_LINE = "\nexport MODELWARDEN_LAUNCHED_BY=claude-code\
 export function markLaunchedProcesses(env = process.env) {
   const file = env.CLAUDE_ENV_FILE;
   if (typeof file !== "string" || file === "") return false;
+  const maxEnvBytes = 1024 * 1024;
+  let fd;
   try {
-    appendFileSync(file, LAUNCH_MARKER_LINE, { mode: 0o600 });
+    const flags = (fsConstants.O_RDWR | fsConstants.O_CREAT)
+      | (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+    fd = openSync(file, flags, 0o600);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return false;
+    if (process.platform !== "win32" && typeof process.getuid === "function") {
+      if (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0) return false;
+    }
+    if (stat.size > maxEnvBytes) return false;
+    if (stat.size > 0) {
+      const buf = Buffer.alloc(stat.size);
+      const n = readSync(fd, buf, 0, buf.length, 0);
+      if (buf.subarray(0, n).toString("utf8").includes("export MODELWARDEN_LAUNCHED_BY=claude-code")) {
+        return true;
+      }
+    }
+    const lineBuf = Buffer.from(LAUNCH_MARKER_LINE, "utf8");
+    if (stat.size + lineBuf.length > maxEnvBytes) return false;
+    writeSync(fd, lineBuf, 0, lineBuf.length, stat.size);
     return true;
   } catch {
     return false;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
   }
 }
 
@@ -305,14 +330,47 @@ export function discoveryFilePath(env, platform = process.platform) {
   return base ? path.posix.join(base, "modelwarden", "client.json") : "";
 }
 
+export function canonicalDiscoveryDir(env, platform = process.platform) {
+  const home = firstNonEmpty(env.HOME, env.USERPROFILE);
+  if (platform === "win32") {
+    const appData = firstNonEmpty(env.APPDATA);
+    return appData ? path.win32.join(appData, "modelwarden") : "";
+  }
+  if (platform === "darwin") {
+    return home ? path.posix.join(home, "Library", "Application Support", "modelwarden") : "";
+  }
+  const xdg = firstNonEmpty(env.XDG_CONFIG_HOME);
+  const base = xdg && path.posix.isAbsolute(xdg) ? xdg : home ? path.posix.join(home, ".config") : "";
+  return base ? path.posix.join(base, "modelwarden") : "";
+}
+
+function sameDirectoryPath(a, b, platform) {
+  if (!a || !b) return false;
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const ra = p.resolve(a);
+  const rb = p.resolve(b);
+  if (platform === "win32" ? ra.toLowerCase() !== rb.toLowerCase() : ra !== rb) return false;
+  try {
+    const realA = realpathSync(ra);
+    const realB = realpathSync(rb);
+    return platform === "win32" ? realA.toLowerCase() === realB.toLowerCase() : realA === realB;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * The directory of the owner's session-mode ledger (plan session-modes.md):
- * the directory of `client.json`, where the proxy writes it.
+ * strictly the canonical proxy discovery directory. An ambient
+ * MODELWARDEN_DISCOVERY_FILE pointing outside that directory is refused (R8-1).
  */
 export function sessionModeDir(env, platform = process.platform) {
-  const file = discoveryFilePath(env, platform);
-  if (!file) return "";
-  return platform === "win32" ? path.win32.dirname(file) : path.posix.dirname(file);
+  const canonical = canonicalDiscoveryDir(env, platform);
+  const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
+  if (!explicit) return canonical;
+  if (!canonical) return "";
+  const explicitDir = platform === "win32" ? path.win32.dirname(explicit) : path.posix.dirname(explicit);
+  return sameDirectoryPath(explicitDir, canonical, platform) ? canonical : "";
 }
 
 function ownerModeDir(env, platform) {
@@ -1103,8 +1161,28 @@ function pluginSettingsCandidates(env, platform = process.platform) {
 export function readPluginSettings(env = process.env, { platform = process.platform } = {}) {
   for (const file of pluginSettingsCandidates(env, platform)) {
     let text;
+    let isPrivate = false;
     try {
-      text = readOwnedFile(file, { platform });
+      const openFlags = fsConstants.O_RDONLY
+        | (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+      const fd = openSync(file, openFlags);
+      try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile()) throw new Error("not a regular file");
+        if (platform !== "win32" && typeof process.getuid === "function") {
+          if (stat.uid !== process.getuid()) throw new Error("owned by another user");
+          if ((stat.mode & 0o022) !== 0) throw new Error("writable by other users");
+          isPrivate = (stat.mode & 0o077) === 0;
+        } else {
+          isPrivate = true;
+        }
+        if (stat.size > MAX_SMALL_FILE_BYTES) throw new Error("too large");
+        const buffer = Buffer.alloc(Math.max(stat.size, 1));
+        const length = readSync(fd, buffer, 0, buffer.length, 0);
+        text = buffer.subarray(0, length).toString("utf8");
+      } finally {
+        closeSync(fd);
+      }
     } catch (error) {
       if (error?.code === "ENOENT") continue;
       return { note: `settings file ${file} ignored: ${error.message}` };
@@ -1113,6 +1191,17 @@ export function readPluginSettings(env = process.env, { platform = process.platf
       const document = JSON.parse(text);
       if (!isPlainObject(document)) {
         return { note: `settings file ${file} ignored: not a JSON object` };
+      }
+      const hasInlineSecret = (obj) => isPlainObject(obj) && (
+        firstNonEmpty(obj.apiKey, obj.api_key) !== ""
+        || (isPlainObject(obj.client_key) && obj.client_key.kind === "inline")
+        || (isPlainObject(obj.clientKey) && obj.clientKey.kind === "inline")
+      );
+      if (
+        !isPrivate
+        && (hasInlineSecret(document) || (Array.isArray(document.endpoints) && document.endpoints.some(hasInlineSecret)))
+      ) {
+        return { note: `settings file ${file} ignored: credential-bearing settings file must be mode 0600` };
       }
       return { file, document };
     } catch {
@@ -1131,8 +1220,28 @@ export function readDiscovery(env, { platform = process.platform, isAlive = proc
   const file = discoveryFilePath(env, platform);
   if (!file) return {};
   let text;
+  let isPrivate = false;
   try {
-    text = readOwnedFile(file, { platform });
+    const openFlags = fsConstants.O_RDONLY
+      | (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+    const fd = openSync(file, openFlags);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) throw new Error("not a regular file");
+      if (platform !== "win32" && typeof process.getuid === "function") {
+        if (stat.uid !== process.getuid()) throw new Error("owned by another user");
+        if ((stat.mode & 0o022) !== 0) throw new Error("writable by other users");
+        isPrivate = (stat.mode & 0o077) === 0;
+      } else {
+        isPrivate = true;
+      }
+      if (stat.size > MAX_SMALL_FILE_BYTES) throw new Error("too large");
+      const buffer = Buffer.alloc(Math.max(stat.size, 1));
+      const length = readSync(fd, buffer, 0, buffer.length, 0);
+      text = buffer.subarray(0, length).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
   } catch (error) {
     if (error?.code === "ENOENT") return {};
     return { note: `discovery file ${file} ignored: ${error.message}` };
@@ -1145,6 +1254,14 @@ export function readDiscovery(env, { platform = process.platform, isAlive = proc
   }
   if (!document || typeof document !== "object" || document.version !== 1) {
     return { note: `discovery file ${file} ignored: unsupported version` };
+  }
+  const hasInlineKey = (k) => isPlainObject(k) && k.kind === "inline" && typeof k.value === "string" && k.value.trim() !== "";
+  if (
+    !isPrivate
+    && (hasInlineKey(document.client_key)
+      || (Array.isArray(document.endpoints) && document.endpoints.some((ep) => isPlainObject(ep) && (hasInlineKey(ep.client_key) || hasInlineKey(ep.clientKey)))))
+  ) {
+    return { note: `discovery file ${file} ignored: readable by other users` };
   }
   const topCaCert = firstNonEmpty(document.ca_cert_path, document.caCert) || undefined;
   const clientKey = document.client_key && typeof document.client_key === "object" ? document.client_key : { kind: "none" };
@@ -1657,18 +1774,30 @@ function readHelperCache(keySource, now) {
 function writeHelperCache(keySource, token, now) {
   if (!keySource.cacheDir || keySource.ttlSeconds === 0) return;
   const file = path.join(keySource.cacheDir, KEY_CACHE_FILE);
-  const temporary = `${file}.${process.pid}.tmp`;
+  const temporary = `${file}.${process.pid}.${now}.tmp`;
   try {
     mkdirSync(keySource.cacheDir, { recursive: true, mode: 0o700 });
+    if (!isPrivateOwnedEntry(keySource.cacheDir, process.platform, { directory: true })) {
+      log("could not cache the helper's client key (cache directory is not private and owned)");
+      return;
+    }
     const body = JSON.stringify({
       helper: helperFingerprint(keySource.command),
       token,
       expires_at: now + keySource.ttlSeconds * 1000,
     });
-    writeFileSync(temporary, body, { mode: 0o600, flag: "wx" });
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL
+      | (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) : 0);
+    const fd = openSync(temporary, flags, 0o600);
+    try {
+      writeSync(fd, body);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(temporary, file);
   } catch (error) {
-    rmSync(temporary, { force: true });
+    try { rmSync(temporary, { force: true }); } catch { /* best effort */ }
     log(`could not cache the helper's client key (${error.code ?? error.message}); the helper runs on every call`);
   }
 }
@@ -1693,7 +1822,8 @@ export function runKeyHelper(command, { timeoutMs = KEY_HELPER_TIMEOUT_MS, env =
       reject(new Error(`client key helper could not start (${error.code ?? error.message})`));
       return;
     }
-    let stdout = "";
+    const chunks = [];
+    let stdoutBytes = 0;
     let settled = false;
     const finish = (error, value) => {
       if (settled) return;
@@ -1707,11 +1837,16 @@ export function runKeyHelper(command, { timeoutMs = KEY_HELPER_TIMEOUT_MS, env =
       finish(new Error(`client key helper did not finish within ${timeoutMs} ms`));
     }, timeoutMs);
     child.stdout.on("data", (chunk) => {
-      stdout += chunk;
-      if (stdout.length > MAX_HELPER_OUTPUT_BYTES) {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      if (stdoutBytes + buf.length > MAX_HELPER_OUTPUT_BYTES) {
         child.kill("SIGKILL");
+        chunks.length = 0;
         finish(new Error("client key helper printed too much output"));
+        return;
       }
+      stdoutBytes += buf.length;
+      chunks.push(buf);
     });
     child.on("error", (error) => finish(new Error(`client key helper could not start (${error.code ?? error.message})`)));
     child.on("close", (code, signal) => {
@@ -1719,6 +1854,7 @@ export function runKeyHelper(command, { timeoutMs = KEY_HELPER_TIMEOUT_MS, env =
         finish(new Error(`client key helper exited with ${signal ?? `status ${code}`}`));
         return;
       }
+      const stdout = Buffer.concat(chunks).toString("utf8");
       const token = stdout.split(/\r?\n/).map((line) => line.trim()).find((line) => line !== "");
       if (!token) finish(new Error("client key helper printed no key"));
       else if (/[\u0000-\u001f\u007f]/.test(token)) finish(new Error("client key helper printed an invalid key"));
@@ -1962,9 +2098,43 @@ export async function withSoftRestartRetry(
  */
 export function unreachableKind(error) {
   if (!error || typeof error !== "object") return undefined;
+  if (error.mwConnected === true || error.mwResponseReceived === true) return undefined;
   if (error.code === "ECONNREFUSED") return "refused";
   if (error.mwConnectTimeout === true) return "connect_timeout";
   return undefined;
+}
+
+function exceedsJsonByteBudget(value, maxBytes) {
+  let bytes = 0;
+  const stack = [{ v: value, depth: 0 }];
+  const seen = new WeakSet();
+  while (stack.length > 0) {
+    const { v, depth } = stack.pop();
+    if (depth > 128) return true;
+    if (v === null || v === undefined || typeof v === "boolean") {
+      bytes += 5;
+    } else if (typeof v === "number") {
+      bytes += 24;
+    } else if (typeof v === "string") {
+      bytes += Buffer.byteLength(v, "utf8") + 2;
+    } else if (typeof v === "object") {
+      if (seen.has(v)) return true;
+      seen.add(v);
+      if (Array.isArray(v)) {
+        bytes += 2 + v.length;
+        for (let i = 0; i < v.length; i += 1) stack.push({ v: v[i], depth: depth + 1 });
+      } else {
+        const keys = Object.keys(v);
+        bytes += 2 + keys.length * 4;
+        for (const k of keys) {
+          bytes += Buffer.byteLength(k, "utf8");
+          stack.push({ v: v[k], depth: depth + 1 });
+        }
+      }
+    }
+    if (bytes > maxBytes) return true;
+  }
+  return false;
 }
 
 const FAILOVER_TRANSPORT_CODES = new Set([
@@ -2080,7 +2250,15 @@ export function request(method, admitted, options = {}) {
     headers.accept = "application/json";
     let payload;
     if (body !== undefined) {
+      if (exceedsJsonByteBudget(body, HOOK_BODY_MAX_BYTES)) {
+        reject(new Error("hook request body exceeds 8 MiB limit"));
+        return;
+      }
       payload = Buffer.from(JSON.stringify(body), "utf8");
+      if (payload.length > HOOK_BODY_MAX_BYTES) {
+        reject(new Error("hook request body exceeds 8 MiB limit"));
+        return;
+      }
       headers["content-type"] = "application/json";
       headers["content-length"] = String(payload.length);
     }
@@ -2135,8 +2313,10 @@ export function request(method, admitted, options = {}) {
       const chunks = [];
       let size = 0;
       res.on("data", (chunk) => {
+        if (settled) return;
         size += chunk.length;
         if (size > responseLimit) {
+          chunks.length = 0;
           const error = new Error("response too large");
           req.destroy(error);
           fail(error);
@@ -2144,10 +2324,15 @@ export function request(method, admitted, options = {}) {
         }
         chunks.push(chunk);
       });
-      res.on("end", () =>
-        finish({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }),
-      );
-      res.on("error", fail);
+      res.on("end", () => {
+        if (settled) return;
+        finish({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") });
+      });
+      res.on("error", (error) => {
+        if (settled) return;
+        chunks.length = 0;
+        fail(error);
+      });
     });
     req.on("socket", (socket) => {
       if (socket.connecting === false) {
@@ -2242,7 +2427,7 @@ export async function requestWithFailover(settings, method, apiPath, options = {
     return timeoutMs;
   };
   const sendToEndpoint = async (endpointIndex, targetCap, refresh = false) => {
-    if (!shouldContinue()) return { skipped: true };
+    if (!shouldContinue()) return { skipped: true, skipReason: "offline" };
     let apiKey;
     if (withAuth) {
       try {
@@ -2251,9 +2436,9 @@ export async function requestWithFailover(settings, method, apiPath, options = {
         if (onKeyError) throw onKeyError(error);
         throw error;
       }
-      if (cacheOnly && apiKey === null) return { skipped: true };
+      if (cacheOnly && apiKey === null) return { skipped: true, skipReason: "cache_miss" };
     }
-    if (!shouldContinue()) return { skipped: true };
+    if (!shouldContinue()) return { skipped: true, skipReason: "offline" };
     const reqTimeoutMs = computeTimeoutMs();
     const payload = typeof buildBody === "function" ? buildBody(reqTimeoutMs) : body;
     const response = await request(method, targetCap, {
@@ -2277,14 +2462,14 @@ export async function requestWithFailover(settings, method, apiPath, options = {
     const result = softRestartRetry && !refresh
       ? await withSoftRestartRetry(run, { deadline: effectiveDeadline, env, shouldContinue })
       : await run();
-    if (result.skipped) return { skipped: true };
+    if (result.skipped) return { skipped: true, skipReason: result.skipReason };
     let { response } = result;
     const plan = REQUEST_PLANS.get(targetCap);
     const keyKind = plan ? authorizePlan(plan).endpoint.keySource.kind : settings.keySource?.kind;
     if (retry401 && !refresh && withAuth && !cacheOnly && response.status === 401 && keyKind === "helper") {
       if (onRetry401) onRetry401();
       const retried = await sendToEndpoint(idx, targetCap, true);
-      if (retried.skipped) return { skipped: true };
+      if (retried.skipped) return { skipped: true, skipReason: retried.skipReason };
       response = retried.response;
     }
     return { response, endpoint: settings.endpoints[idx], endpointIndex: idx, target: targetCap, keyKind };
@@ -2304,21 +2489,21 @@ export async function requestWithFailover(settings, method, apiPath, options = {
   let lastEndpoint;
 
   for (const candidate of ordered) {
-    if (!shouldContinue()) return { skipped: true };
+    if (!shouldContinue()) return { skipped: true, skipReason: "offline" };
     const targetCap =
       prebuiltTarget && candidate.index === 0
         ? prebuiltTarget
         : prepareRequest(settings, apiPath, { control, endpointIndex: candidate.index });
     try {
       const result = await sendToEndpoint(candidate.index, targetCap, false);
-      if (result.skipped) return { skipped: true };
+      if (result.skipped) return { skipped: true, skipReason: result.skipReason };
       let { response } = result;
       const plan = REQUEST_PLANS.get(targetCap);
       const keyKind = plan ? authorizePlan(plan).endpoint.keySource.kind : undefined;
       if (retry401 && withAuth && !cacheOnly && response.status === 401 && keyKind === "helper") {
         if (onRetry401) onRetry401();
         const retried = await sendToEndpoint(candidate.index, targetCap, true);
-        if (retried.skipped) return { skipped: true };
+        if (retried.skipped) return { skipped: true, skipReason: retried.skipReason };
         response = retried.response;
       }
       if (isFailoverEligibleResponse(response.status, response.body)) {
@@ -3184,7 +3369,11 @@ function withSource(file, use) {
     const openFlags = fsConstants.O_RDONLY
       | (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
     fd = openSync(file, openFlags);
-    if (!fstatSync(fd).isFile()) return [];
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return [];
+    if (process.platform !== "win32" && typeof process.getuid === "function") {
+      if (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0) return [];
+    }
     return use(fileSource(fd));
   } finally {
     if (fd !== undefined) closeSync(fd);
@@ -3535,7 +3724,7 @@ export function normalizeOutputRedaction(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const mode = value.mode === "redact" || value.mode === "block" ? value.mode : undefined;
   if (!mode) return undefined;
-  const fail_policy = value.fail_policy === "fail_closed" ? "fail_closed" : "fail_open";
+  const fail_policy = value.fail_policy === "fail_open" ? "fail_open" : "fail_closed";
   const codex_block_on_secret_leak = value.codex_block_on_secret_leak === true;
   return { mode, fail_policy, codex_block_on_secret_leak };
 }
@@ -3556,9 +3745,36 @@ export function outputRedactionFile(sessionId, env = process.env, platform = pro
   return stateFile(stateFile(root, OUTPUT_REDACTION_DIR, platform), `${digest}.json`, platform);
 }
 
-export function readOutputRedaction(sessionId, env = process.env, platform = process.platform) {
+export function readOutputRedactionState(sessionId, env = process.env, platform = process.platform) {
   const file = outputRedactionFile(sessionId, env, platform);
-  return file ? readOutputRedactionAt(file, platform) : undefined;
+  if (!file) return { state: "absent", policy: undefined };
+  let fd;
+  try {
+    fd = openSync(file, fsConstants.O_RDONLY | (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0));
+  } catch (error) {
+    if (error?.code === "ENOENT") return { state: "absent", policy: undefined };
+    return { state: "error", policy: undefined };
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > OUTPUT_REDACTION_FILE_MAX_BYTES) return { state: "error", policy: undefined };
+    if (platform !== "win32" && typeof process.getuid === "function") {
+      if (stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o600) return { state: "error", policy: undefined };
+    }
+    const buffer = Buffer.alloc(Math.max(stat.size, 1));
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    const parsed = normalizeOutputRedaction(JSON.parse(buffer.subarray(0, length).toString("utf8")));
+    if (!parsed) return { state: "error", policy: undefined };
+    return { state: "present", policy: parsed };
+  } catch {
+    return { state: "error", policy: undefined };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function readOutputRedaction(sessionId, env = process.env, platform = process.platform) {
+  return readOutputRedactionState(sessionId, env, platform).policy;
 }
 
 function readOutputRedactionAt(file, platform) {
@@ -3591,7 +3807,11 @@ export function writeOutputRedactionFile(dir, name, rawValue, { platform = proce
   const file = stateFile(dir, `${name}.json`, platform);
   const parsed = normalizeOutputRedaction(rawValue);
   if (parsed === undefined) {
-    try { unlinkSync(file); } catch { /* absent */ }
+    try {
+      unlinkSync(file);
+    } catch (error) {
+      if (error?.code !== "ENOENT") return false;
+    }
     if (sweep) sweepHookBudgets(dir, now);
     return true;
   }
@@ -3677,12 +3897,37 @@ export function askMarkerName(toolUseId) {
   return `mw_${createHash("sha256").update(toolUseId, "utf8").digest("hex")}`;
 }
 
-/** The JSON value with object keys sorted, recursively. */
+const MARKER_MAX_BYTES = 4096;
+const MARKER_MAX_DIR_ENTRIES = 1000;
+const MARKER_MAX_DEPTH = 16;
+
+function jsonDepthWithin(value, maxDepth = MARKER_MAX_DEPTH) {
+  const stack = [{ v: value, d: 0 }];
+  while (stack.length > 0) {
+    const { v, d } = stack.pop();
+    if (d > maxDepth) return false;
+    if (v && typeof v === "object") {
+      const vals = Array.isArray(v) ? v : Object.values(v);
+      for (const item of vals) stack.push({ v: item, d: d + 1 });
+    }
+  }
+  return true;
+}
+
+/** The JSON value with object keys sorted, recursively. Own `__proto__` keys
+ *  are stored safely without invoking Object.prototype.__proto__ (R8-18). */
 export function canonicalJson(value) {
   if (Array.isArray(value)) return value.map(canonicalJson);
   if (value && typeof value === "object") {
-    const out = {};
-    for (const key of Object.keys(value).sort()) out[key] = canonicalJson(value[key]);
+    const out = Object.create(null);
+    for (const key of Object.keys(value).sort()) {
+      Object.defineProperty(out, key, {
+        value: canonicalJson(value[key]),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
     return out;
   }
   return value;
@@ -3695,9 +3940,11 @@ export function markerRoot(env = process.env, platform = process.platform) {
   return root ? stateFile(root, "ask-markers", platform) : "";
 }
 
-export function markerKey(sessionId, agentId, toolInput) {
+export function markerKey(sessionId, agentId, toolInput, toolName) {
+  const parts = [String(sessionId), agentId ?? "", canonicalJson(toolInput ?? null)];
+  if (toolName !== undefined) parts.push(String(toolName));
   return createHash("sha256")
-    .update(JSON.stringify([String(sessionId), agentId ?? "", canonicalJson(toolInput ?? null)]))
+    .update(JSON.stringify(parts))
     .digest("hex")
     .slice(0, 40);
 }
@@ -3705,8 +3952,8 @@ export function markerKey(sessionId, agentId, toolInput) {
 function privateDir(dir) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (process.platform !== "win32" && typeof process.getuid === "function") {
-    const stat = statSync(dir);
-    if (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) {
+    const stat = lstatSync(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) {
       throw new Error("the marker directory is not private");
     }
   }
@@ -3725,7 +3972,7 @@ export function writeAskMarker(
   if (typeof toolUseId !== "string" || !MARKER_NAME.test(toolUseId) || toolUseId.endsWith(CLAIMED_SUFFIX)) {
     throw new Error("the call has no usable tool_use_id");
   }
-  const dir = path.join(root, markerKey(sessionId, agentId, toolInput));
+  const dir = path.join(root, markerKey(sessionId, agentId, toolInput, toolName));
   const body = JSON.stringify({
     created: now,
     session_id: sessionId,
@@ -3737,7 +3984,9 @@ export function writeAskMarker(
       privateDir(root);
       privateDir(dir);
       const temp = path.join(dir, `${TEMP_PREFIX}${toolUseId}-${process.pid}-${now}`);
-      const fd = openSync(temp, "w", 0o600);
+      const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL
+        | (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) : 0);
+      const fd = openSync(temp, flags, 0o600);
       try {
         writeSync(fd, body);
         fsyncSync(fd);
@@ -3766,27 +4015,51 @@ function removeIfEmpty(dir) {
 /** Age of a file from its mtime; a file that cannot be read is new. */
 function fileAgeMs(file, now) {
   try {
-    return now - statSync(file).mtimeMs;
+    return now - lstatSync(file).mtimeMs;
   } catch {
     return 0;
   }
 }
 
 function readMarker(file) {
+  let fd;
   try {
-    const value = JSON.parse(readFileSync(file, "utf8"));
-    return value && typeof value === "object" && typeof value.created === "number" ? value : undefined;
+    const flags = fsConstants.O_RDONLY
+      | (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+    fd = openSync(file, flags);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MARKER_MAX_BYTES) return undefined;
+    if (process.platform !== "win32" && typeof process.getuid === "function") {
+      if (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) return undefined;
+    }
+    const buf = Buffer.alloc(Math.max(stat.size, 1));
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    const value = JSON.parse(buf.subarray(0, n).toString("utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value) || !jsonDepthWithin(value)) return undefined;
+    return Number.isFinite(value.created) ? value : undefined;
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
   }
 }
 
 function listDir(dir) {
+  const names = [];
+  let folder;
   try {
-    return readdirSync(dir);
+    folder = opendirSync(dir);
+    for (let entry = folder.readSync(); entry !== null && names.length < MARKER_MAX_DIR_ENTRIES; entry = folder.readSync()) {
+      names.push(entry.name);
+    }
   } catch {
     return [];
+  } finally {
+    try { folder?.closeSync(); } catch { /* already closed */ }
   }
+  return names;
 }
 
 /**
@@ -3801,11 +4074,17 @@ function listDir(dir) {
  */
 export function claimAskMarker(root, { sessionId, agentId, toolName, toolInput, now = Date.now() }) {
   if (!root) return undefined;
-  const dir = path.join(root, markerKey(sessionId, agentId, toolInput));
+  const dir = path.join(root, markerKey(sessionId, agentId, toolInput, toolName));
   const candidates = listDir(dir)
     .filter((name) => MARKER_NAME.test(name) && !name.includes(CLAIMED_SUFFIX))
     .map((name) => ({ name, marker: readMarker(path.join(dir, name)) }))
-    .filter(({ marker }) => marker && now - marker.created <= MARKER_TTL_MS)
+    .filter(({ marker }) => (
+      marker
+      && marker.session_id === sessionId
+      && marker.tool_name === toolName
+      && now - marker.created >= 0
+      && now - marker.created <= MARKER_TTL_MS
+    ))
     .sort((a, b) => a.marker.created - b.marker.created || a.name.localeCompare(b.name));
   for (const { name, marker } of candidates) {
     try {
@@ -3844,9 +4123,9 @@ function holdTtlOf(marker) {
  *  call), and every marker older than MARKER_TTL_MS. Age comes from the
  *  marker's own timestamp, or from the file's mtime while it cannot be read,
  *  so a marker being written is never taken for a stale one. Never throws. */
-export function sweepAskMarkers(root, { sessionId, agentId, toolInput, now = Date.now() } = {}) {
+export function sweepAskMarkers(root, { sessionId, agentId, toolInput, toolName, now = Date.now() } = {}) {
   if (!root) return;
-  const current = sessionId === undefined ? undefined : markerKey(sessionId, agentId, toolInput);
+  const current = sessionId === undefined ? undefined : markerKey(sessionId, agentId, toolInput, toolName);
   for (const key of listDir(root)) {
     const dir = path.join(root, key);
     for (const name of listDir(dir)) {
@@ -3865,12 +4144,12 @@ export function sweepAskMarkers(root, { sessionId, agentId, toolInput, now = Dat
  * was never claimed (a tripwire: a PreToolUse ask whose PermissionRequest
  * never came, as in `claude -p`). Never throws.
  */
-export function finishAskMarker(root, { sessionId, agentId, toolInput, toolUseId }) {
+export function finishAskMarker(root, { sessionId, agentId, toolInput, toolName, toolUseId }) {
   if (!root || typeof toolUseId !== "string" || !MARKER_NAME.test(toolUseId)) return false;
-  const dir = path.join(root, markerKey(sessionId, agentId, toolInput));
+  const dir = path.join(root, markerKey(sessionId, agentId, toolInput, toolName));
   let unconsumed = false;
   try {
-    statSync(path.join(dir, toolUseId));
+    lstatSync(path.join(dir, toolUseId));
     unconsumed = true;
   } catch {
     unconsumed = false;
@@ -3899,14 +4178,31 @@ export function askHoldNotice(seconds, listed = true) {
   return `${page} is denied after ${holdDuration(seconds)}. Without a dialog (claude -p) the call is refused and nothing waits for approval.`;
 }
 
+function isCanonicalIpv4(host) {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (!/^(?:0|[1-9][0-9]{0,2})$/.test(part)) return false;
+    const n = Number(part);
+    if (n < 0 || n > 255) return false;
+  }
+  return true;
+}
+
+export function isLoopbackHost(hostname) {
+  const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (host === "localhost" || host === "::1") return true;
+  if (isCanonicalIpv4(host) && host.startsWith("127.")) return true;
+  return /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+}
+
 /** Whether an `allow` from this proxy can be trusted: a loopback address, or
  *  HTTPS to another host (plain HTTP across a network could be rewritten). */
 export function trustedForAllow(baseUrl) {
   try {
     const url = new URL(baseUrl);
     if (url.protocol === "https:") return true;
-    const host = url.hostname.replace(/^\[|\]$/g, "");
-    return url.protocol === "http:" && (host === "localhost" || host === "::1" || /^127\./.test(host));
+    return url.protocol === "http:" && isLoopbackHost(url.hostname);
   } catch {
     return false;
   }

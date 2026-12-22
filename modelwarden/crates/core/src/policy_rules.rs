@@ -668,6 +668,24 @@ mod tests {
         ));
         assert!(!is_exempted("/vendor_evil/a", "heuristic", &exemptions));
         assert!(is_exempted("/vendor/a", "heuristic", &exemptions));
+
+        // R8-8: stage exclusions must match at segment boundaries, not raw prefixes.
+        let stage = StageExclusionsConfig {
+            heuristic: vec!["/x/settings.json".into(), "/tmp/foo".into()],
+            ..Default::default()
+        };
+        assert!(check_stage_exclusion(
+            "/x/settings.json",
+            "heuristic",
+            &stage
+        ));
+        assert!(!check_stage_exclusion(
+            "/x/settings.json.evil",
+            "heuristic",
+            &stage
+        ));
+        assert!(check_stage_exclusion("/tmp/foo/bar", "heuristic", &stage));
+        assert!(!check_stage_exclusion("/tmp/foobar", "heuristic", &stage));
     }
 
     #[test]

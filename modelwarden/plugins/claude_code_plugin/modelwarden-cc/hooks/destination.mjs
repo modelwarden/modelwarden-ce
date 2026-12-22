@@ -28,15 +28,50 @@ function authorityParts(value) {
   return { scheme: match[1].toLowerCase(), authority, host, port, path };
 }
 
+const MAX_DESTINATION_LENGTH = 8192;
+
+function isCanonicalIpv4(host) {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (!/^(?:0|[1-9][0-9]{0,2})$/.test(part)) return false;
+    const n = Number(part);
+    if (n < 0 || n > 255) return false;
+  }
+  return true;
+}
+
+function isNonPublicIpv4(host) {
+  if (!isCanonicalIpv4(host)) return false;
+  const [a, b] = host.split(".").map(Number);
+  return a === 0 || a === 10 || a === 127
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168);
+}
+
 function localHostname(hostname) {
   const host = hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
   const dnsHost = host.replace(/\.+$/, "");
-  return dnsHost === "localhost" || dnsHost.endsWith(".localhost")
+  if (
+    dnsHost === "localhost" || dnsHost.endsWith(".localhost")
     || ["localhost.localdomain", "localhost6", "localhost6.localdomain6",
       "ip6-localhost", "ip6-loopback"].includes(dnsHost)
-    || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "0.0.0.0"
+    || isNonPublicIpv4(host)
     || host === "::1" || host === "::" || host === "::ffff:0:0"
-    || /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+    || /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host)
+  ) return true;
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isNonPublicIpv4(v4);
+  }
+  const mappedDot = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
+  if (mappedDot && isNonPublicIpv4(mappedDot[1])) return true;
+  return false;
 }
 
 function normalizedBasePath(value) {
@@ -53,7 +88,7 @@ function invalidDestination() {
  * that exact object remains the transport target. No URL is re-parsed here.
  */
 export function inspectDestination(raw, parsedUrl) {
-  if (typeof raw !== "string" || raw.trim() === "") return invalidDestination();
+  if (typeof raw !== "string" || raw.length > MAX_DESTINATION_LENGTH || raw.trim() === "") return invalidDestination();
   const value = raw.trim();
   let url = parsedUrl;
   try { url ??= new URL(value); } catch { return invalidDestination(); }

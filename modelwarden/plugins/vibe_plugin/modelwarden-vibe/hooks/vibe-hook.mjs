@@ -405,15 +405,65 @@ function authorityParts(value) {
   return { scheme: match[1].toLowerCase(), authority, host, port, path: urlPath };
 }
 
+function isCanonicalIpv4(host) {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (!/^(?:0|[1-9][0-9]{0,2})$/.test(part)) return false;
+    const n = Number(part);
+    if (n < 0 || n > 255) return false;
+  }
+  return true;
+}
+
+function isNonPublicIpv4(host) {
+  if (!isCanonicalIpv4(host)) return false;
+  const [a, b] = host.split(".").map(Number);
+  return a === 0 || a === 10 || a === 127
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168);
+}
+
+export function isLoopbackHost(hostname) {
+  const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (host === "localhost" || host === "::1") return true;
+  if (isCanonicalIpv4(host) && host.startsWith("127.")) return true;
+  return /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+}
+
+export function trustedForAllow(baseUrl) {
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol === "https:") return true;
+    return url.protocol === "http:" && isLoopbackHost(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function localHostname(hostname) {
   const host = hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
   const dnsHost = host.replace(/\.+$/, "");
-  return dnsHost === "localhost" || dnsHost.endsWith(".localhost")
+  if (
+    dnsHost === "localhost" || dnsHost.endsWith(".localhost")
     || ["localhost.localdomain", "localhost6", "localhost6.localdomain6",
       "ip6-localhost", "ip6-loopback"].includes(dnsHost)
-    || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "0.0.0.0"
+    || isNonPublicIpv4(host)
     || host === "::1" || host === "::" || host === "::ffff:0:0"
-    || /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+    || /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host)
+  ) return true;
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isNonPublicIpv4(v4);
+  }
+  const mappedDot = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
+  if (mappedDot && isNonPublicIpv4(mappedDot[1])) return true;
+  return false;
 }
 
 /** K-72 destination inspection: rejects malformed URLs, numeric IPv4 aliases,
@@ -422,7 +472,7 @@ export function inspectDestination(raw) {
   const invalid = Object.freeze({
     url: null, parsed: false, local: true, comparable: false, origin: null, remoteExempt: false,
   });
-  if (typeof raw !== "string" || raw.trim() === "") return invalid;
+  if (typeof raw !== "string" || raw.length > 8192 || raw.trim() === "") return invalid;
   const value = raw.trim();
   let url;
   try { url = new URL(value); } catch { return invalid; }
@@ -472,13 +522,16 @@ export function validateDestination(settings, { credential = false } = {}) {
   const urlCredential = dest.url.username !== "" || dest.url.password !== "";
   const hasCred = Boolean(credential || settings?.keySource?.kind === "static" || urlCredential);
   const source = settings?.addressSource ?? "default";
-  if (source === "explicit") return dest;
+  if (source === "explicit") {
+    // R8-34: enforce comparable checks (no userinfo, query, fragment, unsafe path) even on explicit sources.
+    if (!dest.comparable) throw new Error("proxy destination refused");
+    return dest;
+  }
   if (source === "discovery") {
     if (!dest.comparable) throw new Error("proxy discovery destination is not comparable");
     return dest;
   }
   if (!dest.comparable) throw new Error("proxy destination refused");
-  if (dest.remoteExempt) return dest;
   if (!hasCred) return dest;
   throw new Error("ModelWarden destination refused: choose an explicit proxy address or current discovery.");
 }
@@ -662,7 +715,8 @@ export function normalizeOutputRedaction(value) {
   if (!isPlainObject(value)) return undefined;
   const mode = value.mode === "redact" || value.mode === "block" ? value.mode : undefined;
   if (!mode) return undefined;
-  const fail_policy = value.fail_policy === "fail_closed" ? "fail_closed" : "fail_open";
+  // R5-18: default to fail_closed unless fail_open is explicitly configured.
+  const fail_policy = value.fail_policy === "fail_open" ? "fail_open" : "fail_closed";
   const codex_block_on_secret_leak = value.codex_block_on_secret_leak === true;
   return { mode, fail_policy, codex_block_on_secret_leak };
 }
@@ -681,9 +735,36 @@ export function outputRedactionFile(dataDir, sessionId) {
   return path.join(dataDir, OUTPUT_REDACTION_DIR, `${name}.json`);
 }
 
-export function readOutputRedaction(dataDir, sessionId, { platform = process.platform } = {}) {
+export function readOutputRedactionState(dataDir, sessionId, { platform = process.platform } = {}) {
   const file = outputRedactionFile(dataDir, sessionId);
-  return file ? readOutputRedactionAt(file, platform) : undefined;
+  if (!file) return { state: "absent", policy: undefined };
+  let fd;
+  try {
+    fd = openSync(file, fsConstants.O_RDONLY | (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0));
+  } catch (error) {
+    if (error?.code === "ENOENT") return { state: "absent", policy: undefined };
+    return { state: "error", policy: undefined };
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > OUTPUT_REDACTION_FILE_MAX_BYTES) return { state: "error", policy: undefined };
+    if (platform !== "win32" && typeof process.getuid === "function") {
+      if (stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o600) return { state: "error", policy: undefined };
+    }
+    const buffer = Buffer.alloc(Math.max(stat.size, 1));
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    const parsed = normalizeOutputRedaction(JSON.parse(buffer.subarray(0, length).toString("utf8")));
+    if (!parsed) return { state: "error", policy: undefined };
+    return { state: "present", policy: parsed };
+  } catch {
+    return { state: "error", policy: undefined };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function readOutputRedaction(dataDir, sessionId, { platform = process.platform } = {}) {
+  return readOutputRedactionState(dataDir, sessionId, { platform }).policy;
 }
 
 function readOutputRedactionAt(file, platform) {
@@ -814,11 +895,43 @@ export function discoveryFilePath(env, platform = process.platform) {
   return base ? path.posix.join(base, "modelwarden", "client.json") : "";
 }
 
-/** Directory holding the proxy's signed session-mode ledger (`session-modes.json`). */
+export function canonicalDiscoveryDir(env, platform = process.platform) {
+  const home = firstNonEmpty(env.HOME, env.USERPROFILE);
+  if (platform === "win32") {
+    const appData = firstNonEmpty(env.APPDATA);
+    return appData ? path.win32.join(appData, "modelwarden") : "";
+  }
+  if (platform === "darwin") {
+    return home ? path.posix.join(home, "Library", "Application Support", "modelwarden") : "";
+  }
+  const xdg = firstNonEmpty(env.XDG_CONFIG_HOME);
+  const base = xdg && path.posix.isAbsolute(xdg) ? xdg : home ? path.posix.join(home, ".config") : "";
+  return base ? path.posix.join(base, "modelwarden") : "";
+}
+
+function sameDirectoryPath(a, b, platform) {
+  if (!a || !b) return false;
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const ra = p.resolve(a);
+  const rb = p.resolve(b);
+  if (platform === "win32" ? ra.toLowerCase() !== rb.toLowerCase() : ra !== rb) return false;
+  try {
+    const realA = realpathSync(ra);
+    const realB = realpathSync(rb);
+    return platform === "win32" ? realA.toLowerCase() === realB.toLowerCase() : realA === realB;
+  } catch {
+    return true;
+  }
+}
+
+/** R8-1: refuse ambient MODELWARDEN_DISCOVERY_FILE outside canonical discovery dir. */
 export function sessionModeDir(env, platform = process.platform) {
-  const file = discoveryFilePath(env, platform);
-  if (!file) return "";
-  return platform === "win32" ? path.win32.dirname(file) : path.posix.dirname(file);
+  const canonical = canonicalDiscoveryDir(env, platform);
+  const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
+  if (!explicit) return canonical;
+  if (!canonical) return "";
+  const explicitDir = platform === "win32" ? path.win32.dirname(explicit) : path.posix.dirname(explicit);
+  return sameDirectoryPath(explicitDir, canonical, platform) ? canonical : "";
 }
 
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
@@ -1573,9 +1686,11 @@ export async function requestWithFailover(
   settings,
   method,
   apiPath,
-  { body, buildBody, sessionId, headers, deadline, timeoutMs, softRestartRetry = false, maxResponseBytes, env = process.env, platform = process.platform, now = () => Date.now() } = {},
+  { body, buildBody, sessionId, headers, deadline, timeoutMs, softRestartRetry = false, maxResponseBytes, filterEndpoint, env = process.env, platform = process.platform, now = () => Date.now() } = {},
 ) {
-  const endpoints = Array.isArray(settings?.endpoints) && settings.endpoints.length > 0 ? settings.endpoints : [settings];
+  const allEndpoints = Array.isArray(settings?.endpoints) && settings.endpoints.length > 0 ? settings.endpoints : [settings];
+  const endpoints = typeof filterEndpoint === "function" ? allEndpoints.filter(filterEndpoint) : allEndpoints;
+  if (endpoints.length === 0) throw new Error("no trusted ModelWarden endpoints available");
   const computeTimeoutMs = () => {
     if (Number.isFinite(deadline)) {
       const remaining = deadline - now();
@@ -1589,7 +1704,13 @@ export async function requestWithFailover(
     validateDestination(ep, { credential: apiKey !== "" });
     const reqTimeoutMs = computeTimeoutMs();
     const payload = typeof buildBody === "function" ? buildBody(reqTimeoutMs) : body;
-    const response = await request(method, `${ep.baseUrl}${apiPath}`, {
+    // R8-34: build target URL safely via URL API rather than raw concatenation.
+    const url = new URL(ep.baseUrl);
+    if (url.username !== "" || url.password !== "" || ep.baseUrl.includes("?") || ep.baseUrl.includes("#")) {
+      throw new Error("invalid proxy destination");
+    }
+    url.pathname = `${url.pathname.replace(/\/$/, "")}${apiPath}`;
+    const response = await request(method, url.href, {
       body: payload,
       apiKey,
       timeoutMs: reqTimeoutMs,
@@ -1931,13 +2052,14 @@ function readVibeSessionMessages(sessionRoot, { platform = process.platform, max
           }
           for (let i = runs.length - 1; i >= 0; i -= 1) entries.push(...runs[i]);
           // If budget cut off older chunks and none of the loaded chunks held a user message,
-          // check the earliest chunk once for the initial request if room allows.
-          if (hitBudget && earliestLoaded > 0 && !entries.some((e) => extractProjectionMessage(e)?.role === "user")) {
+          // check the earliest chunk once for the initial request if room allows (R8-38).
+          if (hitBudget && remaining > 0 && earliestLoaded > 0 && !entries.some((e) => extractProjectionMessage(e)?.role === "user")) {
             const firstChunk = readOwnedRegularFile(path.join(chunksDir, `${chunks[0]}.json`), {
-              maxBytes: Math.min(VIBE_CHUNK_MAX_BYTES, 256 * 1024),
+              maxBytes: Math.min(VIBE_CHUNK_MAX_BYTES, 256 * 1024, remaining),
               platform,
             });
             if (firstChunk) {
+              remaining -= firstChunk.bytesRead;
               try {
                 const parsed = JSON.parse(firstChunk.text);
                 if (Array.isArray(parsed)) {
@@ -2010,14 +2132,28 @@ let wakePatternRe = null;
 let relayPatternRaw = "";
 let relayPatternRe = null;
 
+const REGEX_ERROR_SENTINEL = Object.freeze({ error: true });
+const MAX_ENV_REGEX_LEN = 512;
+
+function hasUnsafeQuantifier(pattern) {
+  // Reject obvious nested-quantifier / catastrophic-backtracking constructs (R8-36).
+  if (/\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,?\d*\})(?:[^()\\]|\\.)*\)(?:[+*]|\{\d+,?\d*\})/.test(pattern)) return true;
+  if (/(?:[+*]|\{\d+,?\d*\})\s*(?:[+*]|\{\d+,?\d*\})/.test(pattern)) return true;
+  if (/\\[1-9]/.test(pattern)) return true;
+  return false;
+}
+
 function compileOptionalEnvRegex(raw, prevRaw, prevRe) {
   const trimmed = typeof raw === "string" ? raw.trim() : "";
   if (trimmed === prevRaw) return [prevRaw, prevRe];
-  if (!trimmed || trimmed.length > 4096) return [trimmed, null];
+  if (!trimmed) return [trimmed, null];
+  if (trimmed.length > MAX_ENV_REGEX_LEN || hasUnsafeQuantifier(trimmed)) {
+    return [trimmed, REGEX_ERROR_SENTINEL];
+  }
   try {
     return [trimmed, new RegExp(trimmed, "u")];
   } catch {
-    return [trimmed, null];
+    return [trimmed, REGEX_ERROR_SENTINEL];
   }
 }
 
@@ -2025,12 +2161,15 @@ export function isWakeLine(text) {
   if (typeof text !== "string") return false;
   const raw = process.env.MODELWARDEN_WAKE_NOTICE_REGEX || "";
   [wakePatternRaw, wakePatternRe] = compileOptionalEnvRegex(raw, wakePatternRaw, wakePatternRe);
+  // R8-37: invalid/overlong pattern fails closed as non-human (treated as wake line).
+  if (wakePatternRe === REGEX_ERROR_SENTINEL) return true;
   return wakePatternRe !== null && wakePatternRe.test(text);
 }
 
 function isAgentRelay(text) {
   const raw = process.env.MODELWARDEN_AGENT_RELAY_REGEX || "";
   [relayPatternRaw, relayPatternRe] = compileOptionalEnvRegex(raw, relayPatternRaw, relayPatternRe);
+  if (relayPatternRe === REGEX_ERROR_SENTINEL) return true;
   if (relayPatternRe === null) return false;
   const match = relayPatternRe.exec(text);
   if (!match) return false;
@@ -2344,6 +2483,7 @@ async function preTool(env) {
       headers: extraHeaders,
       deadline,
       softRestartRetry: true,
+      filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
       env,
     });
     response = res.response;
@@ -2477,7 +2617,14 @@ async function postTool(env) {
     if (typeof input.session_id !== "string" || !SESSION_ID.test(input.session_id)) return;
     const attribution = resolveAttribution(input, env);
     if (offlineMode(HOOK_CLIENT, resolveOfflineSessionId(input), env)) return;
-    const redaction = readOutputRedaction(dataDir, attribution.sessionId);
+    // R8-29: unreadable/corrupt redaction policy fails closed instead of "redaction off".
+    const redactionState = readOutputRedactionState(dataDir, attribution.sessionId);
+    if (redactionState.state === "error") {
+      failClosed = true;
+      emitAndExit("ModelWarden output redaction failed closed: redaction policy could not be read.");
+      return;
+    }
+    const redaction = redactionState.policy;
     failClosed = redaction?.fail_policy === "fail_closed";
     if (redaction && dataDir) {
       const redactionDir = path.join(dataDir, OUTPUT_REDACTION_DIR);
@@ -2587,18 +2734,34 @@ async function postTool(env) {
       return;
     }
     if (answer.extension_action === "redact") {
-      if (typeof answer.redacted_content === "string") {
+      const validRedacted = typeof answer.redacted_content === "string"
+        && Buffer.byteLength(answer.redacted_content, "utf8") <= MAX_OUTCOME_RESPONSE_BYTES;
+      if (validRedacted) {
         // Vibe 3.0.4 replaces tool_output_text with raw reason on decision: deny (no self-prefix).
         emitAndExit(answer.redacted_content);
       } else if (failClosed) {
         emitAndExit("ModelWarden output redaction failed closed: invalid redacted proxy response.");
       }
     } else if (answer.extension_action === "block") {
+      if (answer.redacted_content !== undefined) {
+        if (failClosed) emitAndExit("ModelWarden output redaction failed closed: contradictory proxy response.");
+        return;
+      }
       emitAndExit(
         typeof answer.extension_block_reason === "string" && answer.extension_block_reason !== ""
           ? answer.extension_block_reason
           : "ModelWarden blocked this tool output because it contained sensitive credentials.",
       );
+    } else if (
+      answer.extension_action === "allow"
+      || answer.extension_action === "none"
+      || (answer.extension_action === undefined && answer.recorded === true)
+    ) {
+      // Explicit clean response.
+      return;
+    } else if (failClosed) {
+      // R7-23: semantically invalid HTTP 200 fails closed.
+      emitAndExit("ModelWarden output redaction failed closed: invalid proxy response action.");
     }
   } catch {
     if (failClosed) {

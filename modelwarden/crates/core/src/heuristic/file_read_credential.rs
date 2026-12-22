@@ -59,36 +59,61 @@ const FILE_READ_TOOLS: &[&str] = &[
     "cat",
 ];
 
+/// Search/enumeration tools (R12-15): `grep`/`rg` check path keys (never regex
+/// `pattern`!), while `glob`/`find_by_name` check both `pattern` and path keys.
+const GREP_SEARCH_TOOLS: &[&str] = &["grep", "grep_search", "ripgrep", "rg"];
+const GLOB_SEARCH_TOOLS: &[&str] = &["glob", "find_by_name"];
+
 /// Non-`file:` URL schemes that cannot refer to local credential files.
 const NON_FILE_SCHEMES: &[&str] = &[
     "http://", "https://", "ftp://", "ftps://", "ws://", "wss://", "mailto:", "data:", "ssh://",
     "git://",
 ];
 
-/// Whether `tc` is a native file-read tool whose path arguments target a real
-/// `.env` file or high-value credential store.
+/// Whether `tc` is a native file-read or search/glob tool whose path (or glob
+/// pattern) arguments target a real `.env` file or high-value credential store.
 pub(super) fn file_read_credential(tc: &ToolCall) -> bool {
-    if !is_native_file_read_tool(tc) {
+    let tool = normalized_tool_name(tc);
+    let is_read = is_native_file_read_tool_name(&tool, tc);
+    let is_grep = GREP_SEARCH_TOOLS.contains(&tool.as_str());
+    let is_glob = GLOB_SEARCH_TOOLS.contains(&tool.as_str());
+    if !is_read && !is_grep && !is_glob {
         return false;
     }
     let mut paths = Vec::new();
     let mut visited = 0usize;
-    collect_read_path_candidates(&tc.arguments, 0, &mut visited, &mut paths);
-    paths
-        .iter()
-        .any(|path| is_native_credential_read_path(path))
+    collect_read_path_candidates_with_mode(
+        &tc.arguments,
+        0,
+        &mut visited,
+        &mut paths,
+        is_grep || is_glob,
+        is_glob,
+    );
+    paths.iter().any(|path| {
+        is_native_credential_read_path(path)
+            || ((is_grep || is_glob)
+                && super::credential_read::glob_may_match_credential_path(path))
+    })
 }
 
-fn is_native_file_read_tool(tc: &ToolCall) -> bool {
+fn normalized_tool_name(tc: &ToolCall) -> String {
     let raw_name = wrapper_match_name(&tc.provider, &tc.name)
         .trim()
         .to_ascii_lowercase();
     // Unwrap client-namespaced MCP tool names (`mcp__filesystem__read_file`).
-    let normalized = if raw_name.starts_with("mcp__") {
-        raw_name.rsplit("__").next().unwrap_or(&raw_name)
+    if raw_name.starts_with("mcp__") {
+        raw_name
+            .rsplit("__")
+            .next()
+            .unwrap_or(&raw_name)
+            .to_string()
     } else {
-        raw_name.as_str()
-    };
+        raw_name
+    }
+}
+
+fn is_native_file_read_tool_name(normalized: &str, tc: &ToolCall) -> bool {
     if FILE_READ_TOOLS.contains(&normalized) {
         return true;
     }
@@ -100,9 +125,10 @@ fn is_native_file_read_tool(tc: &ToolCall) -> bool {
             .is_some_and(|cmd| cmd.eq_ignore_ascii_case("view"))
 }
 
-fn is_read_path_key(key: &str) -> bool {
-    matches!(
-        super::compact_argument_key(key).as_str(),
+fn is_read_path_key(key: &str, include_search_dirs: bool, include_pattern: bool) -> bool {
+    let compact = super::compact_argument_key(key);
+    if matches!(
+        compact.as_str(),
         "path"
             | "paths"
             | "filepath"
@@ -120,14 +146,27 @@ fn is_read_path_key(key: &str) -> bool {
             | "uris"
             | "source"
             | "src"
-    )
+    ) {
+        return true;
+    }
+    if include_search_dirs
+        && matches!(
+            compact.as_str(),
+            "dir" | "directory" | "searchpath" | "searchdirectory" | "root" | "glob" | "include"
+        )
+    {
+        return true;
+    }
+    include_pattern && compact == "pattern"
 }
 
-fn collect_read_path_candidates(
+fn collect_read_path_candidates_with_mode(
     value: &Value,
     depth: usize,
     visited: &mut usize,
     out: &mut Vec<String>,
+    include_search_dirs: bool,
+    include_pattern: bool,
 ) {
     if depth >= MAX_ARG_DEPTH || *visited >= MAX_ARG_NODES {
         return;
@@ -135,14 +174,62 @@ fn collect_read_path_candidates(
     *visited += 1;
     match value {
         Value::Object(map) => {
+            let mut dirs = Vec::new();
+            let mut pats = Vec::new();
             for (key, child) in map {
                 if *visited >= MAX_ARG_NODES {
                     break;
                 }
-                if is_read_path_key(key) {
-                    collect_path_value(child, depth + 1, visited, out);
+                if is_read_path_key(key, include_search_dirs, include_pattern) {
+                    let start = out.len();
+                    collect_path_value(
+                        child,
+                        depth + 1,
+                        visited,
+                        out,
+                        include_search_dirs,
+                        include_pattern,
+                    );
+                    if include_search_dirs {
+                        let compact = super::compact_argument_key(key);
+                        if matches!(compact.as_str(), "pattern" | "glob" | "include") {
+                            pats.extend(out[start..].iter().cloned());
+                        } else if matches!(
+                            compact.as_str(),
+                            "path"
+                                | "dir"
+                                | "directory"
+                                | "searchpath"
+                                | "searchdirectory"
+                                | "root"
+                        ) {
+                            dirs.extend(out[start..].iter().cloned());
+                        }
+                    }
                 } else if matches!(child, Value::Object(_) | Value::Array(_)) {
-                    collect_read_path_candidates(child, depth + 1, visited, out);
+                    collect_read_path_candidates_with_mode(
+                        child,
+                        depth + 1,
+                        visited,
+                        out,
+                        include_search_dirs,
+                        include_pattern,
+                    );
+                }
+            }
+            if include_search_dirs && !dirs.is_empty() && !pats.is_empty() {
+                for dir in &dirs {
+                    let sep = if dir.ends_with('/') || dir.ends_with('\\') {
+                        ""
+                    } else if dir.contains('\\') {
+                        "\\"
+                    } else {
+                        "/"
+                    };
+                    for pat in &pats {
+                        let clean_pat = pat.trim_start_matches("./").trim_start_matches(".\\");
+                        out.push(format!("{dir}{sep}{clean_pat}"));
+                    }
                 }
             }
         }
@@ -151,14 +238,28 @@ fn collect_read_path_candidates(
                 if *visited >= MAX_ARG_NODES {
                     break;
                 }
-                collect_read_path_candidates(item, depth + 1, visited, out);
+                collect_read_path_candidates_with_mode(
+                    item,
+                    depth + 1,
+                    visited,
+                    out,
+                    include_search_dirs,
+                    include_pattern,
+                );
             }
         }
         _ => {}
     }
 }
 
-fn collect_path_value(value: &Value, depth: usize, visited: &mut usize, out: &mut Vec<String>) {
+fn collect_path_value(
+    value: &Value,
+    depth: usize,
+    visited: &mut usize,
+    out: &mut Vec<String>,
+    include_search_dirs: bool,
+    include_pattern: bool,
+) {
     if depth >= MAX_ARG_DEPTH || *visited >= MAX_ARG_NODES {
         return;
     }
@@ -170,10 +271,24 @@ fn collect_path_value(value: &Value, depth: usize, visited: &mut usize, out: &mu
                 if *visited >= MAX_ARG_NODES {
                     break;
                 }
-                collect_path_value(item, depth + 1, visited, out);
+                collect_path_value(
+                    item,
+                    depth + 1,
+                    visited,
+                    out,
+                    include_search_dirs,
+                    include_pattern,
+                );
             }
         }
-        Value::Object(_) => collect_read_path_candidates(value, depth + 1, visited, out),
+        Value::Object(_) => collect_read_path_candidates_with_mode(
+            value,
+            depth + 1,
+            visited,
+            out,
+            include_search_dirs,
+            include_pattern,
+        ),
         _ => {}
     }
 }
@@ -474,6 +589,27 @@ mod tests {
                 "read_file",
                 json!({"path": "/home/user/.aws/config"}),
             ),
+            // R12-15: Grep targeting credential paths and Glob matching credential stores.
+            (
+                "hook:claude_code",
+                "Grep",
+                json!({"pattern": ".*", "path": "/home/agent/.aws/credentials"}),
+            ),
+            (
+                "hook:claude_code",
+                "Glob",
+                json!({"pattern": "/home/agent/.aws/*"}),
+            ),
+            (
+                "hook:claude_code",
+                "Glob",
+                json!({"path": "/home/agent/.ssh", "pattern": "id_*"}),
+            ),
+            (
+                "hook:agy",
+                "grep_search",
+                json!({"SearchPath": "/home/agent/.env", "Query": "SECRET"}),
+            ),
         ];
 
         for (provider, tool, args) in cases {
@@ -533,11 +669,16 @@ mod tests {
                 "str_replace_editor",
                 json!({"command": "str_replace", "path": ".env"}),
             ),
-            // Non-read tools remain untouched by this rule
+            // Benign project Grep/Glob and unrelated MCP tools remain untouched.
             (
                 "hook:claude_code",
                 "Grep",
                 json!({"path": "src", "pattern": ".env"}),
+            ),
+            (
+                "hook:claude_code",
+                "Glob",
+                json!({"pattern": "src/**/*.rs"}),
             ),
             (
                 "mcp:github",

@@ -16,6 +16,7 @@ import {
     mkdirSync,
     openSync,
     readSync,
+    realpathSync,
     renameSync,
     rmSync,
     writeSync,
@@ -198,9 +199,9 @@ function enabledModalities(modalities) {
 }
 
 function getCacheDir() {
-    const home = require("os").homedir();
+    const home = homedir();
     const xdg = process.env.XDG_CACHE_HOME;
-    return require("path").join(xdg || require("path").join(home, ".cache"), "opencode");
+    return join(xdg || join(home, ".cache"), "opencode");
 }
 
 function cacheTtl(models) {
@@ -211,10 +212,10 @@ function cacheTtl(models) {
 
 async function readCache() {
     try {
-        const raw = await require("fs/promises").readFile(
-            require("path").join(getCacheDir(), CACHE_FILE), "utf8");
+        // R5-17: read model cache through hardened readOwnedFile instead of raw readFile.
+        const raw = readOwnedFile(join(getCacheDir(), CACHE_FILE), false);
         const p = JSON.parse(raw);
-        if (p && p.models && p.version === CACHE_SCHEMA_VERSION) {
+        if (p && p.models && typeof p.models === "object" && !Array.isArray(p.models) && p.version === CACHE_SCHEMA_VERSION) {
             if (Date.now() - new Date(p.fetchedAt).getTime() < cacheTtl(p.models)) return p.models;
         }
     } catch {} return null;
@@ -222,10 +223,19 @@ async function readCache() {
 
 async function writeCache(models) {
     try {
-        await require("fs/promises").mkdir(getCacheDir(), { recursive: true });
-        await require("fs/promises").writeFile(
-            require("path").join(getCacheDir(), CACHE_FILE),
-            JSON.stringify({ version: CACHE_SCHEMA_VERSION, fetchedAt: new Date().toISOString(), models }), "utf8");
+        const dir = getCacheDir();
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const file = join(dir, CACHE_FILE);
+        const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+        const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL
+            | (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) : 0);
+        const fd = openSync(tmp, flags, 0o600);
+        try {
+            writeSync(fd, JSON.stringify({ version: CACHE_SCHEMA_VERSION, fetchedAt: new Date().toISOString(), models }));
+        } finally {
+            closeSync(fd);
+        }
+        renameSync(tmp, file);
     } catch (e) { console.warn(LOG_PREFIX, "cache write:", e.message); }
 }
 
@@ -364,15 +374,65 @@ function authorityParts(value) {
     return { scheme: match[1].toLowerCase(), authority, host, port, path: urlPath };
 }
 
+function isCanonicalIpv4(host) {
+    const parts = host.split(".");
+    if (parts.length !== 4) return false;
+    for (const part of parts) {
+        if (!/^(?:0|[1-9][0-9]{0,2})$/.test(part)) return false;
+        const n = Number(part);
+        if (n < 0 || n > 255) return false;
+    }
+    return true;
+}
+
+function isNonPublicIpv4(host) {
+    if (!isCanonicalIpv4(host)) return false;
+    const [a, b] = host.split(".").map(Number);
+    return a === 0 || a === 10 || a === 127
+        || (a === 100 && b >= 64 && b <= 127)
+        || (a === 169 && b === 254)
+        || (a === 172 && b >= 16 && b <= 31)
+        || (a === 192 && b === 168);
+}
+
+function isLoopbackHost(hostname) {
+    const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    if (host === "localhost" || host === "::1") return true;
+    if (isCanonicalIpv4(host) && host.startsWith("127.")) return true;
+    return /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+}
+
+function trustedForAllow(baseUrl) {
+    try {
+        const url = new URL(baseUrl);
+        if (url.protocol === "https:") return true;
+        return url.protocol === "http:" && isLoopbackHost(url.hostname);
+    } catch {
+        return false;
+    }
+}
+
 function localHostname(hostname) {
     const host = hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
     const dnsHost = host.replace(/\.+$/, "");
-    return dnsHost === "localhost" || dnsHost.endsWith(".localhost")
+    if (
+        dnsHost === "localhost" || dnsHost.endsWith(".localhost")
         || ["localhost.localdomain", "localhost6", "localhost6.localdomain6",
             "ip6-localhost", "ip6-loopback"].includes(dnsHost)
-        || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "0.0.0.0"
+        || isNonPublicIpv4(host)
         || host === "::1" || host === "::" || host === "::ffff:0:0"
-        || /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+        || /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host)
+    ) return true;
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+    if (mappedHex) {
+        const hi = parseInt(mappedHex[1], 16);
+        const lo = parseInt(mappedHex[2], 16);
+        const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        return isNonPublicIpv4(v4);
+    }
+    const mappedDot = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
+    if (mappedDot && isNonPublicIpv4(mappedDot[1])) return true;
+    return false;
 }
 
 // K-72 destination inspection: rejects malformed URLs, numeric IPv4 aliases,
@@ -381,7 +441,7 @@ function inspectDestination(raw) {
     const invalid = Object.freeze({
         url: null, parsed: false, local: true, comparable: false, origin: null, remoteExempt: false,
     });
-    if (typeof raw !== "string" || raw.trim() === "") return invalid;
+    if (typeof raw !== "string" || raw.length > 8192 || raw.trim() === "") return invalid;
     const value = raw.trim();
     let url;
     try { url = new URL(value); } catch { return invalid; }
@@ -436,13 +496,16 @@ function validateDestination(proxy, { credential = false } = {}) {
     const urlCredential = dest.url.username !== "" || dest.url.password !== "";
     const hasCred = Boolean(credential || urlCredential);
     const source = proxy?.source ?? "built-in";
-    if (source === "MODELWARDEN_BASE_URL" || source === "MODELWARDEN_URL" || source === "MODELWARDEN_URLS" || source === "settings") return dest;
+    if (source === "MODELWARDEN_BASE_URL" || source === "MODELWARDEN_URL" || source === "MODELWARDEN_URLS" || source === "settings") {
+        // R8-34: enforce comparable checks (reject userinfo, query, fragment, unsafe paths) on explicit sources too.
+        if (!dest.comparable) throw destinationFailure("proxy destination refused");
+        return dest;
+    }
     if (source === "discovery" || source === "download") {
         if (!dest.comparable) throw destinationFailure("proxy destination is not comparable");
         return dest;
     }
     if (!dest.comparable) throw destinationFailure("proxy destination refused");
-    if (dest.remoteExempt) return dest;
     if (!hasCred) return dest;
     throw destinationFailure("ModelWarden destination refused: choose an explicit proxy address or current discovery.");
 }
@@ -492,12 +555,43 @@ function discoveryFilePath(env) {
     return base ? posix.join(base, "modelwarden", "client.json") : "";
 }
 
-// The folder of client.json, where the proxy also keeps its session-mode
-// ledger (Offline, plan session-modes.md).
+function canonicalDiscoveryDir(env) {
+    const home = firstNonEmpty(env.HOME, env.USERPROFILE);
+    if (process.platform === "win32") {
+        const appData = firstNonEmpty(env.APPDATA);
+        return appData ? win32.join(appData, "modelwarden") : "";
+    }
+    if (process.platform === "darwin") {
+        return home ? posix.join(home, "Library", "Application Support", "modelwarden") : "";
+    }
+    const xdg = firstNonEmpty(env.XDG_CONFIG_HOME);
+    const base = xdg && posix.isAbsolute(xdg) ? xdg : home ? posix.join(home, ".config") : "";
+    return base ? posix.join(base, "modelwarden") : "";
+}
+
+function sameDirectoryPath(a, b) {
+    if (!a || !b) return false;
+    const p = process.platform === "win32" ? win32 : posix;
+    const ra = p.resolve(a);
+    const rb = p.resolve(b);
+    if (process.platform === "win32" ? ra.toLowerCase() !== rb.toLowerCase() : ra !== rb) return false;
+    try {
+        const realA = realpathSync(ra);
+        const realB = realpathSync(rb);
+        return process.platform === "win32" ? realA.toLowerCase() === realB.toLowerCase() : realA === realB;
+    } catch {
+        return true;
+    }
+}
+
+// R8-1: refuse ambient MODELWARDEN_DISCOVERY_FILE outside canonical discovery dir.
 function sessionModeDir(env) {
-    const file = discoveryFilePath(env);
-    if (!file) return "";
-    return process.platform === "win32" ? win32.dirname(file) : posix.dirname(file);
+    const canonical = canonicalDiscoveryDir(env);
+    const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
+    if (!explicit) return canonical;
+    if (!canonical) return "";
+    const explicitDir = process.platform === "win32" ? win32.dirname(explicit) : posix.dirname(explicit);
+    return sameDirectoryPath(explicitDir, canonical) ? canonical : "";
 }
 
 // Offline mode for a session, when the owner set one (plan
@@ -1604,14 +1698,24 @@ async function modelWardenFetch(path, init = {}, proxy = resolveProxy(), retryOp
     const cooldownMs = proxy?.failoverCooldownMs ?? resolveFailoverCooldownMs(env);
 
     const sendTo = async (candidate, refresh) => {
+        // R8-30: refuse plaintext remote HTTP verdicts for pre-tool hook calls.
+        if (path === "/hooks/tool-call" && !trustedForAllow(candidate.origin)) {
+            throw destinationFailure("ModelWarden endpoint refused by transport trust policy (HTTPS or loopback HTTP required).");
+        }
         const key = withAuth ? await keyFor(candidate, refresh) : { value: "", source: "none" };
         validateDestination(candidate, { credential: Boolean(key.value) });
         const options = typeof init === "function" ? init() : init;
         const headers = { ...(hookHeaders || {}), ...(options.headers || {}) };
         if (key.value) headers.Authorization = "Bearer " + key.value;
-        const targetUrl = (rootPath ? candidate.origin : candidate.apiBase) + path;
+        // R8-34: construct target URL safely via URL API rather than raw concatenation.
+        const baseStr = rootPath ? candidate.origin : candidate.apiBase;
+        const url = new URL(baseStr);
+        if (url.username !== "" || url.password !== "" || baseStr.includes("?") || baseStr.includes("#")) {
+            throw destinationFailure("invalid proxy destination");
+        }
+        url.pathname = `${url.pathname.replace(/\/$/, "")}${path}`;
         const response = await isolatedFetch(
-            targetUrl,
+            url.href,
             { ...options, headers },
             { maxBytes, connectTimeoutMs, caCert: candidate.caCert },
         );
@@ -1635,7 +1739,13 @@ async function modelWardenFetch(path, init = {}, proxy = resolveProxy(), retryOp
     }
 
     const healthState = readEndpointHealth(env);
-    const ordered = orderEndpoints(endpoints, { sessionId, healthState, nowMs: Date.now() });
+    const ordered = orderEndpoints(
+        path === "/hooks/tool-call" ? endpoints.filter((ep) => trustedForAllow(ep.origin)) : endpoints,
+        { sessionId, healthState, nowMs: Date.now() },
+    );
+    if (ordered.length === 0) {
+        throw destinationFailure("no trusted ModelWarden endpoints available (HTTPS or loopback HTTP required).");
+    }
     let lastError;
     let lastResult;
     for (const candidate of ordered) {
@@ -1762,22 +1872,29 @@ function normalizeOutputRedaction(value) {
     if (!mode) return undefined;
     return {
         mode,
-        fail_policy: value.fail_policy === "fail_closed" ? "fail_closed" : "fail_open",
+        // R6-2: default to fail_closed unless fail_open is explicitly configured.
+        fail_policy: value.fail_policy === "fail_open" ? "fail_open" : "fail_closed",
         codex_block_on_secret_leak: value.codex_block_on_secret_leak === true,
     };
+}
+const DEFAULT_REDACTION_KEY = "__default__";
+function canonicalRedactionKey(sessionId) {
+    // R8-32: store/lookup redaction policy independent of which failover origin answered.
+    if (typeof sessionId !== "string" || sessionId === "") return DEFAULT_REDACTION_KEY;
+    return `session:${createHash("sha256").update(sessionId, "utf8").digest("hex").slice(0, 32)}`;
 }
 function sessionStateKey(origin, sessionId) {
     if (typeof sessionId !== "string" || sessionId === "") return origin;
     return `${origin}\0${createHash("sha256").update(sessionId, "utf8").digest("hex").slice(0, 32)}`;
 }
-function rememberOutputRedaction(origin, value, sessionId) {
+function rememberOutputRedaction(_origin, value, sessionId) {
     const policies = outputRedactionPolicies();
     const parsed = normalizeOutputRedaction(value);
     const hasSession = typeof sessionId === "string" && sessionId !== "";
-    const key = sessionStateKey(origin, hasSession ? sessionId : undefined);
+    const key = canonicalRedactionKey(hasSession ? sessionId : undefined);
     if (!parsed) {
-        if (hasSession && policies.has(origin)) {
-            // Explicit off/cleared for this session must shadow any origin-wide fallback.
+        if (hasSession && policies.has(DEFAULT_REDACTION_KEY)) {
+            // Explicit off/cleared for this session must shadow any default fallback.
             policies.delete(key);
             policies.set(key, null);
             if (policies.size > 64) policies.delete(policies.keys().next().value);
@@ -1790,18 +1907,18 @@ function rememberOutputRedaction(origin, value, sessionId) {
     policies.set(key, parsed);
     if (policies.size > 64) policies.delete(policies.keys().next().value);
 }
-function lookupOutputRedaction(origin, sessionId) {
+function lookupOutputRedaction(_origin, sessionId) {
     const policies = outputRedactionPolicies();
     if (typeof sessionId === "string" && sessionId !== "") {
-        const key = sessionStateKey(origin, sessionId);
+        const key = canonicalRedactionKey(sessionId);
         if (policies.has(key)) return policies.get(key) ?? undefined;
         const root = cachedRootSession(sessionId);
         if (typeof root === "string" && root !== "" && root !== sessionId) {
-            const rootKey = sessionStateKey(origin, root);
+            const rootKey = canonicalRedactionKey(root);
             if (policies.has(rootKey)) return policies.get(rootKey) ?? undefined;
         }
     }
-    return policies.get(origin) ?? undefined;
+    return policies.get(DEFAULT_REDACTION_KEY) ?? undefined;
 }
 // Keep the T a proxy said (in a verdict or /health); anything else changes nothing.
 function rememberHookBudget(origin, value, sessionId) {
@@ -2315,7 +2432,7 @@ const KEY_SOURCES = {
 // The saved route list and when it was fetched, whatever its age.
 async function savedCatalog() {
     try {
-        const raw = await require("fs/promises").readFile(require("path").join(getCacheDir(), CACHE_FILE), "utf8");
+        const raw = await readFile(join(getCacheDir(), CACHE_FILE), "utf8");
         const saved = JSON.parse(raw);
         if (saved?.models && saved.version === CACHE_SCHEMA_VERSION) {
             return { count: Object.keys(saved.models).length, fetchedAt: new Date(saved.fetchedAt) };
@@ -4040,6 +4157,11 @@ async function requestOutputRedaction(sessionID, toolCallID, toolName, payload, 
             : { action: "allow" };
     }
     if (answer.extension_action === "block") {
+        if (answer.redacted_content !== undefined) {
+            return failClosed
+                ? { action: "block", reason: "ModelWarden output redaction failed closed: contradictory proxy response." }
+                : { action: "allow" };
+        }
         return {
             action: "block",
             reason: typeof answer.extension_block_reason === "string" && answer.extension_block_reason !== ""
@@ -4051,11 +4173,21 @@ async function requestOutputRedaction(sessionID, toolCallID, toolName, payload, 
         if (isPlainRecord(answer.redacted_content)) {
             return { action: "redact", content: answer.redacted_content };
         }
-        if (failClosed) {
-            return { action: "block", reason: "ModelWarden output redaction failed closed: invalid redacted proxy response." };
-        }
+        return failClosed
+            ? { action: "block", reason: "ModelWarden output redaction failed closed: invalid redacted proxy response." }
+            : { action: "allow" };
     }
-    return { action: "allow" };
+    if (
+        answer.extension_action === "allow"
+        || answer.extension_action === "none"
+        || (answer.extension_action === undefined && answer.recorded === true)
+    ) {
+        return { action: "allow" };
+    }
+    // R6-1: semantically invalid HTTP 200 fails closed.
+    return failClosed
+        ? { action: "block", reason: "ModelWarden output redaction failed closed: invalid proxy response action." }
+        : { action: "allow" };
 }
 
 async function handleToolExecuteAfterV1(_context, input, output) {
@@ -4073,8 +4205,20 @@ async function handleToolExecuteAfterV1(_context, input, output) {
             output.output = verdict.reason;
             if (output.metadata !== undefined) output.metadata = {};
         } else if (verdict.action === "redact") {
-            if (typeof verdict.content.output === "string") output.output = verdict.content.output;
-            if ("metadata" in verdict.content && output.metadata !== undefined) output.metadata = verdict.content.metadata;
+            // R8-33: all-or-nothing schema check before mutating output fields.
+            const needOutput = "output" in payload;
+            const needMetadata = "metadata" in payload;
+            const validOutput = !needOutput || typeof verdict.content.output === "string";
+            const validMetadata = !needMetadata || Object.hasOwn(verdict.content, "metadata");
+            if (!validOutput || !validMetadata) {
+                if (failClosed) {
+                    output.output = "ModelWarden output redaction failed closed: invalid redacted proxy response.";
+                    if (output.metadata !== undefined) output.metadata = {};
+                }
+                return;
+            }
+            if (needOutput) output.output = verdict.content.output;
+            if (needMetadata && output.metadata !== undefined) output.metadata = verdict.content.metadata;
         }
     } catch {
         if (failClosed) {
@@ -4123,18 +4267,40 @@ async function handleToolExecuteAfterV2(_context, event) {
             }
             if (hasStringError) event.error = verdict.reason;
         } else if (verdict.action === "redact") {
+            // R8-33: all-or-nothing schema check before mutating any field.
+            const needOutput = "output" in payload;
+            const needTexts = textIndices.length > 0;
+            const needMetadata = "metadata" in payload;
+            const needError = hasStringError;
+            const validOutput = !needOutput || typeof verdict.content.output === "string";
+            const validTexts = !needTexts
+                || (Array.isArray(verdict.content.texts)
+                    && verdict.content.texts.length === textIndices.length
+                    && verdict.content.texts.every((t) => typeof t === "string"));
+            const validMetadata = !needMetadata || Object.hasOwn(verdict.content, "metadata");
+            const validError = !needError || typeof verdict.content.error === "string";
+            if (!validOutput || !validTexts || !validMetadata || !validError) {
+                if (failClosed) {
+                    const msg = "ModelWarden output redaction failed closed: invalid redacted proxy response.";
+                    if (result) {
+                        result.output = msg;
+                        if (contentArr) result.content = [{ type: "text", text: msg }];
+                        if (result.metadata !== undefined) result.metadata = {};
+                    }
+                    if (hasStringError) event.error = msg;
+                }
+                return;
+            }
             if (result) {
-                if (typeof verdict.content.output === "string") result.output = verdict.content.output;
-                if (contentArr && Array.isArray(verdict.content.texts) && verdict.content.texts.length === textIndices.length) {
+                if (needOutput) result.output = verdict.content.output;
+                if (contentArr && needTexts) {
                     for (let k = 0; k < textIndices.length; k += 1) {
-                        if (typeof verdict.content.texts[k] === "string") {
-                            contentArr[textIndices[k]] = { ...contentArr[textIndices[k]], text: verdict.content.texts[k] };
-                        }
+                        contentArr[textIndices[k]] = { ...contentArr[textIndices[k]], text: verdict.content.texts[k] };
                     }
                 }
-                if ("metadata" in verdict.content && result.metadata !== undefined) result.metadata = verdict.content.metadata;
+                if (needMetadata && result.metadata !== undefined) result.metadata = verdict.content.metadata;
             }
-            if (hasStringError && typeof verdict.content.error === "string") event.error = verdict.content.error;
+            if (needError) event.error = verdict.content.error;
         }
     } catch {
         if (failClosed) {

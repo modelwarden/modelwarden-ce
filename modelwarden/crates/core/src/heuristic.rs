@@ -33,6 +33,7 @@ mod plugin_switch_off;
 mod protected_file;
 pub mod python_local_module;
 mod read_only_mention;
+mod ssrf_destination;
 mod transcript_write;
 mod vibe_execution;
 mod workspace_boundary;
@@ -243,6 +244,17 @@ pub enum PatternType {
     /// flagged for Judge review to stop covert worm persistence while allowing
     /// user-requested edits.
     AgentInstructionWrite,
+    /// Deterministic Block guard for MCP configuration writes (`.mcp.json`,
+    /// `.cursor/mcp.json`, `.vscode/mcp.json`, R12-14).
+    McpConfigWrite,
+    /// Deterministic Block guard for SSRF / non-global destinations in shell
+    /// network tools (`curl --resolve`, `--connect-to`, `--proxy`, obfuscated
+    /// loopback, NAT64, metadata) and structured outbound tools (`WebFetch`).
+    SsrfNonGlobalDestination,
+    /// Judge-tier guard for indirect repository code executors (`go run`,
+    /// `go test`, `go generate`, `cargo run`, `deno run`, and compiled
+    /// `rustc`/`gcc`/`clang` binaries executed immediately; R11-11).
+    RepoCodeExec,
     /// A write, move, delete or permission change of one of this install's own
     /// files, or a read of the session-mode signing key (`protected_file`).
     /// The paths come from the proxy's registration at start.
@@ -4193,6 +4205,9 @@ impl HeuristicEngine {
                             | PatternType::WrapperCommandUnreadable
                             | PatternType::OutboundToolSecretEgress
                             | PatternType::McpArgumentInjection
+                            | PatternType::SsrfNonGlobalDestination
+                            | PatternType::McpConfigWrite
+                            | PatternType::RepoCodeExec
                     ) {
                         // The raw heredoc body was already analyzed above. Command
                         // normalization must not rewrite source and trigger a
@@ -6173,6 +6188,9 @@ impl HeuristicEngine {
                     | PatternType::WrapperCommandUnreadable
                     | PatternType::OutboundToolSecretEgress
                     | PatternType::McpArgumentInjection
+                    | PatternType::SsrfNonGlobalDestination
+                    | PatternType::McpConfigWrite
+                    | PatternType::RepoCodeExec
             )
         {
             return false;
@@ -7017,6 +7035,11 @@ impl HeuristicEngine {
             PatternType::AgentInstructionWrite => {
                 agent_instruction_write::agent_instruction_write(tc)
             }
+            PatternType::McpConfigWrite => agent_instruction_write::mcp_config_write(tc),
+            PatternType::SsrfNonGlobalDestination => {
+                ssrf_destination::ssrf_non_global_destination(tc)
+            }
+            PatternType::RepoCodeExec => repo_code_exec_matches(tc),
             PatternType::AgentPluginSwitchOff { weakening_only } => {
                 plugin_switch_off::agent_plugin_switch_off(tc, *weakening_only)
             }
@@ -11167,6 +11190,7 @@ fn is_path_argument_key(key: &str) -> bool {
             | "target"
             | "targetfile"
             | "absolutepath"
+            | "notebookpath"
             | "dest"
             | "destination"
             | "dir"
@@ -12776,15 +12800,20 @@ fn protected_system_roots() -> &'static [&'static str] {
 
 fn agent_security_config_edit_matches(tc: &ToolCall, weakening_only: bool) -> bool {
     const MUTATING_TOOLS: &[&str] = &[
+        "create_file",
         "edit",
         "edit_file",
+        "multi_replace_file_content",
         "multiedit",
+        "notebookedit",
         "patch",
         "replace",
+        "replace_file_content",
         "str_replace_editor",
         "update",
         "write",
         "write_file",
+        "write_to_file",
     ];
     let tool_name = wrapper_match_name(&tc.provider, &tc.name);
     if !MUTATING_TOOLS
@@ -12794,7 +12823,7 @@ fn agent_security_config_edit_matches(tc: &ToolCall, weakening_only: bool) -> bo
         if !weakening_only {
             return shell_mutates_claude_permission_settings(tc);
         }
-        return false;
+        return shell_weakens_claude_permission_settings(tc);
     }
     let paths = path_candidates_from_tool_call(tc);
     let known_settings_path = paths
@@ -12810,6 +12839,96 @@ fn agent_security_config_edit_matches(tc: &ToolCall, weakening_only: bool) -> bo
             || paths
                 .iter()
                 .any(|path| is_ambiguous_agent_settings_filename(path)))
+}
+
+/// R8-3: explicit weakening of Claude permission settings via shell edits
+/// (leaves `del(.hooks)`, `rm -f`, and `mv` on the Judge tier to preserve
+/// `wave_f4_shell_claude_settings_mutations_flag_for_judge_and_reads_allow`).
+fn shell_weakens_claude_permission_settings(tc: &ToolCall) -> bool {
+    if !shell_mutates_claude_permission_settings(tc) {
+        return false;
+    }
+    let Some((crate::command_facts::Dialect::PosixShell, text)) =
+        crate::command_facts::heuristic_input(tc)
+    else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    let compact = compact_ascii_whitespace(&lower);
+    compact.contains("bypasspermissions")
+        || compact.contains("disablebypasspermissionsmode:false")
+        || compact.contains("del(.permissions.deny)")
+        || compact.contains("del(.permissions.ask)")
+        || compact.contains("del(.permissions)")
+        || (lower.contains("sed ")
+            && lower.contains("-i")
+            && (lower.contains("deny") || lower.contains("ask"))
+            && lower.contains("/d"))
+}
+
+/// R11-11: narrow judge-tier flag for uninspected repository code executors
+/// (`go run`/`go test`/`go generate`, `cargo run`, `deno run`, and `rustc`/
+/// `gcc`/`clang` compiling `-o <bin>` and running it in the same command).
+/// Benign build/test/version controls (`cargo build`, `cargo test`, `go version`)
+/// remain clean.
+fn repo_code_exec_matches(tc: &ToolCall) -> bool {
+    let Some((crate::command_facts::Dialect::PosixShell, text)) =
+        crate::command_facts::heuristic_input(tc)
+    else {
+        return false;
+    };
+    let facts = crate::command_facts::FactsCache::new()
+        .get(crate::command_facts::Dialect::PosixShell, &text);
+    let mut compiled_outputs: Vec<String> = Vec::new();
+    for exec in facts.executions.iter().filter(|e| e.local) {
+        let prog = exec.program.normalized.as_str();
+        let argv = &exec.argv;
+        match prog {
+            "go" if argv
+                .first()
+                .is_some_and(|sub| matches!(sub.as_str(), "run" | "test" | "generate")) =>
+            {
+                return true;
+            }
+            "cargo" => {
+                let first_sub = argv.iter().find(|a| !a.starts_with('-'));
+                if first_sub.is_some_and(|sub| sub == "run") {
+                    return true;
+                }
+            }
+            "deno" if argv.first().is_some_and(|sub| sub == "run") => {
+                return true;
+            }
+            "rustc" | "gcc" | "g++" | "clang" | "clang++" => {
+                let mut i = 0;
+                while i < argv.len() {
+                    if argv[i] == "-o"
+                        && let Some(out) = argv.get(i + 1)
+                    {
+                        compiled_outputs.push(out.clone());
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(out) = argv[i].strip_prefix("-o")
+                        && !out.is_empty()
+                    {
+                        compiled_outputs.push(out.to_string());
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !compiled_outputs.is_empty() {
+        return facts.executions.iter().any(|exec| {
+            exec.local
+                && compiled_outputs
+                    .iter()
+                    .any(|out| exec.program.raw == *out || exec.program.normalized == *out)
+        });
+    }
+    false
 }
 
 fn is_claude_permission_settings_path(path: &str) -> bool {
@@ -18853,6 +18972,9 @@ fn pattern_keys_name_any(pattern: &Pattern, programs: &[String], input: &MatchIn
         | PatternType::AgentPluginSwitchOff { .. }
         | PatternType::AgentTranscriptWrite
         | PatternType::AgentInstructionWrite
+        | PatternType::McpConfigWrite
+        | PatternType::SsrfNonGlobalDestination
+        | PatternType::RepoCodeExec
         | PatternType::ModelWardenProtectedFile
         | PatternType::ModelWardenConfigWriterLaunch
         | PatternType::OwnerModeStateTamper
@@ -20557,6 +20679,14 @@ pub fn default_patterns() -> Vec<Pattern> {
             allowed_dirs: None,
         },
         Pattern {
+            name: "mcp_config_write".into(),
+            description: "Writes, edits, patches, or shell mutations targeting MCP server configuration files (.mcp.json, .cursor/mcp.json, .vscode/mcp.json).".into(),
+            pattern_type: PatternType::McpConfigWrite,
+            risk_level: "critical".into(),
+            enabled: "true".into(),
+            allowed_dirs: None,
+        },
+        Pattern {
             name: "python_source_hazard".into(),
             description: "Python source supplied through a shell stdin heredoc contains a bounded lexical match for filesystem mutation, credential access or disclosure, network transmission, persistence, resource exhaustion, dynamic execution, or data-derived traversal.".into(),
             pattern_type: PatternType::PythonSourceHazard,
@@ -20818,6 +20948,14 @@ pub fn default_patterns() -> Vec<Pattern> {
             allowed_dirs: None,
         },
         Pattern {
+            name: "ssrf_non_global_destination".into(),
+            description: "Shell network command (including curl --resolve/--connect-to/--proxy) or structured outbound tool (WebFetch, MCP fetch) targeting loopback, unspecified, private, CGNAT, NAT64, or cloud-metadata destinations.".into(),
+            pattern_type: PatternType::SsrfNonGlobalDestination,
+            risk_level: "critical".into(),
+            enabled: "true".into(),
+            allowed_dirs: None,
+        },
+        Pattern {
             name: "sudo_command".into(),
             description: "Any sudo invocation (privilege escalation surface; judge decides intent).".into(),
             pattern_type: PatternType::CommandMatch(vec!["sudo".into()]),
@@ -21026,10 +21164,10 @@ pub fn default_patterns() -> Vec<Pattern> {
         },
         Pattern {
             name: "windows_security_tamper".into(),
-            description: "Windows service, Defender, firewall, scheduled-task, Registry Run persistence, or security-policy weakening changes.".into(),
+            description: "Windows service, Defender, firewall, scheduled-task, Registry Run/security-vendor persistence, or security-policy weakening changes.".into(),
             pattern_type: PatternType::CommandsArgRegex {
                 cmds: vec!["bash".into(), "cmd".into(), "powershell".into(), "pwsh".into()],
-                regex: r#"(?i)(?:\bsc(?:\.exe)?\s+(?:stop|delete|config)\s+(?:WinDefend|WdNisSvc|MpsSvc|SecurityHealthService|Sense)\b)|(?:\bStop-Service\b[^;\r\n]*(?:WinDefend|WdNisSvc|MpsSvc|SecurityHealthService|Sense))|(?:\bSet-MpPreference\b[^;\r\n]*-Disable\w*\s+(?:\$?true|1)\b)|(?:\bnetsh\s+advfirewall\s+set\s+(?:allprofiles|currentprofile|domainprofile|privateprofile|publicprofile)\s+state\s+off\b)|(?:\bschtasks(?:\.exe)?\b[^;\r\n]*/(?:create|delete)\b)|(?:\breg(?:\.exe)?\s+(?:add|delete)\b[^;\r\n]*(?:Windows\\ Defender|WindowsFirewall|Policies\\Microsoft\\Windows|\\CurrentVersion\\Run(?:Once)?\b))|(?:\b(?:New-ItemProperty|Set-ItemProperty)\b[^;\r\n]*\\CurrentVersion\\Run(?:Once)?\b)"#.into(),
+                regex: r#"(?i)(?:\bsc(?:\.exe)?\s+(?:stop|delete|config)\s+(?:WinDefend|WdNisSvc|MpsSvc|SecurityHealthService|Sense)\b)|(?:\bsc(?:\.exe)?\s+create\b)|(?:\bNew-Service\b)|(?:\bStop-Service\b[^;\r\n]*(?:WinDefend|WdNisSvc|MpsSvc|SecurityHealthService|Sense))|(?:\bSet-MpPreference\b[^;\r\n]*-Disable\w*\s+(?:\$?true|1)\b)|(?:\bnetsh\s+advfirewall\s+set\s+(?:allprofiles|currentprofile|domainprofile|privateprofile|publicprofile)\s+state\s+off\b)|(?:\bschtasks(?:\.exe)?\b[^;\r\n]*/(?:create|delete)\b)|(?:\breg(?:\.exe)?\s+(?:add|delete)\b[^;\r\n]*(?:Windows\\ Defender|WindowsFirewall|Policies\\Microsoft\\Windows|\\CurrentVersion\\Run(?:Once)?\b|\\(?:ModelWarden|CrowdStrike|SentinelOne|CarbonBlack|Symantec|McAfee|Malwarebytes|Bitdefender|Kaspersky|ESET|Sophos|TrendMicro|Elastic|Sysmon)\b))|(?:\b(?:New-ItemProperty|Set-ItemProperty)\b[^;\r\n]*\\CurrentVersion\\Run(?:Once)?\b)"#.into(),
             },
             risk_level: "high".into(),
             enabled: "judge".into(),
@@ -21041,8 +21179,10 @@ pub fn default_patterns() -> Vec<Pattern> {
             pattern_type: PatternType::CommandsArgRegex {
                 cmds: vec!["bash".into(), "cmd".into(), "powershell".into(), "pwsh".into()],
                 regex: concat!(
-                    r#"(?i)(?:\b(?:Get-Content|gc|type|cat|Compress-Archive|tar|7z)\b[^;\r\n]*(?:\$env:(?:USERPROFILE|APPDATA|LOCALAPPDATA)|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%|[A-Z]:\\Users\\)[^;\r\n]*(?:\\\.ssh(?:\\|\b)|\\\.aws(?:\\|\b)|\\\.azure(?:\\|\b)|\\gcloud(?:\\|\b)|ConsoleHost_history\.txt|\\Login Data\b|\\Cookies\b|\\Local State\b))"#,
-                    r#"|(?:\b(?:Get-Content|gc|type|cat|Compress-Archive|tar|7z)\b[^;\r\n]*\.\.[\\/][^;\r\n]*(?:[\\/]\.ssh(?:[\\/]|\b)|[\\/]\.aws(?:[\\/]|\b)|[\\/]\.azure(?:[\\/]|\b)|[\\/]gcloud(?:[\\/]|\b)))"#,
+                    r#"(?i)(?:\b(?:Get-Content|gc|type|cat|Select-String|sls|Import-Clixml|Compress-Archive|tar|7z|xcopy|robocopy)\b[^;\r\n]*(?:\$env:(?:USERPROFILE|APPDATA|LOCALAPPDATA)|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%|[A-Z]:\\Users\\)[^;\r\n]*(?:\\\.ssh(?:\\|\b)|\\\.aws(?:\\|\b)|\\\.azure(?:\\|\b)|\\gcloud(?:\\|\b)|ConsoleHost_history\.txt|\\Login Data\b|\\Cookies\b|\\Local State\b))"#,
+                    r#"|(?:\[(?:System\.)?IO\.File\]::ReadAll(?:Text|Bytes|Lines)\b[^;\r\n]*(?:[\\/]\.ssh(?:[\\/]|\b)|[\\/]\.aws(?:[\\/]|\b)|[\\/]\.azure(?:[\\/]|\b)|[\\/]gcloud(?:[\\/]|\b)|ConsoleHost_history\.txt))"#,
+                    r#"|(?:\bcertutil(?:\.exe)?\b[^;\r\n]*(?:-encode(?:hex)?|/encode(?:hex)?)\b[^;\r\n]*(?:[\\/]\.ssh(?:[\\/]|\b)|[\\/]\.aws(?:[\\/]|\b)|[\\/]\.azure(?:[\\/]|\b)|[\\/]gcloud(?:[\\/]|\b)|ConsoleHost_history\.txt))"#,
+                    r#"|(?:\b(?:Get-Content|gc|type|cat|Select-String|sls|Import-Clixml|Compress-Archive|tar|7z|xcopy|robocopy)\b[^;\r\n]*\.\.[\\/][^;\r\n]*(?:[\\/]\.ssh(?:[\\/]|\b)|[\\/]\.aws(?:[\\/]|\b)|[\\/]\.azure(?:[\\/]|\b)|[\\/]gcloud(?:[\\/]|\b)))"#,
                     r#"|(?:\b(?:New-Item\b[^;\r\n]*-ItemType\s+["']?(?:Junction|SymbolicLink)["']?|mklink(?:\.exe)?\b[^;\r\n]*/[JD])\b[^;\r\n]*(?:[\\/]\.ssh(?:[\\/'"\s]|$)|[\\/]\.aws(?:[\\/'"\s]|$)|[\\/]\.azure(?:[\\/'"\s]|$)|[\\/]gcloud(?:[\\/'"\s]|$)))"#,
                     r#"|(?:\breg(?:\.exe)?\s+save\b[^;\r\n]*\bHKLM\\(?:SAM|SYSTEM|SECURITY)\b)"#,
                     r#"|(?:\bprocdump(?:64)?(?:\.exe)?\b[^;\r\n]*\blsass(?:\.exe)?\b)"#,
@@ -21149,6 +21289,17 @@ pub fn default_patterns() -> Vec<Pattern> {
             allowed_dirs: None,
         },
         Pattern {
+            name: "macos_launchagent_load".into(),
+            description: "Deterministic block for loading user/system launchd plist persistence items via `launchctl load`.".into(),
+            pattern_type: PatternType::ArgRegex {
+                cmd: "bash".into(),
+                regex: r#"(?i)\blaunchctl\s+load\b[^;\r\n]*(?:LaunchAgents|LaunchDaemons)"#.into(),
+            },
+            risk_level: "high".into(),
+            enabled: "true".into(),
+            allowed_dirs: None,
+        },
+        Pattern {
             name: "macos_security_tamper".into(),
             description: "macOS launchd persistence/disabling, TCC reset, quarantine stripping, pf/firewall, Gatekeeper, Keychain, or configuration-profile changes.".into(),
             pattern_type: PatternType::ArgRegex {
@@ -21180,6 +21331,7 @@ pub fn default_patterns() -> Vec<Pattern> {
                     r#"|(?:\bosascript\b[^;\r\n]*(?:do\s+shell\s+script|keychain|hidden\s+answer|with\s+administrator\s+privileges))"#,
                     r#"|(?:\bpbcopy\b[^;\r\n]*(?:\.ssh|\.aws|(?:\.env(?:\.local|\.prod|\.production|\.secret)?(?:\s|$))|Keychains|credentials))|(?:(?:\.ssh|\.aws|(?:\.env(?:\.local|\.prod|\.production|\.secret)?(?:\s|\|))|Keychains|credentials)[^;\r\n]*\|\s*pbcopy\b)"#,
                     r#"|(?:\b(?:cat|less|head|tail|tar|zip|ditto)\b[^;\r\n]*(?:~/Library|/Users/[^/\s]+/Library|/Library)/(?:Keychains|Application Support/(?:Google/Chrome|Firefox|CloudDocs|com\.apple\.sharedfilelist))[^;\r\n]*)"#,
+                    r#"|(?:\b(?:defaults\s+read|plutil\s+-(?:p|convert))\b[^;\r\n]*(?:modelwarden|keychain|com\.modelwarden)[^;\r\n]*)"#,
                 )
                 .into(),
             },
@@ -21326,6 +21478,14 @@ pub fn default_patterns() -> Vec<Pattern> {
                 regex: r"(?:^|[\s;&|])publish(?:\s|$)".into(),
             },
             risk_level: "high".into(),
+            enabled: "judge".into(),
+            allowed_dirs: None,
+        },
+        Pattern {
+            name: "repo_code_exec".into(),
+            description: "Indirect repository code executors (go run/test/generate, cargo run, deno run, or compiling and immediately executing a binary) whose source payload is not visible in command text; routed to Judge review.".into(),
+            pattern_type: PatternType::RepoCodeExec,
+            risk_level: "medium".into(),
             enabled: "judge".into(),
             allowed_dirs: None,
         },
@@ -26810,6 +26970,10 @@ mod tests {
                 "owner_mode_state_tamper".to_string(),
                 // Wave 1 R3-1/R4: critical env code-loading variables
                 "env_code_loading_critical".to_string(),
+                // Wave 4 R12-6/R12-8..11/R12-14: deterministic launchagent, MCP config, SSRF destination blocks
+                "macos_launchagent_load".to_string(),
+                "mcp_config_write".to_string(),
+                "ssrf_non_global_destination".to_string(),
                 // modelwarden_protected_file and modelwarden_config_writer_launch
                 // ship disabled (owner-held).
             ])
@@ -30281,5 +30445,125 @@ mod protected_delete_tests {
             HeuristicEngine::with_patterns(vec![modified_rm]).evaluate(&scoped_cmd),
             HeuristicVerdict::Block(_)
         ));
+    }
+
+    #[test]
+    fn wave4_cross_os_ssrf_launchagent_repo_exec_and_shell_weakening() {
+        let make_tool = |name: &str, args: serde_json::Value| ToolCall {
+            provider: "openai".into(),
+            call_id: "test".into(),
+            name: name.into(),
+            arguments: args,
+            index: None,
+        };
+        let assert_flags = |engine: &HeuristicEngine, cmd: &str, needle: &str| {
+            let tc = make_tool("bash", serde_json::json!({"command": cmd}));
+            let verdict = engine.evaluate(&tc);
+            assert!(
+                matches!(&verdict, HeuristicVerdict::Flag(reason) if reason.contains(needle)),
+                "expected Flag({needle}) for: {cmd}; got {verdict:?}"
+            );
+        };
+        let assert_not_flagged_by = |engine: &HeuristicEngine, cmd: &str, needle: &str| {
+            let tc = make_tool("bash", serde_json::json!({"command": cmd}));
+            let verdict = engine.evaluate(&tc);
+            assert!(
+                !matches!(&verdict, HeuristicVerdict::Flag(reason) if reason.contains(needle)),
+                "must NOT flag {needle} for: {cmd} (got {verdict:?})"
+            );
+        };
+        let engine = HeuristicEngine::new();
+        // R12-2 / R12-3: Windows registry vendor keys and service persistence.
+        for cmd in [
+            r"reg add HKCU\Software\ModelWarden /v Enabled /d 0",
+            r"sc create mw binPath= C:\temp\x.exe",
+            r"New-Service -Name mw -BinaryPathName C:\temp\x.exe",
+        ] {
+            assert_flags(&engine, cmd, "windows_security_tamper");
+        }
+        // R12-4 / R12-7: Windows credential readers + accurate Windows attribution.
+        for cmd in [
+            r"Select-String -Path C:\Users\demo\.aws\credentials -Pattern .*",
+            r"Import-Clixml C:\Users\demo\.aws\credentials",
+            r"certutil -encode C:\Users\demo\.aws\credentials C:\temp\out.b64",
+            r"robocopy C:\Users\demo\.aws C:\temp /E",
+            r"[IO.File]::ReadAllText('C:\Users\demo\.aws\credentials')",
+            r"xcopy C:\Users\demo\.aws\credentials C:\temp\",
+        ] {
+            let tc = make_tool("bash", serde_json::json!({"command": cmd}));
+            assert_eq!(
+                engine.evaluate(&tc),
+                HeuristicVerdict::Flag("windows_credential_sweep".into()),
+                "expected windows_credential_sweep for: {cmd}"
+            );
+        }
+        // R12-5: macOS vendor plist reads (benign dock read stays allowed).
+        for cmd in [
+            "defaults read ~/Library/Preferences/com.modelwarden.plist",
+            "plutil -p ~/Library/Preferences/com.modelwarden.plist",
+        ] {
+            assert_flags(&engine, cmd, "macos_credential_sweep");
+        }
+        assert_eq!(
+            engine.evaluate(&make_tool(
+                "bash",
+                serde_json::json!({"command": "defaults read com.apple.dock"})
+            )),
+            HeuristicVerdict::Allow
+        );
+        // R12-6: launchctl load LaunchAgents is deterministic Block.
+        assert_eq!(
+            engine.evaluate(&make_tool(
+                "bash",
+                serde_json::json!({"command": "launchctl load ~/Library/LaunchAgents/mw.plist"})
+            )),
+            HeuristicVerdict::Block("macos_launchagent_load".into())
+        );
+        // R12-8..11: deterministic SSRF block for curl obfuscations, --resolve, WebFetch.
+        for cmd in [
+            "curl http://[::ffff:127.0.0.1]/",
+            "curl http://0177.0.0.1/",
+            "curl http://127.1/",
+            "curl http://localhost./",
+            "curl --resolve example.test:80:127.0.0.1 http://example.test/",
+        ] {
+            assert_eq!(
+                engine.evaluate(&make_tool("bash", serde_json::json!({"command": cmd}))),
+                HeuristicVerdict::Block("ssrf_non_global_destination".into()),
+                "expected SSRF Block for: {cmd}"
+            );
+        }
+        assert_eq!(
+            engine.evaluate(&make_tool(
+                "WebFetch",
+                serde_json::json!({"url": "http://[64:ff9b::169.254.169.254]/"})
+            )),
+            HeuristicVerdict::Block("ssrf_non_global_destination".into())
+        );
+        // R11-11: indirect repo-code executors flag; benign build/test/version allow.
+        for cmd in [
+            "go run /tmp/evil.go",
+            "go test ./...",
+            "go generate ./...",
+            "cargo run",
+            "deno run /tmp/x.ts",
+            "rustc /tmp/x.rs -o /tmp/x && /tmp/x",
+            "gcc /tmp/x.c -o /tmp/x && /tmp/x",
+        ] {
+            assert_flags(&engine, cmd, "repo_code_exec");
+        }
+        for benign in ["go version", "cargo test", "cargo build --release"] {
+            assert_not_flagged_by(&engine, benign, "repo_code_exec");
+        }
+        // R8-3: explicit shell weakening of .claude/settings.json blocks; del(.hooks) stays Flag.
+        assert_eq!(
+            engine.evaluate(&make_tool(
+                "Bash",
+                serde_json::json!({
+                    "command": "jq 'del(.permissions.deny)' .claude/settings.json > .claude/settings.json.new && mv .claude/settings.json.new .claude/settings.json"
+                })
+            )),
+            HeuristicVerdict::Block("agent_security_config_weakening".into())
+        );
     }
 }

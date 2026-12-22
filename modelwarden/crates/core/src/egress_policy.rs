@@ -231,6 +231,7 @@ pub struct EgressPolicy {
     allow_loopback: bool,
     allow_private_http: bool,
     blocked_local_ports: Vec<u16>,
+    blocked_local_addrs: Vec<SocketAddr>,
     custom_lookup: Option<LookupHostFn>,
 }
 
@@ -241,6 +242,7 @@ impl fmt::Debug for EgressPolicy {
             .field("allow_loopback", &self.allow_loopback)
             .field("allow_private_http", &self.allow_private_http)
             .field("blocked_local_ports", &self.blocked_local_ports)
+            .field("blocked_local_addrs", &self.blocked_local_addrs)
             .field("has_custom_lookup", &self.custom_lookup.is_some())
             .finish()
     }
@@ -261,6 +263,7 @@ impl EgressPolicy {
             allow_loopback: false,
             allow_private_http: false,
             blocked_local_ports: Vec::new(),
+            blocked_local_addrs: Vec::new(),
             custom_lookup: None,
         }
     }
@@ -271,6 +274,7 @@ impl EgressPolicy {
             allow_loopback: true,
             allow_private_http: true,
             blocked_local_ports: Vec::new(),
+            blocked_local_addrs: Vec::new(),
             custom_lookup: None,
         }
     }
@@ -279,12 +283,28 @@ impl EgressPolicy {
         let mut policy = Self::from_egress_config(&config.egress);
         if config.proxy.port > 0 {
             policy.blocked_local_ports.push(config.proxy.port);
+            if let Ok(ip) = config
+                .proxy
+                .host
+                .trim()
+                .trim_matches(|c| matches!(c, '[' | ']'))
+                .parse::<IpAddr>()
+            {
+                let addr = SocketAddr::new(ip, config.proxy.port);
+                if !policy.blocked_local_addrs.contains(&addr) {
+                    policy.blocked_local_addrs.push(addr);
+                }
+            }
         }
         if let Some(bound) = crate::egress::self_listener()
             && bound.port() > 0
-            && !policy.blocked_local_ports.contains(&bound.port())
         {
-            policy.blocked_local_ports.push(bound.port());
+            if !policy.blocked_local_ports.contains(&bound.port()) {
+                policy.blocked_local_ports.push(bound.port());
+            }
+            if !policy.blocked_local_addrs.contains(&bound) {
+                policy.blocked_local_addrs.push(bound);
+            }
         }
         policy
     }
@@ -301,6 +321,7 @@ impl EgressPolicy {
             allow_loopback: cfg.allow_loopback,
             allow_private_http: cfg.allow_private_http,
             blocked_local_ports: Vec::new(),
+            blocked_local_addrs: Vec::new(),
             custom_lookup: None,
         }
     }
@@ -318,6 +339,7 @@ impl EgressPolicy {
             allow_loopback,
             allow_private_http,
             blocked_local_ports: Vec::new(),
+            blocked_local_addrs: Vec::new(),
             custom_lookup: None,
         }
     }
@@ -325,6 +347,18 @@ impl EgressPolicy {
     pub fn with_blocked_local_port(mut self, port: u16) -> Self {
         if port > 0 && !self.blocked_local_ports.contains(&port) {
             self.blocked_local_ports.push(port);
+        }
+        self
+    }
+
+    pub fn with_blocked_local_addr(mut self, addr: SocketAddr) -> Self {
+        if addr.port() > 0 {
+            if !self.blocked_local_addrs.contains(&addr) {
+                self.blocked_local_addrs.push(addr);
+            }
+            if !self.blocked_local_ports.contains(&addr.port()) {
+                self.blocked_local_ports.push(addr.port());
+            }
         }
         self
     }
@@ -353,6 +387,7 @@ impl EgressPolicy {
             && self.allow_loopback == other.allow_loopback
             && self.allow_private_http == other.allow_private_http
             && self.blocked_local_ports == other.blocked_local_ports
+            && self.blocked_local_addrs == other.blocked_local_addrs
             && self.custom_lookup.is_none()
             && other.custom_lookup.is_none()
     }
@@ -379,11 +414,19 @@ impl EgressPolicy {
         if is_always_blocked_ip(ip) || is_always_blocked_ip(canon) {
             return Err(EgressPolicyError::BlockedIp(ip));
         }
-        if let Some(p) = port
-            && (canon.is_loopback() || canon.is_unspecified())
-            && self.blocked_local_ports.contains(&p)
-        {
-            return Err(EgressPolicyError::SelfPortBlocked(p));
+        if let Some(p) = port {
+            if (canon.is_loopback() || canon.is_unspecified())
+                && self.blocked_local_ports.contains(&p)
+            {
+                return Err(EgressPolicyError::SelfPortBlocked(p));
+            }
+            if self
+                .blocked_local_addrs
+                .iter()
+                .any(|bound| crate::egress::is_self_listener_target(ip, p, Some(*bound)))
+            {
+                return Err(EgressPolicyError::SelfPortBlocked(p));
+            }
         }
         if canon.is_loopback() {
             if self.allow_loopback || self.cidr_allows(ip) || self.cidr_allows(canon) {
@@ -619,22 +662,35 @@ impl EgressPolicy {
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_keep_alive_while_idle(true)
             .dns_resolver(Arc::new(PolicyDnsResolver::new(self.clone())));
-        if let Ok(tls_config) = crate::tls::build_client_config(
+        let tls_config = match crate::tls::build_client_config(
             pqc,
             true,
             &[],
             vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         ) {
-            builder = builder.use_preconfigured_tls(tls_config);
-        }
-        if let Some(proxy_url) = crate::egress::global_client_factory().egress_proxy()
-            && crate::egress::validate_egress_proxy_url_with_listener(
+            Ok(tls_config) => tls_config,
+            Err(err) => {
+                // Fail closed (R4-17) instead of silently falling back to reqwest default TLS.
+                tracing::error!(
+                    "refusing to build EgressPolicy HTTP client after TLS configuration error: {err}"
+                );
+                reqwest::Proxy::all("")?;
+                panic!("failed to construct reqwest::Error after TLS config failure: {err}");
+            }
+        };
+        builder = builder.use_preconfigured_tls(tls_config);
+        if let Some(proxy_url) = crate::egress::global_client_factory().egress_proxy() {
+            if let Err(err) = crate::egress::validate_egress_proxy_url_with_listener(
                 &proxy_url,
                 crate::egress::self_listener(),
-            )
-            .is_ok()
-            && let Ok(proxy) = reqwest::Proxy::all(&proxy_url)
-        {
+            ) {
+                tracing::error!(
+                    "refusing to build EgressPolicy HTTP client with invalid egress_proxy: {err}"
+                );
+                reqwest::Proxy::all("")?;
+                panic!("failed to construct reqwest::Error after egress_proxy failure: {err}");
+            }
+            let proxy = reqwest::Proxy::all(&proxy_url)?;
             builder = builder.proxy(proxy);
         }
         if let Some(t) = timeout {
@@ -680,16 +736,23 @@ impl Resolve for PolicyDnsResolver {
                 Box::new(io::Error::new(io::ErrorKind::PermissionDenied, e))
                     as Box<dyn std::error::Error + Send + Sync>
             })?;
-            // Without scoped port validation, refuse loopback destinations
-            // whenever a local listener port is protected against self-SSRF.
-            if !policy.blocked_local_ports.is_empty()
+            // Without scoped port validation, refuse loopback or bound listener
+            // destinations whenever a local listener is protected against self-SSRF.
+            if (!policy.blocked_local_ports.is_empty()
                 && addrs
                     .iter()
-                    .any(|addr| canonicalize_ip(addr.ip()).is_loopback())
+                    .any(|addr| canonicalize_ip(addr.ip()).is_loopback()))
+                || addrs.iter().any(|addr| {
+                    let target = canonicalize_ip(addr.ip());
+                    policy
+                        .blocked_local_addrs
+                        .iter()
+                        .any(|bound| target == canonicalize_ip(bound.ip()))
+                })
             {
                 return Err(Box::new(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "unscoped loopback DNS resolution refused with blocked local ports configured",
+                    "unscoped DNS resolution targeting protected local listener refused",
                 ))
                     as Box<dyn std::error::Error + Send + Sync>);
             }
@@ -974,6 +1037,9 @@ mod tests {
             "64:ff9b:1::169.254.169.254",
             "64:ff9b:1::10.1.2.3",
             "64:ff9b:1::8.8.8.8",
+            "64:ff9b:1:a9fe:a9fe::",
+            "64:ff9b:1:a9fe:a9fe::808:808",
+            "64:ff9b:1:0:1::8.8.8.8",
             "64:ff9b:1:abcd:1234:5678:169.254.169.254",
             "2002:a9fe:a9fe::1",
             "fe80::1",
@@ -1007,6 +1073,48 @@ mod tests {
         assert!(
             policy
                 .check_ip("127.0.0.1".parse().unwrap(), Some(8080))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn self_listener_blocks_bound_lan_and_public_ip_on_matching_port() {
+        let lan_policy =
+            EgressPolicy::with_allowed_cidrs(vec!["192.168.1.0/24".parse().unwrap()], false, true)
+                .with_blocked_local_addr("192.168.1.50:3758".parse().unwrap());
+        assert!(matches!(
+            lan_policy.check_ip("192.168.1.50".parse().unwrap(), Some(3758)),
+            Err(EgressPolicyError::SelfPortBlocked(3758))
+        ));
+        assert!(matches!(
+            lan_policy.check_ip("::ffff:192.168.1.50".parse().unwrap(), Some(3758)),
+            Err(EgressPolicyError::SelfPortBlocked(3758))
+        ));
+        assert!(
+            lan_policy
+                .check_ip("192.168.1.50".parse().unwrap(), Some(11434))
+                .is_ok()
+        );
+        assert!(
+            lan_policy
+                .check_ip("192.168.1.51".parse().unwrap(), Some(3758))
+                .is_ok()
+        );
+
+        let public_policy = EgressPolicy::strict_public()
+            .with_blocked_local_addr("93.184.216.34:3758".parse().unwrap());
+        assert!(matches!(
+            public_policy.check_ip("93.184.216.34".parse().unwrap(), Some(3758)),
+            Err(EgressPolicyError::SelfPortBlocked(3758))
+        ));
+        assert!(
+            public_policy
+                .check_ip("93.184.216.34".parse().unwrap(), Some(443))
+                .is_ok()
+        );
+        assert!(
+            public_policy
+                .check_ip("93.184.216.35".parse().unwrap(), Some(3758))
                 .is_ok()
         );
     }

@@ -62,6 +62,7 @@ import {
   resolveAttribution,
   resolveSettings,
   sanitizeLabel,
+  trustedForAllow,
   unreachableKind,
   validHookBudget,
   validSessionId,
@@ -181,6 +182,10 @@ async function main() {
   const deadline = started + preToolUseWaitMs(settings, kept);
   armBelt(deadline - Date.now() + BELT_GRACE_MS);
   let target;
+  if (!settings.endpoints.some((ep) => trustedForAllow(ep.baseUrl))) {
+    fail(settings, "no trusted ModelWarden endpoint (HTTPS or loopback HTTP required)");
+    return;
+  }
   try {
     target = prepareRequest(settings, "/v1/hooks/tool-call");
   } catch (error) {
@@ -238,6 +243,7 @@ async function main() {
       headers: extraHeaders,
       target,
       softRestartRetry: true,
+      filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
       shouldContinue: () => !reportOffline(HOOK_CLIENT, ownSessionId),
       onKeyError: (error) => new KeyError(error.message),
       onRetry401: () => {

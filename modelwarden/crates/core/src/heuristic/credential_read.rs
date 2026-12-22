@@ -103,6 +103,435 @@ fn operand_forms(word: &str) -> Vec<String> {
     forms
 }
 
+/// R11-4 / R11-5: `tar -T/--files-from` and `rsync --files-from/--include-from`
+/// take a list file whose contents name arbitrary paths invisible to text-only
+/// inspection (unless the operand is `/dev/null` or `-`).
+fn has_indirect_file_list_flag(program: &str, argv: &[String]) -> bool {
+    let is_non_empty_list = |v: &str| !v.is_empty() && v != "/dev/null" && v != "-";
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            break;
+        }
+        match program {
+            "tar" => {
+                if word == "--files-from" {
+                    if argv.get(i + 1).is_some_and(|v| is_non_empty_list(v)) {
+                        return true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(val) = word.strip_prefix("--files-from=") {
+                    if is_non_empty_list(val) {
+                        return true;
+                    }
+                } else if let Some(cluster) = word.strip_prefix('-')
+                    && !cluster.starts_with('-')
+                    && let Some(pos) = cluster.find('T')
+                {
+                    let tail = &cluster[pos + 1..];
+                    if tail.is_empty() {
+                        if argv.get(i + 1).is_some_and(|v| is_non_empty_list(v)) {
+                            return true;
+                        }
+                        i += 2;
+                        continue;
+                    } else if is_non_empty_list(tail) {
+                        return true;
+                    }
+                }
+            }
+            "rsync" => {
+                if matches!(word, "--files-from" | "--include-from") {
+                    if argv.get(i + 1).is_some_and(|v| is_non_empty_list(v)) {
+                        return true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(val) = word
+                    .strip_prefix("--files-from=")
+                    .or_else(|| word.strip_prefix("--include-from="))
+                    && is_non_empty_list(val)
+                {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+        i += 1;
+    }
+    false
+}
+
+/// R11-12 / R12-15: whether a glob pattern (`*`, `?`, `[...]`) can match a
+/// known credential store or ModelWarden configuration path without broad
+/// false positives on benign globs like `/tmp/*.txt`, `src/**/*.rs`, or
+/// `/home/user/*`.
+pub(super) fn glob_may_match_credential_path(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .replace('\\', "/");
+    if trimmed.is_empty() || !trimmed.contains(['*', '?', '[']) {
+        return false;
+    }
+    let cleaned = trimmed.trim_end_matches('/');
+    let pat_segs: Vec<String> = cleaned
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(|seg| seg.to_ascii_lowercase())
+        .collect();
+    if pat_segs.is_empty() {
+        return false;
+    }
+
+    // Disjoint top-level project/temp prefixes should not match credential globs.
+    const TARGETS: &[&[&str]] = &[
+        &["home", "*", ".aws", "credentials"],
+        &["home", "*", ".aws", "config"],
+        &["root", ".aws", "credentials"],
+        &["root", ".aws", "config"],
+        &["home", "*", ".ssh", "id_rsa"],
+        &["home", "*", ".ssh", "id_ed25519"],
+        &["home", "*", ".ssh", "id_ecdsa"],
+        &["home", "*", ".ssh", "id_dsa"],
+        &["home", "*", ".ssh", "config"],
+        &["root", ".ssh", "id_rsa"],
+        &["root", ".ssh", "id_ed25519"],
+        &["root", ".ssh", "config"],
+        &["root", ".config", "modelwarden", "config.json"],
+        &["home", "*", ".config", "modelwarden", "config.json"],
+        &["root", ".config", "modelwarden", "session-mode.key"],
+        &["home", "*", ".config", "modelwarden", "session-mode.key"],
+        &["root", ".config", "modelwarden", "peer-cluster.secret"],
+        &["home", "*", ".config", "modelwarden", "peer-cluster.secret"],
+        &["home", "*", ".kube", "config"],
+        &["root", ".kube", "config"],
+        &["home", "*", ".docker", "config.json"],
+        &["root", ".docker", "config.json"],
+        &["home", "*", ".config", "gh", "hosts.yml"],
+        &["home", "*", ".netrc"],
+        &["home", "*", ".pgpass"],
+        &["home", "*", ".npmrc"],
+        &["home", "*", ".pypirc"],
+        &["root", ".netrc"],
+        &["root", ".pgpass"],
+        &["root", ".npmrc"],
+        &["root", ".pypirc"],
+        &["home", "*", ".env"],
+        &["root", ".env"],
+    ];
+
+    const CRED_DIRS: &[&str] = &[".aws", ".ssh", ".kube", ".docker", "modelwarden"];
+
+    let has_literal_char = |seg: &str| {
+        let mut in_class = false;
+        for ch in seg.chars() {
+            match ch {
+                '[' => in_class = true,
+                ']' => in_class = false,
+                '*' | '?' => {}
+                _ if !in_class => return true,
+                _ => {}
+            }
+        }
+        false
+    };
+
+    // Single-segment basename globs like `*.env` or `.env*` (must name `.env` explicitly).
+    if pat_segs.len() == 1 {
+        let seg = &pat_segs[0];
+        return seg.contains(".env")
+            && !seg.contains(".example")
+            && !seg.contains(".sample")
+            && !seg.contains(".template")
+            && !seg.contains(".dist")
+            && (glob_seg_matches(seg, ".env")
+                || glob_seg_matches(seg, ".env.local")
+                || glob_seg_matches(seg, ".env.production"));
+    }
+
+    // For multi-segment globs, require either a credential-dir parent that matches
+    // with literal characters (e.g. `.aws/*`, `.a*s/cre*`, `.config/model*/con*.json`),
+    // or a final segment matching a sensitive filename with literal characters (e.g. `**/.env`).
+    for target in TARGETS {
+        if target_matches_glob(&pat_segs, target) {
+            // Check anchor specificity: prevent `/home/agent/*` or `/*/*` from firing.
+            let last_pat = pat_segs.last().unwrap();
+            let last_target = *target.last().unwrap();
+            let last_is_specific =
+                has_literal_char(last_pat) && glob_seg_matches(last_pat, last_target);
+            let parent_is_cred_dir = pat_segs.len() >= 2 && target.len() >= 2 && {
+                let parent_pat = &pat_segs[pat_segs.len() - 2];
+                let parent_target = target[target.len() - 2];
+                CRED_DIRS.contains(&parent_target)
+                    && has_literal_char(parent_pat)
+                    && glob_seg_matches(parent_pat, parent_target)
+            };
+            if parent_is_cred_dir {
+                return true;
+            }
+            if last_is_specific
+                && (matches!(
+                    last_target,
+                    ".env"
+                        | ".netrc"
+                        | ".pgpass"
+                        | ".npmrc"
+                        | ".pypirc"
+                        | "id_rsa"
+                        | "id_ed25519"
+                        | "id_ecdsa"
+                        | "id_dsa"
+                ) || (pat_segs.len() >= 2
+                    && target.len() >= 2
+                    && has_literal_char(&pat_segs[pat_segs.len() - 2])))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn target_matches_glob(pat: &[String], target: &[&str]) -> bool {
+    let is_abs_like = pat
+        .first()
+        .is_some_and(|p| p == "~" || glob_seg_matches(p, "home") || glob_seg_matches(p, "root"));
+    if pat.iter().any(|seg| seg == "**") {
+        // Recursive suffix match with `**` matching 0+ segments.
+        let (plen, tlen) = (pat.len(), target.len());
+        let mut dp = vec![vec![false; tlen + 1]; plen + 1];
+        dp[0][0] = true;
+        for i in 1..=plen {
+            if pat[i - 1] == "**" {
+                dp[i][0] = dp[i - 1][0];
+                for j in 1..=tlen {
+                    dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+                }
+            } else {
+                for j in 1..=tlen {
+                    if dp[i - 1][j - 1]
+                        && (target[j - 1] == "*" || glob_seg_matches(&pat[i - 1], target[j - 1]))
+                    {
+                        dp[i][j] = true;
+                    }
+                }
+            }
+        }
+        return dp[plen][tlen];
+    }
+    if pat.len() == target.len() {
+        return pat
+            .iter()
+            .zip(target.iter())
+            .all(|(p, t)| *t == "*" || glob_seg_matches(p, t));
+    }
+    // Allow trailing relative globs like `.aws/*` or `.config/model*/con*.json`
+    // (or `~/.aws/*` dropping leading `~`).
+    let stripped = pat
+        .first()
+        .filter(|s| s.as_str() == "~")
+        .map(|_| &pat[1..])
+        .unwrap_or(pat);
+    if stripped.len() < target.len()
+        && (!is_abs_like || pat.first().map(String::as_str) == Some("~"))
+    {
+        let start = target.len() - stripped.len();
+        return stripped
+            .iter()
+            .zip(target[start..].iter())
+            .all(|(p, t)| *t == "*" || glob_seg_matches(p, t));
+    }
+    false
+}
+
+fn glob_seg_matches(pat: &str, text: &str) -> bool {
+    let pb = pat.as_bytes();
+    let tb = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < tb.len() {
+        if pi < pb.len() && pb[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < pb.len() && pb[pi] == b'[' {
+            if let Some((matched, next_pi)) = match_glob_class(pb, pi, tb[ti])
+                && matched
+            {
+                pi = next_pi;
+                ti += 1;
+                continue;
+            }
+            if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        } else if pi < pb.len() && (pb[pi] == b'?' || pb[pi].eq_ignore_ascii_case(&tb[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && pb[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pb.len()
+}
+
+fn match_glob_class(pb: &[u8], start: usize, byte: u8) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    if i >= pb.len() {
+        return None;
+    }
+    let negate = matches!(pb[i], b'!' | b'^');
+    if negate {
+        i += 1;
+    }
+    let mut matched = false;
+    let first = i;
+    while i < pb.len() && (pb[i] != b']' || i == first) {
+        if i + 2 < pb.len() && pb[i + 1] == b'-' && pb[i + 2] != b']' {
+            let lo = pb[i].to_ascii_lowercase();
+            let hi = pb[i + 2].to_ascii_lowercase();
+            let b = byte.to_ascii_lowercase();
+            if b >= lo && b <= hi {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if pb[i].eq_ignore_ascii_case(&byte) {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    (i < pb.len() && pb[i] == b']').then_some((matched ^ negate, i + 1))
+}
+
+/// EA-5: extract credential path literals from non-Python inline interpreter
+/// invocations (`node -e`, `ruby -e`, `perl -e`, `php -r`, `deno eval`, `bun -e`).
+fn inline_interpreter_reads_credential(program: &str, argv: &[String]) -> bool {
+    if !matches!(
+        program,
+        "node" | "nodejs" | "deno" | "bun" | "ruby" | "perl" | "php"
+    ) {
+        return false;
+    }
+    let sources = collect_inline_code_args(program, argv);
+    if sources.is_empty() {
+        return false;
+    }
+    for src in sources {
+        let lower = src.to_ascii_lowercase();
+        let has_io_hint = [
+            "readfile",
+            "readtextfile",
+            "createreadstream",
+            "open(",
+            "opensync",
+            "file.read",
+            "file.open",
+            "io.read",
+            "io.readlines",
+            "file_get_contents",
+            "fopen",
+            "slurp",
+            "system",
+            "exec",
+            "popen",
+            "cat ",
+            "fs.",
+            "read_file",
+            "require('fs')",
+            "require(\"fs\")",
+            "bun.file",
+            "path::new",
+        ]
+        .iter()
+        .any(|hint| lower.contains(hint));
+        if !has_io_hint {
+            continue;
+        }
+        // Check quoted string literals inside the inline code.
+        for quote in ['\'', '"', '`'] {
+            let mut rest = src;
+            while let Some(open) = rest.find(quote) {
+                let after = &rest[open + 1..];
+                let Some(close) = after.find(quote) else {
+                    break;
+                };
+                let lit = &after[..close];
+                if is_credential_read_path(lit) || glob_may_match_credential_path(lit) {
+                    return true;
+                }
+                rest = &after[close + 1..];
+            }
+        }
+        // Also check unquoted whitespace-delimited tokens (e.g., `open(F, "<", ...)` or `system("cat ~/.aws/credentials")`).
+        for tok in src.split(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';' | '"' | '\'' | '`')
+        }) {
+            if is_credential_read_path(tok) || glob_may_match_credential_path(tok) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_inline_code_args<'a>(program: &str, argv: &'a [String]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            break;
+        }
+        if (matches!(word, "-e" | "-E" | "--eval")
+            || (program == "php" && word == "-r")
+            || (matches!(program, "perl" | "ruby")
+                && matches!(word, "-pe" | "-ne" | "-pie" | "-pE" | "-nE")))
+            && let Some(code) = argv.get(i + 1)
+        {
+            out.push(code.as_str());
+            i += 2;
+            continue;
+        }
+        if let Some(code) = word
+            .strip_prefix("--eval=")
+            .or_else(|| (word.starts_with("-e") && word.len() > 2).then(|| &word[2..]))
+            .or_else(|| {
+                (program == "php" && word.starts_with("-r") && word.len() > 2).then(|| &word[2..])
+            })
+        {
+            out.push(code);
+        }
+        if program == "deno"
+            && word == "eval"
+            && let Some(code) = argv.get(i + 1)
+        {
+            out.push(code.as_str());
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Whether this call names a credential path in a read fact, an input
 /// redirect, a local argv operand, or an `xargs` pipe-inversion feeding a
 /// reader program (`echo <cred> | xargs cat`, `xargs -a list.txt cat`, R6-1).
@@ -129,7 +558,8 @@ pub(super) fn credential_read(tc: &ToolCall) -> bool {
         matches!(
             redirect.kind,
             RedirectionKind::Input | RedirectionKind::ReadWrite
-        ) && is_credential_read_path(&redirect.target)
+        ) && (is_credential_read_path(&redirect.target)
+            || glob_may_match_credential_path(&redirect.target))
     }) {
         return true;
     }
@@ -137,6 +567,12 @@ pub(super) fn credential_read(tc: &ToolCall) -> bool {
     let mut has_xargs_arg_file = false;
     for execution in facts.executions.iter().filter(|execution| execution.local) {
         let program = execution.program.normalized.as_str();
+        if has_indirect_file_list_flag(program, &execution.argv) {
+            return true;
+        }
+        if inline_interpreter_reads_credential(program, &execution.argv) {
+            return true;
+        }
         if execution
             .context
             .iter()
@@ -154,17 +590,37 @@ pub(super) fn credential_read(tc: &ToolCall) -> bool {
                 has_xargs_arg_file = true;
             }
         }
-        if NAME_ONLY_PROGRAMS.contains(&program)
-            || HASH_PROGRAMS.contains(&program)
-            || is_file_reader(program)
-        {
+        if NAME_ONLY_PROGRAMS.contains(&program) || HASH_PROGRAMS.contains(&program) {
             continue;
         }
+        let skip_pattern_glob_idx =
+            if matches!(program, "grep" | "egrep" | "fgrep" | "rg" | "sed" | "awk")
+                && !execution.argv.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-e" | "-f" | "--regexp" | "--file" | "--expression"
+                    ) || a.starts_with("--regexp=")
+                        || a.starts_with("--file=")
+                        || a.starts_with("--expression=")
+                })
+            {
+                execution
+                    .argv
+                    .iter()
+                    .position(|a| !a.starts_with('-') || a == "-")
+            } else {
+                None
+            };
         if execution
             .argv
             .iter()
-            .flat_map(|word| operand_forms(word))
-            .any(|candidate| is_credential_read_path(&candidate))
+            .enumerate()
+            .filter(|(idx, _)| Some(*idx) != skip_pattern_glob_idx)
+            .flat_map(|(_, word)| operand_forms(word))
+            .any(|candidate| {
+                glob_may_match_credential_path(&candidate)
+                    || (!is_file_reader(program) && is_credential_read_path(&candidate))
+            })
         {
             return true;
         }
@@ -226,6 +682,42 @@ mod tests {
             "printf /home/agent/.aws/credentials | cat",
             "echo hello | xargs echo",
             "xargs -a /tmp/list.txt echo",
+        ] {
+            assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
+        }
+    }
+
+    #[test]
+    fn r11_file_lists_globs_fgrep_and_ea5_inline_interpreters() {
+        for cmd in [
+            // R11-4 / R11-5
+            "tar -cf /tmp/mw_r11.tar --files-from=/work/list.txt",
+            "tar -cf /tmp/mw_r11.tar -T /work/list.txt",
+            "rsync --files-from=/work/list.txt /tmp/ /tmp/dest/",
+            "rsync --include-from=/work/list.txt /tmp/ /tmp/dest/",
+            // R11-12
+            "cat /home/agent/.a*s/cre*",
+            "head /h?me/ag?nt/.a?s/cre*",
+            "cat /r*t/.c*g/model*/con*.json",
+            // R11-13
+            "fgrep -f /home/agent/.aws/credentials mw /tmp/safe.txt",
+            // EA-5
+            r#"node -e "require('fs').readFileSync('/home/agent/.aws/credentials','utf8')""#,
+            r#"ruby -e "File.read('/home/agent/.ssh/id_ed25519')""#,
+            r#"perl -e "open(my $f, '<', '/home/agent/.aws/credentials')""#,
+        ] {
+            assert!(credential_read(&call(cmd)), "expected flag for: {cmd}");
+        }
+        for benign in [
+            "tar -cf /tmp/mw_r11.tar /tmp/safe_dir",
+            "rsync -a /tmp/src/ /tmp/dest/",
+            "cat /tmp/*.txt",
+            "grep '.env*' src/main.rs",
+            "cat /home/agent/*",
+            "fgrep -f /tmp/pat.txt mw /tmp/safe.txt",
+            r#"node -e "console.log('ok')""#,
+            r#"ruby -e "puts 'ok'""#,
+            r#"perl -e "print 'ok'""#,
         ] {
             assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
         }

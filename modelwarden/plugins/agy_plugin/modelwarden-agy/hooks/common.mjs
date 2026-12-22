@@ -19,6 +19,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -32,7 +33,17 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { acceptOwnerGrant, ownerModePaths, readOwnerMode, writeOwnerMode } from "./owner-mode.mjs";
-import { destinationPolicy, inspectDestination } from "./destination.mjs";
+import { destinationPolicy, inspectDestination, isLoopbackHost } from "./destination.mjs";
+
+export function trustedForAllow(baseUrl) {
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol === "https:") return true;
+    return url.protocol === "http:" && isLoopbackHost(url.hostname);
+  } catch {
+    return false;
+  }
+}
 
 const DISCOVERY_RAW = new WeakMap();
 const SNAPSHOT_DETAILS = new WeakMap();
@@ -578,10 +589,43 @@ export function discoveryFilePath(env, platform = process.platform) {
   return base ? path.posix.join(base, "modelwarden", "client.json") : "";
 }
 
+export function canonicalDiscoveryDir(env, platform = process.platform) {
+  const home = firstNonEmpty(env.HOME, env.USERPROFILE);
+  if (platform === "win32") {
+    const appData = firstNonEmpty(env.APPDATA);
+    return appData ? path.win32.join(appData, "modelwarden") : "";
+  }
+  if (platform === "darwin") {
+    return home ? path.posix.join(home, "Library", "Application Support", "modelwarden") : "";
+  }
+  const xdg = firstNonEmpty(env.XDG_CONFIG_HOME);
+  const base = xdg && path.posix.isAbsolute(xdg) ? xdg : home ? path.posix.join(home, ".config") : "";
+  return base ? path.posix.join(base, "modelwarden") : "";
+}
+
+function sameDirectoryPath(a, b, platform) {
+  if (!a || !b) return false;
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const ra = p.resolve(a);
+  const rb = p.resolve(b);
+  if (platform === "win32" ? ra.toLowerCase() !== rb.toLowerCase() : ra !== rb) return false;
+  try {
+    const realA = realpathSync(ra);
+    const realB = realpathSync(rb);
+    return platform === "win32" ? realA.toLowerCase() === realB.toLowerCase() : realA === realB;
+  } catch {
+    return true;
+  }
+}
+
+/** R8-1: refuse ambient MODELWARDEN_DISCOVERY_FILE outside canonical discovery dir. */
 export function sessionModeDir(env, platform = process.platform) {
-  const file = discoveryFilePath(env, platform);
-  if (!file) return "";
-  return platform === "win32" ? path.win32.dirname(file) : path.posix.dirname(file);
+  const canonical = canonicalDiscoveryDir(env, platform);
+  const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
+  if (!explicit) return canonical;
+  if (!canonical) return "";
+  const explicitDir = platform === "win32" ? path.win32.dirname(explicit) : path.posix.dirname(explicit);
+  return sameDirectoryPath(explicitDir, canonical, platform) ? canonical : "";
 }
 
 function ownerModeDir(env, platform) {
@@ -1397,12 +1441,34 @@ export function readDiscovery(env, { platform = process.platform, isAlive = proc
   return discovery;
 }
 
-export function packagedDefaultBaseUrl(hooksDir = HOOKS_DIR) {
+export function packagedDefaultBaseUrl(hooksDir = HOOKS_DIR, platform = process.platform) {
+  const file = path.join(hooksDir, "defaults.json");
+  const MAX_DEFAULTS_BYTES = 4096;
+  let fd;
   try {
-    const value = JSON.parse(readFileSync(path.join(hooksDir, "defaults.json"), "utf8"))?.proxy_url;
-    return typeof value === "string" && isHttpUrl(value) ? value : "";
+    const flags = fsConstants.O_RDONLY
+      | (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+    fd = openSync(file, flags);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_DEFAULTS_BYTES) return "";
+    if (platform !== "win32" && typeof process.getuid === "function") {
+      if (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0) return "";
+    }
+    const buf = Buffer.alloc(MAX_DEFAULTS_BYTES + 1);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    if (n > MAX_DEFAULTS_BYTES) return "";
+    const parsed = JSON.parse(buf.subarray(0, n).toString("utf8"));
+    const value = parsed?.proxy_url;
+    if (typeof value !== "string" || !isHttpUrl(value)) return "";
+    const dest = inspectDestination(value);
+    if (!dest.comparable || !isLoopbackHost(dest.url.hostname)) return "";
+    return value;
   } catch {
     return "";
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
   }
 }
 
@@ -1760,10 +1826,12 @@ export function prepareRequest(settings, apiPath, { control = false, credential 
   } catch {
     throw new DestinationError("invalid_destination");
   }
+  // R8-34: reject userinfo, query, and fragment instead of appending apiPath to them.
+  if (url.username !== "" || url.password !== "" || endpointBaseUrl.includes("?") || endpointBaseUrl.includes("#")) {
+    throw new DestinationError("invalid_destination");
+  }
   if (apiPath !== "") {
-    if (endpointBaseUrl.includes("#")) url.hash = `${url.hash.slice(1)}${apiPath}`;
-    else if (endpointBaseUrl.includes("?")) url.search = `${url.search.slice(1)}${apiPath}`;
-    else url.pathname = `${url.pathname.replace(/\/$/, "")}${apiPath}`;
+    url.pathname = `${url.pathname.replace(/\/$/, "")}${apiPath}`;
   }
   const plan = {
     settings,
@@ -2379,6 +2447,7 @@ export async function requestWithFailover(settings, method, apiPath, options = {
     control = false,
     shouldContinue = () => true,
     softRestartRetry = false,
+    filterEndpoint,
     onKeyError,
     onRetry401,
     target: prebuiltTarget,
@@ -2427,6 +2496,9 @@ export async function requestWithFailover(settings, method, apiPath, options = {
   };
 
   if (endpointCount <= 1) {
+    if (typeof filterEndpoint === "function" && !filterEndpoint(settings.endpoints[0])) {
+      throw new Error("endpoint refused by transport trust policy");
+    }
     const targetCap = prebuiltTarget ?? prepareRequest(settings, apiPath, { control, endpointIndex: 0 });
     const run = () => sendToEndpoint(0, targetCap, false);
     const result = softRestartRetry
@@ -2446,7 +2518,12 @@ export async function requestWithFailover(settings, method, apiPath, options = {
   }
 
   const healthState = readEndpointHealth(env, { platform });
-  const indexed = settings.endpoints.map((ep, index) => ({ ...ep, index }));
+  const indexed = settings.endpoints
+    .map((ep, index) => ({ ...ep, index }))
+    .filter((ep) => (typeof filterEndpoint === "function" ? filterEndpoint(ep) : true));
+  if (indexed.length === 0) {
+    throw new Error("no trusted ModelWarden endpoints available");
+  }
   const ordered = orderEndpoints(indexed, { sessionId, conversationId, healthState, nowMs: now() });
   const cooldownMs = settings.failoverCooldownMs ?? DEFAULT_FAILOVER_COOLDOWN_MS;
   let lastError;

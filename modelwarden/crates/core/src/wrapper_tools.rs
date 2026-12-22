@@ -1674,6 +1674,11 @@ pub static PRIVESC_TOOLS: &[&str] = &[
     "env",
     "prlimit",
     "systemd-run",
+    "numactl",
+    "bwrap",
+    "firejail",
+    "nsjail",
+    "proot",
     "rlwrap",
     "strace",
     "ltrace",
@@ -1888,6 +1893,168 @@ pub fn first_command_token_strict(command: &str) -> Option<String> {
                         tokens.next();
                     } else {
                         break;
+                    }
+                }
+            } else if basename == "firejail"
+                || basename == "nsjail"
+                || basename == "proot"
+                || basename == "numactl"
+                || basename == "bwrap"
+            {
+                while let Some(flag) = tokens.peek().cloned() {
+                    if flag == "--" {
+                        tokens.next();
+                        break;
+                    }
+                    if !flag.starts_with('-') {
+                        break;
+                    }
+                    tokens.next();
+                    if flag.contains('=') {
+                        continue;
+                    }
+                    let consumes_one = matches!(
+                        (basename.as_str(), flag.as_str()),
+                        (
+                            "numactl",
+                            "-C" | "--physcpubind"
+                                | "-m"
+                                | "--membind"
+                                | "-N"
+                                | "--cpunodebind"
+                                | "-i"
+                                | "--interleave"
+                                | "-p"
+                                | "--preferred"
+                                | "-w"
+                                | "--preferred-many"
+                                | "--cpubind"
+                                | "--offset"
+                                | "--length"
+                                | "--shm"
+                                | "--shmid"
+                                | "--file"
+                        ) | (
+                            "firejail",
+                            "--profile"
+                                | "--private"
+                                | "--chroot"
+                                | "--whitelist"
+                                | "--blacklist"
+                                | "--read-only"
+                                | "--read-write"
+                                | "--env"
+                                | "--rmenv"
+                                | "--name"
+                                | "--net"
+                                | "--dns"
+                                | "--seccomp"
+                                | "--output"
+                                | "--output-stderr"
+                        ) | (
+                            "nsjail",
+                            "-c" | "--config"
+                                | "-M"
+                                | "--mode"
+                                | "-H"
+                                | "--hostname"
+                                | "-D"
+                                | "--cwd"
+                                | "-p"
+                                | "--port"
+                                | "-u"
+                                | "--user"
+                                | "-g"
+                                | "--group"
+                                | "-G"
+                                | "--group_id"
+                                | "-t"
+                                | "--time_limit"
+                                | "-E"
+                                | "--env"
+                                | "-R"
+                                | "--bindmount_ro"
+                                | "-B"
+                                | "--bindmount"
+                                | "-T"
+                                | "--tmpfsmount"
+                                | "-m"
+                                | "--mount"
+                                | "-l"
+                                | "--log"
+                                | "-C"
+                                | "--chroot"
+                        ) | (
+                            "proot",
+                            "-r" | "--rootfs"
+                                | "-b"
+                                | "--bind"
+                                | "-q"
+                                | "--qemu"
+                                | "-w"
+                                | "--cwd"
+                                | "--pwd"
+                                | "-v"
+                                | "--verbose"
+                                | "-i"
+                                | "--change-id"
+                                | "-k"
+                                | "--kernel-release"
+                        ) | (
+                            "bwrap",
+                            "--chdir"
+                                | "--proc"
+                                | "--dev"
+                                | "--tmpfs"
+                                | "--mqueue"
+                                | "--dir"
+                                | "--remount-ro"
+                                | "--unsetenv"
+                                | "--hostname"
+                                | "--uid"
+                                | "--gid"
+                                | "--info-fd"
+                                | "--json-status-fd"
+                                | "--sync-fd"
+                                | "--seccomp"
+                                | "--add-seccomp-fd"
+                                | "--block-fd"
+                                | "--userns-block-fd"
+                                | "--lock-file"
+                                | "--args"
+                                | "--perms"
+                                | "--size"
+                                | "--cap-add"
+                                | "--cap-drop"
+                                | "--userns"
+                                | "--userns2"
+                                | "--pidns"
+                                | "--exec-label"
+                                | "--file-label"
+                                | "--argv0"
+                        )
+                    );
+                    let consumes_two = basename == "bwrap"
+                        && matches!(
+                            flag.as_str(),
+                            "--bind"
+                                | "--bind-try"
+                                | "--dev-bind"
+                                | "--dev-bind-try"
+                                | "--ro-bind"
+                                | "--ro-bind-try"
+                                | "--symlink"
+                                | "--setenv"
+                                | "--chmod"
+                                | "--file"
+                                | "--bind-data"
+                                | "--ro-bind-data"
+                        );
+                    if consumes_two {
+                        tokens.next();
+                        tokens.next();
+                    } else if consumes_one {
+                        tokens.next();
                     }
                 }
             } else if basename == "ssh" {

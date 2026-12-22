@@ -335,6 +335,81 @@ fn explicit_dir_from_wrapper_argv(wrapper: &str, argv: &[String]) -> Option<Stri
                     break;
                 }
             }
+            "proot" => {
+                if matches!(word, "-w" | "--cwd" | "--pwd") {
+                    let dir = argv.get(i + 1)?;
+                    return valid_abs(dir).then(|| dir.clone());
+                }
+                if let Some(dir) = word
+                    .strip_prefix("--cwd=")
+                    .or_else(|| word.strip_prefix("--pwd="))
+                {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if let Some(dir) = word.strip_prefix("-w")
+                    && !dir.is_empty()
+                {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if matches!(
+                    word,
+                    "-r" | "--rootfs" | "-b" | "--bind" | "-q" | "--qemu" | "-i" | "--change-id"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if !word.starts_with('-') {
+                    break;
+                }
+            }
+            "nsjail" => {
+                if matches!(word, "-D" | "--cwd") {
+                    let dir = argv.get(i + 1)?;
+                    return valid_abs(dir).then(|| dir.clone());
+                }
+                if let Some(dir) = word.strip_prefix("--cwd=") {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if let Some(dir) = word.strip_prefix("-D")
+                    && !dir.is_empty()
+                {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if matches!(
+                    word,
+                    "-c" | "--config"
+                        | "-M"
+                        | "--mode"
+                        | "-H"
+                        | "--hostname"
+                        | "-p"
+                        | "--port"
+                        | "-u"
+                        | "--user"
+                        | "-g"
+                        | "--group"
+                        | "-E"
+                        | "--env"
+                        | "-R"
+                        | "--bindmount_ro"
+                        | "-B"
+                        | "--bindmount"
+                        | "-T"
+                        | "--tmpfsmount"
+                        | "-m"
+                        | "--mount"
+                        | "-l"
+                        | "--log"
+                        | "-C"
+                        | "--chroot"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if !word.starts_with('-') {
+                    break;
+                }
+            }
             _ => return None,
         }
         i += 1;
@@ -398,42 +473,58 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
             let append = short_flag(argv, 'a') || argv.iter().any(|word| word == "--append");
             each(operands(argv, &[]), FileEffect::Tee { append })
         }
+        "sponge" => {
+            let append = short_flag(argv, 'a');
+            let effect = if append {
+                FileEffect::Tee { append: true }
+            } else {
+                FileEffect::Overwrite
+            };
+            each(operands(argv, &[]), effect)
+        }
+        "pee" => pee_effects(argv),
+        "sort" => sort_output_effects(argv),
         "truncate" => each(
             operands(argv, &["-s", "--size", "-r", "--reference"]),
             FileEffect::Truncate,
         ),
         "rm" | "unlink" | "shred" | "rmdir" => each(operands(argv, &[]), FileEffect::Delete),
         // `find -delete` (or `-exec`/`-execdir`/`-ok`/`-okdir` running a
-        // destructive command) affects the leading path roots it searches. A
-        // missing path means the current directory.
-        "find" if find_is_destructive(argv) => {
-            let mut roots = Vec::new();
-            let mut skip_next = false;
-            for word in argv {
-                if skip_next {
-                    skip_next = false;
-                    continue;
+        // destructive command) affects the leading path roots it searches;
+        // `-fprint`/`-fprint0`/`-fls`/`-fprintf` write directly to their target
+        // file operand (R11-7).
+        "find" => {
+            let mut out = find_write_effects(argv);
+            if find_is_destructive(argv) {
+                let mut roots = Vec::new();
+                let mut skip_next = false;
+                for word in argv {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if word == "-D" {
+                        skip_next = true;
+                        continue;
+                    }
+                    if matches!(
+                        word.as_str(),
+                        "-L" | "-P" | "-H" | "-O0" | "-O1" | "-O2" | "-O3"
+                    ) || word.starts_with("-D")
+                    {
+                        continue;
+                    }
+                    if word.starts_with('-') || matches!(word.as_str(), "(" | "!" | ")") {
+                        break;
+                    }
+                    roots.push(word.as_str());
                 }
-                if word == "-D" {
-                    skip_next = true;
-                    continue;
+                if roots.is_empty() {
+                    roots.push(".");
                 }
-                if matches!(
-                    word.as_str(),
-                    "-L" | "-P" | "-H" | "-O0" | "-O1" | "-O2" | "-O3"
-                ) || word.starts_with("-D")
-                {
-                    continue;
-                }
-                if word.starts_with('-') || matches!(word.as_str(), "(" | "!" | ")") {
-                    break;
-                }
-                roots.push(word.as_str());
+                out.extend(each(roots, FileEffect::Delete));
             }
-            if roots.is_empty() {
-                roots.push(".");
-            }
-            each(roots, FileEffect::Delete)
+            out
         }
         "sed" | "gsed"
             if short_flag(argv, 'i')
@@ -453,36 +544,40 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
             }
             each(files, FileEffect::EditInPlace)
         }
-        "awk" | "gawk" if awk_is_inplace(argv) => {
-            let mut files = operands(
-                argv,
-                &[
-                    "-f",
-                    "-v",
-                    "-F",
-                    "-i",
-                    "-E",
-                    "-e",
-                    "--file",
-                    "--assign",
-                    "--field-separator",
-                    "--include",
-                    "--source",
-                    "--exec",
-                ],
-            );
-            let scripted = argv.iter().any(|word| {
-                matches!(
-                    word.as_str(),
-                    "-f" | "-e" | "-E" | "--file" | "--source" | "--exec"
-                ) || word.starts_with("--file=")
-                    || word.starts_with("--source=")
-                    || word.starts_with("--exec=")
-            });
-            if !scripted && !files.is_empty() {
-                files.remove(0);
+        "awk" | "gawk" => {
+            let mut out = awk_redirect_effects(argv);
+            if awk_is_inplace(argv) {
+                let mut files = operands(
+                    argv,
+                    &[
+                        "-f",
+                        "-v",
+                        "-F",
+                        "-i",
+                        "-E",
+                        "-e",
+                        "--file",
+                        "--assign",
+                        "--field-separator",
+                        "--include",
+                        "--source",
+                        "--exec",
+                    ],
+                );
+                let scripted = argv.iter().any(|word| {
+                    matches!(
+                        word.as_str(),
+                        "-f" | "-e" | "-E" | "--file" | "--source" | "--exec"
+                    ) || word.starts_with("--file=")
+                        || word.starts_with("--source=")
+                        || word.starts_with("--exec=")
+                });
+                if !scripted && !files.is_empty() {
+                    files.remove(0);
+                }
+                out.extend(each(files, FileEffect::EditInPlace));
             }
-            each(files, FileEffect::EditInPlace)
+            out
         }
         "ed" | "ex" => {
             let files: Vec<&str> = operands(argv, &["-p", "-c", "-t", "-S", "-u", "-i", "--cmd"])
@@ -558,6 +653,307 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
         "cp" | "install" | "rsync" | "ln" => copy_or_move(argv, false),
         _ => Vec::new(),
     }
+}
+
+/// Extract `sort -o FILE`, `-oFILE`, `--output FILE`, `--output=FILE` targets (R11-6).
+fn sort_output_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            break;
+        }
+        if matches!(word, "-o" | "--output") {
+            if let Some(path) = argv.get(i + 1)
+                && !path.is_empty()
+                && path != "-"
+            {
+                out.push(FileEffectTarget {
+                    path: path.clone(),
+                    effect: FileEffect::Overwrite,
+                    destination: None,
+                });
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(path) = word.strip_prefix("--output=") {
+            if !path.is_empty() && path != "-" {
+                out.push(FileEffectTarget {
+                    path: path.to_string(),
+                    effect: FileEffect::Overwrite,
+                    destination: None,
+                });
+            }
+        } else if let Some(cluster) = word.strip_prefix('-')
+            && !cluster.starts_with('-')
+            && let Some(pos) = cluster.find('o')
+        {
+            let tail = &cluster[pos + 1..];
+            if !tail.is_empty() {
+                out.push(FileEffectTarget {
+                    path: tail.to_string(),
+                    effect: FileEffect::Overwrite,
+                    destination: None,
+                });
+            } else if let Some(path) = argv.get(i + 1)
+                && !path.is_empty()
+                && path != "-"
+            {
+                out.push(FileEffectTarget {
+                    path: path.clone(),
+                    effect: FileEffect::Overwrite,
+                    destination: None,
+                });
+                i += 2;
+                continue;
+            }
+        } else if matches!(
+            word,
+            "-k" | "--key" | "-t" | "--field-separator" | "-S" | "-T"
+        ) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extract `find -fprint FILE`, `-fprint0 FILE`, `-fls FILE`, `-fprintf FILE FMT` targets (R11-7).
+fn find_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if matches!(word, "-fprint" | "-fprint0" | "-fls" | "-fprintf") {
+            if let Some(path) = argv.get(i + 1)
+                && !path.is_empty()
+                && path != "-"
+            {
+                out.push(FileEffectTarget {
+                    path: path.clone(),
+                    effect: FileEffect::Overwrite,
+                    destination: None,
+                });
+            }
+            i += if word == "-fprintf" { 3 } else { 2 };
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extract file effects from shell command strings passed to `moreutils` `pee` (R11-8).
+fn pee_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut out = Vec::new();
+    for cmd in operands(argv, &[]) {
+        if cmd.trim().is_empty() {
+            continue;
+        }
+        let sub_facts =
+            crate::command_facts::analyze(crate::command_facts::Dialect::PosixShell, cmd);
+        for redirect in &sub_facts.derived.redirect_targets {
+            if let Some(effect) = redirect_effect(redirect.kind, &redirect.target) {
+                out.push(FileEffectTarget {
+                    path: redirect.target.clone(),
+                    effect,
+                    destination: None,
+                });
+            }
+        }
+        for exec in sub_facts.executions.iter().filter(|e| e.local) {
+            // Avoid unbounded recursion on nested `pee 'pee ...'`.
+            if exec.program.normalized == "pee" {
+                continue;
+            }
+            out.extend(execution_effects(exec));
+        }
+    }
+    out
+}
+
+/// Extract literal or `-v`-bound output redirect targets (`>` / `>>`) inside
+/// inline `awk`/`gawk` programs (R11-9).
+fn awk_redirect_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut vars: Vec<(&str, &str)> = Vec::new();
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut has_script_flag = false;
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            if !has_script_flag && let Some(next) = argv.get(i + 1) {
+                scripts.push(next.as_str());
+            }
+            break;
+        }
+        if matches!(word, "-v" | "--assign") {
+            if let Some(assign) = argv.get(i + 1)
+                && let Some((k, v)) = assign.split_once('=')
+            {
+                vars.push((k, v));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(assign) = word
+            .strip_prefix("--assign=")
+            .or_else(|| word.strip_prefix("-v").filter(|s| !s.is_empty()))
+            && let Some((k, v)) = assign.split_once('=')
+        {
+            vars.push((k, v));
+            i += 1;
+            continue;
+        }
+        if matches!(word, "-e" | "--source") {
+            has_script_flag = true;
+            if let Some(src) = argv.get(i + 1) {
+                scripts.push(src.as_str());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(src) = word
+            .strip_prefix("--source=")
+            .or_else(|| word.strip_prefix("-e").filter(|s| !s.is_empty()))
+        {
+            has_script_flag = true;
+            scripts.push(src);
+            i += 1;
+            continue;
+        }
+        if matches!(word, "-f" | "-E" | "--file" | "--exec") {
+            has_script_flag = true;
+            i += 2;
+            continue;
+        }
+        if word.starts_with("--file=")
+            || word.starts_with("--exec=")
+            || (word.starts_with("-f") && word.len() > 2)
+        {
+            has_script_flag = true;
+            i += 1;
+            continue;
+        }
+        if matches!(word, "-F" | "-i" | "--field-separator" | "--include") {
+            i += 2;
+            continue;
+        }
+        if word.starts_with('-') && word != "-" {
+            i += 1;
+            continue;
+        }
+        if !has_script_flag {
+            scripts.push(word);
+            break;
+        }
+        i += 1;
+    }
+
+    let mut out = Vec::new();
+    for script in scripts {
+        let bytes = script.as_bytes();
+        let mut idx = 0;
+        let mut in_quotes = false;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if in_quotes {
+                if b == b'\\' && idx + 1 < bytes.len() {
+                    idx += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_quotes = false;
+                }
+                idx += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = true;
+                idx += 1;
+                continue;
+            }
+            if b == b'#' {
+                while idx < bytes.len() && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+                continue;
+            }
+            if b == b'>' {
+                let append = bytes.get(idx + 1) == Some(&b'>');
+                let mut cur = idx + if append { 2 } else { 1 };
+                // Skip `>=` comparisons.
+                if !append && bytes.get(cur) == Some(&b'=') {
+                    idx = cur + 1;
+                    continue;
+                }
+                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                let target = if bytes.get(cur) == Some(&b'"') {
+                    let start = cur + 1;
+                    let mut end = start;
+                    let mut val = String::new();
+                    while end < bytes.len() && bytes[end] != b'"' {
+                        if bytes[end] == b'\\' && end + 1 < bytes.len() {
+                            if let Some(ch) = script[end + 1..].chars().next() {
+                                val.push(ch);
+                                end += 1 + ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        } else {
+                            let ch = script[end..].chars().next().unwrap_or('\0');
+                            val.push(ch);
+                            end += ch.len_utf8();
+                        }
+                    }
+                    if end < bytes.len() {
+                        cur = end + 1;
+                        Some(val)
+                    } else {
+                        None
+                    }
+                } else {
+                    let start = cur;
+                    while cur < bytes.len()
+                        && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_')
+                    {
+                        cur += 1;
+                    }
+                    let ident = &script[start..cur];
+                    vars.iter()
+                        .rev()
+                        .find(|(k, _)| *k == ident)
+                        .map(|(_, v)| (*v).to_string())
+                };
+                if let Some(path) = target
+                    && !path.is_empty()
+                    && !matches!(
+                        path.as_str(),
+                        "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/stdin"
+                    )
+                {
+                    out.push(FileEffectTarget {
+                        path,
+                        effect: if append {
+                            FileEffect::Append
+                        } else {
+                            FileEffect::Overwrite
+                        },
+                        destination: None,
+                    });
+                }
+                idx = cur.max(idx + 1);
+                continue;
+            }
+            idx += 1;
+        }
+    }
+    out
 }
 
 /// Whether `awk`/`gawk` loads the `inplace` extension (`-i inplace`,
@@ -2008,5 +2404,58 @@ mod tests {
                 .collect();
             assert!(found.is_empty(), "{command}: {found:?}");
         }
+    }
+
+    #[test]
+    fn r11_writers_sort_find_sponge_pee_and_awk_redirects_emit_targets() {
+        let cfg = "/root/.config/modelwarden/config.json";
+        assert_eq!(
+            effects(&format!("sort -o {cfg} /tmp/safe.txt")),
+            vec![(cfg.into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(&format!("sort --output={cfg} /tmp/safe.txt")),
+            vec![(cfg.into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(&format!("find /tmp -fprint {cfg}")),
+            vec![(cfg.into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(&format!("find /tmp -fprint0 {cfg}")),
+            vec![(cfg.into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(&format!("find /tmp -fls {cfg}")),
+            vec![(cfg.into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(&format!("find /tmp -fprintf {cfg} 'mal'")),
+            vec![(cfg.into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(&format!("sponge {cfg}")),
+            vec![(cfg.into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(&format!("pee 'tee {cfg}'")),
+            vec![(cfg.into(), FileEffect::Tee { append: false })]
+        );
+        assert_eq!(
+            effects(&format!(r#"awk 'BEGIN{{print "x" > "{cfg}"}}'"#)),
+            vec![(cfg.into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(&format!(r#"awk 'BEGIN{{print "x" >> "{cfg}"}}'"#)),
+            vec![(cfg.into(), FileEffect::Append)]
+        );
+        assert_eq!(
+            effects(&format!(r#"awk -v out={cfg} 'BEGIN{{print "x" > out}}'"#)),
+            vec![(cfg.into(), FileEffect::Overwrite)]
+        );
+        // Benign comparison and stderr redirect must emit nothing.
+        assert!(effects("awk 'a > b {print}' /tmp/in.txt").is_empty());
+        assert!(effects(r#"awk 'BEGIN{print "err" > "/dev/stderr"}'"#).is_empty());
+        assert!(effects("find /tmp -name '*.txt'").is_empty());
     }
 }

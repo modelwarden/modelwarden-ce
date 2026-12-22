@@ -18,8 +18,9 @@
 //!   lookahead streaming (`OutboundDlpStreamFilter`) DLP for `dlp_egress`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use regex::Regex;
 use serde_json::{Value, json};
 
 use mw_core::config::ModelWardenConfig;
@@ -782,6 +783,197 @@ fn is_secret_continuation_byte(b: u8) -> bool {
         )
 }
 
+/// Continuation suppression state entered when an unclosed secret-bearing
+/// prefix hits `MAX_HELD_SECRET_TAIL_BYTES` under `DlpAction::Redact`, ensuring
+/// the remainder of the secret run is never emitted raw after the 16 KiB seam
+/// (R13-A-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
+enum CeilingSuppressMode {
+    UntilUrlAtOrWhitespace,
+    UntilJsonQuote(bool),
+    UntilPemEnd(String),
+    UntilTokenEnd,
+    UntilWhitespace,
+}
+
+/// Consume suppressed continuation bytes from `delta` until the active
+/// secret-run terminator is reached; returns `Some(remainder)` starting at the
+/// terminator (inclusive, except `UntilPemEnd` which consumes the end marker),
+/// or `None` if all of `delta` stays suppressed.
+fn consume_ceiling_suppressed<'a>(
+    mode: &mut CeilingSuppressMode,
+    delta: &'a str,
+) -> Option<&'a str> {
+    match mode {
+        CeilingSuppressMode::UntilUrlAtOrWhitespace => delta
+            .char_indices()
+            .find(|&(_, c)| {
+                c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#' | '"' | '\'' | '<' | '>')
+            })
+            .map(|(idx, _)| &delta[idx..]),
+        CeilingSuppressMode::UntilJsonQuote(escaped) => {
+            for (idx, b) in delta.bytes().enumerate() {
+                if b == b'\r' || b == b'\n' {
+                    return Some(&delta[idx..]);
+                }
+                if b == b'\\' {
+                    *escaped = !*escaped;
+                    continue;
+                }
+                if b == b'"' && !*escaped {
+                    return Some(&delta[idx..]);
+                }
+                *escaped = false;
+            }
+            None
+        }
+        CeilingSuppressMode::UntilPemEnd(tail) => {
+            let combined = if tail.is_empty() {
+                delta.to_owned()
+            } else {
+                format!("{tail}{delta}")
+            };
+            let end_pos = combined
+                .find("-----END ")
+                .map(|p| (p, "-----"))
+                .or_else(|| combined.find("---- END SSH2 ").map(|p| (p, "----")));
+            if let Some((start, trailer)) = end_pos {
+                let search_from = start + 8;
+                if let Some(rel_close) = combined[search_from..].find(trailer) {
+                    let close_end = search_from + rel_close + trailer.len();
+                    let resume_in_delta = close_end.saturating_sub(tail.len()).min(delta.len());
+                    tail.clear();
+                    return Some(&delta[resume_in_delta..]);
+                }
+                let keep_from = combined.floor_char_boundary(start);
+                tail.clear();
+                let slice = &combined[keep_from..];
+                let bounded = slice.floor_char_boundary(slice.len().min(128));
+                tail.push_str(&slice[..bounded]);
+                return None;
+            }
+            let keep_from = combined.floor_char_boundary(combined.len().saturating_sub(64));
+            *tail = combined[keep_from..].to_owned();
+            None
+        }
+        CeilingSuppressMode::UntilTokenEnd => delta
+            .bytes()
+            .position(|b| !is_secret_continuation_byte(b))
+            .map(|idx| &delta[idx..]),
+        CeilingSuppressMode::UntilWhitespace => delta
+            .char_indices()
+            .find(|&(_, c)| c.is_whitespace())
+            .map(|(idx, _)| &delta[idx..]),
+    }
+}
+
+/// Detect an unclosed secret-bearing prefix spanning >= `MAX_HELD_SECRET_TAIL_BYTES`
+/// so ceiling-forced emission never separates prefix context from its tail (R13-A-4).
+fn detect_ceiling_secret_context(buf: &str) -> Option<(usize, CeilingSuppressMode)> {
+    static UNCLOSED_JSON_SECRET_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)"(?:(?:[a-z0-9_-]*[_-])?(?:password|passwd|passphrase|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|jwt[_-]?secret|app[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|csrf[_-]?token|reset[_-]?token|api[_-]?token|secret|credential|credentials)|token)"[ \t]*:[ \t]*""#,
+        )
+        .expect("static unclosed json secret prefix regex")
+    });
+    static UNCLOSED_AWS_SECRET_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)\baws[a-z0-9_-]{0,24}(?:secret|access|key)[a-z0-9_-]{0,16}["']?[ \t]*[=:][ \t]*['"]?"#,
+        )
+        .expect("static unclosed aws secret prefix regex")
+    });
+
+    if let Some(pem_start) = buf.rfind("-----BEGIN ")
+        && !buf[pem_start..].contains("-----END ")
+        && buf.len() - pem_start >= MAX_HELD_SECRET_TAIL_BYTES
+    {
+        return Some((pem_start, CeilingSuppressMode::UntilPemEnd(String::new())));
+    }
+    if let Some(ssh2_start) = buf.rfind("---- BEGIN SSH2 ")
+        && !buf[ssh2_start..].contains("---- END SSH2 ")
+        && buf.len() - ssh2_start >= MAX_HELD_SECRET_TAIL_BYTES
+    {
+        return Some((ssh2_start, CeilingSuppressMode::UntilPemEnd(String::new())));
+    }
+    if let Some(argon_start) = buf.rfind("$argon2")
+        && !buf[argon_start..].contains(char::is_whitespace)
+        && buf.len() - argon_start >= MAX_HELD_SECRET_TAIL_BYTES
+    {
+        return Some((argon_start, CeilingSuppressMode::UntilWhitespace));
+    }
+    if let Some(scheme_rel) = buf.rfind("://") {
+        let auth_start = scheme_rel + 3;
+        let tail = &buf[auth_start..];
+        if tail.len() >= MAX_HELD_SECRET_TAIL_BYTES
+            && !tail.chars().any(|c| {
+                c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#' | '"' | '\'' | '<' | '>')
+            })
+        {
+            return Some((auth_start, CeilingSuppressMode::UntilUrlAtOrWhitespace));
+        }
+    }
+    if let Some(bs_rel) = buf.rfind(":\\") {
+        let auth_start = bs_rel + 2;
+        let tail = &buf[auth_start..];
+        let scheme_prefix = &buf[..bs_rel];
+        let is_special_scheme = ["https", "http", "wss", "ws", "ftps", "ftp", "smtps", "smtp"]
+            .iter()
+            .any(|s| {
+                scheme_prefix.len() >= s.len()
+                    && scheme_prefix[scheme_prefix.len() - s.len()..].eq_ignore_ascii_case(s)
+            });
+        if is_special_scheme
+            && tail.len() >= MAX_HELD_SECRET_TAIL_BYTES
+            && !tail.chars().any(|c| {
+                c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#' | '"' | '\'' | '<' | '>')
+            })
+        {
+            let auth_start = if tail.starts_with('\\') {
+                auth_start + 1
+            } else {
+                auth_start
+            };
+            return Some((auth_start, CeilingSuppressMode::UntilUrlAtOrWhitespace));
+        }
+    }
+    if let Some(m) = UNCLOSED_JSON_SECRET_PREFIX.find_iter(buf).last() {
+        let val_start = m.end();
+        let tail = &buf[val_start..];
+        if tail.len() >= MAX_HELD_SECRET_TAIL_BYTES {
+            let mut escaped = false;
+            let mut closed = false;
+            for b in tail.bytes() {
+                if b == b'\r' || b == b'\n' {
+                    closed = true;
+                    break;
+                }
+                if b == b'\\' {
+                    escaped = !escaped;
+                    continue;
+                }
+                if b == b'"' && !escaped {
+                    closed = true;
+                    break;
+                }
+                escaped = false;
+            }
+            if !closed {
+                return Some((val_start, CeilingSuppressMode::UntilJsonQuote(escaped)));
+            }
+        }
+    }
+    if let Some(m) = UNCLOSED_AWS_SECRET_PREFIX.find_iter(buf).last() {
+        let val_start = m.end();
+        let tail = &buf[val_start..];
+        if tail.len() >= MAX_HELD_SECRET_TAIL_BYTES && tail.bytes().all(is_secret_continuation_byte)
+        {
+            return Some((val_start, CeilingSuppressMode::UntilTokenEnd));
+        }
+    }
+    None
+}
+
 /// Bounded sliding-window outbound DLP filter for streamed model responses when
 /// `dlp.enabled` and `dlp_egress` is active.
 pub(crate) struct OutboundDlpStreamFilter {
@@ -790,6 +982,9 @@ pub(crate) struct OutboundDlpStreamFilter {
     format: ProviderFormat,
     /// Per-channel raw unscrubbed tail waiting for enough lookahead bytes or flush.
     buffers: BTreeMap<EgressChannel, String>,
+    /// Per-channel suppression mode entered when an unclosed secret prefix hits
+    /// `MAX_HELD_SECRET_TAIL_BYTES` under `DlpAction::Redact` (R13-A-4).
+    ceiling_suppressed: BTreeMap<EgressChannel, CeilingSuppressMode>,
     /// Envelope + template JSON frame remembered for each channel so flushed
     /// tails emit in the exact wire protocol format of the stream.
     templates: BTreeMap<EgressChannel, (ChannelEnvelope, Value)>,
@@ -823,6 +1018,7 @@ impl OutboundDlpStreamFilter {
             config,
             format,
             buffers: BTreeMap::new(),
+            ceiling_suppressed: BTreeMap::new(),
             templates: BTreeMap::new(),
             redacted_span_count: 0,
             matched_categories: Vec::new(),
@@ -1199,6 +1395,7 @@ impl OutboundDlpStreamFilter {
         self.record_match_list(&matches);
         if self.blocked {
             self.buffers.clear();
+            self.ceiling_suppressed.clear();
             return String::new();
         }
         let (redacted, count) = DlpEngine::redact_from_matches(
@@ -1219,6 +1416,7 @@ impl OutboundDlpStreamFilter {
         self.record_match_list(&matches);
         if self.blocked {
             self.buffers.clear();
+            self.ceiling_suppressed.clear();
             return String::new();
         }
         let has_redactable = matches
@@ -1257,20 +1455,45 @@ impl OutboundDlpStreamFilter {
         }
         if self.blocked {
             self.buffers.clear();
+            self.ceiling_suppressed.clear();
             return true;
         }
         scan.redacted_span_count > 0
+    }
+
+    /// Scrub a non-JSON / comment SSE frame as valid-UTF-8 raw text; fail
+    /// closed (suppress frame) on invalid UTF-8 bytes (R13-A-5).
+    fn scrub_raw_frame(&mut self, raw_event: Vec<u8>) -> Vec<u8> {
+        if self.blocked {
+            return Vec::new();
+        }
+        let Ok(text) = String::from_utf8(raw_event) else {
+            return Vec::new();
+        };
+        let scrubbed = self.scrub_owned_text(text);
+        if self.blocked {
+            self.emit_block_notice_once()
+        } else {
+            scrubbed.into_bytes()
+        }
     }
 
     /// Process one raw SSE event frame (or Ollama NDJSON line(s)). Returns
     /// zero, one, or more frames to emit downstream (flushing held lookahead
     /// tails before terminal frames).
     pub(crate) fn filter_sse_event(&mut self, raw_event: Vec<u8>) -> Vec<u8> {
-        let Some(sse) = crate::stream_sse::parse_sse(&raw_event) else {
-            if self.format == ProviderFormat::Ollama {
-                return self.filter_ollama_ndjson(raw_event);
+        let sse = match crate::stream_sse::parse_sse_strict(&raw_event) {
+            Ok(Some(sse)) => sse,
+            Ok(None) => {
+                if self.format == ProviderFormat::Ollama {
+                    return self.filter_ollama_ndjson(raw_event);
+                }
+                return self.scrub_raw_frame(raw_event);
             }
-            return if self.blocked { Vec::new() } else { raw_event };
+            Err(_) => {
+                // Fail closed on invalid UTF-8 SSE frames when DLP scanning is active (R13-A-5).
+                return Vec::new();
+            }
         };
         let trimmed = sse.data.trim();
         if trimmed == "[DONE]" {
@@ -1286,7 +1509,7 @@ impl OutboundDlpStreamFilter {
             return out;
         }
         let Ok(mut value) = serde_json::from_str::<Value>(trimmed) else {
-            return raw_event;
+            return self.scrub_raw_frame(raw_event);
         };
 
         let out = match self.format {
@@ -1339,6 +1562,7 @@ impl OutboundDlpStreamFilter {
     fn flush_all_internal(&mut self) -> Vec<u8> {
         if self.blocked {
             self.buffers.clear();
+            self.ceiling_suppressed.clear();
             return Vec::new();
         }
         let channels: Vec<EgressChannel> = self.buffers.keys().copied().collect();
@@ -1347,11 +1571,13 @@ impl OutboundDlpStreamFilter {
             if let Some(bytes) = self.flush_channel(ch) {
                 if self.blocked {
                     self.buffers.clear();
+                    self.ceiling_suppressed.clear();
                     return Vec::new();
                 }
                 out.extend_from_slice(&bytes);
             } else if self.blocked {
                 self.buffers.clear();
+                self.ceiling_suppressed.clear();
                 return Vec::new();
             }
         }
@@ -1368,6 +1594,7 @@ impl OutboundDlpStreamFilter {
     }
 
     fn flush_channel(&mut self, channel: EgressChannel) -> Option<Vec<u8>> {
+        self.ceiling_suppressed.remove(&channel);
         let buf = self.buffers.remove(&channel)?;
         let (envelope, template) = self.templates.remove(&channel)?;
         if buf.is_empty() {
@@ -1382,47 +1609,73 @@ impl OutboundDlpStreamFilter {
 
     /// Compute the largest UTF-8 char-boundary cut `<= buf.len() - 128` that
     /// NEVER collapses a partial match touching EOF / token-continuation bytes,
-    /// NEVER slices through a completed DLP match, and keeps >128-byte tokens
-    /// (JWTs, escaped JSON passwords, PEM blocks, Argon2 hashes) intact in the
-    /// raw tail buffer up to `MAX_HELD_SECRET_TAIL_BYTES`.
-    fn safe_emit_cut_with(engine: &DlpEngine, actions: &DlpActionsConfig, buf: &str) -> usize {
+    /// NEVER slices through a completed DLP match (holding back from the full
+    /// regex match start so field/scheme context stays attached, R12-B-1), and
+    /// keeps >128-byte tokens intact up to `MAX_HELD_SECRET_TAIL_BYTES`.
+    /// Returns `(cut, ceiling_hit)` where `ceiling_hit` is `true` whenever the
+    /// 16 KiB held-tail ceiling prevented holding back an active run (R13-A-4).
+    fn safe_emit_cut_with(
+        engine: &DlpEngine,
+        actions: &DlpActionsConfig,
+        buf: &str,
+    ) -> (usize, bool) {
         if buf.len() <= OUTBOUND_STREAM_LOOKAHEAD_BYTES {
-            return 0;
+            return (0, false);
         }
         let desired = buf.floor_char_boundary(buf.len() - OUTBOUND_STREAM_LOOKAHEAD_BYTES);
         let mut cut = desired;
+        let mut ceiling_hit = false;
 
-        // 1. Hold unclosed PEM blocks whole (up to MAX_HELD_SECRET_TAIL_BYTES).
+        // 1. Hold unclosed PEM / SSH2 blocks whole (up to MAX_HELD_SECRET_TAIL_BYTES).
         if let Some(pem_start) = buf.rfind("-----BEGIN ")
             && !buf[pem_start..].contains("-----END ")
-            && buf.len() - pem_start < MAX_HELD_SECRET_TAIL_BYTES
         {
-            cut = cut.min(pem_start);
+            if buf.len() - pem_start < MAX_HELD_SECRET_TAIL_BYTES {
+                cut = cut.min(pem_start);
+            } else {
+                ceiling_hit = true;
+            }
+        }
+        if let Some(ssh2_start) = buf.rfind("---- BEGIN SSH2 ")
+            && !buf[ssh2_start..].contains("---- END SSH2 ")
+        {
+            if buf.len() - ssh2_start < MAX_HELD_SECRET_TAIL_BYTES {
+                cut = cut.min(ssh2_start);
+            } else {
+                ceiling_hit = true;
+            }
         }
 
         // 2. Hold unclosed Argon2 hashes (contain `,` separators, no whitespace).
         if let Some(argon_start) = buf.rfind("$argon2")
             && !buf[argon_start..].contains(char::is_whitespace)
-            && buf.len() - argon_start < MAX_HELD_SECRET_TAIL_BYTES
         {
-            cut = cut.min(argon_start);
+            if buf.len() - argon_start < MAX_HELD_SECRET_TAIL_BYTES {
+                cut = cut.min(argon_start);
+            } else {
+                ceiling_hit = true;
+            }
         }
 
         // 3. Hold any active DLP match touching EOF / continuing with token bytes,
-        //    or any completed DLP match straddling `cut`.
+        //    or any completed DLP match straddling `cut`, anchored at the FULL
+        //    regex match start so field/scheme context stays attached (R12-B-1).
         let bytes = buf.as_bytes();
-        for m in engine.scan(buf) {
+        for (m, full_start) in engine.scan_with_match_starts(buf) {
             if !Self::should_scan_category_for_actions(actions, m.category) {
                 continue;
             }
+            let hold_start = full_start.min(m.start);
             let extends_to_tail = m.end >= buf.len()
                 || bytes[m.end..]
                     .iter()
                     .all(|&b| is_secret_continuation_byte(b));
-            if (extends_to_tail || (m.start < cut && m.end > cut))
-                && buf.len() - m.start < MAX_HELD_SECRET_TAIL_BYTES
-            {
-                cut = cut.min(m.start);
+            if extends_to_tail || (hold_start < cut && m.end > cut) {
+                if buf.len() - hold_start < MAX_HELD_SECRET_TAIL_BYTES {
+                    cut = cut.min(hold_start);
+                } else {
+                    ceiling_hit = true;
+                }
             }
         }
 
@@ -1476,29 +1729,119 @@ impl OutboundDlpStreamFilter {
             }
             if buf.len() - token_start < MAX_HELD_SECRET_TAIL_BYTES {
                 cut = cut.min(token_start);
+            } else {
+                ceiling_hit = true;
             }
         }
 
         // 5. Hard memory ceiling on uninterrupted >16 KiB blobs.
         if cut == 0 && buf.len() > MAX_HELD_SECRET_TAIL_BYTES {
             cut = desired;
+            ceiling_hit = true;
         }
-        buf.floor_char_boundary(cut)
+        (buf.floor_char_boundary(cut), ceiling_hit)
     }
 
     fn push_and_emit_prefix(
         &mut self,
         channel: EgressChannel,
-        delta: &str,
+        mut delta: &str,
         envelope: ChannelEnvelopeRef<'_>,
         template: &Value,
     ) -> Option<String> {
         self.templates
             .entry(channel)
             .or_insert_with(|| (envelope.to_owned(), template.clone()));
+        if let Some(mut mode) = self.ceiling_suppressed.remove(&channel) {
+            match consume_ceiling_suppressed(&mut mode, delta) {
+                Some(rest) => {
+                    delta = rest;
+                }
+                None => {
+                    self.ceiling_suppressed.insert(channel, mode);
+                    return None;
+                }
+            }
+        }
+        if delta.is_empty() {
+            return None;
+        }
         let buf = self.buffers.entry(channel).or_default();
         buf.push_str(delta);
-        let cut = Self::safe_emit_cut_with(&self.engine, &self.config.actions, buf);
+        let (cut, ceiling_hit) = Self::safe_emit_cut_with(&self.engine, &self.config.actions, buf);
+        if ceiling_hit {
+            // R13-A-4: scrub the entire buffer with full context before any
+            // ceiling emission, or fail closed on unclosed secret prefixes.
+            let full_buf = std::mem::take(buf);
+            let full_matches_with_starts = self.engine.scan_with_match_starts(&full_buf);
+            let full_matches: Vec<mw_core::dlp::DlpMatch> = full_matches_with_starts
+                .iter()
+                .map(|(m, _)| m.clone())
+                .collect();
+            self.record_match_list(&full_matches);
+            if self.blocked {
+                self.buffers.clear();
+                self.ceiling_suppressed.clear();
+                return None;
+            }
+            let crosses_cut = full_matches_with_starts
+                .iter()
+                .any(|(m, _)| m.end > cut && self.should_scan_category(m.category));
+            if crosses_cut {
+                let touches_eof_token = full_matches_with_starts.iter().any(|(m, _)| {
+                    m.end >= full_buf.len()
+                        && self.should_redact_category(m.category)
+                        && full_buf
+                            .as_bytes()
+                            .last()
+                            .is_some_and(|&b| is_secret_continuation_byte(b))
+                });
+                let (redacted, count) = DlpEngine::redact_from_matches(
+                    &full_buf,
+                    &full_matches,
+                    &self.config.redaction_placeholder,
+                    |cat| self.should_redact_category(cat),
+                );
+                self.redacted_span_count = self.redacted_span_count.saturating_add(count as u32);
+                if touches_eof_token {
+                    self.ceiling_suppressed
+                        .insert(channel, CeilingSuppressMode::UntilTokenEnd);
+                }
+                return (!redacted.is_empty()).then_some(redacted);
+            }
+            if let Some((safe_prefix_end, mode)) = detect_ceiling_secret_context(&full_buf)
+                && self.should_scan_category(DlpCategory::Secret)
+            {
+                if !self.matched_categories.contains(&DlpCategory::Secret) {
+                    self.matched_categories.push(DlpCategory::Secret);
+                }
+                let rule_name = "stream_held_tail_ceiling".to_string();
+                if !self.matched_rules.contains(&rule_name) {
+                    self.matched_rules.push(rule_name);
+                }
+                if self.should_block_category(DlpCategory::Secret) {
+                    self.blocked = true;
+                    self.buffers.clear();
+                    self.ceiling_suppressed.clear();
+                    return None;
+                }
+                if self.should_redact_category(DlpCategory::Secret) {
+                    let safe_end = full_buf.floor_char_boundary(safe_prefix_end);
+                    let prefix = self.scrub_owned_text(full_buf[..safe_end].to_owned());
+                    if self.blocked {
+                        return None;
+                    }
+                    self.ceiling_suppressed.insert(channel, mode);
+                    self.redacted_span_count = self.redacted_span_count.saturating_add(1);
+                    return Some(format!("{prefix}{}", self.config.redaction_placeholder));
+                }
+            }
+            // Non-secret uninterrupted >16 KiB blob: restore buffer and emit normally.
+            if let Some(slot) = self.buffers.get_mut(&channel) {
+                *slot = full_buf;
+            }
+        }
+        let buf = self.buffers.get_mut(&channel)?;
         if cut == 0 {
             return None;
         }
@@ -2301,7 +2644,7 @@ impl OutboundDlpStreamFilter {
 
     fn filter_ollama_ndjson(&mut self, raw_event: Vec<u8>) -> Vec<u8> {
         let Ok(text) = std::str::from_utf8(&raw_event) else {
-            return if self.blocked { Vec::new() } else { raw_event };
+            return Vec::new();
         };
         let mut out = Vec::new();
         let mut parsed_any = false;
@@ -2314,8 +2657,14 @@ impl OutboundDlpStreamFilter {
                 continue;
             }
             let Ok(mut value) = serde_json::from_str::<Value>(trimmed) else {
+                parsed_any = true;
                 if !self.blocked {
-                    out.extend_from_slice(line.as_bytes());
+                    let scrubbed = self.scrub_owned_text(line.to_owned());
+                    if self.blocked {
+                        out.extend(self.emit_block_notice_once());
+                    } else {
+                        out.extend_from_slice(scrubbed.as_bytes());
+                    }
                 }
                 continue;
             };
@@ -3934,5 +4283,191 @@ mod tests {
             !serialized.contains(tool_secret),
             "Judge context must redact secrets inside tool results: {serialized}"
         );
+    }
+
+    #[test]
+    fn streaming_dlp_holds_full_match_context_at_128b_seam_r12_b_1() {
+        let mut cfg = DlpConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.actions.secrets = DlpAction::Redact;
+        cfg.actions.pii = DlpAction::Off;
+        cfg.redaction_placeholder = "<redacted>".into();
+        let engine = Arc::new(DlpEngine::from_config(&cfg));
+
+        let secret_200 = "A".repeat(200);
+        let aws_secret = "A1".repeat(20);
+        for (payload, needle) in [
+            (
+                format!(r#"{{"password":"{secret_200}"}}"#),
+                secret_200.as_str(),
+            ),
+            (
+                format!(
+                    r#"aws_secret_access_key = "{aws_secret}"{}"#,
+                    " ".repeat(94)
+                ),
+                aws_secret.as_str(),
+            ),
+            (
+                format!("https://!user:pass@example.com{}", " ".repeat(114)),
+                "!user:pass",
+            ),
+        ] {
+            let mut filter = OutboundDlpStreamFilter::new(
+                Arc::clone(&engine),
+                cfg.clone(),
+                ProviderFormat::OpenAI,
+            )
+            .unwrap();
+            let frame = format!(
+                "data: {}\n\n",
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":payload}}]}}]})
+            );
+            let mut out = filter.filter_sse_event(frame.into_bytes());
+            out.extend(filter.filter_sse_event(b"data: [DONE]\n\n".to_vec()));
+            let rendered = String::from_utf8(out).unwrap();
+            assert!(
+                !rendered.contains(needle),
+                "128B seam leaked secret {needle:?}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("<redacted>"),
+                "expected redaction placeholder:\n{rendered}"
+            );
+        }
+
+        // Block mode on the exact 215-byte JSON argument delta.
+        let mut block_cfg = cfg;
+        block_cfg.block_outbound_responses = true;
+        block_cfg.actions.secrets = DlpAction::Block;
+        let mut block_filter =
+            OutboundDlpStreamFilter::new(engine, block_cfg, ProviderFormat::OpenAI).unwrap();
+        let json_215 = format!(r#"{{"password":"{secret_200}"}}"#);
+        let frame = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":json_215}}]}}]})
+        );
+        let mut out = block_filter.filter_sse_event(frame.into_bytes());
+        out.extend(block_filter.filter_sse_event(b"data: [DONE]\n\n".to_vec()));
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            !rendered.contains(&secret_200),
+            "Block leaked secret:\n{rendered}"
+        );
+        assert!(block_filter.blocked);
+    }
+
+    #[test]
+    fn streaming_dlp_16kib_ceiling_fails_closed_for_url_credentials_r13_a_4() {
+        let mut cfg = DlpConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.actions.secrets = DlpAction::Redact;
+        cfg.actions.pii = DlpAction::Off;
+        cfg.redaction_placeholder = "<redacted>".into();
+        let engine = Arc::new(DlpEngine::from_config(&cfg));
+
+        let d1 = format!("https://u:{}", "A1".repeat(8995));
+        assert_eq!(d1.len(), 18_000);
+        let d2 = "@example.com";
+
+        let mut filter =
+            OutboundDlpStreamFilter::new(Arc::clone(&engine), cfg.clone(), ProviderFormat::OpenAI)
+                .unwrap();
+        let f1 = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"index":0,"delta":{"content":d1}}]})
+        );
+        let f2 = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"index":0,"delta":{"content":d2}}]})
+        );
+        let mut out = filter.filter_sse_event(f1.into_bytes());
+        out.extend(filter.filter_sse_event(f2.into_bytes()));
+        out.extend(filter.filter_sse_event(b"data: [DONE]\n\n".to_vec()));
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            !rendered.contains("A1A1A1A1"),
+            "16 KiB ceiling leaked URL password:\n{rendered}"
+        );
+        assert!(rendered.contains("<redacted>"));
+        assert!(rendered.contains("@example.com"));
+
+        // Block mode must suppress the stream completely.
+        let mut block_cfg = cfg;
+        block_cfg.block_outbound_responses = true;
+        block_cfg.actions.secrets = DlpAction::Block;
+        let mut block_filter =
+            OutboundDlpStreamFilter::new(engine, block_cfg, ProviderFormat::OpenAI).unwrap();
+        let mut out = block_filter.filter_sse_event(
+            format!(
+                "data: {}\n\n",
+                json!({"choices":[{"index":0,"delta":{"content":d1}}]})
+            )
+            .into_bytes(),
+        );
+        out.extend(
+            block_filter.filter_sse_event(
+                format!(
+                    "data: {}\n\n",
+                    json!({"choices":[{"index":0,"delta":{"content":d2}}]})
+                )
+                .into_bytes(),
+            ),
+        );
+        out.extend(block_filter.filter_sse_event(b"data: [DONE]\n\n".to_vec()));
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains("A1A1A1A1"));
+        assert!(block_filter.blocked);
+    }
+
+    #[test]
+    fn streaming_dlp_scrubs_non_json_and_comment_sse_frames_r13_a_5() {
+        let mut cfg = DlpConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.actions.secrets = DlpAction::Redact;
+        cfg.actions.pii = DlpAction::Off;
+        cfg.redaction_placeholder = "<redacted>".into();
+        let engine = Arc::new(DlpEngine::from_config(&cfg));
+        let secret = concat!("sk-", "proj-", "A1b2C3d4E5f6G7h8");
+
+        let mut filter =
+            OutboundDlpStreamFilter::new(Arc::clone(&engine), cfg.clone(), ProviderFormat::OpenAI)
+                .unwrap();
+        for raw in [
+            format!("data: not-json {secret}\n\n"),
+            format!(": {secret}\n\n"),
+        ] {
+            let out = String::from_utf8(filter.filter_sse_event(raw.into_bytes())).unwrap();
+            assert!(!out.contains(secret), "raw SSE frame leaked secret: {out}");
+            assert!(out.contains("<redacted>"), "expected redaction: {out}");
+        }
+        // Benign keepalive comment passes through unchanged.
+        let keepalive = b": keepalive\n\n".to_vec();
+        assert_eq!(filter.filter_sse_event(keepalive.clone()), keepalive);
+        // Invalid UTF-8 fails closed.
+        assert!(
+            filter
+                .filter_sse_event(vec![0xff, 0xfe, b'\n', b'\n'])
+                .is_empty()
+        );
+
+        // Block mode blocks raw secret frames.
+        let mut block_cfg = cfg;
+        block_cfg.block_outbound_responses = true;
+        block_cfg.actions.secrets = DlpAction::Block;
+        let mut block_filter =
+            OutboundDlpStreamFilter::new(engine, block_cfg, ProviderFormat::OpenAI).unwrap();
+        let out = String::from_utf8(
+            block_filter.filter_sse_event(format!("data: not-json {secret}\n\n").into_bytes()),
+        )
+        .unwrap();
+        assert!(!out.contains(secret));
+        assert!(block_filter.blocked);
     }
 }

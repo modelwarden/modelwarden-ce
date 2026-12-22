@@ -44,7 +44,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
 import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
-import { closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
@@ -448,15 +448,55 @@ function authorityParts(value: string) {
 	return { scheme: match[1].toLowerCase(), authority, host, port, path: urlPath };
 }
 
+function isCanonicalIpv4(host: string): boolean {
+	const parts = host.split(".");
+	if (parts.length !== 4) return false;
+	for (const part of parts) {
+		if (!/^(?:0|[1-9][0-9]{0,2})$/.test(part)) return false;
+		const n = Number(part);
+		if (n < 0 || n > 255) return false;
+	}
+	return true;
+}
+
+function isNonPublicIpv4(host: string): boolean {
+	if (!isCanonicalIpv4(host)) return false;
+	const [a, b] = host.split(".").map(Number);
+	return a === 0 || a === 10 || a === 127
+		|| (a === 100 && b >= 64 && b <= 127)
+		|| (a === 169 && b === 254)
+		|| (a === 172 && b >= 16 && b <= 31)
+		|| (a === 192 && b === 168);
+}
+
+function isLoopbackHost(hostname: string): boolean {
+	const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+	if (host === "localhost" || host === "::1") return true;
+	if (isCanonicalIpv4(host) && host.startsWith("127.")) return true;
+	return /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+}
+
 function localHostname(hostname: string): boolean {
 	const host = hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
 	const dnsHost = host.replace(/\.+$/, "");
-	return dnsHost === "localhost" || dnsHost.endsWith(".localhost")
+	if (
+		dnsHost === "localhost" || dnsHost.endsWith(".localhost")
 		|| ["localhost.localdomain", "localhost6", "localhost6.localdomain6",
 			"ip6-localhost", "ip6-loopback"].includes(dnsHost)
-		|| /^127\.\d+\.\d+\.\d+$/.test(host) || host === "0.0.0.0"
+		|| isNonPublicIpv4(host)
 		|| host === "::1" || host === "::" || host === "::ffff:0:0"
-		|| /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+		|| /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host)
+	) return true;
+	const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+	if (mappedHex) {
+		const hi = parseInt(mappedHex[1], 16);
+		const lo = parseInt(mappedHex[2], 16);
+		const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+		return isNonPublicIpv4(v4);
+	}
+	const mappedDot = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
+	if (mappedDot && isNonPublicIpv4(mappedDot[1])) return true;
+	return false;
 }
 
 // K-72 destination inspection: rejects malformed URLs, numeric IPv4 aliases,
@@ -465,7 +505,7 @@ function inspectDestination(raw: unknown) {
 	const invalid = Object.freeze({
 		url: null as URL | null, parsed: false, local: true, comparable: false, origin: null as string | null, remoteExempt: false,
 	});
-	if (typeof raw !== "string" || raw.trim() === "") return invalid;
+	if (typeof raw !== "string" || raw.length > 8192 || raw.trim() === "") return invalid;
 	const value = raw.trim();
 	let url: URL;
 	try { url = new URL(value); } catch { return invalid; }
@@ -518,13 +558,15 @@ function validateDestination(proxy: Proxy, { credential = false } = {}) {
 	const urlCredential = dest.url.username !== "" || dest.url.password !== "";
 	const hasCred = Boolean(credential || urlCredential);
 	const source = proxy.source ?? "built-in";
-	if (source === "MODELWARDEN_BASE_URL" || source === "MODELWARDEN_URL" || source === "MODELWARDEN_URLS" || source === "settings") return dest;
+	if (source === "MODELWARDEN_BASE_URL" || source === "MODELWARDEN_URL" || source === "MODELWARDEN_URLS" || source === "settings") {
+		if (!dest.comparable) throw destinationFailure("proxy destination refused");
+		return dest;
+	}
 	if (source === "discovery" || source === "download") {
 		if (!dest.comparable) throw destinationFailure("proxy destination is not comparable");
 		return dest;
 	}
 	if (!dest.comparable) throw destinationFailure("proxy destination refused");
-	if (dest.remoteExempt) return dest;
 	if (!hasCred) return dest;
 	throw destinationFailure("ModelWarden destination refused: choose an explicit proxy address or current discovery.");
 }
@@ -574,12 +616,43 @@ function discoveryFilePath(env: NodeJS.ProcessEnv): string {
 	return base ? posix.join(base, "modelwarden", "client.json") : "";
 }
 
-// The folder of client.json, where the proxy also keeps its session-mode
-// ledger (Offline, plan session-modes.md).
+function canonicalDiscoveryDir(env: NodeJS.ProcessEnv): string {
+	const home = firstNonEmpty(env.HOME, env.USERPROFILE);
+	if (process.platform === "win32") {
+		const appData = firstNonEmpty(env.APPDATA);
+		return appData ? win32.join(appData, "modelwarden") : "";
+	}
+	if (process.platform === "darwin") {
+		return home ? posix.join(home, "Library", "Application Support", "modelwarden") : "";
+	}
+	const xdg = firstNonEmpty(env.XDG_CONFIG_HOME);
+	const base = xdg && posix.isAbsolute(xdg) ? xdg : home ? posix.join(home, ".config") : "";
+	return base ? posix.join(base, "modelwarden") : "";
+}
+
+function sameDirectoryPath(a: string, b: string): boolean {
+	if (!a || !b) return false;
+	const p = process.platform === "win32" ? win32 : posix;
+	const ra = p.resolve(a);
+	const rb = p.resolve(b);
+	if (process.platform === "win32" ? ra.toLowerCase() !== rb.toLowerCase() : ra !== rb) return false;
+	try {
+		const realA = realpathSync(ra);
+		const realB = realpathSync(rb);
+		return process.platform === "win32" ? realA.toLowerCase() === realB.toLowerCase() : realA === realB;
+	} catch {
+		return true;
+	}
+}
+
+// R8-1: refuse ambient MODELWARDEN_DISCOVERY_FILE outside canonical discovery dir.
 function sessionModeDir(env: NodeJS.ProcessEnv): string {
-	const file = discoveryFilePath(env);
-	if (!file) return "";
-	return process.platform === "win32" ? win32.dirname(file) : posix.dirname(file);
+	const canonical = canonicalDiscoveryDir(env);
+	const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
+	if (!explicit) return canonical;
+	if (!canonical) return "";
+	const explicitDir = process.platform === "win32" ? win32.dirname(explicit) : posix.dirname(explicit);
+	return sameDirectoryPath(explicitDir, canonical) ? canonical : "";
 }
 
 // Offline mode for a session, when the owner set one (plan
@@ -1926,17 +1999,23 @@ function normalizeOutputRedaction(value: unknown): OutputRedactionCapability | u
 	if (!mode) return undefined;
 	return {
 		mode,
-		fail_policy: rec.fail_policy === "fail_closed" ? "fail_closed" : "fail_open",
+		// R7-3: default to fail_closed unless fail_open is explicitly configured.
+		fail_policy: rec.fail_policy === "fail_open" ? "fail_open" : "fail_closed",
 		codex_block_on_secret_leak: rec.codex_block_on_secret_leak === true,
 	};
 }
-function rememberOutputRedaction(origin: string, value: unknown, sessionId?: string | null): void {
+const DEFAULT_REDACTION_KEY = "__default__";
+function canonicalRedactionKey(sessionId?: string | null): string {
+	if (typeof sessionId !== "string" || sessionId === "") return DEFAULT_REDACTION_KEY;
+	return `session:${createHash("sha256").update(sessionId, "utf8").digest("hex").slice(0, 32)}`;
+}
+function rememberOutputRedaction(_origin: string, value: unknown, sessionId?: string | null): void {
 	const parsed = normalizeOutputRedaction(value);
 	const hasSession = typeof sessionId === "string" && sessionId !== "";
-	const key = sessionStateKey(origin, hasSession ? sessionId : undefined);
+	const key = canonicalRedactionKey(hasSession ? sessionId : undefined);
 	if (!parsed) {
-		if (hasSession && outputRedactionPolicies.has(origin)) {
-			// Explicit off/cleared for this session must shadow any origin-wide fallback.
+		if (hasSession && outputRedactionPolicies.has(DEFAULT_REDACTION_KEY)) {
+			// Explicit off/cleared for this session must shadow any default fallback.
 			outputRedactionPolicies.delete(key);
 			outputRedactionPolicies.set(key, null);
 			if (outputRedactionPolicies.size > 64) {
@@ -1953,17 +2032,17 @@ function rememberOutputRedaction(origin: string, value: unknown, sessionId?: str
 		outputRedactionPolicies.delete(outputRedactionPolicies.keys().next().value as string);
 	}
 }
-function lookupOutputRedaction(origin: string, sessionId?: string | null): OutputRedactionCapability | undefined {
+function lookupOutputRedaction(_origin: string, sessionId?: string | null): OutputRedactionCapability | undefined {
 	if (typeof sessionId === "string" && sessionId !== "") {
-		const key = sessionStateKey(origin, sessionId);
+		const key = canonicalRedactionKey(sessionId);
 		if (outputRedactionPolicies.has(key)) return outputRedactionPolicies.get(key) ?? undefined;
 		const parent = parentSessionId(sessionId);
 		if (parent) {
-			const parentKey = sessionStateKey(origin, parent);
+			const parentKey = canonicalRedactionKey(parent);
 			if (outputRedactionPolicies.has(parentKey)) return outputRedactionPolicies.get(parentKey) ?? undefined;
 		}
 	}
-	return outputRedactionPolicies.get(origin) ?? undefined;
+	return outputRedactionPolicies.get(DEFAULT_REDACTION_KEY) ?? undefined;
 }
 function hookTimeoutMs(env: Record<string, string | undefined> = process.env, budgetMs?: number): number {
 	const configured = env.MODELWARDEN_HOLD_SECS ? holdSeconds(env) : undefined;
@@ -3114,6 +3193,11 @@ async function handleToolResult(
 				: undefined;
 		}
 		if (answer.extension_action === "block") {
+			if (answer.redacted_content !== undefined) {
+				return failClosed
+					? blockResult("ModelWarden output redaction failed closed: contradictory proxy response.")
+					: undefined;
+			}
 			const reason = typeof answer.extension_block_reason === "string" && answer.extension_block_reason !== ""
 				? answer.extension_block_reason
 				: "ModelWarden blocked this tool output because it contained sensitive credentials.";
@@ -3126,26 +3210,42 @@ async function handleToolResult(
 					? blockResult("ModelWarden output redaction failed closed: invalid redacted proxy response.")
 					: undefined;
 			}
+			// R7-2: all-or-nothing validation; never silently retain original secret fields.
+			const validTexts = textIndices.length === 0
+				|| (Array.isArray(redacted.texts)
+					&& redacted.texts.length === textIndices.length
+					&& redacted.texts.every((t) => typeof t === "string"));
+			const validStructured = !hasStructured || Object.hasOwn(redacted, "structuredContent");
+			if (!validTexts || !validStructured) {
+				return failClosed
+					? blockResult("ModelWarden output redaction failed closed: malformed redacted proxy response.")
+					: undefined;
+			}
 			const nextContent = contentArr.slice();
-			if (Array.isArray(redacted.texts) && redacted.texts.length === textIndices.length) {
+			if (textIndices.length > 0 && Array.isArray(redacted.texts)) {
 				for (let k = 0; k < textIndices.length; k += 1) {
 					const idx = textIndices[k];
 					const existing = nextContent[idx] as Record<string, unknown>;
-					if (typeof redacted.texts[k] === "string") {
-						nextContent[idx] = { ...existing, text: redacted.texts[k] };
-					}
+					nextContent[idx] = { ...existing, text: redacted.texts[k] };
 				}
 			}
 			const result: Record<string, unknown> = { content: nextContent };
-			// Always return structuredContent alongside content when present so pi does not drop it.
 			if (hasStructured) {
-				result.structuredContent = "structuredContent" in redacted
-					? redacted.structuredContent
-					: event.structuredContent;
+				result.structuredContent = redacted.structuredContent;
 			}
 			return result;
 		}
-		return undefined;
+		if (
+			answer.extension_action === "allow"
+			|| answer.extension_action === "none"
+			|| (answer.extension_action === undefined && answer.recorded === true)
+		) {
+			return undefined;
+		}
+		// R7-2: semantically invalid HTTP 200 fails closed.
+		return failClosed
+			? blockResult("ModelWarden output redaction failed closed: invalid proxy response action.")
+			: undefined;
 	} catch {
 		return failClosed
 			? blockResult("ModelWarden output redaction failed closed: internal hook error.")
@@ -3167,8 +3267,7 @@ function trustedForProxyAllow(origin: string): boolean {
 	try {
 		const url = new URL(origin);
 		if (url.protocol === "https:") return true;
-		const host = url.hostname.replace(/^\[|\]$/g, "");
-		return url.protocol === "http:" && (host === "localhost" || host === "::1" || /^127\./.test(host));
+		return url.protocol === "http:" && isLoopbackHost(url.hostname);
 	} catch {
 		return false;
 	}

@@ -231,7 +231,7 @@ async function recordTransition(body, deadline = performance.now() + 1000) {
         answer.expires_at - answer.started_at === body.duration_secs &&
         typeof answer.grant_id === "string" &&
         answer.grant_id.length > 0);
-  return { recorded, answer };
+  return { recorded, answer, response };
 }
 
 // A resume can start at invocation zero with the last input from an earlier
@@ -428,8 +428,25 @@ async function main() {
       return;
     }
   }
+  if (!attribution || !ownSessionId) {
+    terminateWithMessage("ModelWarden: Antigravity sent no usable conversation ID, so the mode was not changed.");
+    return;
+  }
+  // A subagent running under MODELWARDEN_PARENT_SESSION must never mutate or
+  // query the parent session's local or proxy mode or judge instructions.
+  if (attribution.agentId !== undefined) {
+    terminateWithMessage(
+      command === "status"
+        ? "ModelWarden: status is not available inside a subagent."
+        : command === "append-extra-judge-instructions"
+          ? "ModelWarden: a subagent cannot change the parent session's judge instructions. Nothing changed."
+          : "ModelWarden: a subagent cannot change the parent session's mode. Nothing changed.",
+    );
+    return;
+  }
   if (command === "status") {
-    if (!identity && invocationNum !== 0) {
+    // R7-16: require verified fresh owner occurrence (identity), not just invocationNum === 0.
+    if (!identity) {
       writeJson({});
       return;
     }
@@ -438,20 +455,6 @@ async function main() {
       return;
     }
     terminateWithMessage(await buildStatusMessage(ownSessionId, process.env));
-    return;
-  }
-  if (!attribution || !ownSessionId) {
-    terminateWithMessage("ModelWarden: Antigravity sent no usable conversation ID, so the mode was not changed.");
-    return;
-  }
-  // A subagent running under MODELWARDEN_PARENT_SESSION must never mutate the
-  // parent session's local or proxy mode or judge instructions.
-  if (attribution.agentId !== undefined) {
-    terminateWithMessage(
-      command === "append-extra-judge-instructions"
-        ? "ModelWarden: a subagent cannot change the parent session's judge instructions. Nothing changed."
-        : "ModelWarden: a subagent cannot change the parent session's mode. Nothing changed.",
-    );
     return;
   }
   const sessionId = ownSessionId;
@@ -551,42 +554,62 @@ async function main() {
   }
 
   if ((command === "offline" || command === "on") && process.platform !== "win32") {
+    // R6-7: seek authenticated proxy confirmation BEFORE mutating local state.
+    let recorded = false;
+    let proxyAnswer;
+    let proxyReached = false;
+    const deadline = performance.now() + 1000;
+    try {
+      const result = await recordTransition(body, deadline);
+      proxyReached = result.response !== undefined;
+      recorded = result.recorded;
+      proxyAnswer = result.answer;
+    } catch {
+      proxyReached = false;
+      recorded = false;
+    }
+    if (proxyReached && !recorded) {
+      const why = typeof proxyAnswer?.error === "string" && proxyAnswer.error !== ""
+        ? proxyAnswer.error
+        : "the proxy declined the session transition";
+      terminateWithMessage(`ModelWarden: did not change session mode (${why}). Local state was not modified.`);
+      return;
+    }
+    if (!recorded && command === "offline") {
+      terminateWithMessage(
+        "ModelWarden: proxy confirmation is required before enabling Offline mode; the proxy was not reachable or did not confirm. Local state was not modified.",
+      );
+      return;
+    }
     let local;
     try {
       local = setOwnerMode(HOOK_CLIENT, sessionId, command, body.duration_secs);
     } catch {
       terminateWithMessage(
-        "ModelWarden: the session-mode save could not be confirmed. Local state may have changed; check the next tool-call notice. The proxy was not contacted for this change.",
+        "ModelWarden: the session-mode save could not be confirmed. Local state may have changed; check the next tool-call notice.",
       );
       return;
+    }
+    if (recorded && command === "offline") {
+      try {
+        recordOwnerGrant(HOOK_CLIENT, sessionId, local, {
+          grantId: proxyAnswer.grant_id,
+          expiresAt: proxyAnswer.expires_at,
+        });
+      } catch {
+        // Local mode reflects confirmed proxy grant; bookkeeping is best effort.
+      }
     }
     const action =
       command === "offline"
         ? `Local Offline is on for this Antigravity session until ${new Date(local.expiresAt * 1000).toISOString()}. Tool calls are not checked.`
         : "Local Offline is off for this Antigravity session. ModelWarden hook requests are enabled.";
     const writer = `Writer ${local.writer.client}, session ${local.writer.session_id}, at ${new Date(local.writer.time * 1000).toISOString()}.`;
-    let recorded = false;
-    try {
-      const deadline = performance.now() + 1000;
-      recordOwnerGrant(HOOK_CLIENT, sessionId, local);
-      const result = await recordTransition(body, deadline);
-      recorded = result.recorded;
-      if (recorded && command === "offline") {
-        recordOwnerGrant(HOOK_CLIENT, sessionId, local, {
-          grantId: result.answer.grant_id,
-          expiresAt: result.answer.expires_at,
-        });
-      }
-    } catch {
-      // Local intent remains authoritative on every recording failure.
-    }
     terminateWithMessage(
       `ModelWarden: ${action} ${writer} ${
         recorded
-          ? "The proxy recorded this transition."
-          : command === "on"
-            ? "Proxy recording was not confirmed. A prior proxy Offline grant may still skip checks until it expires; retry `modelwarden: on` when the proxy is reachable."
-            : "Proxy recording was not confirmed."
+          ? "The proxy confirmed this transition."
+          : "Proxy recording was not confirmed. A prior proxy Offline grant may still skip checks until it expires; retry `modelwarden: on` when the proxy is reachable."
       }`,
     );
     return;

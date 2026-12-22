@@ -60,12 +60,14 @@ MAX_DETAIL_STRING_BYTES = 256
 SENSITIVE_EXACT_KEYS = {
     "api_key",
     "apikey",
+    "auth",
     "authorization",
     "bearer",
     "client_secret",
     "credential",
     "credentials",
     "credential_value",
+    "key",
     "password",
     "private_key",
     "refresh_token",
@@ -204,6 +206,20 @@ def _tool_deadline_seconds() -> float:
     return value
 
 
+def _is_loopback_host(hostname: str) -> bool:
+    host = hostname.lower().strip("[]").rstrip(".")
+    if host in {"localhost", "::1"}:
+        return True
+    parts = host.split(".")
+    if (
+        len(parts) == 4
+        and all(re.fullmatch(r"0|[1-9][0-9]{0,2}", p) and int(p) <= 255 for p in parts)
+        and parts[0] == "127"
+    ):
+        return True
+    return False
+
+
 def _base_url() -> ParseResult:
     raw = os.environ.get("MODELWARDEN_BASE_URL", DEFAULT_BASE_URL).strip()
     if not raw or any(ord(char) < 32 for char in raw):
@@ -220,6 +236,9 @@ def _base_url() -> ParseResult:
         raise McpFailure("configuration_error", "MODELWARDEN_BASE_URL must not contain userinfo")
     if parsed.query or parsed.fragment:
         raise McpFailure("configuration_error", "MODELWARDEN_BASE_URL must not contain query data")
+    # R8-42: refuse plaintext remote HTTP for MCP admin/client traffic.
+    if parsed.scheme == "http" and not _is_loopback_host(hostname):
+        raise McpFailure("configuration_error", "non-loopback MODELWARDEN_BASE_URL must use https://")
     return parsed
 
 
@@ -403,6 +422,8 @@ def _get(
         "User-Agent": "ModelWarden-Codex-MCP/0.1",
     }
     if client and settings.client_api_key:
+        if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname or ""):
+            raise McpFailure("configuration_error", "refusing to send client credential over plaintext non-loopback HTTP")
         headers["Authorization"] = f"Bearer {_http_bearer('client inference credential', settings.client_api_key)}"
 
     connection: http.client.HTTPConnection | http.client.HTTPSConnection
@@ -904,7 +925,8 @@ def _controller_tool(action: str, arguments: Mapping[str, Any], *, deadline: flo
         # filesystem/coordination failure. Re-check its actual thread state
         # for every controller request so a later status/select/refresh can
         # hand ownership back to a fresh coordinator.
-        if action not in {"setup", "hooks_mode"}:
+        # R8-43: read-only status must not restart the credentialed background refresh writer.
+        if action not in {"setup", "hooks_mode", "status"}:
             _ensure_background_refresh()
             _remaining(deadline)
         if action == "status":
@@ -973,20 +995,20 @@ def _controller_tool(action: str, arguments: Mapping[str, Any], *, deadline: flo
             return modelwarden_codex.uninstall(deadline=deadline)
         if action == "hooks_mode":
             if set(arguments) - {"mode", "codex_bin", "fail_open"} or "mode" not in arguments:
-                raise McpFailure("invalid_arguments", "mode is required; codex_bin and fail_open are optional")
+                raise McpFailure("invalid_arguments", "mode is required; fail_open is optional")
+            if "codex_bin" in arguments and arguments.get("codex_bin") is not None:
+                # R7-6: refuse arbitrary caller-supplied executable paths from MCP tools/call.
+                raise McpFailure("invalid_arguments", "codex_bin is not allowed in tool calls; configure MODELWARDEN_CODEX_BIN")
             mode = arguments.get("mode")
-            codex_bin = arguments.get("codex_bin")
             fail_open = arguments.get("fail_open", False)
             if not isinstance(mode, str) or mode not in {"proxy", "hooks", "both", "status"}:
                 raise McpFailure("invalid_arguments", "mode must be proxy, hooks, both or status")
-            if codex_bin is not None and not isinstance(codex_bin, str):
-                raise McpFailure("invalid_arguments", "codex_bin must be a string")
             if not isinstance(fail_open, bool):
                 raise McpFailure("invalid_arguments", "fail_open must be a boolean")
             return modelwarden_codex.hooks_mode(
                 mode=mode,
                 base_url=os.environ.get("MODELWARDEN_BASE_URL", DEFAULT_BASE_URL),
-                codex_bin=codex_bin,
+                codex_bin=None,
                 fail_open=fail_open,
                 timeout=_controller_timeout(deadline),
                 deadline=deadline,

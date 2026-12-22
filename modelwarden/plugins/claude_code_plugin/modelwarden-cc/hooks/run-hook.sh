@@ -8,6 +8,10 @@
 # It uses only shell builtins so it works with an empty PATH.
 
 hook="$1"
+case "$hook" in
+  pre-tool-use|permission-request|session-start|tool-outcome|prompt-expansion|stop) ;;
+  *) exit 0 ;;
+esac
 dir="${0%/*}"
 [ "$dir" = "$0" ] && dir=.
 
@@ -35,30 +39,78 @@ case "${CLAUDE_PLUGIN_OPTION_FAIL_OPEN:-}" in
   1|true|TRUE|True|yes|YES|on|ON) fail_open=true ;;
 esac
 
+json_escape() {
+  # Escape backslash, double quote, and control characters for fixed/safe reasons.
+  _s="$1"
+  _out=""
+  while [ -n "$_s" ]; do
+    _rest="${_s#?}"
+    _ch="${_s%"$_rest"}"
+    case "$_ch" in
+      \\) _out="${_out}\\\\" ;;
+      \") _out="${_out}\\\"" ;;
+      *) _out="${_out}${_ch}" ;;
+    esac
+    _s="$_rest"
+  done
+  printf '%s' "$_out"
+}
+
 deny() {
-  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$1"
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$(json_escape "$1")"
 }
 
 # A marked PermissionRequest (ModelWarden's own ask) that crashed exits 3.
 deny_permission() {
-  printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"%s","interrupt":false}}}\n' "$1"
+  printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"%s","interrupt":false}}}\n' "$(json_escape "$1")"
+}
+
+block_prompt() {
+  printf '{"decision":"block","reason":"%s"}\n' "$(json_escape "$1")"
 }
 
 if ! command -v node >/dev/null 2>&1; then
   if [ "$hook" = "pre-tool-use" ] && [ "$fail_open" = false ]; then
     deny "ModelWarden could not check this tool call (Node.js is not on PATH), so it is blocked (fail-closed)."
+  elif [ "$hook" = "prompt-expansion" ]; then
+    block_prompt "ModelWarden could not process this command (Node.js is not on PATH); nothing changed."
   fi
   exit 0
 fi
 
-out=$(node "$dir/$hook.mjs")
-status=$?
+max_out_bytes=8388608
+tmp_out=""
+if command -v mktemp >/dev/null 2>&1 && command -v head >/dev/null 2>&1; then
+  tmp_out=$(mktemp "${TMPDIR:-/tmp}/mw-cc-hook.XXXXXX" 2>/dev/null) || tmp_out=""
+fi
+if [ -n "$tmp_out" ]; then
+  trap 'rm -f "$tmp_out"' EXIT INT TERM
+  node "$dir/$hook.mjs" >"$tmp_out"
+  status=$?
+  out_size=$(wc -c <"$tmp_out" 2>/dev/null | tr -d ' ')
+  if [ -n "$out_size" ] && [ "$out_size" -gt "$max_out_bytes" ] 2>/dev/null; then
+    out=""
+    status=1
+  else
+    out=$(head -c "$max_out_bytes" "$tmp_out")
+  fi
+  rm -f "$tmp_out"
+  trap - EXIT INT TERM
+else
+  out=$(node "$dir/$hook.mjs")
+  status=$?
+fi
+
 if [ "$status" -eq 3 ] && [ "$hook" = "permission-request" ]; then
   deny_permission "ModelWarden could not hold this confirmation (the hook script failed); denied."
   exit 0
 fi
 if [ "$status" -ne 0 ] && [ "$hook" = "pre-tool-use" ] && [ "$fail_open" = false ]; then
   deny "ModelWarden could not check this tool call (the hook script failed), so it is blocked (fail-closed)."
+  exit 0
+fi
+if [ "$status" -ne 0 ] && [ "$hook" = "prompt-expansion" ]; then
+  block_prompt "ModelWarden could not process this command (the hook script failed); nothing changed."
   exit 0
 fi
 if [ -n "$out" ]; then

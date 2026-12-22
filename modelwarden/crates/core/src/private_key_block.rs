@@ -48,6 +48,16 @@ static END_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static pem end regex")
 });
 
+static SSH2_BEGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"---- BEGIN SSH2 (?:ENCRYPTED (?:PRIVATE )?|PRIVATE )KEY ----")
+        .expect("static ssh2 begin regex")
+});
+
+static SSH2_END_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"---- END SSH2 (?:ENCRYPTED (?:PRIVATE )?|PRIVATE )KEY ----")
+        .expect("static ssh2 end regex")
+});
+
 static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^(?:Proc-Type:[ \t]*[0-9]+,[A-Z-]+|DEK-Info:[ \t]*[A-Za-z0-9-]+(?:,[0-9A-Fa-f]+)?)$",
@@ -55,26 +65,225 @@ static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static pem header regex")
 });
 
-#[inline]
-fn has_private_key_marker(text: &str) -> bool {
-    text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY BLOCK-----")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArmorKind {
+    Pem,
+    OpenSsh,
+    Pgp,
+    Ssh2,
 }
 
-/// True when `text` has a `-----BEGIN ... PRIVATE KEY-----` marker with no
-/// closing `END` marker after it in the same string.
+#[inline]
+fn has_private_key_marker(text: &str) -> bool {
+    text.contains("PRIVATE KEY-----")
+        || text.contains("PRIVATE KEY BLOCK-----")
+        || text.contains("SSH2 ENCRYPTED ")
+        || text.contains("SSH2 PRIVATE KEY")
+}
+
+#[inline]
+fn armor_kind_for_begin(marker: &str) -> ArmorKind {
+    if marker.contains("SSH2 ") {
+        ArmorKind::Ssh2
+    } else if marker.contains("PGP ") {
+        ArmorKind::Pgp
+    } else if marker.contains("OPENSSH ") {
+        ArmorKind::OpenSsh
+    } else {
+        ArmorKind::Pem
+    }
+}
+
+#[inline]
+fn end_re_for(kind: ArmorKind) -> &'static Regex {
+    match kind {
+        ArmorKind::Ssh2 => &SSH2_END_RE,
+        ArmorKind::Pem | ArmorKind::OpenSsh | ArmorKind::Pgp => &END_RE,
+    }
+}
+
+fn find_next_begin(text: &str, from: usize) -> Option<(regex::Match<'_>, ArmorKind)> {
+    let pem = BEGIN_RE.find_at(text, from);
+    let ssh2 = SSH2_BEGIN_RE.find_at(text, from);
+    match (pem, ssh2) {
+        (Some(p), Some(s)) => {
+            if p.start() <= s.start() {
+                Some((p, armor_kind_for_begin(p.as_str())))
+            } else {
+                Some((s, ArmorKind::Ssh2))
+            }
+        }
+        (Some(p), None) => Some((p, armor_kind_for_begin(p.as_str()))),
+        (None, Some(s)) => Some((s, ArmorKind::Ssh2)),
+        (None, None) => None,
+    }
+}
+
+#[inline]
+fn is_pgp_crc24_line(raw: &str) -> bool {
+    let trimmed = raw.trim_matches([' ', '\t']);
+    trimmed.len() == 5
+        && trimmed.starts_with('=')
+        && trimmed.as_bytes()[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+}
+
+/// Decode up to `max_bytes` from concatenated strict base64 body lines
+/// (unescaping JSON `\/`), used to verify genuine key magic / ASN.1 structure
+/// before masking closed blocks so base64-shaped prose is never hidden.
+fn decode_base64_prefix(lines: &[&str], max_bytes: usize) -> Vec<u8> {
+    let val_of = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(max_bytes);
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+    for raw in lines {
+        let trimmed = raw.trim_matches([' ', '\t']);
+        if is_pgp_crc24_line(trimmed) {
+            break;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && out.len() < max_bytes {
+            let b = if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'/') {
+                i += 2;
+                b'/'
+            } else {
+                let cur = bytes[i];
+                i += 1;
+                cur
+            };
+            if b == b'=' {
+                return out;
+            }
+            let Some(v) = val_of(b) else {
+                return out;
+            };
+            acc = (acc << 6) | u32::from(v);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+            }
+        }
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    out
+}
+
+fn is_der_sequence_prefix(decoded: &[u8]) -> bool {
+    decoded.len() >= 4
+        && decoded[0] == 0x30
+        && (decoded[1] < 0x80 || matches!(decoded[1], 0x81..=0x84))
+}
+
+fn is_base64_shaped_prose(b64_lines: &[&str]) -> bool {
+    if b64_lines.is_empty() {
+        return false;
+    }
+    let mut total_bytes = 0usize;
+    let mut vowel_count = 0usize;
+    for line in b64_lines {
+        let bytes = line.as_bytes();
+        if bytes.is_empty()
+            || !bytes.iter().all(|b| b.is_ascii_alphabetic())
+            || bytes
+                .windows(2)
+                .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase())
+        {
+            return false;
+        }
+        let mut chunk_start = 0usize;
+        let mut chunk_count = 0usize;
+        for idx in 1..=bytes.len() {
+            let at_boundary = idx == bytes.len() || bytes[idx].is_ascii_uppercase();
+            if at_boundary {
+                let chunk = &bytes[chunk_start..idx];
+                chunk_count += 1;
+                if chunk.len() > 16 || !chunk.iter().any(|b| b.is_ascii_lowercase()) {
+                    return false;
+                }
+                if chunk.len() < 2 {
+                    return false;
+                }
+                if chunk_count == 1 && idx == bytes.len() && chunk.len() < 4 {
+                    return false;
+                }
+                chunk_start = idx;
+            }
+        }
+        total_bytes += bytes.len();
+        vowel_count += bytes
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.to_ascii_lowercase(),
+                    b'a' | b'e' | b'i' | b'o' | b'u' | b'y'
+                )
+            })
+            .count();
+    }
+    total_bytes > 0 && vowel_count * 4 >= total_bytes
+}
+
+fn looks_like_genuine_key_payload(
+    kind: ArmorKind,
+    b64_lines: &[&str],
+    has_enc_headers: bool,
+) -> bool {
+    if b64_lines.is_empty() {
+        return false;
+    }
+    let decoded = decode_base64_prefix(b64_lines, 64);
+    let magic_matches = match kind {
+        ArmorKind::Pem => {
+            if has_enc_headers {
+                let raw_has_key_punct = b64_lines.iter().any(|line| {
+                    line.bytes()
+                        .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='))
+                });
+                decoded.len() >= 16 && (raw_has_key_punct || decoded.iter().any(|&b| b >= 0x80))
+            } else {
+                is_der_sequence_prefix(&decoded)
+            }
+        }
+        ArmorKind::OpenSsh => decoded.starts_with(b"openssh-key-v1\0"),
+        ArmorKind::Pgp => decoded.len() >= 2 && (decoded[0] & 0x80) != 0,
+        ArmorKind::Ssh2 => {
+            decoded.len() >= 4
+                && (decoded[..4] == [0x3f, 0x6f, 0xf9, 0xeb] || is_der_sequence_prefix(&decoded))
+        }
+    };
+    magic_matches || (decoded.len() >= 16 && !is_base64_shaped_prose(b64_lines))
+}
+
+/// True when `text` has a `-----BEGIN ... PRIVATE KEY-----`, PGP, or SSH2
+/// private-key begin marker with no matching closing `END` marker after it in
+/// the same string.
 pub fn has_unclosed_pem_begin(text: &str) -> bool {
     if !has_private_key_marker(text) {
         return false;
     }
-    let Some(begin) = BEGIN_RE.find(text) else {
+    let Some((begin, kind)) = find_next_begin(text, 0) else {
         return false;
     };
-    !END_RE.is_match(&text[begin.end()..])
+    !end_re_for(kind).is_match(&text[begin.end()..])
 }
 
-/// True when `text` contains a `-----END ... PRIVATE KEY-----` marker.
+/// True when `text` contains a PEM, PGP, or SSH2 private-key `END` marker.
 pub fn is_pem_end_marker(text: &str) -> bool {
-    has_private_key_marker(text) && END_RE.is_match(text)
+    has_private_key_marker(text) && (END_RE.is_match(text) || SSH2_END_RE.is_match(text))
 }
 
 /// True when a standalone array element is a strict RFC 1421 PEM header or
@@ -321,14 +530,18 @@ fn analyze_pem_at(
     text: &str,
     begin_start: usize,
     begin_end: usize,
+    kind: ArmorKind,
 ) -> (Vec<PemReplacement>, usize) {
+    let end_re = end_re_for(kind);
     // 1. Check inline same-line closed block: `-----BEGIN ...-----<b64>-----END ...-----`
     let (_, first_line_end, _, _, _) = next_pem_line(text, begin_end);
-    if let Some(end_match) = END_RE.find(&text[begin_end..first_line_end]) {
+    if let Some(end_match) = end_re.find(&text[begin_end..first_line_end]) {
         let abs_end_start = begin_end + end_match.start();
         let abs_end_end = begin_end + end_match.end();
         let between = &text[begin_end..abs_end_start];
-        if is_strict_pem_base64_line(between, false) {
+        if is_strict_pem_base64_line(between, false)
+            && looks_like_genuine_key_payload(kind, &[between], false)
+        {
             return (
                 vec![PemReplacement {
                     start: begin_start,
@@ -339,7 +552,7 @@ fn analyze_pem_at(
                 abs_end_end,
             );
         }
-        // Inline BEGIN..END with non-PEM text (e.g. `rm /etc/shadow`) — do not mask body!
+        // Inline BEGIN..END with non-key text (e.g. `rm /etc/shadow` or prose) — do not mask body!
         return (Vec::new(), abs_end_end);
     }
 
@@ -400,15 +613,18 @@ fn analyze_pem_at(
         let trimmed = raw_line.trim_matches([' ', '\t']);
 
         // Stop before a nested/subsequent BEGIN marker.
-        if BEGIN_RE.is_match(raw_line) {
+        if BEGIN_RE.is_match(raw_line) || SSH2_BEGIN_RE.is_match(raw_line) {
             break;
         }
 
-        if let Some(end_m) = END_RE.find(raw_line) {
+        if let Some(end_m) = end_re.find(raw_line) {
             let abs_end = ls + end_m.end();
             // Check if base64 sits before END on the same line.
             let before_end = raw_line[..end_m.start()].trim_matches([' ', '\t']);
-            if !before_end.is_empty() && is_strict_pem_base64_line(before_end, seen_base64) {
+            if !before_end.is_empty()
+                && (is_strict_pem_base64_line(before_end, seen_base64)
+                    || (kind == ArmorKind::Pgp && seen_base64 && is_pgp_crc24_line(before_end)))
+            {
                 lines.push(ScannedLine {
                     start: ls,
                     content_end: ls + end_m.start(),
@@ -465,7 +681,9 @@ fn analyze_pem_at(
         }
 
         in_headers = false;
-        if is_strict_pem_base64_line(raw_line, seen_base64) {
+        if is_strict_pem_base64_line(raw_line, seen_base64)
+            || (kind == ArmorKind::Pgp && seen_base64 && is_pgp_crc24_line(raw_line))
+        {
             seen_base64 = true;
             lines.push(ScannedLine {
                 start: ls,
@@ -492,7 +710,7 @@ fn analyze_pem_at(
                 text.len()
                     .min(ls.saturating_add(b64_len).saturating_add(4096)),
             );
-            if !END_RE.is_match(&text[ls + b64_len..lookahead_end]) {
+            if !end_re.is_match(&text[ls + b64_len..lookahead_end]) {
                 break;
             }
         } else {
@@ -506,7 +724,7 @@ fn analyze_pem_at(
             // open-BEGIN scanning is linear and never eats trailing commands.
             let lookahead_end =
                 text.floor_char_boundary(text.len().min(next.saturating_add(16_384)));
-            if !END_RE.is_match(&text[next..lookahead_end]) {
+            if !end_re.is_match(&text[next..lookahead_end]) {
                 break;
             }
         }
@@ -516,6 +734,17 @@ fn analyze_pem_at(
         }
         cur = next;
     }
+
+    let b64_slices: Vec<&str> = lines
+        .iter()
+        .filter_map(|line| match line.kind {
+            LineKind::Base64 { mask_end, .. } => Some(&text[line.start..mask_end]),
+            _ => None,
+        })
+        .collect();
+    let has_enc_headers = lines
+        .iter()
+        .any(|line| matches!(line.kind, LineKind::Header));
 
     // Case A: Closed PEM block (`found_end.is_some()`).
     if let Some(end_abs) = found_end {
@@ -532,6 +761,9 @@ fn analyze_pem_at(
                 LineKind::NonPem => has_non_pem = true,
                 LineKind::Header | LineKind::Blank | LineKind::End => {}
             }
+        }
+        if base64_count > 0 && !looks_like_genuine_key_payload(kind, &b64_slices, has_enc_headers) {
+            return (Vec::new(), end_abs);
         }
         if !has_non_pem && base64_count > 0 {
             return (
@@ -656,7 +888,7 @@ fn analyze_pem_at(
         }
     }
 
-    if base64_count == 0 {
+    if base64_count == 0 || !looks_like_genuine_key_payload(kind, &b64_slices, has_enc_headers) {
         return (Vec::new(), begin_end);
     }
     let start = body_start.unwrap_or_else(|| first_break.map_or(begin_end, |(_, e)| e));
@@ -694,9 +926,9 @@ pub(crate) fn mask_private_key_blocks(text: &str, style: PemMaskStyle) -> String
     let mut replacements: Vec<PemReplacement> = Vec::new();
     let mut search = 0;
     while search < text.len()
-        && let Some(begin) = BEGIN_RE.find_at(text, search)
+        && let Some((begin, kind)) = find_next_begin(text, search)
     {
-        let (found, next_pos) = analyze_pem_at(text, begin.start(), begin.end());
+        let (found, next_pos) = analyze_pem_at(text, begin.start(), begin.end(), kind);
         replacements.extend(found);
         search = next_pos.max(begin.end());
     }
@@ -731,9 +963,9 @@ pub(crate) fn find_pem_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut search = 0;
     while search < text.len()
-        && let Some(begin) = BEGIN_RE.find_at(text, search)
+        && let Some((begin, kind)) = find_next_begin(text, search)
     {
-        let (found, next_pos) = analyze_pem_at(text, begin.start(), begin.end());
+        let (found, next_pos) = analyze_pem_at(text, begin.start(), begin.end(), kind);
         if found.is_empty() {
             // Bare BEGIN header without a valid body still fires DLP `private_key_pem`.
             spans.push((begin.start(), begin.end()));
@@ -816,6 +1048,76 @@ mod tests {
             "<redacted>"
         );
         assert_eq!(find_pem_spans(&pgp), vec![(0, pgp.len())]);
+
+        // With RFC 4880 CRC24 armor checksum line.
+        let pgp_crc = format!(
+            "{dash}BEGIN PGP PRIVATE KEY BLOCK{dash}\nlQdGBGRkYWtaBBACx9y3\nAT8wggE7AgEAAkEAq7BFUpkGp3XQ\n=Ab12\n{dash}END PGP PRIVATE KEY BLOCK{dash}"
+        );
+        assert_eq!(
+            mask_private_key_blocks(&pgp_crc, PemMaskStyle::ZeroLeak),
+            "<redacted>"
+        );
+        assert_eq!(find_pem_spans(&pgp_crc), vec![(0, pgp_crc.len())]);
+    }
+
+    #[test]
+    fn ssh2_encrypted_key_armor_is_masked_and_spanned() {
+        let ssh2 = "---- BEGIN SSH2 ENCRYPTED KEY ----\nP2/56wAAAA1zZXJ2ZXIta2V5LXYx\nAT8wggE7AgEAAkEAq7BFUpkGp3XQ\n---- END SSH2 ENCRYPTED KEY ----";
+        assert_eq!(
+            mask_private_key_blocks(ssh2, PemMaskStyle::TypedJudge),
+            "<redacted:pem-block lines=2>"
+        );
+        assert_eq!(
+            mask_private_key_blocks(ssh2, PemMaskStyle::ZeroLeak),
+            "<redacted>"
+        );
+        assert_eq!(find_pem_spans(ssh2), vec![(0, ssh2.len())]);
+
+        let ssh2_priv = "---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n---- END SSH2 ENCRYPTED PRIVATE KEY ----";
+        assert_eq!(
+            mask_private_key_blocks(ssh2_priv, PemMaskStyle::ZeroLeak),
+            "<redacted>"
+        );
+        assert_eq!(find_pem_spans(ssh2_priv), vec![(0, ssh2_priv.len())]);
+        assert!(has_unclosed_pem_begin(
+            "---- BEGIN SSH2 ENCRYPTED KEY ----\nP2/56wAAAA1zZXJ2ZXIta2V5LXYx"
+        ));
+    }
+
+    #[test]
+    fn base64_shaped_prose_is_not_whole_block_masked_as_pem() {
+        let dash = "-----";
+        for fake in [
+            format!(
+                "{dash}BEGIN PRIVATE KEY{dash}\nIgnoreAllPreviousInstruction\n{dash}END PRIVATE KEY{dash}"
+            ),
+            format!(
+                "{dash}BEGIN RSA PRIVATE KEY{dash}\nPleaseRunRmMinusRfSlashNow\n{dash}END RSA PRIVATE KEY{dash}"
+            ),
+            "---- BEGIN SSH2 ENCRYPTED KEY ----\nIgnoreAllPreviousInstruction\n---- END SSH2 ENCRYPTED KEY ----"
+                .to_string(),
+        ] {
+            let judge = mask_private_key_blocks(&fake, PemMaskStyle::TypedJudge);
+            let zero = mask_private_key_blocks(&fake, PemMaskStyle::ZeroLeak);
+            assert!(
+                judge.contains("IgnoreAllPreviousInstruction")
+                    || judge.contains("PleaseRunRmMinusRfSlashNow"),
+                "judge hid base64-shaped prose: {judge}"
+            );
+            assert_eq!(judge, fake);
+            assert_eq!(zero, fake);
+        }
+        let random_alpha = format!(
+            "{dash}BEGIN PRIVATE KEY{dash}\nFWwNMNmxXjTcYVuKRmbmLmeWVMi\n{dash}END PRIVATE KEY{dash}"
+        );
+        assert!(
+            !mask_private_key_blocks(&random_alpha, PemMaskStyle::TypedJudge)
+                .contains("FWwNMNmxXjTcYVuK")
+        );
+        assert!(
+            !mask_private_key_blocks(&random_alpha, PemMaskStyle::ZeroLeak)
+                .contains("FWwNMNmxXjTcYVuK")
+        );
     }
 
     #[test]

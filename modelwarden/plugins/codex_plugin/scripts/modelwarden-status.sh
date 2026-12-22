@@ -94,6 +94,34 @@ case "$BASE_URL" in
         exit 2
         ;;
 esac
+if ! python3 - "$BASE_URL" <<'PY'
+import re, sys
+from urllib.parse import urlsplit
+raw = sys.argv[1]
+p = urlsplit(raw)
+try:
+    _ = p.port
+except ValueError:
+    raise SystemExit(1)
+if p.scheme not in {"http", "https"} or not p.hostname:
+    raise SystemExit(1)
+if p.username is not None or p.password is not None or p.query or p.fragment:
+    raise SystemExit(1)
+if p.scheme == "http":
+    h = p.hostname.lower().strip("[]").rstrip(".")
+    parts = h.split(".")
+    is_v4_loop = (
+        len(parts) == 4
+        and all(re.fullmatch(r"0|[1-9][0-9]{0,2}", x) and int(x) <= 255 for x in parts)
+        and parts[0] == "127"
+    )
+    if h not in {"localhost", "::1"} and not is_v4_loop:
+        raise SystemExit(1)
+PY
+then
+    printf '%s\n' 'MODELWARDEN_BASE_URL must use https:// (or loopback http://) with no userinfo, query, or fragment.' >&2
+    exit 2
+fi
 case "$API_KEY" in
     *$'\r'*|*$'\n'*)
         printf '%s\n' 'MODELWARDEN_CLIENT_API_KEY must not contain newlines.' >&2
@@ -133,17 +161,23 @@ CURL_ARGS=(
     --max-time "$REQUEST_TIMEOUT"
     --header 'Accept: application/json'
 )
-if [[ -n "$API_KEY" ]]; then
-    CURL_ARGS+=(--header "Authorization: Bearer $API_KEY")
-fi
 
 fetch_json() {
     local endpoint="$1"
     local output="$2"
     local errors="$3"
     local status_code
-    status_code="$(curl --disable "${CURL_ARGS[@]}" --max-filesize 1048576 \
-        --output "$output" --write-out '%{http_code}' "$BASE_URL/$endpoint" 2>"$errors")" || return 1
+    if [[ -n "$API_KEY" ]]; then
+        # R5-13: keep Authorization header out of curl argv via -K - stdin config.
+        local escaped_key="${API_KEY//\\/\\\\}"
+        escaped_key="${escaped_key//\"/\\\"}"
+        status_code="$(printf 'header = "Authorization: Bearer %s"\n' "$escaped_key" \
+            | curl --disable --config - "${CURL_ARGS[@]}" --max-filesize 1048576 \
+                --output "$output" --write-out '%{http_code}' "$BASE_URL/$endpoint" 2>"$errors")" || return 1
+    else
+        status_code="$(curl --disable "${CURL_ARGS[@]}" --max-filesize 1048576 \
+            --output "$output" --write-out '%{http_code}' "$BASE_URL/$endpoint" 2>"$errors")" || return 1
+    fi
     [[ "$status_code" == 200 ]]
 }
 
@@ -156,7 +190,7 @@ import sys
 try:
     with open(sys.argv[1], encoding="utf-8") as handle:
         payload = json.load(handle)
-except (OSError, ValueError):
+except (OSError, ValueError, RecursionError):
     raise SystemExit(1)
 
 raise SystemExit(0 if isinstance(payload, dict) and payload.get("status") == "ok" else 1)
@@ -172,7 +206,7 @@ import sys
 try:
     with open(sys.argv[1], encoding="utf-8") as handle:
         payload = json.load(handle)
-except (OSError, ValueError):
+except (OSError, ValueError, RecursionError):
     raise SystemExit(1)
 
 if not isinstance(payload, dict) or payload.get("object") != "list":

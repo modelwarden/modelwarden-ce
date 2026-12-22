@@ -862,6 +862,9 @@ fn check_wrapper_chdir(
         "env" => &["-C", "--chdir"],
         "sudo" => &["-D", "--chdir"],
         "nsenter" | "unshare" => &["-w", "--wd"],
+        "systemd-run" => &["--working-directory"],
+        "proot" => &["-w", "--cwd", "--pwd"],
+        "bwrap" => &["--chdir"],
         _ => return false,
     };
     let value_opts: &[&str] = match program {
@@ -879,6 +882,28 @@ fn check_wrapper_chdir(
             "--close-from",
         ],
         "nsenter" => &["-t", "--target"],
+        "systemd-run" => &[
+            "-u",
+            "--unit",
+            "-p",
+            "--property",
+            "-E",
+            "--setenv",
+            "--uid",
+            "--gid",
+            "--description",
+            "--slice",
+        ],
+        "proot" => &[
+            "-r",
+            "--rootfs",
+            "-b",
+            "--bind",
+            "-q",
+            "--qemu",
+            "-i",
+            "--change-id",
+        ],
         _ => &[],
     };
     let args = &execution.argv;
@@ -1967,6 +1992,36 @@ mod tests {
                     Some(&home_canon)
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn ea1_wrapper_chdir_flags_systemd_run_proot_and_bwrap_outside_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // Use a non-temp outside path so temp_dirs allowlisting doesn't mask wrapper chdir.
+        let outside_str = "/opt/mw-ea1-outside-test";
+        let cache = FactsCache::new();
+        let _guard = crate::heuristic::enter_call_cwd(crate::heuristic::CallCwd::Known(ws));
+        let _bguard = crate::heuristic::enter_workspace_boundary(None);
+        for cmd in [
+            format!("systemd-run --user --working-directory={outside_str} tee pwn.txt"),
+            format!("systemd-run --working-directory {outside_str} touch pwn.txt"),
+            format!("proot -w {outside_str} tee pwn.txt"),
+            format!("bwrap --chdir {outside_str} tee pwn.txt"),
+        ] {
+            let tc = ToolCall {
+                provider: "openai".into(),
+                call_id: "ea1".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": cmd}),
+                index: None,
+            };
+            assert!(
+                workspace_outside_write(&tc, &cache),
+                "expected outside write for: {cmd}"
+            );
         }
     }
 }

@@ -41,7 +41,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${ZCODE_PLUGIN_ROOT}/hooks/permission-request.mjs\" || exit 0",
+            "command": "node \"${ZCODE_PLUGIN_ROOT}/hooks/permission-request.mjs\" || exit 2",
             "timeoutMs": 600000
           }
         ]

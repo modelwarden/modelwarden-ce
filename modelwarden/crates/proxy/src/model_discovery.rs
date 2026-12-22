@@ -12,6 +12,50 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+/// Maximum bytes accepted from a single discovery JSON HTTP response (R4-7).
+const MAX_DISCOVERY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Read a JSON HTTP response body incrementally up to `max_bytes`, rejecting
+/// excessive `Content-Length` headers before buffering (R4-7).
+async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    let header_len = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+        || header_len.is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(format!(
+            "discovery response exceeded {max_bytes}-byte limit"
+        ));
+    }
+    let initial = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .unwrap_or(0)
+        .min(max_bytes);
+    let mut body = Vec::with_capacity(initial);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(mw_core::egress::format_reqwest_error)?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "discovery response exceeded {max_bytes}-byte limit"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|error| error.to_string())
+}
+
 /// Conservative admission/compaction window used only while an authenticated
 /// ChatGPT catalog has not supplied a positive context window yet. Every
 /// current Codex subscription model is larger than this floor; choosing the
@@ -804,15 +848,11 @@ pub(crate) async fn fetch_chatgpt_catalog_observed_with_oauth_client(
         };
     }
 
-    let body = response
-        .json::<ChatGptModelsResponse>()
+    let body = read_bounded_json::<ChatGptModelsResponse>(response, MAX_DISCOVERY_RESPONSE_BYTES)
         .await
         .map_err(|error| {
             ChatGptCatalogError::transient(
-                format!(
-                    "Failed to parse ChatGPT model catalog: {}",
-                    mw_core::egress::format_reqwest_error(error)
-                ),
+                format!("Failed to parse ChatGPT model catalog: {error}"),
                 Some(status.as_u16()),
             )
         })?;
@@ -3312,7 +3352,7 @@ async fn probe_source_observed(
         if let Some(failure) = catalog_http_failure(&response) {
             return failure;
         }
-        let body: Value = match response.json().await {
+        let body: Value = match read_bounded_json(response, MAX_DISCOVERY_RESPONSE_BYTES).await {
             Ok(b) => b,
             Err(_) => return ProviderObservation::Failed,
         };
@@ -11770,6 +11810,45 @@ mod tests {
         );
         assert!(
             discovery_http_client_for_url("https://api.openai.com/v1/models", Some(true)).is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_json_rejects_oversized_content_length_and_body() {
+        let ok_resp = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(200)
+                .body(Vec::from(br#"{"data":[1,2]}"#.as_slice()))
+                .unwrap(),
+        );
+        let parsed: Value = read_bounded_json(ok_resp, 64).await.unwrap();
+        assert_eq!(parsed["data"], json!([1, 2]));
+
+        let header_too_large = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(200)
+                .header(axum::http::header::CONTENT_LENGTH, "128")
+                .body(Vec::from(br#"{}"#.as_slice()))
+                .unwrap(),
+        );
+        assert!(
+            read_bounded_json::<Value>(header_too_large, 64)
+                .await
+                .unwrap_err()
+                .contains("limit")
+        );
+
+        let body_too_large = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(200)
+                .body(vec![b' '; 65])
+                .unwrap(),
+        );
+        assert!(
+            read_bounded_json::<Value>(body_too_large, 64)
+                .await
+                .unwrap_err()
+                .contains("limit")
         );
     }
 }

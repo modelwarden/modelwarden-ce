@@ -52,6 +52,62 @@ pub fn pin_file(config_path: &Path) -> Option<PathBuf> {
     Some(parent.join(name))
 }
 
+fn is_valid_discovery_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.file_name().is_some()
+        && !path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
+/// Canonical parent directory of a discovery file (resolving symlinks when the
+/// parent exists, or keeping the absolute path otherwise).
+pub fn canonical_parent(discovery_file: &Path) -> Option<PathBuf> {
+    let parent = discovery_file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())?;
+    if !parent.is_absolute() {
+        return None;
+    }
+    Some(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()))
+}
+
+/// Canonical pinned discovery directory for `config_path`, if pinned or
+/// resolved at startup in this process.
+pub fn pinned_dir(config_path: &Path) -> Option<PathBuf> {
+    let pin = pin_file(config_path)?;
+    if let Some(started) = resolved()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&pin)
+        .cloned()
+    {
+        return canonical_parent(&started);
+    }
+    read(&pin)
+        .ok()
+        .flatten()
+        .and_then(|path| canonical_parent(&path))
+}
+
+/// Returns `true` only when `candidate_dir` resolves to the exact canonical
+/// pinned discovery directory for `config_path` (R8-1).
+pub fn pin_matches_dir(config_path: &Path, candidate_dir: &Path) -> bool {
+    let Some(expected) = pinned_dir(config_path) else {
+        return false;
+    };
+    if !candidate_dir.is_absolute()
+        || candidate_dir
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let candidate =
+        std::fs::canonicalize(candidate_dir).unwrap_or_else(|_| candidate_dir.to_path_buf());
+    candidate == expected
+}
+
 /// What the pin says, read fresh. `Ok(None)` when there is no pin yet.
 fn read(pin: &Path) -> Result<Option<PathBuf>, ()> {
     // No pin is decided by the file's own absence, before the protected read
@@ -66,7 +122,7 @@ fn read(pin: &Path) -> Result<Option<PathBuf>, ()> {
         Ok(bytes) => serde_json::from_slice::<PinDocument>(bytes.as_slice())
             .ok()
             .filter(|document| {
-                document.version == PIN_VERSION && document.discovery_file.is_absolute()
+                document.version == PIN_VERSION && is_valid_discovery_path(&document.discovery_file)
             })
             .map(|document| Some(document.discovery_file))
             .ok_or(()),
@@ -133,8 +189,10 @@ pub fn effective(config_path: &Path, configured: PathBuf, fallback: PathBuf) -> 
 /// (absolute) for `config_path`, read at the proxy's next start. Returns the
 /// path it replaced, if any.
 pub fn move_pin(config_path: &Path, discovery_file: &Path) -> Result<Option<PathBuf>, String> {
-    if !discovery_file.is_absolute() {
-        return Err("the discovery file must be an absolute path".into());
+    if !is_valid_discovery_path(discovery_file) {
+        return Err(
+            "the discovery file must be an absolute path without parent-directory traversal".into(),
+        );
     }
     let pin = pin_file(config_path)
         .ok_or("the configuration's folder can't be resolved, so there is no pin to move")?;
@@ -186,11 +244,11 @@ pub fn resolve_at_startup(
     let outcome = match read(&pin) {
         Ok(Some(pinned)) if pinned == configured => (pinned, PinOutcome::Kept),
         Ok(Some(pinned)) => (pinned, PinOutcome::IgnoredInConfig),
-        Ok(None) => match write(&pin, &configured) {
+        Ok(None) if is_valid_discovery_path(&configured) => match write(&pin, &configured) {
             Ok(()) => (configured, PinOutcome::Pinned),
             Err(()) => (fallback, PinOutcome::Unavailable),
         },
-        Err(()) => (fallback, PinOutcome::Unavailable),
+        Ok(None) | Err(()) => (fallback, PinOutcome::Unavailable),
     };
     remember(&pin, &outcome.0);
     outcome
@@ -294,5 +352,29 @@ mod tests {
         let (_dir, config, fallback) = install();
         let configured = PathBuf::from("/var/tmp/mw-pin-example/x/client.json");
         assert_eq!(effective(&config, configured.clone(), fallback), configured);
+    }
+
+    #[test]
+    fn pinned_dir_enforces_canonical_directory_and_rejects_traversal() {
+        let (dir, config, fallback) = install();
+        let canonical_root = std::fs::canonicalize(dir.path()).unwrap();
+        let pinned_file = canonical_root.join("client.json");
+        assert_eq!(
+            resolve_at_startup(&config, &pinned_file, &fallback),
+            (pinned_file.clone(), PinOutcome::Pinned)
+        );
+        assert_eq!(pinned_dir(&config), Some(canonical_root.clone()));
+        assert!(pin_matches_dir(&config, &canonical_root));
+        assert!(!pin_matches_dir(&config, &canonical_root.join("other")));
+        assert!(!pin_matches_dir(&config, &canonical_root.join("sub/..")));
+        assert!(move_pin(&config, &canonical_root.join("sub/../client.json")).is_err());
+
+        let pin = pin_file(&config).unwrap();
+        crate::sensitive_file::write_protected_file_sync(
+            &pin,
+            br#"{"version":1,"discovery_file":"/var/tmp/a/../b/client.json"}"#,
+        )
+        .unwrap();
+        assert!(read(&pin).is_err());
     }
 }

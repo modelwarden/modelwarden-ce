@@ -44,6 +44,34 @@ case "$BASE_URL" in
         return 2
         ;;
 esac
+if ! python3 - "$BASE_URL" <<'PY'
+import re, sys
+from urllib.parse import urlsplit
+raw = sys.argv[1]
+p = urlsplit(raw)
+try:
+    _ = p.port
+except ValueError:
+    raise SystemExit(1)
+if p.scheme not in {"http", "https"} or not p.hostname:
+    raise SystemExit(1)
+if p.username is not None or p.password is not None or p.query or p.fragment:
+    raise SystemExit(1)
+if p.scheme == "http":
+    h = p.hostname.lower().strip("[]").rstrip(".")
+    parts = h.split(".")
+    is_v4_loop = (
+        len(parts) == 4
+        and all(re.fullmatch(r"0|[1-9][0-9]{0,2}", x) and int(x) <= 255 for x in parts)
+        and parts[0] == "127"
+    )
+    if h not in {"localhost", "::1"} and not is_v4_loop:
+        raise SystemExit(1)
+PY
+then
+    printf '%s\n' 'MODELWARDEN_BASE_URL must use https:// (or loopback http://) with no userinfo, query, or fragment.' >&2
+    return 2
+fi
 
 case "$API_KEY" in
     *$'\r'*|*$'\n'*)

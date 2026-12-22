@@ -250,6 +250,23 @@ pub static PASSWORD_HASH_RE: LazyLock<Regex> =
 /// - 3: `@`
 pub const GENERIC_URL_CREDENTIALS_CORE: &str = r#"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/"'<>?#]+)(@)"#;
 
+/// Special-scheme URL credential pattern catching backslash / mixed-slash
+/// delimiter smuggling (`https:\ab:cd@example.com`, `https:\\ab:cd@example.com`,
+/// `https:\/ab:cd@example.com`, `https:/\ab:cd@example.com`).
+///
+/// Groups: 1 = scheme + delimiter, 2 = userinfo (`user:pass`), 3 = `@`.
+pub const BACKSLASH_URL_CREDENTIALS_CORE: &str =
+    r#"((?i:https?|wss?|ftp|ftps|smtps?):(?:\\\\|/\\|\\/|\\))([^\s/"'<>?#\\]*:[^\s/"'<>?#\\]+)(@)"#;
+
+/// Protocol-relative URL credential pattern (`//ab:cd@example.com`,
+/// `//:secret@example.com`). Requires a delimiter before `//` (never `:` or
+/// `/`), requires `:` inside userinfo, and requires a host character after `@`
+/// so comments and plain emails are never masked.
+///
+/// Groups: 1 = leading delimiter/BOL, 2 = `//`, 3 = userinfo, 4 = `@` + host char.
+pub const PROTOCOL_RELATIVE_URL_CREDENTIALS_CORE: &str =
+    r#"(^|[\s"'(=,;\[{])(//)([^\s/"'<>?#\\:]*:[^\s/"'<>?#\\]+)(@[A-Za-z0-9.\[\]-])"#;
+
 /// Known high-signal token regexes (without leading word-boundary anchor so
 /// each zone can apply its own `credential_start!()` or `\b` anchor).
 ///
@@ -499,6 +516,8 @@ pub fn contains_canonical_secret(text: &str) -> bool {
     });
     if text.contains("PRIVATE KEY-----")
         || text.contains("PRIVATE KEY BLOCK-----")
+        || text.contains("SSH2 ENCRYPTED ")
+        || text.contains("SSH2 PRIVATE KEY")
         || PASSWORD_HASH_RE.is_match(text)
     {
         return true;
@@ -1259,6 +1278,12 @@ mod tests {
         ));
         assert!(contains_canonical_secret(
             "-----BEGIN PGP PRIVATE KEY BLOCK-----"
+        ));
+        assert!(contains_canonical_secret(
+            "---- BEGIN SSH2 ENCRYPTED KEY ----"
+        ));
+        assert!(contains_canonical_secret(
+            "---- BEGIN SSH2 PRIVATE KEY ----"
         ));
         assert!(!contains_canonical_secret("paddle_live_docs_example"));
     }

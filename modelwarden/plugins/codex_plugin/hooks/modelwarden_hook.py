@@ -1999,11 +1999,7 @@ SESSION_MODE_MESSAGE_PREFIX = "mw-session-mode-v1"
 MAX_LEDGER_BYTES = 64 * 1024
 
 
-def session_mode_dir(env: Mapping[str, str]) -> Path | None:
-    """The directory of the proxy's client.json, where it keeps the session-mode ledger."""
-    explicit = (env.get("MODELWARDEN_DISCOVERY_FILE") or "").strip()
-    if explicit:
-        return Path(explicit).expanduser().parent
+def _canonical_discovery_dir(env: Mapping[str, str]) -> Path | None:
     home = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
     if sys.platform == "win32":
         app_data = (env.get("APPDATA") or "").strip()
@@ -2014,6 +2010,27 @@ def session_mode_dir(env: Mapping[str, str]) -> Path | None:
     if xdg and os.path.isabs(xdg):
         return Path(xdg) / "modelwarden"
     return Path(home) / ".config" / "modelwarden" if home else None
+
+
+def session_mode_dir(env: Mapping[str, str]) -> Path | None:
+    """The canonical directory of the proxy's session-mode ledger (R8-1).
+
+    Refuses an ambient MODELWARDEN_DISCOVERY_FILE pointing outside the canonical
+    proxy discovery directory.
+    """
+    canonical = _canonical_discovery_dir(env)
+    explicit = (env.get("MODELWARDEN_DISCOVERY_FILE") or "").strip()
+    if not explicit:
+        return canonical
+    if canonical is None:
+        return None
+    explicit_dir = Path(explicit).expanduser().parent
+    try:
+        if explicit_dir.resolve() != canonical.resolve():
+            return None
+    except OSError:
+        return None
+    return canonical
 
 
 # Ed25519 verification, RFC 8032 section 5.1.7 (verify only). The `cryptography`
@@ -3302,21 +3319,32 @@ def main(
     # watchdog gets here first decides; the other stays silent.
     lock = threading.Lock()
     finished = False
+    flushed = False
 
     def finish(output: dict[str, Any] | None, note: str | None = None, *, from_watchdog: bool = False) -> bool:
-        nonlocal finished
+        nonlocal finished, flushed
         with lock:
             if finished:
                 return False
-            finished = True
             if note:
-                sys.stderr.write(note)
-            if output is not None:
-                stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
                 try:
-                    stdout.flush()
+                    sys.stderr.write(note)
                 except Exception:  # noqa: BLE001
                     pass
+            wrote_ok = True
+            if output is not None:
+                try:
+                    stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
+                    stdout.flush()
+                    flushed = True
+                except Exception:  # noqa: BLE001
+                    # R6-10 / R6-11: do not latch completion when write/flush fails.
+                    wrote_ok = False
+            else:
+                flushed = True
+            if not wrote_ok:
+                return False
+            finished = True
             if from_watchdog:
                 exit_fn(0)
             return True
@@ -3365,13 +3393,10 @@ def main(
     finally:
         for timer in timers:
             timer.cancel()
-    if finish(output) and received:
-        # After the answer is written: keep the verdict's T for the session's next check (best
-        # effort; an old proxy sends none and the built-in wait stays). Codex waits for this
-        # process to exit, so the write and its sweep get at most HOOK_BUDGET_WRITE_WAIT_SECONDS
-        # in a daemon thread; a stalled filesystem then ends with the process,
-        # never with Codex's own timeout. The answer is already flushed, so that exit is a hard
-        # one that touches no stream.
+    delivered = finish(output)
+    if not delivered:
+        return 1
+    if delivered and received:
         def _persist_session_caches() -> None:
             if "output_redaction" in received:
                 write_output_redaction(env, received["session_id"], received["output_redaction"])
@@ -3383,7 +3408,7 @@ def main(
         except RuntimeError:
             return 0
         writer.join(HOOK_BUDGET_WRITE_WAIT_SECONDS)
-        if writer.is_alive():
+        if writer.is_alive() and flushed:
             hard_exit_fn(0)
     return 0
 

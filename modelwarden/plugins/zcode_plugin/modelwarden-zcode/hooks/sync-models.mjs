@@ -60,14 +60,128 @@ function hostPort(u) {
   }
 }
 
+function isCanonicalIpv4(host) {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (!/^(?:0|[1-9][0-9]{0,2})$/.test(part)) return false;
+    const n = Number(part);
+    if (n < 0 || n > 255) return false;
+  }
+  return true;
+}
+
+function isLoopbackHost(hostname) {
+  const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (host === "localhost" || host === "::1") return true;
+  if (isCanonicalIpv4(host) && host.startsWith("127.")) return true;
+  return /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+}
+
+function validateSyncBaseUrl(raw) {
+  try {
+    const url = new URL(raw);
+    if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") return null;
+    if (url.protocol === "https:") return url;
+    if (url.protocol === "http:" && isLoopbackHost(url.hostname)) return url;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeUrlForLog(raw) {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return "invalid-url";
+    return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return "invalid-url";
+  }
+}
+
+const MAX_CONFIG_BYTES = 1024 * 1024;
+const MAX_CATALOG_BYTES = 4 * 1024 * 1024;
+const MAX_CATALOG_MODELS = 2000;
+const ALLOWED_MODALITIES = new Set(["text", "image", "audio", "video", "pdf"]);
+
+function readOwnedFileSync(filePath, maxBytes = MAX_CONFIG_BYTES) {
+  const flags = fs.constants.O_RDONLY
+    | (process.platform !== "win32" ? (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0) : 0);
+  const fd = fs.openSync(filePath, flags);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error("not a regular file");
+    if (process.platform !== "win32" && typeof process.getuid === "function") {
+      if (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0) {
+        throw new Error("owned by another user or writable by others");
+      }
+    }
+    if (stat.size > maxBytes) throw new Error("file exceeds maximum size");
+    const buf = Buffer.alloc(Math.min(stat.size + 1, maxBytes + 1));
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (n > maxBytes) throw new Error("file exceeds maximum size");
+    return { raw: buf.subarray(0, n), stat };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+async function readBoundedResponseJson(res, maxBytes = MAX_CATALOG_BYTES) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) throw new Error("catalog response exceeds byte limit");
+    return JSON.parse(text);
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error("catalog response exceeds byte limit");
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+function validateCatalogEntry(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  if (typeof raw.id !== "string" || raw.id.length === 0 || raw.id.length > 256 || raw.id === "__proto__") return false;
+  if (raw.context_length !== undefined && (!Number.isFinite(raw.context_length) || raw.context_length < 0 || raw.context_length > 100_000_000)) return false;
+  if (raw.max_output_tokens !== undefined && (!Number.isFinite(raw.max_output_tokens) || raw.max_output_tokens < 0 || raw.max_output_tokens > 100_000_000)) return false;
+  if (raw.modalities !== undefined && typeof raw.modalities === "object" && !Array.isArray(raw.modalities)) {
+    for (const k of Object.keys(raw.modalities)) {
+      if (!ALLOWED_MODALITIES.has(k) && k !== "input" && k !== "output") return false;
+    }
+  }
+  return true;
+}
+
 async function appendLog(line) {
   try {
-    await fsp.mkdir(cacheDir, { recursive: true });
+    await fsp.mkdir(cacheDir, { recursive: true, mode: 0o700 });
     try {
-      const st = await fsp.stat(logPath);
+      const st = await fsp.lstat(logPath);
+      if (st.isSymbolicLink() || !st.isFile()) return;
       if (st.size > LOG_MAX_BYTES) await fsp.truncate(logPath, 0);
-    } catch {}
-    await fsp.appendFile(logPath, `${line}\n`, "utf8");
+    } catch (e) {
+      if (e?.code !== "ENOENT") return;
+    }
+    const fh = await fsp.open(logPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (process.platform !== "win32" ? (fs.constants.O_NOFOLLOW ?? 0) : 0), 0o600);
+    try {
+      await fh.write(`${line}\n`, null, "utf8");
+    } finally {
+      await fh.close();
+    }
   } catch {}
   console.error(`[mw-zcode-sync] ${line}`);
 }
@@ -204,15 +318,22 @@ async function main() {
   const startedAt = new Date();
   const runOutcome = { action: "none", detail: "" };
 
-  // ── Step 1: read config (parse-abort = loss prevention) ──────────────────
-  let configReal = null;
+  // ── Step 1: read config (parse-abort = loss prevention; R7-18 no-follow/owned/bounded) ──
+  const configReal = configPath;
+  let rawBuf = null;
+  let configStat = null;
   try {
-    configReal = await fsp.realpath(configPath);
-  } catch {
-    await appendLog(`${startedAt.toISOString()} ABSENT: no config at ${configPath}; nothing to do`);
+    const read = readOwnedFileSync(configReal, MAX_CONFIG_BYTES);
+    rawBuf = read.raw.toString("utf8");
+    configStat = read.stat;
+  } catch (e) {
+    if (e?.code === "ENOENT") {
+      await appendLog(`${startedAt.toISOString()} ABSENT: no config at ${configPath}; nothing to do`);
+    } else {
+      await appendLog(`${startedAt.toISOString()} REFUSED: unsafe config at ${configPath} (${e.message}); no write ever`);
+    }
     return;
   }
-  const rawBuf = await fsp.readFile(configReal, "utf8");
   let doc = null;
   try {
     doc = JSON.parse(rawBuf);
@@ -265,10 +386,10 @@ async function main() {
 
   // ── Step 3: fetch URL precedence ─────────────────────────────────────────
   const base = entry.options?.baseURL || process.env.MODELWARDEN_API_BASE || DEFAULT_BASE;
+  const safeLogBase = sanitizeUrlForLog(base);
   const nonDefaultBase = hostPort(base) !== targetHp;
-  // Run context for the log line: app version + proxy base + fetch outcome make
-  // "a ZCode update happened" / "the proxy moved" diffable across runs.
-  const runTag = `app=${await appVersion()} base=${base}`;
+  // Run context for the log line: app version + sanitized proxy base (R7-22).
+  const runTag = `app=${await appVersion()} base=${safeLogBase}`;
   const mpHint = marketplaceDriftHint(base);
   if (mpHint) await appendLog(`${startedAt.toISOString()} ${mpHint}`);
 
@@ -348,16 +469,25 @@ async function main() {
   // ── Step 5: fetch (cache stale/missing, or --force) ──────────────────────
   if (!catalog && !drift) {
     try {
+      const validatedBase = validateSyncBaseUrl(base);
+      if (!validatedBase) {
+        throw new Error("refusing unvalidated or plaintext non-loopback sync endpoint");
+      }
+      validatedBase.pathname = `${validatedBase.pathname.replace(/\/$/, "")}/models`;
       const headers = { "Content-Type": "application/json" };
       if (entry.options?.apiKey) headers.Authorization = `Bearer ${entry.options.apiKey}`;
-      const res = await fetch(`${base.replace(/\/$/, "")}/models`, {
+      const res = await fetch(validatedBase.href, {
         headers,
+        redirect: "error",
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const body = await res.json();
-      if (!body || !Array.isArray(body.data) || body.data.length === 0) {
+      const body = await readBoundedResponseJson(res, MAX_CATALOG_BYTES);
+      if (!body || !Array.isArray(body.data) || body.data.length === 0 || body.data.length > MAX_CATALOG_MODELS) {
         throw new Error("empty or malformed /models response");
+      }
+      if (!body.data.every(validateCatalogEntry)) {
+        throw new Error("catalog failed schema validation");
       }
       catalog = body.data;
       fetchedOk = true;
@@ -472,22 +602,31 @@ async function main() {
       `${path.basename(configReal)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
     );
     try {
-      const st = await fsp.stat(configReal);
-      const backupPath = path.join(path.dirname(configReal), "config.json.bak-modelwarden");
-      const fh = await fsp.open(tmpPath, "w", st.mode & 0o777);
-      await fh.write(serialized, null, "utf8");
-      await fh.sync(); // fsync before rename — power loss must not land a partial file
-      await fh.close();
-      await fsp.chmod(tmpPath, st.mode & 0o777); // a 0600 config must not become world-readable
-      // Roll the backup only once the new content is durably staged: an aborted
-      // write (read-only dir, ENOSPC) must not degrade the rollback snapshot,
-      // which stays "state before the most recent successful write".
-      await fsp.writeFile(backupPath, rawBuf, { mode: st.mode & 0o777 });
-      await fsp.chmod(backupPath, st.mode & 0o777);
-      await fsp.rename(tmpPath, configReal);
-      wroteConfig = true;
-      runOutcome.action = bootstrap ? "bootstrap-write" : "sync-write";
-      runOutcome.detail += `config written (${writtenIds.length} models, ${deletedIds.length} deleted)`;
+      // R7-19: re-read and verify original bytes/inode before replacing to avoid lost updates.
+      const fresh = readOwnedFileSync(configReal, MAX_CONFIG_BYTES);
+      if (
+        fresh.stat.ino !== configStat.ino
+        || fresh.stat.dev !== configStat.dev
+        || fresh.raw.toString("utf8") !== rawBuf
+      ) {
+        runOutcome.action = "conflict-abort";
+        runOutcome.detail = "config changed concurrently during sync; refusing stale overwrite";
+        await appendLog(`${startedAt.toISOString()} CONFLICT-ABORT: config changed concurrently; refusing stale overwrite; ${runTag}`);
+      } else {
+        const st = fresh.stat;
+        const backupPath = path.join(path.dirname(configReal), "config.json.bak-modelwarden");
+        const fh = await fsp.open(tmpPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (process.platform !== "win32" ? (fs.constants.O_NOFOLLOW ?? 0) : 0), st.mode & 0o777);
+        await fh.write(serialized, null, "utf8");
+        await fh.sync(); // fsync before rename — power loss must not land a partial file
+        await fh.close();
+        await fsp.chmod(tmpPath, st.mode & 0o777); // a 0600 config must not become world-readable
+        await fsp.writeFile(backupPath, rawBuf, { mode: st.mode & 0o777 });
+        await fsp.chmod(backupPath, st.mode & 0o777);
+        await fsp.rename(tmpPath, configReal);
+        wroteConfig = true;
+        runOutcome.action = bootstrap ? "bootstrap-write" : "sync-write";
+        runOutcome.detail += `config written (${writtenIds.length} models, ${deletedIds.length} deleted)`;
+      }
     } catch (e) {
       await fsp.unlink(tmpPath).catch(() => {});
       runOutcome.action = "write-abort";

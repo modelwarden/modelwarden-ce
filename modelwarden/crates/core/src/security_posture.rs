@@ -301,7 +301,8 @@ fn check_file_permissions(
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let effective_uid = unsafe { libc::geteuid() };
         let mut seen = std::collections::HashSet::new();
         for (label, path, strict_group) in candidates {
             if !seen.insert(path.clone()) {
@@ -312,12 +313,34 @@ fn check_file_permissions(
             };
             checked_count += 1;
             let label_path = safe_path_label(&path);
-            if meta.file_type().is_symlink() {
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
                 status = PostureStatus::Fail;
                 findings.push(sanitize_line(format!(
                     "{label} at {label_path} is a symlink (must be a regular protected file/dir)"
                 )));
                 continue;
+            }
+            let expects_dir = label.ends_with("directory");
+            if (expects_dir && !file_type.is_dir()) || (!expects_dir && !file_type.is_file()) {
+                status = PostureStatus::Fail;
+                let expected = if expects_dir {
+                    "directory"
+                } else {
+                    "regular file"
+                };
+                findings.push(sanitize_line(format!(
+                    "{label} at {label_path} has an unexpected file type (expected {expected})"
+                )));
+                continue;
+            }
+            if meta.uid() != effective_uid {
+                status = PostureStatus::Fail;
+                findings.push(sanitize_line(format!(
+                    "{label} at {label_path} is owned by uid {} instead of effective uid {}",
+                    meta.uid(),
+                    effective_uid
+                )));
             }
             let mode = meta.permissions().mode() & 0o777;
             let world_bits = mode & 0o007;
@@ -350,6 +373,12 @@ fn check_file_permissions(
                 checked_count += 1;
             }
         }
+        if checked_count > 0 {
+            status = PostureStatus::Warn;
+            findings.push(format!(
+                "Owner/ACL verification is not supported on this platform; could not verify owner-only ACLs for {checked_count} existing path(s)."
+            ));
+        }
     }
 
     let summary = if findings.is_empty() {
@@ -357,12 +386,16 @@ fn check_file_permissions(
             "No existing config or key files detected with overly permissive modes.".to_string()
         } else {
             format!(
-                "Verified owner-only permissions across {checked_count} config/credential file(s)."
+                "Verified owner UID and owner-only permissions across {checked_count} config/credential file(s)."
             )
         }
+    } else if cfg!(not(unix)) && status == PostureStatus::Warn {
+        format!(
+            "Owner/ACL verification is indeterminate on this platform ({checked_count} path(s) present)."
+        )
     } else {
         format!(
-            "Detected {} permission issue(s) across sensitive config or credential paths.",
+            "Detected {} ownership or permission issue(s) across sensitive config or credential paths.",
             findings.len()
         )
     };
@@ -879,5 +912,47 @@ mod tests {
                 "seed={SEED:#x} case={case}: sentinel leaked into text posture report: {text_out}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_permissions_checks_owner_uid_and_file_type_without_false_pass() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mw-posture-owner-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let key_path = dir.join("tls.key");
+        let fake_dir_as_key = dir.join("dir_key");
+        std::fs::write(&cfg_path, "{}").unwrap();
+        std::fs::write(&key_path, "dummy").unwrap();
+        std::fs::create_dir_all(&fake_dir_as_key).unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&fake_dir_as_key, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.proxy.tls.key_path = key_path.to_string_lossy().into_owned();
+        let pass = check_file_permissions(&cfg, Some(&cfg_path));
+        assert_eq!(pass.status, PostureStatus::Pass, "{pass:?}");
+        assert!(pass.summary.contains("owner UID"), "{pass:?}");
+
+        // Directory standing in for TLS private key file must fail file-type check.
+        cfg.proxy.tls.key_path = fake_dir_as_key.to_string_lossy().into_owned();
+        let wrong_type = check_file_permissions(&cfg, Some(&cfg_path));
+        assert_eq!(wrong_type.status, PostureStatus::Fail, "{wrong_type:?}");
+        assert!(
+            wrong_type
+                .findings
+                .iter()
+                .any(|f| f.contains("unexpected file type")),
+            "{wrong_type:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

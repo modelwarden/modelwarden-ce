@@ -272,6 +272,8 @@ pub fn default_env_var_redact_keys() -> Vec<String> {
         "PASSWORD",
         "KEY",
         "AUTH",
+        "CRED",
+        "CREDENTIAL",
         "URL",
         "URI",
         "DSN",
@@ -462,6 +464,24 @@ mod tests {
         assert!(text.contains("SESSION_COOKIE=[REDACTED]"));
         assert!(!text.contains("postgres://"));
         assert!(!text.contains(concat!("gh", "p_secret")));
+    }
+
+    #[test]
+    fn default_env_var_redaction_covers_credential_stems() {
+        let text = redact_env_vars(
+            &[
+                ("CREDENTIALS".into(), "cred-canary-1".into()),
+                ("AZURE_CREDENTIALS".into(), "cred-canary-2".into()),
+                ("my_cred_bundle".into(), "cred-canary-3".into()),
+                ("SAFE_LABEL".into(), "keep-me".into()),
+            ],
+            &default_env_var_redact_keys(),
+        );
+        assert!(text.contains("CREDENTIALS=[REDACTED]"));
+        assert!(text.contains("AZURE_CREDENTIALS=[REDACTED]"));
+        assert!(text.contains("my_cred_bundle=[REDACTED]"));
+        assert!(text.contains("SAFE_LABEL=keep-me"));
+        assert!(!text.contains("cred-canary-"));
     }
 
     #[tokio::test]

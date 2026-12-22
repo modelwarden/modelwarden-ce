@@ -529,7 +529,8 @@ fn provider_entries(
                     .map(|s| s.to_string()),
                 time_schedule: provider.time_schedule.clone(),
                 thinking_profile: if config.enabled {
-                    crate::thinking_profiles::profile_for_provider(
+                    crate::thinking_profiles::profile_for_provider_scoped(
+                        &provider.endpoint,
                         provider.thinking.as_ref(),
                         &provider.model,
                         chatgpt_subscription,

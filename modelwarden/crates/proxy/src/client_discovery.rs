@@ -107,7 +107,7 @@ impl ClientDiscovery {
             .client_discovery
             .enabled
             .then(|| discovery_path(config, &identity.config_path));
-        let bytes = target.as_ref().map(|_| render(config, identity));
+        let bytes = target.as_ref().map(|path| render(config, identity, path));
         if let (Some(path), Some(bytes)) = (&target, &bytes)
             && published
                 .as_ref()
@@ -148,6 +148,21 @@ impl ClientDiscovery {
             .map(|identity| mw_core::session_modes::Instance {
                 pid: identity.pid,
                 started_at: identity.started_at.clone(),
+            })
+    }
+
+    /// Canonical parent directory of the published/pinned discovery file (R8-1).
+    pub fn pinned_discovery_dir(&self) -> Option<PathBuf> {
+        let state = self.lock();
+        state
+            .published
+            .as_ref()
+            .and_then(|(path, _)| mw_core::discovery_pin::canonical_parent(path))
+            .or_else(|| {
+                state
+                    .identity
+                    .as_ref()
+                    .and_then(|identity| mw_core::discovery_pin::pinned_dir(&identity.config_path))
             })
     }
 
@@ -251,7 +266,7 @@ fn normalize_discovery_url(raw: &str) -> &str {
     raw.trim().trim_end_matches('/')
 }
 
-fn render(config: &ModelWardenConfig, identity: &DiscoveryIdentity) -> Vec<u8> {
+fn render(config: &ModelWardenConfig, identity: &DiscoveryIdentity, target_path: &Path) -> Vec<u8> {
     let primary_url = identity.bound_base_url.clone().unwrap_or_else(|| {
         client_base_url(
             &config.proxy.host,
@@ -323,7 +338,7 @@ fn render(config: &ModelWardenConfig, identity: &DiscoveryIdentity) -> Vec<u8> {
             endpoints.push(Value::Object(entry));
         }
     }
-    let document = json!({
+    let mut document = json!({
         "version": DISCOVERY_VERSION,
         "base_url": primary_url,
         "pid": identity.pid,
@@ -332,6 +347,12 @@ fn render(config: &ModelWardenConfig, identity: &DiscoveryIdentity) -> Vec<u8> {
         "client_key": primary_key,
         "endpoints": endpoints,
     });
+    if let Some(pinned_dir) = mw_core::discovery_pin::canonical_parent(target_path)
+        .or_else(|| mw_core::discovery_pin::pinned_dir(&identity.config_path))
+        && let Some(obj) = document.as_object_mut()
+    {
+        obj.insert("pinned_discovery_dir".into(), json!(pinned_dir));
+    }
     let mut bytes = serde_json::to_vec_pretty(&document).unwrap_or_default();
     bytes.push(b'\n');
     bytes
@@ -401,14 +422,16 @@ mod listener_url_tests {
                 true,
             )),
         };
-        let read: serde_json::Value = serde_json::from_slice(&render(&cfg, &identity)).unwrap();
+        let read: serde_json::Value =
+            serde_json::from_slice(&render(&cfg, &identity, Path::new("client.json"))).unwrap();
         assert_eq!(read["base_url"], "https://[::1]:45678");
         assert_eq!(read["pid"], 123);
         let fallback = DiscoveryIdentity {
             bound_base_url: None,
             ..identity
         };
-        let read: serde_json::Value = serde_json::from_slice(&render(&cfg, &fallback)).unwrap();
+        let read: serde_json::Value =
+            serde_json::from_slice(&render(&cfg, &fallback, Path::new("client.json"))).unwrap();
         assert_eq!(read["base_url"], "http://127.0.0.1:3758");
     }
 }
@@ -730,5 +753,21 @@ mod failover_endpoints_tests {
         discovery.refresh(&config);
         let doc2: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(doc2["endpoints"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn published_discovery_includes_canonical_pinned_discovery_dir() {
+        let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let config_path = directory.path().join("config.json");
+        let config = ModelWardenConfig::default_valid();
+        let discovery = ClientDiscovery::default();
+        discovery.start(&config_path, &config);
+
+        let canonical_dir = std::fs::canonicalize(directory.path())
+            .unwrap_or_else(|_| directory.path().to_path_buf());
+        let path = directory.path().join(CLIENT_DISCOVERY_FILE_NAME);
+        let document: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document["pinned_discovery_dir"], json!(canonical_dir));
+        assert_eq!(discovery.pinned_discovery_dir(), Some(canonical_dir));
     }
 }

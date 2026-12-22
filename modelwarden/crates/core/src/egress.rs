@@ -133,10 +133,14 @@ pub fn extract_nat64_well_known_v4(v6: &Ipv6Addr) -> Option<Ipv4Addr> {
     }
 }
 
-/// Extract embedded IPv4 from RFC 8215 local-use NAT64 `64:ff9b:1::/48` (low 32 bits).
+/// Extract embedded IPv4 from RFC 8215 local-use NAT64 `64:ff9b:1::/48` ONLY
+/// when segments 3..=5 are zero (canonical `/96` tail form). Non-zero middle
+/// segments (which may carry RFC 6052 `/48`, `/56`, `/64`, or `/80` embeddings
+/// or decoy low-32 bits such as `64:ff9b:1:a9fe:a9fe::808:808`) return `None`
+/// here and are unconditionally blocked by [`is_ambiguous_nat64_local_v6`].
 fn extract_nat64_local_v4(v6: &Ipv6Addr) -> Option<Ipv4Addr> {
     let s = v6.segments();
-    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
         Some(Ipv4Addr::new(
             (s[6] >> 8) as u8,
             (s[6] & 0xff) as u8,
@@ -146,6 +150,14 @@ fn extract_nat64_local_v4(v6: &Ipv6Addr) -> Option<Ipv4Addr> {
     } else {
         None
     }
+}
+
+/// True for any RFC 8215 `64:ff9b:1::/48` address whose middle segments 3..=5
+/// are non-zero (preventing wrong-bit extraction or spoofed low-32 decoys).
+#[inline]
+fn is_ambiguous_nat64_local_v6(v6: &Ipv6Addr) -> bool {
+    let s = v6.segments();
+    s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 && (s[3] != 0 || s[4] != 0 || s[5] != 0)
 }
 
 /// Extract embedded IPv4 from 6to4 (`2002::/16`, bits 16..48).
@@ -225,6 +237,11 @@ pub fn is_imds_or_link_local_ip(ip: IpAddr) -> bool {
 /// and reserved `240.0.0.0/4`.
 pub fn is_unconditionally_blocked_ip(ip: IpAddr) -> bool {
     if is_imds_or_link_local_ip(ip) {
+        return true;
+    }
+    if let IpAddr::V6(raw_v6) = ip
+        && is_ambiguous_nat64_local_v6(&raw_v6)
+    {
         return true;
     }
     match canonicalize_ip(ip) {
@@ -557,8 +574,9 @@ pub fn validate_domain_for_zone(domain: &str, zone: TrustZone) -> Result<(), Egr
 }
 
 /// Validate an explicit `proxy.egress_proxy` URL (Bug 2).
-/// Permits `http://`, `https://`, `socks5://`, `socks5h://` to non-IMDS hosts
-/// that do not point back at ModelWarden's own listener.
+/// Permits `http://`, `https://`, and local-DNS `socks5://` to non-IMDS hosts
+/// that do not point back at ModelWarden's own listener. Remote-DNS
+/// `socks5h://` is rejected because it bypasses local IP validation/pinning.
 pub fn validate_egress_proxy_url(raw: &str) -> Result<Url, EgressError> {
     validate_egress_proxy_url_with_listener(raw, self_listener())
 }
@@ -574,7 +592,7 @@ pub fn validate_egress_proxy_url_with_listener(
         ));
     }
     let url = Url::parse(trimmed).map_err(|e| EgressError::InvalidUrl(e.to_string()))?;
-    if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") {
+    if !matches!(url.scheme(), "http" | "https" | "socks5") {
         return Err(EgressError::DisallowedScheme(url.scheme().to_string()));
     }
     if !url.username().is_empty() || url.password().is_some() {
@@ -582,7 +600,7 @@ pub fn validate_egress_proxy_url_with_listener(
     }
     let port = url
         .port_or_known_default()
-        .or_else(|| matches!(url.scheme(), "socks5" | "socks5h").then_some(1080));
+        .or_else(|| (url.scheme() == "socks5").then_some(1080));
     let host = url.host().ok_or(EgressError::MissingHost)?;
     match host {
         url::Host::Ipv4(v4) => {
@@ -718,7 +736,12 @@ impl DnsLookup for SystemDnsLookup {
 /// When an explicit `egress_proxy` is configured on a non-`LocalLoopback`
 /// client, its exact hostname is validated under `OperatorEndpoint` +
 /// `self_listener` so corporate LAN/loopback proxies work seamlessly even for
-/// `PublicStrict` clients while never weakening target-host validation.
+/// `PublicStrict` clients. Note: for tunnelled HTTP/HTTPS requests sent
+/// through an explicit operator `egress_proxy`, `reqwest` delegates target
+/// hostname DNS resolution to that proxy, so operators enabling `egress_proxy`
+/// must enforce equivalent destination/SSRF controls on the proxy itself.
+/// Remote-DNS `socks5h://` proxies are rejected by
+/// [`validate_egress_proxy_url_with_listener`].
 #[derive(Clone)]
 pub struct PinningDnsResolver {
     zone: TrustZone,
@@ -1174,7 +1197,7 @@ impl ClientFactory {
             let proxy_host = parsed.host_str().map(normalize_domain);
             let proxy_port = parsed
                 .port_or_known_default()
-                .or_else(|| matches!(parsed.scheme(), "socks5" | "socks5h").then_some(1080));
+                .or_else(|| (parsed.scheme() == "socks5").then_some(1080));
             Some((proxy_url.clone(), proxy_host.map(|h| (h, proxy_port))))
         } else {
             None
@@ -1912,6 +1935,63 @@ mod tests {
             proxy_hits.load(Ordering::SeqCst),
             1,
             "PublicStrict client must reach its configured loopback egress_proxy"
+        );
+    }
+
+    #[test]
+    fn rfc8215_nonzero_middle_segments_never_decode_low32_decoy_and_reject_socks5h() {
+        for blocked in [
+            "64:ff9b:1:a9fe:a9fe::",
+            "64:ff9b:1:a9fe:a9fe::808:808",
+            "64:ff9b:1:cafe::169.254.169.254",
+            "64:ff9b:1:0:1::8.8.8.8",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert_eq!(
+                canonicalize_ip(ip),
+                ip,
+                "{blocked} must not extract spoofed low-32 decoy"
+            );
+            assert!(
+                is_unconditionally_blocked_ip(ip),
+                "{blocked} must be unconditionally blocked"
+            );
+            assert!(is_non_global_ip(ip), "{blocked} must be non-global");
+            for zone in [
+                TrustZone::PublicStrict,
+                TrustZone::OperatorEndpoint,
+                TrustZone::LocalLoopback,
+            ] {
+                assert!(
+                    check_ip_for_zone(ip, zone).is_err(),
+                    "{blocked} must be rejected in {zone:?}"
+                );
+            }
+        }
+        // RFC 6052 well-known prefix 64:ff9b::/96 remains non-global and blocks IMDS in all zones.
+        assert!(is_non_global_ip("64:ff9b::8.8.8.8".parse().unwrap()));
+        assert!(
+            check_ip_for_zone(
+                "64:ff9b::169.254.169.254".parse().unwrap(),
+                TrustZone::OperatorEndpoint
+            )
+            .is_err()
+        );
+        // Remote-DNS socks5h:// is rejected; local-DNS socks5:// remains permitted.
+        let loopback_self: SocketAddr = "127.0.0.1:3758".parse().unwrap();
+        assert!(
+            validate_egress_proxy_url_with_listener(
+                "socks5h://proxy.example.test:1080",
+                Some(loopback_self),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_egress_proxy_url_with_listener(
+                "socks5://proxy.example.test:1080",
+                Some(loopback_self),
+            )
+            .is_ok()
         );
     }
 }

@@ -49,23 +49,33 @@ pub(crate) struct RetryPolicy {
     pub quota_cooldown_cap_secs: u64,
 }
 
+/// Upper bounds enforced by [`RetryPolicy::from_config`] (R4-8).
+const MAX_RETRY_PASSES: u32 = 16;
+const MAX_RETRY_DEADLINE_SECS: u64 = 600;
+const MAX_BACKOFF_MS: u64 = 60_000;
+const MAX_RETRY_AFTER_CAP_SECS: u64 = 300;
+const MAX_QUOTA_COOLDOWN_CAP_SECS: u64 = 86_400;
+
 impl RetryPolicy {
     pub fn from_config(config: &UpstreamRetryConfig) -> Self {
-        // Clamp hostile-but-valid magnitudes so every later `Instant +
-        // Duration` stays in checked/saturating territory (validation only
-        // rejects zeros).
-        const MAX_SECS: u64 = u32::MAX as u64;
+        // Clamp hostile-but-valid magnitudes to sane operational ceilings so
+        // every `Instant + Duration` stays panic-free and retry amplification
+        // is tightly bounded (R4-8).
         Self {
             enabled: config.enabled,
-            deadline: Duration::from_secs(config.retry_deadline_secs.min(MAX_SECS)),
-            max_passes: config.max_passes,
-            backoff_base: Duration::from_millis(config.backoff_base_ms.min(MAX_SECS)),
-            backoff_max: Duration::from_millis(config.backoff_max_ms.min(MAX_SECS)),
+            deadline: Duration::from_secs(config.retry_deadline_secs.min(MAX_RETRY_DEADLINE_SECS)),
+            max_passes: config.max_passes.min(MAX_RETRY_PASSES),
+            backoff_base: Duration::from_millis(config.backoff_base_ms.min(MAX_BACKOFF_MS)),
+            backoff_max: Duration::from_millis(config.backoff_max_ms.min(MAX_BACKOFF_MS)),
             honor_retry_after: config.honor_upstream_retry_after,
             retry_after_cap: Duration::from_secs(
-                config.upstream_retry_after_cap_secs.min(MAX_SECS),
+                config
+                    .upstream_retry_after_cap_secs
+                    .min(MAX_RETRY_AFTER_CAP_SECS),
             ),
-            quota_cooldown_cap_secs: config.quota_cooldown_cap_secs,
+            quota_cooldown_cap_secs: config
+                .quota_cooldown_cap_secs
+                .min(MAX_QUOTA_COOLDOWN_CAP_SECS),
         }
     }
 
@@ -149,6 +159,10 @@ pub(crate) struct RetryController {
     ledger: HashMap<(String, Option<String>), SurvivorState>,
     deferred_skips: Vec<DeferredSkip>,
     terminal_disposition: Option<FollowedBy>,
+    /// R4-4: refuse automatic replay passes when the caller marks a request
+    /// non-idempotent or when an upstream may already have accepted the body.
+    idempotent_replay_allowed: bool,
+    ambiguous_acceptance: bool,
 }
 
 impl Default for RetryController {
@@ -165,7 +179,23 @@ impl RetryController {
             ledger: HashMap::new(),
             deferred_skips: Vec::new(),
             terminal_disposition: None,
+            idempotent_replay_allowed: true,
+            ambiguous_acceptance: false,
         }
+    }
+
+    /// Control whether multi-pass automatic replay is permitted for this
+    /// request (R4-4: e.g. only when an idempotency key is present).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_idempotent_replay_allowed(&mut self, allowed: bool) {
+        self.idempotent_replay_allowed = allowed;
+    }
+
+    /// Mark that an upstream may have accepted/executed the request body before
+    /// failing; subsequent retry passes must be refused (R4-4).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn mark_ambiguous_acceptance(&mut self) {
+        self.ambiguous_acceptance = true;
     }
 
     pub fn pass(&self) -> u32 {
@@ -433,7 +463,11 @@ impl RetryController {
         providers: &[ProviderEntry],
         now: Instant,
     ) -> PassDecision {
-        if !policy.enabled || self.pass >= policy.max_passes {
+        if !policy.enabled
+            || !self.idempotent_replay_allowed
+            || self.ambiguous_acceptance
+            || self.pass >= policy.max_passes
+        {
             return PassDecision::Exhausted;
         }
         if now.saturating_duration_since(self.started) >= policy.deadline {
@@ -1154,6 +1188,7 @@ mod tests {
     #[test]
     fn from_config_clamps_hostile_magnitudes() {
         let config = UpstreamRetryConfig {
+            max_passes: u32::MAX,
             retry_deadline_secs: 10u64.pow(18),
             backoff_base_ms: 10u64.pow(18),
             backoff_max_ms: 10u64.pow(18),
@@ -1186,6 +1221,47 @@ mod tests {
             0.2,
         );
         let _ = controller.inter_pass_decision(&policy_, &[entry_template()], Instant::now());
+        assert_eq!(policy_.max_passes, MAX_RETRY_PASSES);
+        assert_eq!(
+            policy_.deadline,
+            Duration::from_secs(MAX_RETRY_DEADLINE_SECS)
+        );
+        assert_eq!(policy_.backoff_max, Duration::from_millis(MAX_BACKOFF_MS));
+        assert_eq!(
+            policy_.retry_after_cap,
+            Duration::from_secs(MAX_RETRY_AFTER_CAP_SECS)
+        );
+        assert_eq!(policy_.quota_cooldown_cap_secs, MAX_QUOTA_COOLDOWN_CAP_SECS);
+    }
+
+    #[test]
+    fn non_idempotent_or_ambiguous_acceptance_refuses_retry_passes() {
+        let mut controller = RetryController::new();
+        let entry = entry_template();
+        let now = controller.started();
+        controller.record_failure(
+            &policy(),
+            &entry.name,
+            None,
+            &failure(503, None, false),
+            now,
+            0.0,
+        );
+        assert!(matches!(
+            controller.inter_pass_decision(&policy(), std::slice::from_ref(&entry), now),
+            PassDecision::Continue(_)
+        ));
+        controller.set_idempotent_replay_allowed(false);
+        assert_eq!(
+            controller.inter_pass_decision(&policy(), std::slice::from_ref(&entry), now),
+            PassDecision::Exhausted
+        );
+        controller.set_idempotent_replay_allowed(true);
+        controller.mark_ambiguous_acceptance();
+        assert_eq!(
+            controller.inter_pass_decision(&policy(), &[entry], now),
+            PassDecision::Exhausted
+        );
     }
 
     #[test]

@@ -57,14 +57,18 @@ let answered = false;
 
 function respond(behavior, message) {
   if (answered) return;
-  answered = true;
   const output = {
     hookSpecificOutput: {
       hookEventName: "PermissionRequest",
       decision: behavior === "allow" ? { behavior: "allow" } : { behavior: "deny", message: boundedReason(message), interrupt: false },
     },
   };
-  writeJson(output);
+  try {
+    writeJson(output);
+    answered = true;
+  } catch (error) {
+    crashed(error);
+  }
 }
 
 const EXPIRED = (seconds) =>
@@ -115,12 +119,20 @@ async function main() {
   // Silent: never emit systemMessage JSON onto PermissionRequest stdout.
   if (reportOffline("claude-code", input.session_id, process.env, { silent: true })) return;
   const agentId = sanitizeLabel(input.agent_id, 128);
-  const claim = claimAskMarker(markerRoot(process.env), {
-    sessionId: input.session_id,
-    agentId,
-    toolName: input.tool_name,
-    toolInput: input.tool_input ?? null,
-  });
+  let claim;
+  try {
+    claim = claimAskMarker(markerRoot(process.env), {
+      sessionId: input.session_id,
+      agentId,
+      toolName: input.tool_name,
+      toolInput: input.tool_input ?? null,
+    });
+  } catch (error) {
+    // R5-5: unreadable/corrupt marker state must deny (exit 3), never silently exit 0.
+    marked = true;
+    crashed(error);
+    return;
+  }
   if (claim === undefined) return; // Claude Code's own dialog: silent.
   marked = true;
 
@@ -174,7 +186,15 @@ async function main() {
       filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
       shouldContinue: () => !reportOffline("claude-code", input.session_id, process.env, { silent: true }),
     });
-    if (result.skipped) { answered = true; return; }
+    if (result.skipped) {
+      if (result.skipReason === "offline") {
+        answered = true;
+        return;
+      }
+      // R7-25: a cache-only key miss on a marked ask is not an authority decision.
+      denyAt(deadline, NOT_HELD);
+      return;
+    }
     const { response } = result;
     if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
     answer = JSON.parse(response.body);
@@ -190,9 +210,32 @@ async function main() {
     deadline = started + holdSecs * 1000;
   }
   switch (answer?.answer) {
-    case "allow":
+    case "allow": {
+      // R8-10: enforce local absolute deadline immediately before emitting allow.
+      if (Date.now() >= deadline) {
+        respond("deny", EXPIRED(holdSecs));
+        return;
+      }
+      // R8-13: reject contradictory status, expired receipt, or mismatched identity if provided.
+      if (answer.status !== undefined && answer.status !== "approved" && answer.status !== "allow") {
+        denyAt(deadline, NOT_HELD);
+        return;
+      }
+      if (Number.isSafeInteger(answer.expires_at) && answer.expires_at * 1000 <= Date.now()) {
+        respond("deny", EXPIRED(holdSecs));
+        return;
+      }
+      if (answer.session_id !== undefined && answer.session_id !== input.session_id) {
+        denyAt(deadline, NOT_HELD);
+        return;
+      }
+      if (answer.tool_name !== undefined && answer.tool_name !== input.tool_name) {
+        denyAt(deadline, NOT_HELD);
+        return;
+      }
       respond("allow");
       return;
+    }
     case "deny":
       respond(
         "deny",

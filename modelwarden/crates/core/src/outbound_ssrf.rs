@@ -91,34 +91,15 @@ fn is_metadata_hostname(host: &str) -> bool {
         .any(|blocked| normalized == *blocked || normalized.ends_with(&format!(".{blocked}")))
 }
 
-/// Extract an embedded IPv4 address from IPv4-mapped (`::ffff:0:0/96`),
-/// IPv4-compatible (`::a.b.c.d`), or NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`)
-/// IPv6 representations.
+/// Extract an embedded IPv4 address using the shared egress canonicalizer
+/// (IPv4-mapped `::ffff:0:0/96`, well-known NAT64 `64:ff9b::/96`, canonical
+/// `/96` local-use NAT64 `64:ff9b:1::/96`, 6to4 `2002::/16`, Teredo
+/// `2001:0000::/32`, and deprecated IPv4-compatible `::a.b.c.d`).
 fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    if let Some(mapped) = v6.to_ipv4_mapped() {
-        return Some(mapped);
+    match crate::egress::canonicalize_ip(IpAddr::V6(v6)) {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(_) => None,
     }
-    // IPv4-compatible IPv6 (`::a.b.c.d`, RFC 4291). Exclude `::` (unspecified)
-    // and `::1` (IPv6 loopback) BEFORE calling `to_ipv4()` so `::` stays
-    // unspecified and `::1` is never misclassified as `0.0.0.1` (`0.0.0.0/8`).
-    if !v6.is_unspecified()
-        && !v6.is_loopback()
-        && let Some(compat) = v6.to_ipv4()
-    {
-        return Some(compat);
-    }
-    let seg = v6.segments();
-    // Well-known NAT64 prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215).
-    if seg[0] == 0x0064
-        && seg[1] == 0xff9b
-        && ((seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0) || seg[2] == 0x0001)
-    {
-        let octets = v6.octets();
-        return Some(Ipv4Addr::new(
-            octets[12], octets[13], octets[14], octets[15],
-        ));
-    }
-    None
 }
 
 fn is_always_forbidden_v4(v4: Ipv4Addr) -> bool {
@@ -129,6 +110,10 @@ fn is_always_forbidden_v4(v4: Ipv4Addr) -> bool {
         || (a == 169 && b == 254)
         // 168.63.129.16 (Azure WireServer / metadata)
         || (a == 168 && b == 63 && c == 129 && d == 16)
+        // 100.100.100.200 (Alibaba Cloud IMDS)
+        || (a == 100 && b == 100 && c == 100 && d == 200)
+        // Special-purpose non-global IPv4 blocks (TEST-NET-1/2/3, 192.0.0.0/24, 198.18.0.0/15, MCAST-TEST-NET)
+        || crate::egress::is_special_non_global_v4(v4)
         // Multicast (224.0.0.0/4) and reserved/broadcast (240.0.0.0/4)
         || a >= 224
 }
@@ -143,16 +128,28 @@ fn is_private_v4(v4: Ipv4Addr) -> bool {
 }
 
 fn is_always_forbidden_v6(v6: Ipv6Addr) -> bool {
-    if let Some(v4) = extract_embedded_ipv4(v6) {
-        return is_always_forbidden_v4(v4);
+    if let Some(v4) = extract_embedded_ipv4(v6)
+        && is_always_forbidden_v4(v4)
+    {
+        return true;
     }
-    let seg0 = v6.segments()[0];
+    const AWS_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+    if v6 == AWS_IMDS_V6 {
+        return true;
+    }
+    let seg = v6.segments();
     v6.is_unspecified()
         || v6.is_multicast()
         // fe80::/10 link-local unicast
-        || (seg0 & 0xffc0) == 0xfe80
+        || (seg[0] & 0xffc0) == 0xfe80
         // fec0::/10 deprecated site-local
-        || (seg0 & 0xffc0) == 0xfec0
+        || (seg[0] & 0xffc0) == 0xfec0
+        // RFC 8215 NAT64 local-use 64:ff9b:1::/48 — block entire /48 regardless of embedded IPv4 bits
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+        // RFC 3849 documentation prefix 2001:db8::/32
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        // RFC 6666 discard prefix 100::/64
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
 }
 
 fn is_private_v6(v6: Ipv6Addr) -> bool {
@@ -710,5 +707,56 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn blocks_rfc8215_nat64_local_use_6to4_teredo_and_special_ranges() {
+        for blocked in [
+            // RFC 8215 local-use NAT64 64:ff9b:1::/48 regardless of embedded IPv4 bit position
+            "http://[64:ff9b:1:a9fe:a9fe::]/",
+            "http://[64:ff9b:1:a9fe:a9fe::808:808]/",
+            "http://[64:ff9b:1:cafe::169.254.169.254]/",
+            "http://[64:ff9b:1::8.8.8.8]/",
+            "http://[64:ff9b:1::169.254.169.254]/",
+            // 6to4 and Teredo embedding IMDS 169.254.169.254
+            "http://[2002:a9fe:a9fe::]/",
+            "http://[2002:a9fe:a9fe::1]/",
+            "http://[2001:0000::5601:5601]/",
+            // Special-purpose / documentation / discard / extra IMDS
+            "http://100.100.100.200/",
+            "http://[fd00:ec2::254]/",
+            "http://192.0.2.1/",
+            "http://198.51.100.1/",
+            "http://203.0.113.1/",
+            "http://[2001:db8::1]/",
+            "http://[100::1]/",
+        ] {
+            for policy in [
+                OutboundSsrfPolicy::Standard,
+                OutboundSsrfPolicy::WebhookOrDrain,
+                OutboundSsrfPolicy::StrictPublic,
+            ] {
+                assert!(
+                    validate_outbound_url(blocked, policy).is_err(),
+                    "expected {blocked} blocked under {policy:?}"
+                );
+            }
+        }
+        // Benign public IPv4 / IPv6 controls remain allowed.
+        for allowed in [
+            "https://93.184.216.34/hook",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/hook",
+        ] {
+            for policy in [
+                OutboundSsrfPolicy::Standard,
+                OutboundSsrfPolicy::WebhookOrDrain,
+                OutboundSsrfPolicy::StrictPublic,
+            ] {
+                assert!(
+                    validate_outbound_url(allowed, policy).is_ok(),
+                    "expected {allowed} allowed under {policy:?}"
+                );
+            }
+        }
     }
 }

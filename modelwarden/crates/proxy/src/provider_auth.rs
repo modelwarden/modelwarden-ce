@@ -567,6 +567,35 @@ impl std::fmt::Debug for OpenAiOAuthLoginSession {
     }
 }
 
+/// Minimum, maximum, and fallback TTLs applied to OAuth expiry metadata so
+/// missing, zero, negative, or extreme values cannot cause stale-token reuse or
+/// refresh-every-request loops (R13-C-4).
+const MIN_OAUTH_EXPIRES_IN_SECS: i64 = 60;
+const MAX_OAUTH_EXPIRES_IN_SECS: i64 = 365 * 24 * 60 * 60;
+const DEFAULT_OAUTH_EXPIRES_IN_SECS: i64 = 3600;
+
+fn resolved_oauth_expires_at(
+    token_expires_at: Option<i64>,
+    token_expires_in: Option<i64>,
+    prior_expires_at: Option<i64>,
+    now: i64,
+) -> Option<i64> {
+    if let Some(expires_at) = token_expires_at {
+        return Some(expires_at.clamp(
+            now.saturating_add(MIN_OAUTH_EXPIRES_IN_SECS),
+            now.saturating_add(MAX_OAUTH_EXPIRES_IN_SECS),
+        ));
+    }
+    if let Some(seconds) = token_expires_in {
+        let clamped = seconds.clamp(MIN_OAUTH_EXPIRES_IN_SECS, MAX_OAUTH_EXPIRES_IN_SECS);
+        return Some(now.saturating_add(clamped));
+    }
+    if let Some(prior) = prior_expires_at.filter(|expires_at| *expires_at > now) {
+        return Some(prior);
+    }
+    Some(now.saturating_add(DEFAULT_OAUTH_EXPIRES_IN_SECS))
+}
+
 impl OpenAiOAuthCredential {
     /// Informational account fields for display, with exact known credential
     /// values removed even from older stored metadata. These are not claims of
@@ -584,8 +613,13 @@ impl OpenAiOAuthCredential {
     }
 
     pub fn expires_within(&self, now_unix: i64, skew_secs: i64) -> bool {
-        self.expires_at
-            .is_some_and(|expires_at| expires_at <= now_unix.saturating_add(skew_secs.max(0)))
+        let threshold = now_unix.saturating_add(skew_secs.max(0));
+        match self.expires_at {
+            Some(expires_at) => expires_at <= threshold,
+            None => self.refreshed_at.is_none_or(|refreshed_at| {
+                refreshed_at.saturating_add(DEFAULT_OAUTH_EXPIRES_IN_SECS) <= threshold
+            }),
+        }
     }
 
     pub fn is_chatgpt_subscription(&self) -> bool {
@@ -1732,9 +1766,7 @@ async fn exchange_openai_oauth_code(
         return Err("OpenAI OAuth token response did not include access_token".into());
     }
     let now = current_unix_time();
-    let expires_at = token
-        .expires_at
-        .or_else(|| token.expires_in.map(|seconds| now.saturating_add(seconds)));
+    let expires_at = resolved_oauth_expires_at(token.expires_at, token.expires_in, None, now);
     let response_scopes = token
         .scope
         .as_deref()
@@ -1902,9 +1934,8 @@ async fn refresh_openai_oauth_credential(
     }
 
     let now = current_unix_time();
-    let expires_at = token
-        .expires_at
-        .or_else(|| token.expires_in.map(|seconds| now.saturating_add(seconds)));
+    let expires_at =
+        resolved_oauth_expires_at(token.expires_at, token.expires_in, current.expires_at, now);
     let scopes = token
         .scope
         .as_deref()
@@ -3572,5 +3603,66 @@ mod tests {
             "default_no_redirect must enforce client_for_url egress validation"
         );
         assert!(OAuthTokenClient::for_token_url("http://169.254.169.254/token").is_err());
+    }
+
+    #[test]
+    fn resolved_oauth_expires_at_clamps_missing_nonpositive_and_extreme_values() {
+        let now = 1_750_000_000;
+        assert_eq!(
+            resolved_oauth_expires_at(None, Some(-10), None, now),
+            Some(now + MIN_OAUTH_EXPIRES_IN_SECS)
+        );
+        assert_eq!(
+            resolved_oauth_expires_at(None, Some(0), None, now),
+            Some(now + MIN_OAUTH_EXPIRES_IN_SECS)
+        );
+        assert_eq!(
+            resolved_oauth_expires_at(None, Some(i64::MAX), None, now),
+            Some(now + MAX_OAUTH_EXPIRES_IN_SECS)
+        );
+        assert_eq!(
+            resolved_oauth_expires_at(None, None, Some(now + 1800), now),
+            Some(now + 1800)
+        );
+        assert_eq!(
+            resolved_oauth_expires_at(None, None, None, now),
+            Some(now + DEFAULT_OAUTH_EXPIRES_IN_SECS)
+        );
+        assert_eq!(
+            resolved_oauth_expires_at(Some(now - 5), None, None, now),
+            Some(now + MIN_OAUTH_EXPIRES_IN_SECS)
+        );
+    }
+
+    #[test]
+    fn expires_within_treats_unknown_expiry_with_bounded_due_policy() {
+        let now = 1_750_000_000;
+        let cred = OpenAiOAuthCredential {
+            access_token: "tok".into(),
+            refresh_token: "ref".into(),
+            token_url: "https://auth.example.test/token".into(),
+            client_id: "cid".into(),
+            client_secret: String::new(),
+            expires_at: None,
+            refreshed_at: None,
+            token_type: "Bearer".into(),
+            scopes: Vec::new(),
+            account_label: String::new(),
+            workspace_id: String::new(),
+            plan_type: String::new(),
+            account_email: String::new(),
+            account_is_fedramp: false,
+        };
+        assert!(cred.expires_within(now, 60));
+        let fresh = OpenAiOAuthCredential {
+            refreshed_at: Some(now),
+            ..cred.clone()
+        };
+        assert!(!fresh.expires_within(now, 60));
+        let stale = OpenAiOAuthCredential {
+            refreshed_at: Some(now - DEFAULT_OAUTH_EXPIRES_IN_SECS),
+            ..cred
+        };
+        assert!(stale.expires_within(now, 60));
     }
 }

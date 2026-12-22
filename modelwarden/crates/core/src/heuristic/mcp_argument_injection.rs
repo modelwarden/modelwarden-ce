@@ -352,7 +352,9 @@ fn ipv6_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
 
 fn is_metadata_ipv6(v6: Ipv6Addr) -> bool {
     const AWS_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
-    v6 == AWS_IMDS_V6 || ipv6_embedded_ipv4(v6).is_some_and(is_metadata_ipv4)
+    let s = v6.segments();
+    let is_nat64_local = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001;
+    v6 == AWS_IMDS_V6 || is_nat64_local || ipv6_embedded_ipv4(v6).is_some_and(is_metadata_ipv4)
 }
 
 fn is_obfuscated_loopback_ipv6(

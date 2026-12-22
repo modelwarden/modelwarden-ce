@@ -66,6 +66,7 @@ import {
   resolveSettings,
   sessionIdOf,
   textField,
+  trustedForAllow,
   validHookBudget,
   validateDestination,
   writeJson,
@@ -271,6 +272,7 @@ async function main() {
       deadline,
       headers: extraHeaders,
       softRestartRetry: true,
+      filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
       env: process.env,
     });
     response = result.response;

@@ -579,28 +579,35 @@ impl FileScan {
     }
 }
 
-/// The newest complete lines kept for one file, bounded by [`TAIL_BYTES`].
+/// Usage replay scans from byte 0 up to this ceiling (twice the default
+/// 64 MiB `day_cap`) so a capped day plus its 512-byte gap reserve never drops
+/// early records via the audit tail window (R13-C-3).
+const USAGE_DAY_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The newest complete lines kept for one file, bounded by `max_bytes`.
 struct KeptLines {
     lines: VecDeque<Vec<u8>>,
     bytes: u64,
+    max_bytes: u64,
 }
 
 impl KeptLines {
-    fn new() -> Self {
+    fn new(max_bytes: u64) -> Self {
         Self {
             lines: VecDeque::new(),
             bytes: 0,
+            max_bytes,
         }
     }
 
     /// Keep this line, evicting the oldest until the window holds it. Returns
     /// whether anything was dropped.
     fn push(&mut self, line: Vec<u8>) -> bool {
-        if line.len() as u64 > TAIL_BYTES {
+        if line.len() as u64 > self.max_bytes {
             return true;
         }
         let mut dropped = false;
-        while self.bytes + line.len() as u64 > TAIL_BYTES {
+        while self.bytes + line.len() as u64 > self.max_bytes {
             let Some(old) = self.lines.pop_front() else {
                 break;
             };
@@ -634,14 +641,19 @@ struct LineScanner<R> {
 }
 
 impl<R: Read> LineScanner<R> {
+    #[cfg(test)]
     fn new(source: R, skip_to_newline: bool) -> Self {
+        Self::with_max_bytes(source, skip_to_newline, TAIL_BYTES)
+    }
+
+    fn with_max_bytes(source: R, skip_to_newline: bool, max_bytes: u64) -> Self {
         Self {
             source,
             chunk: vec![0u8; CHUNK_BYTES],
             current: Vec::new(),
             overlong: false,
             skip_to_newline,
-            keep: KeptLines::new(),
+            keep: KeptLines::new(max_bytes),
             scan: FileScan {
                 tail_window: skip_to_newline,
                 ..FileScan::default()
@@ -791,10 +803,21 @@ fn scan_to_end<R: Read>(
 /// Open, seek and scan one **plain** day file, all on the calling (blocking)
 /// thread. The read is bounded by the length seen at the open: bytes appended
 /// while the pass runs are not this pass's history.
+#[cfg(test)]
 fn scan_plain(
     path: &Path,
     deadline: Instant,
     snapshot: Option<FileSnapshot>,
+) -> std::io::Result<(FileScan, Vec<Vec<u8>>)> {
+    scan_plain_with_window(path, deadline, snapshot, TAIL_BYTES, false)
+}
+
+fn scan_plain_with_window(
+    path: &Path,
+    deadline: Instant,
+    snapshot: Option<FileSnapshot>,
+    max_kept_bytes: u64,
+    from_start: bool,
 ) -> std::io::Result<(FileScan, Vec<Vec<u8>>)> {
     let handle = open_sensitive_file_sync(path)?;
     let opened = handle.file().metadata()?;
@@ -807,12 +830,16 @@ fn scan_plain(
         ));
     }
     let len = opened.len();
-    let start = len.saturating_sub(TAIL_BYTES);
+    let start = if from_start {
+        0
+    } else {
+        len.saturating_sub(TAIL_BYTES)
+    };
     // Only bytes that existed at the snapshot are this pass's history.
     let end = snapshot.map_or(len, |snapshot| len.min(snapshot.len));
     let mut file = handle.file();
     file.seek(SeekFrom::Start(start))?;
-    let mut scanner = LineScanner::new(file, start > 0);
+    let mut scanner = LineScanner::with_max_bytes(file, start > 0, max_kept_bytes);
     scan_to_end(
         &mut scanner,
         deadline,
@@ -835,18 +862,16 @@ fn scan_plain(
     Ok((scan, lines))
 }
 
-/// Scan one plain usage-journal day file through the same protected open,
-/// identity check and snapshot-length bound as an audit day file. The caller
-/// supplies its own deadline; this never uses the audit pass's timeout or
-/// event budget.
-// Inactive until B3 wires it into startup.
-#[allow(dead_code)]
+/// Scan one plain usage-journal day file from byte 0 through the same
+/// protected open, identity check and snapshot-length bound as an audit day
+/// file, using `USAGE_DAY_MAX_BYTES` so a 64 MiB capped day plus its 512-byte
+/// `day_cap` gap reserve never loses early records (R13-C-3).
 pub(crate) fn scan_usage_day_file(
     path: &Path,
     deadline: Instant,
     snapshot: FileSnapshot,
 ) -> std::io::Result<(FileScan, Vec<Vec<u8>>)> {
-    scan_plain(path, deadline, Some(snapshot))
+    scan_plain_with_window(path, deadline, Some(snapshot), USAGE_DAY_MAX_BYTES, true)
 }
 
 /// Open, decode and scan one **compressed** day file on the calling (blocking)
@@ -2366,6 +2391,34 @@ mod tests {
         );
         assert_eq!(lines, vec![b"line-1".to_vec()]);
         assert!(scan.shrank_below_snapshot);
+    }
+
+    #[test]
+    fn usage_day_scan_keeps_first_line_past_64_mib_gap_reserve() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let name = "usage-2026-11-04.jsonl";
+        let path = dir.path().join(name);
+        let first = b"{\"kind\":\"start\",\"first\":true}\n";
+        let filler = format!("{{\"kind\":\"usage\",\"pad\":\"{}\"}}\n", "x".repeat(4000));
+        let gap = b"{\"kind\":\"gap\",\"reason\":\"day_cap\"}\n";
+        let mut bytes = Vec::with_capacity((TAIL_BYTES as usize) + 4096);
+        bytes.extend_from_slice(first);
+        while bytes.len() <= (TAIL_BYTES as usize) {
+            bytes.extend_from_slice(filler.as_bytes());
+        }
+        bytes.extend_from_slice(gap);
+        crate::sensitive_file::write_protected_file_sync(&path, &bytes).unwrap();
+        let snapshot = capture_usage_snapshot(dir.path(), usage_oldest());
+        let day = *snapshot.get(name).unwrap();
+
+        let (scan, lines) =
+            scan_usage_day_file(&path, Instant::now() + Duration::from_secs(5), day).unwrap();
+        assert!(!scan.tail_window);
+        assert_eq!(
+            lines.first().map(Vec::as_slice),
+            Some(&first[..first.len() - 1])
+        );
+        assert_eq!(lines.last().map(Vec::as_slice), Some(&gap[..gap.len() - 1]));
     }
 
     #[tokio::test]

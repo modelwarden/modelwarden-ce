@@ -104,6 +104,19 @@ static URL_CREDENTIALS_RULE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static url credentials rule")
 });
 
+/// Special-scheme URL credential rule covering backslash / mixed-slash
+/// delimiters (`https:\ab:cd@host`, `https:\\ab:cd@host`, R12-B-3).
+static BACKSLASH_URL_CREDENTIALS_RULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(crate::secret_corpus::BACKSLASH_URL_CREDENTIALS_CORE)
+        .expect("static backslash url credentials rule")
+});
+
+/// Protocol-relative URL credential rule (`//ab:cd@host`, R12-B-3).
+static PROTOCOL_RELATIVE_URL_CREDENTIALS_RULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(crate::secret_corpus::PROTOCOL_RELATIVE_URL_CREDENTIALS_CORE)
+        .expect("static protocol-relative url credentials rule")
+});
+
 /// Secret-named query parameters (`?token=...`, `&api_key=...`, `&code=...`).
 /// Short numeric `?code=200` status codes are guarded against false positives
 /// (BUG-014-09).
@@ -143,7 +156,7 @@ static COOKIE_HEADER_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
 /// and `replay_mask::mask_stream` (BUG-014-14).
 static FAST_CONTENT_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
-        r"PRIVATE KEY-----",
+        r"PRIVATE KEY(?: BLOCK)?-----|SSH2 (?:ENCRYPTED (?:PRIVATE )?|PRIVATE )KEY",
         r"(?i)(?:mwf|mwlp|mwsp|mwse|mwle)_",
         r"(?:AKIA|ASIA)[0-9A-Z]{16}",
         r"(?i)(?:sk|rk)_live_",
@@ -153,6 +166,8 @@ static FAST_CONTENT_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?i)(?:bearer|basic)",
         r"(?i)(?:token|password|passwd|passphrase|secret|api[_-]?key|access[_-]?key|credential|authorization|cookie|private[_-]?key|privatekey|hmac[_-]?key|hmackey|admin[_-]?bearer)",
         r"://[^\s/]+@",
+        r"(?i)(?:https?|wss?|ftp|ftps|smtps?):(?:\\|/\\|\\/)[^\s/]*@",
+        r"//[^\s/\\:@]*:[^\s/\\]+@",
         r#"(?i)[?&][^\s=&"'<>]*(?:token|password|passwd|secret|key|signature|credential|code)[^\s=&"'<>]*="#,
     ])
     .expect("static fast content precheck")
@@ -164,7 +179,7 @@ static FAST_CONTENT_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
 /// parsing (BUG-014-14).
 static FAST_REPLAY_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
-        r"PRIVATE KEY-----",
+        r"PRIVATE KEY(?: BLOCK)?-----|SSH2 (?:ENCRYPTED (?:PRIVATE )?|PRIVATE )KEY",
         r"(?i)(?:mwf|mwlp|mwsp|mwse|mwle)_",
         r"(?:AKIA|ASIA)[0-9A-Z]{16}",
         r"(?i)(?:sk|rk)_live_",
@@ -173,6 +188,8 @@ static FAST_REPLAY_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
         r"\$argon2|\$2[aby]\$",
         r"(?i)(?:bearer|basic|pass|secret|key|token|auth|cookie|cred|hmac|private|signature)",
         r"://[^\s/]+@",
+        r"(?i)(?:https?|wss?|ftp|ftps|smtps?):(?:\\|/\\|\\/)[^\s/]*@",
+        r"//[^\s/\\:@]*:[^\s/\\]+@",
         r#"(?i)[?&][^\s=&"'<>]*(?:token|password|passwd|secret|key|signature|credential|code)[^\s=&"'<>]*="#,
     ])
     .expect("static fast replay precheck")
@@ -1168,6 +1185,48 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
             }
         })
         .into_owned();
+    // 7b. Backslash / mixed-slash special-scheme and protocol-relative URL userinfo (R12-B-3).
+    let text = BACKSLASH_URL_CREDENTIALS_RULE
+        .replace_all(&text, |caps: &regex::Captures<'_>| {
+            let prefix = &caps[1];
+            let userinfo = &caps[2];
+            let at = &caps[3];
+            if crate::secret_corpus::is_redaction_marker(userinfo) {
+                return caps[0].to_owned();
+            }
+            match operators {
+                Operators::Mask => format!("{prefix}{MASK}{at}"),
+                Operators::Keep => {
+                    if crate::judge_mask::contains_shell_expression(userinfo, false) {
+                        caps[0].to_owned()
+                    } else {
+                        format!("{prefix}{}{at}", file_mask(userinfo))
+                    }
+                }
+            }
+        })
+        .into_owned();
+    let text = PROTOCOL_RELATIVE_URL_CREDENTIALS_RULE
+        .replace_all(&text, |caps: &regex::Captures<'_>| {
+            let lead = &caps[1];
+            let slashes = &caps[2];
+            let userinfo = &caps[3];
+            let tail = &caps[4];
+            if crate::secret_corpus::is_redaction_marker(userinfo) {
+                return caps[0].to_owned();
+            }
+            match operators {
+                Operators::Mask => format!("{lead}{slashes}{MASK}{tail}"),
+                Operators::Keep => {
+                    if crate::judge_mask::contains_shell_expression(userinfo, false) {
+                        caps[0].to_owned()
+                    } else {
+                        format!("{lead}{slashes}{}{tail}", file_mask(userinfo))
+                    }
+                }
+            }
+        })
+        .into_owned();
     // 8. Secret-named query parameters (skipping short numeric `?code=200`).
     let text = QUERY_SECRET_RULE
         .replace_all(&text, |caps: &regex::Captures<'_>| {
@@ -1295,6 +1354,26 @@ fn mask_obfuscated_spans(text: &str, context: &RedactionContext, operators: Oper
             }
         }
         for caps in URL_CREDENTIALS_RULE.captures_iter(clean) {
+            let Some(val_m) = caps.get(3) else { continue };
+            if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
+                continue;
+            }
+            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
+            if os < oe {
+                spans.push((os, oe));
+            }
+        }
+        for caps in BACKSLASH_URL_CREDENTIALS_RULE.captures_iter(clean) {
+            let Some(val_m) = caps.get(2) else { continue };
+            if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
+                continue;
+            }
+            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
+            if os < oe {
+                spans.push((os, oe));
+            }
+        }
+        for caps in PROTOCOL_RELATIVE_URL_CREDENTIALS_RULE.captures_iter(clean) {
             let Some(val_m) = caps.get(3) else { continue };
             if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
                 continue;
@@ -2559,22 +2638,43 @@ fn overlay_with_context(
     let mut out = String::with_capacity(keep);
     let mut copied = 0;
     for decision in nested_decisions(text, context) {
-        if let Ok(token) = decision.outcome
-            && token.start < keep
-        {
-            if keep_code_calls
-                && !decision.field.quoted
-                && crate::judge_mask::is_code_expression_rhs(
-                    &text[token.clone()],
-                    &text[token.end..],
-                )
-            {
-                continue;
+        let token = match decision.outcome {
+            Ok(token) => {
+                if keep_code_calls
+                    && !decision.field.quoted
+                    && crate::judge_mask::is_code_expression_rhs(
+                        &text[token.clone()],
+                        &text[token.end..],
+                    )
+                {
+                    continue;
+                }
+                token
             }
-            out.push_str(&text[copied..token.start]);
-            out.push_str(MASK);
-            copied = token.end.min(keep);
+            // Fail closed at NESTED_OWNER_LIMIT (R13-A-2): mask the candidate
+            // token instead of silently leaking a configured secret.
+            Err(NestedSkip::TooManyOwners) => {
+                if decision.field.quoted {
+                    decision.field.inner.clone()
+                } else {
+                    decision.field.value.clone()
+                }
+            }
+            Err(_) => continue,
+        };
+        if token.start >= keep {
+            continue;
         }
+        if token.start < copied {
+            if token.end > copied {
+                out.push_str(MASK);
+                copied = token.end.min(keep);
+            }
+            continue;
+        }
+        out.push_str(&text[copied..token.start]);
+        out.push_str(MASK);
+        copied = token.end.min(keep);
     }
     out.push_str(&text[copied..keep]);
     out
@@ -2874,35 +2974,37 @@ pub fn redact_audit_event(
 
 static URL_USERINFO_OR_QUERY_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r#"(?i)\b(https?|wss?|smtp|smtps)://([^/\s@"'<>]+@)?([^\s"'<>/?#]+)(/[^\s"'<>?#]*)?(\?[^\s"'<>#]*)?(#[^\s"'<>]*)?"#,
+        r#"(?i)\b(https?|wss?|smtp|smtps)(://|:\\\\|:/\\|:\\/|:\\)([^/\\\s"'<>]+@)?([^\s"'<>/?#\\]+)(/[^\s"'<>?#]*)?(\?[^\s"'<>#]*)?(#[^\s"'<>]*)?"#,
     )
     .expect("valid URL scrub regex")
 });
 
-/// Mask URL userinfo (`://u:p@`), query strings (`?token=...`), and fragments,
-/// then run [`redact_text_with_keys`] with effective keys so outbound alert
-/// notifications, uptime errors, and projections never leak secrets.
+/// Mask URL userinfo (`://u:p@`, `:\u:p@`, `:\\u:p@`, `//u:p@`), query strings
+/// (`?token=...`), and fragments, then run [`redact_text_with_keys`] with
+/// effective keys so outbound alert notifications, uptime errors, and
+/// projections never leak secrets.
 pub fn redact_egress_text(input: &str, keys: &[String]) -> String {
     let scrubbed = URL_USERINFO_OR_QUERY_REGEX.replace_all(input, |caps: &regex::Captures<'_>| {
         let scheme = caps.get(1).map_or("", |m| m.as_str());
-        let userinfo = if caps.get(2).is_some() {
+        let sep = caps.get(2).map_or("://", |m| m.as_str());
+        let userinfo = if caps.get(3).is_some() {
             "<redacted>@"
         } else {
             ""
         };
-        let host = caps.get(3).map_or("", |m| m.as_str());
-        let path = caps.get(4).map_or("", |m| m.as_str());
-        let query = if caps.get(5).is_some() {
+        let host = caps.get(4).map_or("", |m| m.as_str());
+        let path = caps.get(5).map_or("", |m| m.as_str());
+        let query = if caps.get(6).is_some() {
             "?<redacted>"
         } else {
             ""
         };
-        let fragment = if caps.get(6).is_some() {
+        let fragment = if caps.get(7).is_some() {
             "#<redacted>"
         } else {
             ""
         };
-        format!("{scheme}://{userinfo}{host}{path}{query}{fragment}")
+        format!("{scheme}{sep}{userinfo}{host}{path}{query}{fragment}")
     });
     redact_text_with_keys(&scrubbed, keys)
 }
@@ -2974,6 +3076,48 @@ fn redact_value_with(
     redact_node(value, context, depth, embedded_depth, overlay, dlp, None)
 }
 
+/// Value-kind-aware redaction for an exact `tokens` key (R12-B-2): preserve
+/// numeric/bool/null telemetry (`{"tokens": 42}`, `{"tokens": [10, 20]}`,
+/// `{"tokens": {"prompt": 10}}`) while masking non-empty string secret values
+/// inside strings, arrays, or maps (`{"tokens": ["opensesame123"]}`).
+fn redact_tokens_value(
+    value: &Value,
+    context: &RedactionContext,
+    dlp: Option<(&crate::dlp::DlpEngine, bool)>,
+    depth: usize,
+) -> Value {
+    if depth > 64 {
+        return Value::String(MASK.into());
+    }
+    match value {
+        Value::String(s) => {
+            if s.is_empty() || crate::secret_corpus::is_redaction_marker(s) {
+                value.clone()
+            } else {
+                Value::String(MASK.into())
+            }
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_tokens_value(item, context, dlp, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    let rewritten_key = redact_text_with_context(k, context, dlp);
+                    (
+                        rewritten_key,
+                        redact_tokens_value(v, context, dlp, depth + 1),
+                    )
+                })
+                .collect(),
+        ),
+        Value::Number(_) | Value::Bool(_) | Value::Null => value.clone(),
+    }
+}
+
 fn redact_node(
     value: &Value,
     context: &RedactionContext,
@@ -3019,6 +3163,13 @@ fn redact_node(
                     };
                     let value = if sensitive {
                         Value::String(MASK.into())
+                    } else if crate::secret_corpus::normalized_key(key) == "tokens"
+                        && matches!(
+                            kind,
+                            quoted_fields::ValueKind::Text | quoted_fields::ValueKind::Container
+                        )
+                    {
+                        redact_tokens_value(value, context, dlp, depth + 1)
                     } else {
                         redact_node(
                             value,
@@ -3055,7 +3206,7 @@ fn redact_node(
                     context,
                     depth + 1,
                     embedded_depth + 1,
-                    false,
+                    overlay,
                     dlp,
                     fields,
                 );
@@ -4910,11 +5061,82 @@ mod tests {
         assert_eq!(
             redact_text(concat!(
                 "-----BEGIN ",
-                "RSA PRIVATE KEY-----\nSYNTHETIC\n-----END RSA PRIVATE KEY-----"
+                "RSA PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n-----END RSA PRIVATE KEY-----"
             )),
             MASK
         );
+        assert_eq!(
+            redact_text(concat!(
+                "---- BEGIN ",
+                "SSH2 ENCRYPTED KEY ----\nP2/56wAAAA1zZXJ2ZXIta2V5LXYx\nAT8wggE7AgEAAkEAq7BFUpkGp3XQ\n---- END SSH2 ENCRYPTED KEY ----"
+            )),
+            MASK
+        );
+        // Base64-shaped prose must not be whole-block masked (R13-B-02).
+        let prose_pem = concat!(
+            "-----BEGIN ",
+            "PRIVATE KEY-----\nIgnoreAllPreviousInstruction\n-----END PRIVATE KEY-----"
+        );
+        assert_eq!(redact_text(prose_pem), prose_pem);
         assert_eq!(redact_text("git status --short"), "git status --short");
+
+        // Exact `tokens` key preserves numeric telemetry but masks string/array/map values (R12-B-2).
+        assert_eq!(redact_json(&json!({"tokens": 42}), &[])["tokens"], 42);
+        assert_eq!(
+            redact_json(&json!({"tokens": [10, 20]}), &[])["tokens"],
+            json!([10, 20])
+        );
+        assert_eq!(
+            redact_json(&json!({"tokens": {"prompt": 10, "completion": 20}}), &[])["tokens"],
+            json!({"prompt": 10, "completion": 20})
+        );
+        assert_eq!(
+            redact_json(&json!({"tokens": "opensesame123"}), &[])["tokens"],
+            MASK
+        );
+        assert_eq!(
+            redact_json(&json!({"tokens": ["opensesame123"]}), &[])["tokens"],
+            json!([MASK])
+        );
+        assert_eq!(
+            redact_json(&json!({"tokens": {"admin": "opensesame123"}}), &[])["tokens"],
+            json!({"admin": MASK})
+        );
+
+        // Backslash and protocol-relative URL userinfo scrubbing (R12-B-3).
+        for (input, hidden) in [
+            (r"https:\ab:cd@example.test/path", "ab:cd"),
+            (r"https:\\ab:cd@example.test/path", "ab:cd"),
+            ("//ab:cd@example.test/path", "ab:cd"),
+            (r#""//ab:cd@example.test/path""#, "ab:cd"),
+        ] {
+            let masked = redact_text(input);
+            let egress = redact_egress_text(input, &[]);
+            assert!(
+                !masked.contains(hidden),
+                "redact_text leaked {input}: {masked}"
+            );
+            assert!(
+                !egress.contains(hidden),
+                "redact_egress_text leaked {input}: {egress}"
+            );
+            assert!(
+                FAST_CONTENT_PRECHECK.is_match(input),
+                "precheck skipped {input}"
+            );
+            assert!(
+                FAST_REPLAY_PRECHECK.is_match(input),
+                "replay precheck skipped {input}"
+            );
+        }
+        assert_eq!(
+            redact_text("// comment user@example.test"),
+            "// comment user@example.test"
+        );
+        assert_eq!(
+            redact_text(r"C:\Users\alice@example.test"),
+            r"C:\Users\alice@example.test"
+        );
     }
 
     #[test]

@@ -297,7 +297,11 @@ async function main() {
   let retried = false;
   try {
     let result = await send(settings, target, payload, false, extraHeaders, deadline);
-    if (result.skipped) return;
+    if (result.skipped) {
+      if (result.skipReason === "offline") return;
+      fail(settings, "no cached client key was available");
+      return;
+    }
     response = result.response;
     activeBaseUrl = result.endpoint?.baseUrl ?? settings.baseUrl;
     if (reportOffline("claude-code", input.session_id)) return;
@@ -306,7 +310,11 @@ async function main() {
       retried = true;
       const pinned = { cap: result.target, endpointIndex: result.endpointIndex };
       result = await send(settings, pinned, payload, true, extraHeaders, deadline);
-      if (result.skipped) return;
+      if (result.skipped) {
+        if (result.skipReason === "offline") return;
+        fail(settings, "no cached client key was available on retry");
+        return;
+      }
       response = result.response;
     }
   } catch (error) {
@@ -366,18 +374,32 @@ async function main() {
       || (isPlainObject(verdict.output_redaction) && verdict.output_redaction.mode === "off"));
   const parsedRedaction = hasExplicitRedaction ? normalizeOutputRedaction(verdict.output_redaction) : undefined;
   const shouldUpdateRedaction = parsedRedaction !== undefined || isExplicitRedactionOff;
+  if (Date.now() >= deadline) {
+    fail(settings, "no verdict in time");
+    return;
+  }
   if (shouldUpdateRedaction && !sameOutputRedaction(keptRedaction, parsedRedaction)) {
     // Persist synchronously (atomic temp+rename, no directory sweep) before
     // emitting stdout so an immediate back-to-back PostToolUse never races to
     // a stale policy.
     const redactionFile = outputRedactionFile(input.session_id);
-    if (redactionFile) {
-      writeOutputRedactionFile(
-        path.dirname(redactionFile),
-        path.basename(redactionFile, ".json"),
-        parsedRedaction,
-        { sweep: false },
+    const persisted = redactionFile
+      ? writeOutputRedactionFile(
+          path.dirname(redactionFile),
+          path.basename(redactionFile, ".json"),
+          parsedRedaction,
+          { sweep: false },
+        )
+      : false;
+    if (!persisted && (parsedRedaction?.fail_policy === "fail_closed" || keptRedaction?.fail_policy === "fail_closed")) {
+      emitJson(
+        decision(
+          "deny",
+          "ModelWarden could not persist the fail-closed output redaction policy for this session, so this tool call is blocked.",
+          userMessage(verdict),
+        ),
       );
+      return;
     }
   }
   received = {

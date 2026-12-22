@@ -22,7 +22,8 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" permission-request",
-            "timeout": 600
+            "timeout": 600,
+            "onFailure": "block"
           }
         ]
       }
@@ -86,7 +87,8 @@
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.sh\" prompt-expansion",
             "statusMessage": "ModelWarden: switching this session's mode",
-            "timeout": 15
+            "timeout": 15,
+            "onFailure": "block"
           }
         ]
       }

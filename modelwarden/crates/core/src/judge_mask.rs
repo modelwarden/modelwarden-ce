@@ -28,7 +28,8 @@ use serde_json::Value;
 use crate::dlp::{DlpCategory, DlpEngine};
 use crate::private_key_block::{PemMaskStyle, mask_private_key_blocks};
 use crate::secret_corpus::{
-    CANONICAL_TOKEN_RULES, CleanScanView, GENERIC_URL_CREDENTIALS_CORE, PASSWORD_HASH_RE,
+    BACKSLASH_URL_CREDENTIALS_CORE, CANONICAL_TOKEN_RULES, CleanScanView,
+    GENERIC_URL_CREDENTIALS_CORE, PASSWORD_HASH_RE, PROTOCOL_RELATIVE_URL_CREDENTIALS_CORE,
     contains_canonical_secret, is_credential_like_scheme_value, is_excluded_judge_name,
     is_plausible_sk_token, is_python_raw_regex_literal, is_redaction_marker,
     is_scheme_regex_or_placeholder, key_segments, looks_like_path_or_url, matches_configured_key,
@@ -989,6 +990,15 @@ static URL_CREDENTIALS: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static url credentials")
 });
 
+static BACKSLASH_URL_CREDENTIALS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(BACKSLASH_URL_CREDENTIALS_CORE).expect("static backslash url credentials")
+});
+
+static PROTOCOL_RELATIVE_URL_CREDENTIALS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(PROTOCOL_RELATIVE_URL_CREDENTIALS_CORE)
+        .expect("static protocol-relative url credentials")
+});
+
 /// Secret-named query parameters. A value reads a backslash run with the
 /// character after it or not at all, so inside a JSON string it ends before the
 /// string's escaped quote (review #27611).
@@ -1481,6 +1491,37 @@ fn mask_judged_text_at(
     let text = URL_CREDENTIALS
         .replace_all(&text, |caps: &Captures| {
             // The user info up to the last `@` goes; scheme, `@`, and host stay.
+            let userinfo = &caps[3];
+            if contains_shell_expression(userinfo, false) || is_redaction_marker(userinfo) {
+                caps[0].to_string()
+            } else {
+                format!(
+                    "{}{}{}{}",
+                    &caps[1],
+                    &caps[2],
+                    mask_scalar_preserving_ops(userinfo),
+                    &caps[4]
+                )
+            }
+        })
+        .into_owned();
+    let text = BACKSLASH_URL_CREDENTIALS
+        .replace_all(&text, |caps: &Captures| {
+            let userinfo = &caps[2];
+            if contains_shell_expression(userinfo, false) || is_redaction_marker(userinfo) {
+                caps[0].to_string()
+            } else {
+                format!(
+                    "{}{}{}",
+                    &caps[1],
+                    mask_scalar_preserving_ops(userinfo),
+                    &caps[3]
+                )
+            }
+        })
+        .into_owned();
+    let text = PROTOCOL_RELATIVE_URL_CREDENTIALS
+        .replace_all(&text, |caps: &Captures| {
             let userinfo = &caps[3];
             if contains_shell_expression(userinfo, false) || is_redaction_marker(userinfo) {
                 caps[0].to_string()
@@ -2061,6 +2102,21 @@ mod tests {
             assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
         }
         assert!(rendered.contains("&"), "shell operator kept: {rendered}");
+        for (input, hidden) in [
+            (r"curl https:\ab:cd@example.test/x", "ab:cd"),
+            (r"curl https:\\ab:cd@example.test/x", "ab:cd"),
+            (r#"fetch("//ab:cd@example.test/x")"#, "ab:cd"),
+        ] {
+            let masked_url = mask_judged_text(input, &[], &DlpEngine::empty());
+            assert!(
+                !masked_url.contains(hidden) && masked_url.contains("@example.test/x"),
+                "{input} -> {masked_url}"
+            );
+        }
+        assert_eq!(
+            mask_judged_text("// comment user@example.test", &[], &DlpEngine::empty()),
+            "// comment user@example.test"
+        );
         assert!(
             rendered.contains("db.example.test/app"),
             "host kept: {rendered}"

@@ -271,13 +271,35 @@ def _regular_file(path: Path, *, missing_ok: bool = False) -> os.stat_result | N
 
 
 def _read_bounded(path: Path, limit: int, *, missing_ok: bool = False) -> bytes | None:
-    if _regular_file(path, missing_ok=missing_ok) is None:
-        return None
+    # R8-47: single O_NOFOLLOW open + fstat instead of lstat-then-open pathname race.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        with path.open("rb") as handle:
-            value = handle.read(limit + 1)
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise _error("filesystem_error", "required managed file is missing") from None
+    except OSError as exc:
+        raise _error("filesystem_error", "managed file is unavailable") from exc
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise _error("filesystem_error", "managed path must be a regular file")
+        chunks = []
+        remaining = limit + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        value = b"".join(chunks)
+    except ControllerError:
+        raise
     except OSError as exc:
         raise _error("filesystem_error", "managed file could not be read") from exc
+    finally:
+        os.close(fd)
     if len(value) > limit:
         raise _error("filesystem_error", "managed file exceeds its size bound")
     return value
@@ -505,6 +527,17 @@ def _open_lock(path: Path, *, blocking: bool, deadline: float | None = None) -> 
             os.close(descriptor)
             raise _error("coordination_error", "refresh lock is unavailable") from exc
         if taken:
+            # R8-47: verify lock pathname still refers to the same inode we locked.
+            try:
+                current = os.lstat(path)
+            except OSError:
+                _unlock(descriptor)
+                os.close(descriptor)
+                return None
+            if current.st_dev != metadata.st_dev or current.st_ino != metadata.st_ino:
+                _unlock(descriptor)
+                os.close(descriptor)
+                return None
             return descriptor
         os.close(descriptor)
         return None
@@ -518,6 +551,25 @@ def _open_lock(path: Path, *, blocking: bool, deadline: float | None = None) -> 
             os.close(descriptor)
             raise _error("coordination_error", "refresh lock is unavailable") from exc
         if taken:
+            # R8-47: verify lock pathname still refers to the same inode we locked.
+            try:
+                current = os.lstat(path)
+            except OSError:
+                _unlock(descriptor)
+                os.close(descriptor)
+                raise _error("coordination_error", "refresh lock changed during acquisition") from None
+            if current.st_dev != metadata.st_dev or current.st_ino != metadata.st_ino:
+                _unlock(descriptor)
+                os.close(descriptor)
+                if time.monotonic() >= lock_deadline:
+                    raise _error("coordination_error", "refresh lock changed during acquisition")
+                descriptor = os.open(path, flags, 0o600)
+                metadata = os.fstat(descriptor)
+                if not stat.S_ISREG(metadata.st_mode):
+                    os.close(descriptor)
+                    raise _error("coordination_error", "refresh lock is not a regular file")
+                _set_private_mode(descriptor, 0o600)
+                continue
             return descriptor
         if time.monotonic() >= lock_deadline:
             os.close(descriptor)
@@ -2629,80 +2681,77 @@ def uninstall(*, codex_home: str | Path | None = None, deadline: float | None = 
     _refuse_on_windows("uninstall")
     paths = _paths(codex_home)
     _check_deadline(deadline)
-    # Hooks mode needs no profile: remove its trust block and state whatever else exists.
-    # A failure here (an unreadable or conflicting config.toml, a damaged block, a
-    # state file that is not ours) is surfaced: uninstalling must not report success
-    # while a trusted hook may remain.
+    profile_removed = False
+    if _regular_file(paths.state, missing_ok=True) is not None:
+        with _locked(paths, deadline=deadline):
+            _check_deadline(deadline)
+            state = _read_state(paths, required=False, migrate=False, deadline=deadline)
+            if state is not None:
+                if state.get("schema_version") in {LEGACY_SCHEMA_VERSION, GLOBAL_SCHEMA_VERSION}:
+                    state = _migrate_global_locked(paths, state, deadline=deadline)
+                if state.get("active") is True:
+                    _deactivate_locked(paths, state, deadline=deadline)
+                    state = _read_state(paths, required=True, migrate=False, deadline=deadline)
+                    assert state is not None
+                if state.get("active") is True:
+                    raise _error("config_conflict", "ModelWarden remained active during uninstall; retry the request")
+                raw_config, _text, _parsed, _block = _profile_state_valid(paths, state)
+                owned_backups = _owned_backup_paths(paths, state)
+                snapshots = {
+                    paths.config: _snapshot_file(paths.config, 4 * 1024 * 1024),
+                    paths.credential: _snapshot_file(paths.credential, MAX_CREDENTIAL_BYTES),
+                    paths.auth_helper: _snapshot_file(paths.auth_helper, len(AUTH_HELPER) + 4096),
+                    paths.catalog: _snapshot_file(paths.catalog, CATALOG.MAX_RESPONSE_BYTES),
+                    paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
+                }
+                backup_limits = {
+                    paths.config: 4 * 1024 * 1024,
+                    paths.root_config: 4 * 1024 * 1024,
+                    paths.catalog: CATALOG.MAX_RESPONSE_BYTES,
+                }
+                for backup in owned_backups:
+                    target = next(
+                        (path for path in backup_limits if backup.name.startswith(f"{path.name}.bak-") and backup.parent == path.parent),
+                        None,
+                    )
+                    if target is None:
+                        raise _error("state_error", "ModelWarden Codex backup ownership state is invalid")
+                    snapshots[backup] = _snapshot_file(backup, backup_limits[target])
+                backup_snapshots = _backup_snapshot(paths.config, paths.root_config, paths.catalog)
+                _require_config_unchanged(paths, raw_config)
+                published: dict[Path, FileSnapshot] = {}
+                remove_targets = [paths.config, paths.credential, paths.auth_helper, paths.catalog, paths.state, *owned_backups]
+                desired = {
+                    path: FileSnapshot(existed=False, content=b"", mode=0o600)
+                    for path in remove_targets
+                }
+                try:
+                    _check_deadline(deadline)
+                    for path in remove_targets:
+                        _check_deadline(deadline)
+                        _remove_regular_file(path, expected=snapshots[path])
+                        _capture_published(
+                            published,
+                            path,
+                            backup_limits.get(path, MAX_STATE_BYTES if path == paths.state else MAX_CREDENTIAL_BYTES),
+                        )
+                    _check_deadline(deadline)
+                except ControllerError as original_error:
+                    try:
+                        _restore_snapshots(
+                            snapshots,
+                            preserve_backups=backup_snapshots,
+                            published=published,
+                            desired=desired,
+                        )
+                    except ControllerError as rollback_error:
+                        raise rollback_error from original_error
+                    raise
+                profile_removed = True
+    # R8-48: validate/remove profile BEFORE disabling hooks so a profile error never leaves hooks disabled.
     hooks_removed = hooks_disable(codex_home=codex_home, deadline=deadline)["removed"]
-    if _regular_file(paths.state, missing_ok=True) is None:
+    if not profile_removed:
         return _with_hooks_removed({"ok": True, "action": "uninstall", "installed": False}, hooks_removed)
-    with _locked(paths, deadline=deadline):
-        _check_deadline(deadline)
-        state = _read_state(paths, required=False, migrate=False, deadline=deadline)
-        if state is None:
-            return _with_hooks_removed({"ok": True, "action": "uninstall", "installed": False}, hooks_removed)
-        if state.get("schema_version") in {LEGACY_SCHEMA_VERSION, GLOBAL_SCHEMA_VERSION}:
-            state = _migrate_global_locked(paths, state, deadline=deadline)
-        if state.get("active") is True:
-            _deactivate_locked(paths, state, deadline=deadline)
-            state = _read_state(paths, required=True, migrate=False, deadline=deadline)
-            assert state is not None
-        if state.get("active") is True:
-            raise _error("config_conflict", "ModelWarden remained active during uninstall; retry the request")
-        raw_config, _text, _parsed, _block = _profile_state_valid(paths, state)
-        owned_backups = _owned_backup_paths(paths, state)
-        snapshots = {
-            paths.config: _snapshot_file(paths.config, 4 * 1024 * 1024),
-            paths.credential: _snapshot_file(paths.credential, MAX_CREDENTIAL_BYTES),
-            paths.auth_helper: _snapshot_file(paths.auth_helper, len(AUTH_HELPER) + 4096),
-            paths.catalog: _snapshot_file(paths.catalog, CATALOG.MAX_RESPONSE_BYTES),
-            paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
-        }
-        backup_limits = {
-            paths.config: 4 * 1024 * 1024,
-            paths.root_config: 4 * 1024 * 1024,
-            paths.catalog: CATALOG.MAX_RESPONSE_BYTES,
-        }
-        for backup in owned_backups:
-            target = next(
-                (path for path in backup_limits if backup.name.startswith(f"{path.name}.bak-") and backup.parent == path.parent),
-                None,
-            )
-            if target is None:
-                raise _error("state_error", "ModelWarden Codex backup ownership state is invalid")
-            snapshots[backup] = _snapshot_file(backup, backup_limits[target])
-        backup_snapshots = _backup_snapshot(paths.config, paths.root_config, paths.catalog)
-        _require_config_unchanged(paths, raw_config)
-        published: dict[Path, FileSnapshot] = {}
-        remove_targets = [paths.config, paths.credential, paths.auth_helper, paths.catalog, paths.state, *owned_backups]
-        desired = {
-            path: FileSnapshot(existed=False, content=b"", mode=0o600)
-            for path in remove_targets
-        }
-        try:
-            _check_deadline(deadline)
-            # The dedicated profile is plugin-owned.  Removing it after the
-            # ownership/hash check cannot affect native config or cache bytes.
-            for path in remove_targets:
-                _check_deadline(deadline)
-                _remove_regular_file(path, expected=snapshots[path])
-                _capture_published(
-                    published,
-                    path,
-                    backup_limits.get(path, MAX_STATE_BYTES if path == paths.state else MAX_CREDENTIAL_BYTES),
-                )
-            _check_deadline(deadline)
-        except ControllerError as original_error:
-            try:
-                _restore_snapshots(
-                    snapshots,
-                    preserve_backups=backup_snapshots,
-                    published=published,
-                    desired=desired,
-                )
-            except ControllerError as rollback_error:
-                raise rollback_error from original_error
-            raise
     return _with_hooks_removed(
         {
             "ok": True,
@@ -2925,20 +2974,22 @@ def _hook_trust_current(entry: Any, fields: Mapping[str, str] | None) -> bool:
 
 
 def _find_codex_binary(explicit: str | None) -> str:
-    candidates = [explicit, os.environ.get("MODELWARDEN_CODEX_BIN")]
-    for candidate in candidates:
-        if candidate:
-            path = Path(candidate).expanduser()
-            if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
-                raise _error("codex_not_found", "codex_bin must be the absolute path of an executable Codex binary")
-            return str(path)
+    # R7-6: reject untrusted caller-supplied codex_bin; only operator env or PATH.
+    if explicit:
+        raise _error("invalid_arguments", "caller-supplied codex_bin is not allowed; configure MODELWARDEN_CODEX_BIN")
+    env_bin = os.environ.get("MODELWARDEN_CODEX_BIN")
+    if env_bin:
+        path = Path(env_bin).expanduser()
+        if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+            raise _error("codex_not_found", "MODELWARDEN_CODEX_BIN must be the absolute path of an executable Codex binary")
+        return str(path)
     from shutil import which
 
     found = which("codex")
     if not found:
         raise _error(
             "codex_not_found",
-            "the Codex binary is not on PATH; pass codex_bin (the full path of the codex executable)",
+            "the Codex binary is not on PATH; configure MODELWARDEN_CODEX_BIN",
         )
     return found
 
@@ -2980,38 +3031,43 @@ def _hooks_list_via_app_server(codex_bin: str, codex_home: Path, cwd: str, timeo
         # deadline. Waiting only when no complete line is buffered avoids that.
         stdout_fd = process.stdout.fileno()
         pending = bytearray()
+        total_bytes = 0
 
-        def read_line() -> str:
+        def read_line() -> bytes:
+            nonlocal total_bytes
             while True:
                 newline = pending.find(b"\n")
                 if newline >= 0:
                     line = bytes(pending[: newline + 1])
                     del pending[: newline + 1]
-                    return line.decode("utf-8", "replace")
-                if len(pending) > HOOKS_MAX_LIST_BYTES:
+                    return line
+                if total_bytes > HOOKS_MAX_LIST_BYTES or len(pending) > HOOKS_MAX_LIST_BYTES:
                     raise _error("codex_unavailable", "the Codex app-server answer is too large")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(remaining):
                     raise _error("timeout", "the Codex app-server did not answer hooks/list in time")
                 chunk = os.read(stdout_fd, 65536)
                 if not chunk:
-                    # End of output: a final line without a newline still counts.
                     rest = bytes(pending)
                     pending.clear()
-                    return rest.decode("utf-8", "replace")
+                    return rest
+                total_bytes += len(chunk)
+                if total_bytes > HOOKS_MAX_LIST_BYTES:
+                    raise _error("codex_unavailable", "the Codex app-server answer is too large")
                 pending.extend(chunk)
 
         def read_response(wanted: int) -> dict[str, Any]:
+            # R7-14: enforce HOOKS_MAX_LIST_BYTES as raw bytes before decoding.
             received = 0
             while True:
-                line = read_line()
-                if not line:
+                raw_line = read_line()
+                if not raw_line:
                     raise _error("codex_unavailable", "the Codex app-server closed before answering hooks/list")
-                received += len(line)
+                received += len(raw_line)
                 if received > HOOKS_MAX_LIST_BYTES:
                     raise _error("codex_unavailable", "the Codex app-server answer is too large")
                 try:
-                    message = json.loads(line)
+                    message = json.loads(raw_line.decode("utf-8", "replace"))
                 except ValueError:
                     continue
                 if isinstance(message, dict) and message.get("id") == wanted:
@@ -3374,10 +3430,26 @@ def hooks_mode(
     }
 
 
+def _is_loopback_host(hostname: str) -> bool:
+    host = hostname.lower().strip("[]").rstrip(".")
+    if host in {"localhost", "::1"}:
+        return True
+    parts = host.split(".")
+    if (
+        len(parts) == 4
+        and all(re.fullmatch(r"0|[1-9][0-9]{0,2}", p) and int(p) <= 255 for p in parts)
+        and parts[0] == "127"
+    ):
+        return True
+    return False
+
+
 def _validate_hooks_base_url(value: str) -> str:
     parts = urlsplit(value)
     if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
         raise _error("invalid_arguments", "the ModelWarden proxy address is not a plain http(s) URL")
+    if parts.scheme == "http" and not _is_loopback_host(parts.hostname):
+        raise _error("invalid_arguments", "non-loopback ModelWarden proxy addresses must use https://")
     base = value.rstrip("/")
     return base[:-3] if base.endswith("/v1") else base
 
@@ -3508,13 +3580,28 @@ def _plugin_files(root: Path) -> dict[str, str]:
         for name in sorted(filenames):
             path = here / name
             relative = path.relative_to(root).as_posix()
-            info = os.lstat(path)
-            if not stat.S_ISREG(info.st_mode):
-                raise _error("hooks_unverified", f"the installed plugin has a link or special file: {relative}")
-            total += info.st_size
-            if len(files) >= PLUGIN_ROOT_MAX_FILES or total > PLUGIN_ROOT_MAX_BYTES:
-                raise _error("hooks_unverified", "the installed plugin folder is larger than any ModelWarden package")
-            files[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+            # R8-47: single O_NOFOLLOW open + fstat instead of lstat-then-read_bytes race.
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise _error("hooks_unverified", f"the installed plugin has a link or special file: {relative}")
+                total += info.st_size
+                if len(files) >= PLUGIN_ROOT_MAX_FILES or total > PLUGIN_ROOT_MAX_BYTES:
+                    raise _error("hooks_unverified", "the installed plugin folder is larger than any ModelWarden package")
+                digest = hashlib.sha256()
+                read_bytes_count = 0
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    read_bytes_count += len(chunk)
+                    if read_bytes_count > PLUGIN_ROOT_MAX_BYTES:
+                        raise _error("hooks_unverified", "the installed plugin folder is larger than any ModelWarden package")
+                    digest.update(chunk)
+                files[relative] = digest.hexdigest()
+            finally:
+                os.close(fd)
     return files
 
 
@@ -3576,6 +3663,8 @@ def _served_plugin_digest(base: str, key: str | None, timeout: float) -> dict[st
     connection_class = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
     headers = {"Accept": "application/json", "Connection": "close"}
     if key is not None:
+        if target.scheme == "http" and not _is_loopback_host(target.hostname or ""):
+            raise _error("invalid_arguments", "refusing to send client credential over plaintext non-loopback HTTP")
         headers["Authorization"] = f"Bearer {key}"
     connection = connection_class(target.hostname, port, timeout=timeout)
     try:

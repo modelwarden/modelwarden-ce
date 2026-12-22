@@ -126,6 +126,16 @@ const EXTRA_SECRET_RULES: &[(&str, &str, usize)] = &[
         r#"(?i)\b[A-Za-z][A-Za-z0-9+.-]*://([^\s/"'<>?#]*:[^\s/"'<>?#]+)@"#,
         1,
     ),
+    (
+        "url_credentials_backslash",
+        crate::secret_corpus::BACKSLASH_URL_CREDENTIALS_CORE,
+        2,
+    ),
+    (
+        "url_credentials_protocol_relative",
+        crate::secret_corpus::PROTOCOL_RELATIVE_URL_CREDENTIALS_CORE,
+        3,
+    ),
 ];
 
 const PROMPT_INJECTION_PATTERNS: &[(&str, &str)] = &[
@@ -320,44 +330,76 @@ impl DlpEngine {
     /// `\x08` backspace, and ANSI CSI/OSC sequences while mapping match spans
     /// back to exact UTF-8 byte offsets in `subject`).
     pub fn scan(&self, subject: &str) -> Vec<DlpMatch> {
+        self.scan_with_match_starts(subject)
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect()
+    }
+
+    /// Like [`Self::scan`], returning `(match, full_match_start)` where
+    /// `full_match_start <= match.start` is the start byte of the full regex
+    /// match (including field-name/scheme context for capture-group rules such
+    /// as `password_literal_json`, `aws_secret_key`, and `url_credentials`).
+    /// Streaming lookahead uses `full_match_start` so chunk cuts never separate
+    /// field/scheme context from the secret value (R12-B-1).
+    pub fn scan_with_match_starts(&self, subject: &str) -> Vec<(DlpMatch, usize)> {
         let view = crate::redaction::strip_obfuscation_view(subject);
         let clean = view.as_str();
         let bs_view = subject
             .contains('\x08')
             .then(|| crate::redaction::backspace_resolved_view(subject));
-        let mut matches = Vec::new();
+        let mut matches: Vec<(DlpMatch, usize)> = Vec::new();
+        let mut push_match = |rule_name: &str,
+                              category: DlpCategory,
+                              orig_start: usize,
+                              orig_end: usize,
+                              orig_full_start: usize| {
+            if orig_start >= orig_end {
+                return;
+            }
+            let full_start = orig_full_start.min(orig_start);
+            if let Some((_, existing_full)) = matches.iter_mut().find(|(existing, _)| {
+                existing.start == orig_start
+                    && existing.end == orig_end
+                    && existing.category == category
+            }) {
+                *existing_full = (*existing_full).min(full_start);
+            } else {
+                matches.push((
+                    DlpMatch {
+                        rule_name: rule_name.to_string(),
+                        category,
+                        start: orig_start,
+                        end: orig_end,
+                    },
+                    full_start,
+                ));
+            }
+        };
 
-        // Full-block structural PEM detection (BUG-014-08 & BUG-014-04).
+        // Full-block structural PEM / PGP / SSH2 detection (BUG-014-08 & BUG-014-04).
         for (start, end) in crate::private_key_block::find_pem_spans(clean) {
             let (orig_start, orig_end) = view.orig_span(start, end);
-            if orig_start < orig_end {
-                matches.push(DlpMatch {
-                    rule_name: "private_key_pem".to_string(),
-                    category: DlpCategory::Secret,
-                    start: orig_start,
-                    end: orig_end,
-                });
-            }
+            push_match(
+                "private_key_pem",
+                DlpCategory::Secret,
+                orig_start,
+                orig_end,
+                orig_start,
+            );
         }
         if let Some(ref bv) = bs_view
             && bv.is_modified()
         {
             for (start, end) in crate::private_key_block::find_pem_spans(bv.as_str()) {
                 let (orig_start, orig_end) = bv.orig_span(start, end);
-                if orig_start < orig_end
-                    && !matches.iter().any(|m| {
-                        m.start == orig_start
-                            && m.end == orig_end
-                            && m.category == DlpCategory::Secret
-                    })
-                {
-                    matches.push(DlpMatch {
-                        rule_name: "private_key_pem".to_string(),
-                        category: DlpCategory::Secret,
-                        start: orig_start,
-                        end: orig_end,
-                    });
-                }
+                push_match(
+                    "private_key_pem",
+                    DlpCategory::Secret,
+                    orig_start,
+                    orig_end,
+                    orig_start,
+                );
             }
         }
 
@@ -374,20 +416,7 @@ impl DlpEngine {
                             continue;
                         }
                         let (orig_start, orig_end) = map_span(hit.start(), hit.end());
-                        if orig_start < orig_end
-                            && !matches.iter().any(|existing| {
-                                existing.start == orig_start
-                                    && existing.end == orig_end
-                                    && existing.category == rule.category
-                            })
-                        {
-                            matches.push(DlpMatch {
-                                rule_name: rule_name.to_string(),
-                                category: rule.category,
-                                start: orig_start,
-                                end: orig_end,
-                            });
-                        }
+                        push_match(rule_name, rule.category, orig_start, orig_end, orig_start);
                     }
                 } else {
                     for caps in rule.regex.captures_iter(haystack) {
@@ -402,20 +431,16 @@ impl DlpEngine {
                             continue;
                         }
                         let (orig_start, orig_end) = map_span(hit.start(), hit.end());
-                        if orig_start < orig_end
-                            && !matches.iter().any(|existing| {
-                                existing.start == orig_start
-                                    && existing.end == orig_end
-                                    && existing.category == rule.category
-                            })
-                        {
-                            matches.push(DlpMatch {
-                                rule_name: rule_name.to_string(),
-                                category: rule.category,
-                                start: orig_start,
-                                end: orig_end,
-                            });
-                        }
+                        let orig_full_start = caps
+                            .get(0)
+                            .map_or(orig_start, |full| map_span(full.start(), full.end()).0);
+                        push_match(
+                            rule_name,
+                            rule.category,
+                            orig_start,
+                            orig_end,
+                            orig_full_start,
+                        );
                     }
                 }
             };
@@ -615,7 +640,7 @@ fn accept_match(rule_name: &str, matched: &str) -> bool {
             !is_template_or_redacted_placeholder(matched)
                 && !crate::secret_corpus::looks_like_path_or_url(matched)
         }
-        "url_credentials" => {
+        "url_credentials" | "url_credentials_backslash" | "url_credentials_protocol_relative" => {
             let pass = matched.split_once(':').map_or(matched, |(_, p)| p);
             !pass.is_empty() && !is_template_or_redacted_placeholder(pass)
         }
@@ -1287,5 +1312,61 @@ mod tests {
             hits.iter().any(|m| m.rule_name == "late_mutated_secret"),
             "mismatched rule_set length must fail closed to scanning all rules"
         );
+    }
+
+    #[test]
+    fn scan_with_match_starts_preserves_context_prefix_and_catches_url_variants() {
+        let engine = DlpEngine::from_config(&crate::config::DlpConfig::default());
+
+        let json_secret = format!(r#"{{"password":"{}"}}"#, "A".repeat(40));
+        let json_hits = engine.scan_with_match_starts(&json_secret);
+        let (m, full_start) = json_hits
+            .iter()
+            .find(|(m, _)| m.rule_name == "password_literal_json")
+            .expect("json secret match");
+        assert_eq!(full_start, &1);
+        assert_eq!(m.start, 13);
+
+        let aws_secret = format!(r#"aws_secret_access_key = "{}" "#, "A1".repeat(20));
+        let aws_hits = engine.scan_with_match_starts(&aws_secret);
+        let (m, full_start) = aws_hits
+            .iter()
+            .find(|(m, _)| m.rule_name == "aws_secret_key")
+            .expect("aws secret match");
+        assert_eq!(full_start, &0);
+        assert_eq!(m.start, 25);
+
+        let url_secret = "https://!user:pass@example.com";
+        let url_hits = engine.scan_with_match_starts(url_secret);
+        let (m, full_start) = url_hits
+            .iter()
+            .find(|(m, _)| m.rule_name == "url_credentials")
+            .expect("url secret match");
+        assert_eq!(full_start, &0);
+        assert_eq!(m.start, 8);
+
+        for variant in [
+            r"https:\ab:cd@example.com",
+            r"https:\\ab:cd@example.com",
+            "//ab:cd@example.com",
+            r#""//ab:cd@example.com""#,
+        ] {
+            let hits = engine.scan(variant);
+            assert!(
+                hits.iter().any(|h| h.category == DlpCategory::Secret),
+                "expected secret match for {variant:?}, got {hits:?}"
+            );
+        }
+        for benign in [
+            "// comment about user@example.com",
+            r"C:\Users\alice@example.com",
+            "//github.com/org/repo@v1.0",
+            "//contact@example.com",
+        ] {
+            assert!(
+                engine.scan(benign).is_empty(),
+                "unexpected match on benign input {benign:?}"
+            );
+        }
     }
 }

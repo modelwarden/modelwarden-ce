@@ -1200,15 +1200,25 @@ fn extract_hex_from_code(code: &str) -> Vec<&str> {
 /// multiple tokens after shellish_tokens splits on hex-with-spaces content.
 fn extract_hex_from_raw(input: &str) -> Vec<String> {
     let mut results = Vec::new();
-    let lower = input.to_lowercase();
-    let markers = ["fromhex('", "fromhex(\""];
-    for marker in &markers {
-        let mut pos = 0;
-        while let Some(mh) = lower[pos..].find(marker) {
-            let abs = pos + mh;
-            let content_start = abs + marker.len();
-            let quote_char = marker.as_bytes().last().copied().unwrap_or(b'\'');
-            if let Some(end) = input[content_start..].find(quote_char as char) {
+    let bytes = input.as_bytes();
+    let markers: &[&[u8]] = &[b"fromhex('", b"fromhex(\""];
+    for marker in markers {
+        let mlen = marker.len();
+        let mut pos = 0usize;
+        while pos + mlen <= bytes.len() {
+            let Some(rel) = bytes[pos..]
+                .windows(mlen)
+                .position(|window| window.eq_ignore_ascii_case(marker))
+            else {
+                break;
+            };
+            let content_start = pos + rel + mlen;
+            if !input.is_char_boundary(content_start) {
+                pos = content_start;
+                continue;
+            }
+            let quote_char = marker[mlen - 1] as char;
+            if let Some(end) = input[content_start..].find(quote_char) {
                 let candidate = &input[content_start..content_start + end];
                 let stripped: String = candidate.chars().filter(|c| !c.is_whitespace()).collect();
                 if stripped.len() >= 4 && stripped.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -3862,5 +3872,19 @@ fn w4_9_expand_variables_multiple_operators_and_interior_quotes() {
     assert_eq!(
         expand_variables("${x:-'r'\"m\"} -rf /", &mut flags),
         "rm -rf /"
+    );
+}
+
+#[test]
+fn extract_hex_from_raw_handles_expanding_unicode_without_panicking() {
+    // R13-B-03: `İ` is 2 UTF-8 bytes but lowercases to 3 bytes (`i` + combining dot).
+    assert!(extract_hex_from_raw("İİfromhex('A😀").is_empty());
+    assert_eq!(
+        extract_hex_from_raw("İİfromhex('726d202d7266202f')"),
+        vec!["726d202d7266202f".to_string()]
+    );
+    assert_eq!(
+        extract_hex_from_raw("İİFROMHEX(\"41424344\")"),
+        vec!["41424344".to_string()]
     );
 }

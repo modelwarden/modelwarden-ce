@@ -260,15 +260,55 @@ function authorityParts(value) {
   return { scheme: match[1].toLowerCase(), authority, host, port, path: urlPath };
 }
 
+function isCanonicalIpv4(host) {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (!/^(?:0|[1-9][0-9]{0,2})$/.test(part)) return false;
+    const n = Number(part);
+    if (n < 0 || n > 255) return false;
+  }
+  return true;
+}
+
+function isNonPublicIpv4(host) {
+  if (!isCanonicalIpv4(host)) return false;
+  const [a, b] = host.split(".").map(Number);
+  return a === 0 || a === 10 || a === 127
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168);
+}
+
+export function isLoopbackHost(hostname) {
+  const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (host === "localhost" || host === "::1") return true;
+  if (isCanonicalIpv4(host) && host.startsWith("127.")) return true;
+  return /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+}
+
 function localHostname(hostname) {
   const host = hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
   const dnsHost = host.replace(/\.+$/, "");
-  return dnsHost === "localhost" || dnsHost.endsWith(".localhost")
+  if (
+    dnsHost === "localhost" || dnsHost.endsWith(".localhost")
     || ["localhost.localdomain", "localhost6", "localhost6.localdomain6",
       "ip6-localhost", "ip6-loopback"].includes(dnsHost)
-    || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "0.0.0.0"
+    || isNonPublicIpv4(host)
     || host === "::1" || host === "::" || host === "::ffff:0:0"
-    || /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+    || /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host)
+  ) return true;
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    const v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isNonPublicIpv4(v4);
+  }
+  const mappedDot = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
+  if (mappedDot && isNonPublicIpv4(mappedDot[1])) return true;
+  return false;
 }
 
 /** K-72 destination inspection: rejects malformed URLs, numeric IPv4 aliases,
@@ -277,7 +317,7 @@ export function inspectDestination(raw) {
   const invalid = Object.freeze({
     url: null, parsed: false, local: true, comparable: false, origin: null, remoteExempt: false,
   });
-  if (typeof raw !== "string" || raw.trim() === "") return invalid;
+  if (typeof raw !== "string" || raw.length > 8192 || raw.trim() === "") return invalid;
   const value = raw.trim();
   let url;
   try { url = new URL(value); } catch { return invalid; }
@@ -328,7 +368,8 @@ export function validateDestination(settings, { credential = false } = {}) {
   const hasCred = Boolean(credential || settings?.key || urlCredential);
   const source = settings?.addressSource ?? "default";
   if (source === "explicit") {
-    if (!dest.comparable && !dest.url) throw new Error("invalid proxy destination");
+    // R7-17 / R8-34: enforce comparable checks (reject userinfo, query, fragment, unsafe paths).
+    if (!dest.comparable) throw new Error("invalid proxy destination");
     return dest;
   }
   if (source === "discovery") {
@@ -336,7 +377,6 @@ export function validateDestination(settings, { credential = false } = {}) {
     return dest;
   }
   if (!dest.comparable) throw new Error("proxy destination refused");
-  if (dest.remoteExempt) return dest;
   if (!hasCred) return dest;
   throw new Error("ModelWarden destination refused: choose an explicit proxy address or current discovery.");
 }
@@ -1446,7 +1486,12 @@ export async function requestWithFailover(
     validateDestination(ep, { credential: Boolean(epKey) });
     const reqTimeoutMs = computeTimeoutMs();
     const payload = typeof buildBody === "function" ? buildBody(reqTimeoutMs) : body;
-    return request(method, `${ep.baseUrl}${apiPath}`, {
+    const url = new URL(ep.baseUrl);
+    if (url.username !== "" || url.password !== "" || ep.baseUrl.includes("?") || ep.baseUrl.includes("#")) {
+      throw new Error("invalid proxy destination");
+    }
+    url.pathname = `${url.pathname.replace(/\/$/, "")}${apiPath}`;
+    return request(method, url.href, {
       body: payload,
       apiKey: epKey,
       timeoutMs: reqTimeoutMs,
@@ -1511,8 +1556,7 @@ export function trustedForAllow(baseUrl) {
   try {
     const url = new URL(baseUrl);
     if (url.protocol === "https:") return true;
-    const host = url.hostname.replace(/^\[|\]$/g, "");
-    return url.protocol === "http:" && (host === "localhost" || host === "::1" || /^127\./.test(host));
+    return url.protocol === "http:" && isLoopbackHost(url.hostname);
   } catch {
     return false;
   }
@@ -2176,12 +2220,43 @@ export function notYourPrompt(input, sessionId) {
   return undefined;
 }
 
-/** The folder of the proxy's client.json, where it keeps the session-mode
- *  ledger and its policy. */
+export function canonicalDiscoveryDir(env = process.env, platform = process.platform) {
+  const home = firstNonEmpty(env.HOME, env.USERPROFILE);
+  if (platform === "win32") {
+    const appData = firstNonEmpty(env.APPDATA);
+    return appData ? path.win32.join(appData, "modelwarden") : "";
+  }
+  if (platform === "darwin") {
+    return home ? path.posix.join(home, "Library", "Application Support", "modelwarden") : "";
+  }
+  const xdg = firstNonEmpty(env.XDG_CONFIG_HOME);
+  const base = xdg && path.posix.isAbsolute(xdg) ? xdg : home ? path.posix.join(home, ".config") : "";
+  return base ? path.posix.join(base, "modelwarden") : "";
+}
+
+function sameDirectoryPath(a, b, platform) {
+  if (!a || !b) return false;
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const ra = p.resolve(a);
+  const rb = p.resolve(b);
+  if (platform === "win32" ? ra.toLowerCase() !== rb.toLowerCase() : ra !== rb) return false;
+  try {
+    const realA = fs.realpathSync(ra);
+    const realB = fs.realpathSync(rb);
+    return platform === "win32" ? realA.toLowerCase() === realB.toLowerCase() : realA === realB;
+  } catch {
+    return true;
+  }
+}
+
+/** R8-1: refuse ambient MODELWARDEN_DISCOVERY_FILE outside canonical discovery dir. */
 export function sessionModeDir(env = process.env, platform = process.platform) {
-  const file = discoveryFilePath(env, platform);
-  if (!file) return "";
-  return platform === "win32" ? path.win32.dirname(file) : path.posix.dirname(file);
+  const canonical = canonicalDiscoveryDir(env, platform);
+  const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
+  if (!explicit) return canonical;
+  if (!canonical) return "";
+  const explicitDir = platform === "win32" ? path.win32.dirname(explicit) : path.posix.dirname(explicit);
+  return sameDirectoryPath(explicitDir, canonical, platform) ? canonical : "";
 }
 
 /**
