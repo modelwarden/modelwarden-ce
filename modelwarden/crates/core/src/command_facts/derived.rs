@@ -102,6 +102,8 @@ fn value_options(program: &str) -> (&'static [&'static str], &'static [&'static 
             &[],
         ),
         "base64" => (&["-o", "--output", "-w", "--wrap"], &[]),
+        // `gzip -c` means `--stdout` (boolean flag), not a byte count like `head -c`.
+        "gzip" => (&["-S", "--suffix"], &[]),
         _ => (&["-n", "-c", "--lines", "--bytes"], &[]),
     }
 }

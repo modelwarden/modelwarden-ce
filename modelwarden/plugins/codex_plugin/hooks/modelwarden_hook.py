@@ -2023,11 +2023,11 @@ def request_with_failover(
 # it reads the proxy's signed ledger beside client.json and asks nothing.
 
 SESSION_MODE_LINE = re.compile(
-    r"^\s*(?:modelwarden\s*:\s*|/modelwarden-codex:(?:modelwarden-)?|/modelwarden(?:-|\s+))(heuristics[-_]only|audit|offline|on|status)\b\s*(\S.*)?$",
+    r"^\s*(?:modelwarden\s*:\s*|[/$]modelwarden-codex:(?:modelwarden-)?|[/$]modelwarden(?:-|\s+))(heuristics[-_]only|audit|offline|on|status)\b\s*(\S.*)?$",
     re.IGNORECASE | re.DOTALL,
 )
 SESSION_JUDGE_LINE = re.compile(
-    r"^\s*(?:modelwarden\s*:\s*|/modelwarden-codex:(?:modelwarden-)?|/modelwarden(?:-|\s+)|\$modelwarden-)append[-_]extra[-_]judge[-_]instructions(?:\s+(.*))?\s*$",
+    r"^\s*(?:modelwarden\s*:\s*|[/$]modelwarden-codex:(?:modelwarden-)?|[/$]modelwarden(?:-|\s+))append[-_]extra[-_]judge[-_]instructions(?:\s+(.*))?\s*$",
     re.IGNORECASE | re.DOTALL,
 )
 SESSION_JUDGE_USAGE = (
@@ -2371,7 +2371,7 @@ def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | Non
                     f"client key: {key_state}",
                     f"if unreachable: {fail_policy}",
                     f"session mode: {session_mode}",
-                    "commands: /modelwarden-on | /modelwarden-audit [2h] | /modelwarden-heuristics-only [2h] | /modelwarden-offline [2h] | /modelwarden-append-extra-judge-instructions [text|+ text|show|clear] | /modelwarden-status",
+                    "commands: modelwarden: on | audit [2h] | heuristics-only [2h] | offline [2h] | append-extra-judge-instructions [text|+ text|show|clear] | status (or $modelwarden-codex:modelwarden-*)",
                     "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
                 ]
             )

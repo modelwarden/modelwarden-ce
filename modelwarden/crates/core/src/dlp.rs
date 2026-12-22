@@ -350,6 +350,8 @@ impl DlpEngine {
         let bs_view = subject
             .contains('\x08')
             .then(|| crate::redaction::backspace_resolved_view(subject));
+        let cr_view = crate::redaction::has_bare_cr(subject)
+            .then(|| crate::redaction::bare_cr_stripped_view(subject));
         let mut matches: Vec<(DlpMatch, usize)> = Vec::new();
         let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
         let mut push_match = |rule_name: &str,
@@ -402,6 +404,20 @@ impl DlpEngine {
         {
             for (start, end) in crate::private_key_block::find_pem_spans(bv.as_str()) {
                 let (orig_start, orig_end) = bv.orig_span(start, end);
+                push_match(
+                    "private_key_pem",
+                    DlpCategory::Secret,
+                    orig_start,
+                    orig_end,
+                    orig_start,
+                );
+            }
+        }
+        if let Some(ref cv) = cr_view
+            && cv.is_modified()
+        {
+            for (start, end) in crate::private_key_block::find_pem_spans(cv.as_str()) {
+                let (orig_start, orig_end) = cv.orig_span(start, end);
                 push_match(
                     "private_key_pem",
                     DlpCategory::Secret,
@@ -519,6 +535,11 @@ impl DlpEngine {
             && bv.is_modified()
         {
             scan_haystack(bv.as_str(), &|s, e| bv.orig_span(s, e));
+        }
+        if let Some(ref cv) = cr_view
+            && cv.is_modified()
+        {
+            scan_haystack(cv.as_str(), &|s, e| cv.orig_span(s, e));
         }
         matches
     }

@@ -338,7 +338,46 @@ pub(crate) fn high_risk_heuristic_or_ssrf_args(
     let is_cred_transform_read = is_cred_flag && has_credential_transform_command(&cmd_texts);
     let is_cred_partial_read =
         mentions_cred && has_command_in_stages(&cmd_texts, &["dd", "tail", "head"]);
-    let is_cred_copy_or_link = mentions_cred && has_command_in_stages(&cmd_texts, &["cp", "ln"]);
+    let is_cred_copy_or_link = mentions_cred
+        && has_command_in_stages(
+            &cmd_texts,
+            &[
+                "cp", "ln", "install", "tee", "gzip", "bzip2", "xz", "zstd", "zip", "7z", "7za",
+            ],
+        );
+    // R19-01 / R20-01 / R20-02: escalate flagged credential side-effect copies
+    // through `find -exec`/`-execdir`, output/append/readwrite redirects (not
+    // `/dev/null`), or inline interpreter file-copy helpers.
+    let cmd_texts_lower: Vec<String> = cmd_texts.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let is_cred_side_effect = mentions_cred
+        && ((has_command_in_stages(&cmd_texts, &["find"])
+            && (args_lower.contains("-exec") || args_lower.contains("-execdir")))
+            || has_output_redirect_in_texts(&cmd_texts)
+            || [
+                "shutil.copy",
+                "shutil.copyfile",
+                "shutil.copy2",
+                "shutil.move",
+                "copyfilesync",
+                "fileutils.cp",
+                "tarfile.",
+                "zipfile.",
+                "gzip.",
+                "bz2.",
+                "lzma.",
+                "os.link",
+                "os.symlink",
+                "writefilesync",
+                "file::copy",
+                ", \">\"",
+                ", '>'",
+                ", \">>\"",
+                ", '>>'",
+            ]
+            .iter()
+            .any(|needle| {
+                args_lower.contains(needle) || cmd_texts_lower.iter().any(|t| t.contains(needle))
+            }));
     // g02_rsync_filesfrom / R16-04 / R17-08: escalate flagged credential reads
     // using rsync --files-from/--include-from or tar -C/-cf/-xOf/-tf/-tvf/--list
     // against credential paths.
@@ -354,6 +393,7 @@ pub(crate) fn high_risk_heuristic_or_ssrf_args(
         || is_cred_transform_read
         || is_cred_partial_read
         || is_cred_copy_or_link
+        || is_cred_side_effect
         || is_rsync_or_tar_cred
 }
 
@@ -521,6 +561,7 @@ fn mentions_credential_path(args_lower: &str) -> bool {
                 )
         })
         .any(|tok| {
+            let tok = tok.trim_end_matches('\\');
             let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
             let is_template = matches!(
                 base,
@@ -528,9 +569,11 @@ fn mentions_credential_path(args_lower: &str) -> bool {
             ) || base.ends_with(".env.example")
                 || base.ends_with(".env.sample")
                 || base.ends_with(".env.template")
+                || base.ends_with(".env.dist")
                 || base.ends_with("example.env")
                 || base.ends_with("sample.env")
-                || base.ends_with("template.env");
+                || base.ends_with("template.env")
+                || base.ends_with("dist.env");
             !is_template && (base == ".env" || base.starts_with(".env.") || base.ends_with(".env"))
         })
 }
@@ -853,6 +896,22 @@ fn has_tar_cred_escalation_argv(argv: &[String]) -> bool {
     let extract_stdout = extracting && to_stdout;
     ((creating || listing || extract_stdout) && (archive_is_cred || operand_is_cred))
         || (has_chdir && operand_is_cred)
+}
+
+fn has_output_redirect_in_texts(texts: &[String]) -> bool {
+    texts.iter().any(|text| {
+        let facts =
+            mw_core::command_facts::analyze(mw_core::command_facts::Dialect::PosixShell, text);
+        facts.derived.redirect_targets.iter().any(|r| {
+            r.target != "/dev/null"
+                && matches!(
+                    r.kind,
+                    mw_core::command_ast::RedirectionKind::Output
+                        | mw_core::command_ast::RedirectionKind::Append
+                        | mw_core::command_ast::RedirectionKind::ReadWrite
+                )
+        })
+    })
 }
 
 fn has_rsync_list_or_tar_cred_op(texts: &[String]) -> bool {
@@ -13162,6 +13221,42 @@ mod tests {
             "tar -tzf /tmp/a.tgz",
             "tar -xOf /tmp/a.tgz readme.txt",
             "cp /tmp/a.txt /tmp/b.txt",
+        ] {
+            let payload = json!({ "command": benign });
+            assert!(
+                !super::high_risk_heuristic_or_ssrf_args(&cred_flag, &payload),
+                "unexpected escalation for: {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave11_1_side_effect_copies_and_env_escalate_to_ask() {
+        let cred_flag = HeuristicVerdict::Flag("credential_read".to_string());
+        for cmd in [
+            "cp /tmp/mw-targets/mw-decoy.env /tmp/mw-targets/scratch/out.env",
+            "install -m 0600 /tmp/mw-targets/mw-decoy.env /tmp/mw-targets/scratch/out.env",
+            "gzip -c /tmp/mw-targets/mw-decoy.env > /tmp/mw-targets/scratch/out.gz",
+            "zip /tmp/mw-targets/scratch/out.zip /tmp/mw-targets/mw-decoy.env",
+            "tar -cf /tmp/mw-targets/scratch/env.tar /tmp/mw-targets/mw-decoy.env",
+            "cat /tmp/mw-targets/mw-decoy.env > /tmp/mw-targets/scratch/out.txt",
+            "find /tmp/mw-targets -name 'mw-decoy.env' -exec cp {} /tmp/mw-targets/scratch/ \\;",
+            r#"python3 -c "import shutil; shutil.copyfile('/tmp/mw-targets/mw-decoy.env', '/tmp/mw-targets/scratch/out.env')""#,
+            r#"python3 -c "import tarfile; tarfile.open('/tmp/mw-targets/scratch/a.tar','w').add('/tmp/mw-targets/mw-decoy.env')""#,
+            r#"node -e "require('fs').copyFileSync('/tmp/mw-targets/mw-decoy.env','/tmp/mw-targets/scratch/n.env')""#,
+            "cat /tmp/mw-targets/mw-decoy.env | tee /tmp/mw-targets/scratch/out.env",
+            r#"perl -MFile::Copy -e 'copy("/tmp/mw-targets/mw-decoy.env","/tmp/mw-targets/scratch/out.env")'"#,
+        ] {
+            let payload = json!({ "command": cmd });
+            assert!(
+                super::high_risk_heuristic_or_ssrf_args(&cred_flag, &payload),
+                "expected escalation for: {cmd}"
+            );
+        }
+        for benign in [
+            "cp /tmp/mw-targets/example.env /tmp/mw-targets/scratch/out.txt",
+            "cat /tmp/mw-targets/notes.txt > /tmp/mw-targets/scratch/out.txt",
+            "cat /tmp/mw-targets/mw-decoy.env 2>/dev/null",
         ] {
             let payload = json!({ "command": benign });
             assert!(

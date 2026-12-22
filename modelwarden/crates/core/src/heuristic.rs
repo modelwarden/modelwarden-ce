@@ -4046,7 +4046,20 @@ impl HeuristicEngine {
         // command-position and per-tool option pass supplies a deferred
         // macOS process-sweep finding for forms whose shell grammar cannot be
         // represented safely by the duplicated legacy regexes.
-        if deferred.is_none()
+        let w5m_may_block = deferred.is_none()
+            || matches!(
+                self.tier_overrides.get("unresolved_script_execution"),
+                Some(crate::config::heuristics::PatternTier::Block)
+            )
+            || matches!(
+                self.tier_overrides.get("unresolved_dynamic_execution"),
+                Some(crate::config::heuristics::PatternTier::Block)
+            )
+            || matches!(
+                self.tier_overrides.get("macos_process_sweep"),
+                Some(crate::config::heuristics::PatternTier::Block)
+            );
+        if w5m_may_block
             && self.macos_process_sweep_default_regex.is_some()
             && w5m_analysis.as_ref().is_some_and(|analysis| {
                 analysis.semantic_match

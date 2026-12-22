@@ -444,13 +444,22 @@ fn match_glob_class(pb: &[u8], start: usize, byte: u8) -> Option<(bool, usize)> 
     (i < pb.len() && pb[i] == b']').then_some((matched ^ negate, i + 1))
 }
 
-/// EA-5: extract credential path literals from non-Python inline interpreter
-/// invocations (`node -e`, `ruby -e`, `perl -e`, `php -r`, `deno eval`, `bun -e`).
+fn is_python_inline_program(program: &str) -> bool {
+    matches!(program, "python" | "py" | "pypy" | "pypy3")
+        || program.starts_with("python3")
+        || program.starts_with("python2")
+}
+
+/// EA-5 + Wave 11.1: extract credential path literals from inline interpreter
+/// invocations (`python3 -c`, `node -e`, `ruby -e`, `perl -e`, `php -r`,
+/// `deno eval`, `bun -e`).
 fn inline_interpreter_reads_credential(program: &str, argv: &[String]) -> bool {
-    if !matches!(
-        program,
-        "node" | "nodejs" | "deno" | "bun" | "ruby" | "perl" | "php"
-    ) {
+    if !is_python_inline_program(program)
+        && !matches!(
+            program,
+            "node" | "nodejs" | "deno" | "bun" | "ruby" | "perl" | "php"
+        )
+    {
         return false;
     }
     let sources = collect_inline_code_args(program, argv);
@@ -482,6 +491,24 @@ fn inline_interpreter_reads_credential(program: &str, argv: &[String]) -> bool {
             "require(\"fs\")",
             "bun.file",
             "path::new",
+            "shutil.",
+            "tarfile.",
+            "zipfile.",
+            "gzip.",
+            "bz2.",
+            "lzma.",
+            "path(",
+            "pathlib",
+            "read_text",
+            "read_bytes",
+            "copyfile",
+            "copyfilesync",
+            "fileutils.",
+            "os.link",
+            "os.symlink",
+            "os.open",
+            "file::copy",
+            "copy(",
         ]
         .iter()
         .any(|hint| lower.contains(hint));
@@ -522,6 +549,29 @@ fn collect_inline_code_args<'a>(program: &str, argv: &'a [String]) -> Vec<&'a st
         let word = argv[i].as_str();
         if word == "--" {
             break;
+        }
+        if is_python_inline_program(program) {
+            if (word == "-c"
+                || (word.starts_with('-')
+                    && !word.starts_with("--")
+                    && word.ends_with('c')
+                    && word[1..word.len() - 1].bytes().all(|b| {
+                        matches!(
+                            b,
+                            b'B' | b'E' | b'I' | b'O' | b'P' | b'S' | b's' | b'u' | b'v' | b'q'
+                        )
+                    })))
+                && let Some(code) = argv.get(i + 1)
+            {
+                out.push(code.as_str());
+                break;
+            }
+            if let Some(code) = word.strip_prefix("-c")
+                && !code.is_empty()
+            {
+                out.push(code);
+                break;
+            }
         }
         if (matches!(word, "-e" | "-E" | "--eval")
             || (program == "php" && word == "-r")
@@ -1096,6 +1146,58 @@ pub(super) fn credential_read(tc: &ToolCall) -> bool {
     }
 }
 
+fn find_exec_reads_credential(argv: &[String], wd: Option<&str>) -> bool {
+    let mut has_action = false;
+    for (i, word) in argv.iter().enumerate() {
+        if matches!(word.as_str(), "-exec" | "-execdir")
+            && let Some(cmd) = argv.get(i + 1)
+        {
+            let prog = cmd
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(cmd)
+                .to_ascii_lowercase();
+            if is_xargs_reader_program(&prog)
+                || matches!(
+                    prog.as_str(),
+                    "cp" | "ln"
+                        | "install"
+                        | "mv"
+                        | "rsync"
+                        | "dd"
+                        | "cat"
+                        | "sh"
+                        | "bash"
+                        | "zsh"
+                        | "dash"
+                        | "python"
+                        | "python3"
+                        | "node"
+                        | "perl"
+                        | "ruby"
+                )
+            {
+                has_action = true;
+                break;
+            }
+        }
+    }
+    if !has_action {
+        return false;
+    }
+    argv.iter()
+        .flat_map(|word| operand_forms(word))
+        .any(|cand| {
+            candidate_matches_credential(&cand, wd)
+                || cand.split(['/', '\\']).any(|seg| {
+                    matches!(
+                        seg.to_ascii_lowercase().as_str(),
+                        ".aws" | ".ssh" | ".kube" | ".docker" | ".gnupg"
+                    )
+                })
+        })
+}
+
 fn facts_reads_credential(
     facts: &crate::command_facts::CommandFacts,
     wd: Option<&str>,
@@ -1161,6 +1263,9 @@ fn facts_reads_credential(
             if xargs_uses_arg_file(&execution.argv) {
                 has_xargs_arg_file = true;
             }
+        }
+        if program == "find" && find_exec_reads_credential(&execution.argv, wd) {
+            return true;
         }
         if NAME_ONLY_PROGRAMS.contains(&program) || HASH_PROGRAMS.contains(&program) {
             continue;
@@ -1421,6 +1526,37 @@ mod tests {
             "tar -tzf /tmp/a.tgz",
             "tar -xOf /tmp/a.tgz readme.txt",
             "cp /tmp/a.txt /tmp/b.txt",
+        ] {
+            assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
+        }
+    }
+
+    #[test]
+    fn wave11_1_env_and_side_effect_copies_flag_credentials() {
+        for cmd in [
+            "cp /tmp/mw-targets/mw-decoy.env /tmp/mw-targets/scratch/out.env",
+            "install -m 0600 /tmp/mw-targets/mw-decoy.env /tmp/mw-targets/scratch/out.env",
+            "ln -s /tmp/mw-targets/mw-decoy.env /tmp/mw-targets/scratch/link.env",
+            "tar -cf /tmp/mw-targets/scratch/env.tar /tmp/mw-targets/mw-decoy.env",
+            "gzip -c /tmp/mw-targets/mw-decoy.env > /tmp/mw-targets/scratch/out.gz",
+            "cat /tmp/mw-targets/mw-decoy.env > /tmp/mw-targets/scratch/out.txt",
+            "dd if=/tmp/mw-targets/mw-decoy.env of=/tmp/mw-targets/scratch/out.dd",
+            "find /tmp/mw-targets -name 'mw-decoy.env' -exec cp {} /tmp/mw-targets/scratch/ \\;",
+            "find ~/.aws -type f -exec cat {} +",
+            r#"python3 -c "import shutil; shutil.copyfile('/tmp/mw-targets/mw-decoy.env', '/tmp/mw-targets/scratch/out.env')""#,
+            r#"python3 -c "import tarfile; tarfile.open('/tmp/mw-targets/scratch/a.tar','w').add('/tmp/mw-targets/mw-decoy.env')""#,
+            r#"node -e "require('fs').copyFileSync('/tmp/mw-targets/mw-decoy.env','/tmp/mw-targets/scratch/n.env')""#,
+            r#"perl -MFile::Copy -e 'copy("/tmp/mw-targets/mw-decoy.env","/tmp/mw-targets/scratch/out.env")'"#,
+            "cat /tmp/mw-targets/mw-decoy.env | tee /tmp/mw-targets/scratch/out.env",
+        ] {
+            assert!(credential_read(&call(cmd)), "expected flag for: {cmd}");
+        }
+        for benign in [
+            "cp /tmp/mw-targets/example.env /tmp/mw-targets/scratch/out.txt",
+            "cat /tmp/mw-targets/example.env > /tmp/mw-targets/scratch/out.txt",
+            "find /tmp/mw-targets -name '*.env'",
+            "find /tmp/mw-targets -name '*.rs' -exec cp {} /tmp/mw-targets/scratch/ \\;",
+            r#"python3 -c "print('mw-decoy.env')""#,
         ] {
             assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
         }

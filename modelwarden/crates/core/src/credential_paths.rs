@@ -11,10 +11,10 @@
 //! The heuristic's rule is narrower than the guard's on purpose. It needs a
 //! store *directory* plus a plausible file inside it (or an exact well-known
 //! name), so a project fixture named `id_test.txt` and `~/.ssh/config` stay
-//! quiet; the guard keeps its historical broader `.env` rule (a file ending
-//! in `.env`) because the guard may only grow. The heuristic's `.env` family
-//! is precise: `.env`, `.env.local` or `.env.<name>`, never `*.env`, and not
-//! the templates `.env.example`, `.env.sample` or `.env.template`.
+//! quiet. Both the guard and the heuristic match `.env`, `.env.<name>`, and
+//! `*.env` (such as `prod.env` or `mw-decoy.env`), excluding template files
+//! (`.env.{example,sample,template,dist}`, `{example,sample,template,dist}.env`,
+//! and `*.env.{example,sample,template,dist}`).
 //!
 //! Store directories are matched anywhere in a path, case-insensitively, on
 //! either separator. A bare `id_*` basename outside `.ssh/` is not a match.
@@ -525,14 +525,41 @@ fn is_private_key_name(name: &str) -> bool {
         .any(|key| name == *key || (name.starts_with(key) && !name.ends_with(".pub")))
 }
 
+fn is_env_template_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".env.example"
+            | ".env.sample"
+            | ".env.template"
+            | ".env.dist"
+            | "example.env"
+            | "sample.env"
+            | "template.env"
+            | "dist.env"
+    ) || name.ends_with(".env.example")
+        || name.ends_with(".env.sample")
+        || name.ends_with(".env.template")
+        || name.ends_with(".env.dist")
+        || name.ends_with("example.env")
+        || name.ends_with("sample.env")
+        || name.ends_with("template.env")
+        || name.ends_with("dist.env")
+}
+
 fn is_env_file_name(name: &str) -> bool {
     if name == ".env" {
+        return true;
+    }
+    if is_env_template_name(name) {
+        return false;
+    }
+    if name.ends_with(".env") {
         return true;
     }
     let Some(suffix) = name.strip_prefix(".env.") else {
         return false;
     };
-    !suffix.is_empty() && !matches!(suffix, "example" | "sample" | "template")
+    !suffix.is_empty()
 }
 
 /// The env-file rule under an explicit deny-side fold (item 15 r2): the deny
@@ -547,15 +574,15 @@ fn is_env_file_name_with(folded: &str, allow_name: &str) -> bool {
     }
     // Basename glob patterns such as `tar --wildcards "*.env"` or `'.env*'`.
     if folded.contains(['*', '?'])
-        && !matches!(allow_name, ".env.example" | ".env.sample" | ".env.template")
-        && !allow_name.ends_with(".env.example")
-        && !allow_name.ends_with(".env.sample")
-        && !allow_name.ends_with(".env.template")
+        && !is_env_template_name(allow_name)
         && (matches!(folded, ".env*" | ".env.*" | ".env?")
             || folded.ends_with(".env")
             || folded.ends_with(".env*")
             || folded.ends_with(".env.*"))
     {
+        return true;
+    }
+    if folded.ends_with(".env") && !is_env_template_name(allow_name) {
         return true;
     }
     let Some(suffix) = folded.strip_prefix(".env.") else {
@@ -585,6 +612,9 @@ mod indirect_read_tests {
             "origin/main:.aws/credentials",
             "HEAD~1:.ssh/id_rsa",
             ":0:.env",
+            "app.env",
+            "prod.env",
+            "mw-decoy.env",
             "*.env",
             ".env*",
             ".env.*",
@@ -595,9 +625,14 @@ mod indirect_read_tests {
         for benign in [
             "HEAD:.env.example",
             "HEAD:.ssh/known_hosts",
-            "app.env",
             "example.env",
+            "sample.env",
+            "template.env",
+            "dist.env",
             "*.env.example",
+            "*.env.sample",
+            "*.env.template",
+            "*.env.dist",
             "*.rs",
             "C:\\proj\\.env.example",
         ] {

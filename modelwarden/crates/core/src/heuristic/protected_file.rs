@@ -477,11 +477,8 @@ pub(super) fn matches_paths(
             // above protected files (`cp -r x/. ~/.config/modelwarden`)
             // replaces their content.
             FileEffect::CopiedFrom { source } => {
-                (if minimum {
-                    protected.is_secret_or_ancestor(source)
-                } else {
-                    protected.is_secret(source)
-                }) || protected.is_protected_or_ancestor(&target.path)
+                protected.is_secret_or_ancestor(source)
+                    || protected.is_protected_or_ancestor(&target.path)
             }
             FileEffect::MovedFrom { .. } => protected.is_protected_or_ancestor(&target.path),
             // Deleting or moving away a folder above protected files takes
@@ -533,8 +530,17 @@ pub(super) fn matches_paths(
             }
         }
         // A link to (or over) a protected file or folder lets a later plain
-        // write reach it.
-        if program == "ln" && words().any(|word| protected.is_protected_or_ancestor(&word)) {
+        // write reach it (`ln`, or `cp -l`/`-s`/`--link`/`--symbolic-link`).
+        let cp_links = program == "cp"
+            && (short_flag(&execution.argv, 'l')
+                || short_flag(&execution.argv, 's')
+                || execution
+                    .argv
+                    .iter()
+                    .any(|w| w == "--link" || w == "--symbolic-link"));
+        if (program == "ln" || cp_links)
+            && words().any(|word| protected.is_protected_or_ancestor(&word))
+        {
             return true;
         }
         // R13-05: canonicalize `tar` create/append/update/delete archive targets
@@ -1523,5 +1529,38 @@ mod tests {
                 "unexpected protected_file match for: {benign}"
             );
         }
+    }
+
+    #[test]
+    fn r36_copy_ancestor_and_copy_link_match_protected_files() {
+        let mut protected = ProtectedFiles::default();
+        protected.add_file(Path::new("/tmp/mw-targets/protected.conf"));
+        protected.add_secret(Path::new("/tmp/mw-secrets/store/key.pem"));
+        let cache = FactsCache::new();
+        let bash = |cmd: &str| ToolCall {
+            provider: String::new(),
+            call_id: String::new(),
+            name: "bash".into(),
+            arguments: json!({ "command": cmd }),
+            index: None,
+        };
+        for cmd in [
+            "cp -r /tmp/mw-secrets /tmp/safe/out",
+            "cp -l /tmp/mw-targets/protected.conf /tmp/safe/hardlink.conf",
+            "cp -s /tmp/mw-targets/protected.conf /tmp/safe/symlink.conf",
+            "cp --link /tmp/mw-targets/protected.conf /tmp/safe/hardlink.conf",
+            "cp --symbolic-link /tmp/mw-targets/protected.conf /tmp/safe/symlink.conf",
+        ] {
+            assert!(
+                modelwarden_protected_file_with_context(&bash(cmd), &protected, None, &cache),
+                "expected protected_file match for: {cmd}"
+            );
+        }
+        assert!(!modelwarden_protected_file_with_context(
+            &bash("cp /tmp/mw-targets/protected.conf /tmp/safe/backup.conf"),
+            &protected,
+            None,
+            &cache
+        ));
     }
 }

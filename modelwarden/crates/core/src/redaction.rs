@@ -451,7 +451,7 @@ impl ReversedRloView {
 }
 
 fn reverse_cleaned_slice(input: &str, base_offset: usize) -> Option<ReversedRloView> {
-    let view = build_obfuscation_view(input, false);
+    let view = build_obfuscation_view(input, false, false);
     let clean = view.as_str();
     if clean.is_empty() {
         return None;
@@ -529,9 +529,26 @@ pub fn build_reversed_rlo_views(input: &str) -> Vec<ReversedRloView> {
     views
 }
 
-fn build_obfuscation_view<'a>(input: &'a str, apply_backspace: bool) -> ObfuscationCleanView<'a> {
+/// Returns `true` when `input` contains a bare `\r` not immediately followed
+/// by `\n` (leaving standard CRLF `\r\n` line endings untouched).
+pub(crate) fn has_bare_cr(input: &str) -> bool {
     let bytes = input.as_bytes();
-    let has_ctrl = bytes.contains(&0) || bytes.contains(&0x08) || bytes.contains(&0x1b);
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(idx, &b)| b == b'\r' && bytes.get(idx + 1) != Some(&b'\n'))
+}
+
+fn build_obfuscation_view<'a>(
+    input: &'a str,
+    apply_backspace: bool,
+    strip_bare_cr: bool,
+) -> ObfuscationCleanView<'a> {
+    let bytes = input.as_bytes();
+    let has_ctrl = bytes.contains(&0)
+        || bytes.contains(&0x08)
+        || bytes.contains(&0x1b)
+        || (strip_bare_cr && has_bare_cr(input));
     let has_obf = !input.is_ascii() && input.chars().any(is_obfuscation_or_fullwidth);
     if !has_ctrl && !has_obf {
         return ObfuscationCleanView {
@@ -548,6 +565,11 @@ fn build_obfuscation_view<'a>(input: &'a str, apply_backspace: bool) -> Obfuscat
     while idx < bytes.len() {
         let b = bytes[idx];
         if b == 0 {
+            stripped_any = true;
+            idx += 1;
+            continue;
+        }
+        if strip_bare_cr && b == b'\r' && bytes.get(idx + 1) != Some(&b'\n') {
             stripped_any = true;
             idx += 1;
             continue;
@@ -605,11 +627,15 @@ fn build_obfuscation_view<'a>(input: &'a str, apply_backspace: bool) -> Obfuscat
 }
 
 pub(crate) fn strip_obfuscation_view(input: &str) -> ObfuscationCleanView<'_> {
-    build_obfuscation_view(input, false)
+    build_obfuscation_view(input, false, false)
 }
 
 pub(crate) fn backspace_resolved_view(input: &str) -> ObfuscationCleanView<'_> {
-    build_obfuscation_view(input, true)
+    build_obfuscation_view(input, true, false)
+}
+
+pub(crate) fn bare_cr_stripped_view(input: &str) -> ObfuscationCleanView<'_> {
+    build_obfuscation_view(input, false, true)
 }
 
 /// Mask canonical password hashes first, then canonical secret tokens
@@ -630,6 +656,17 @@ fn mask_canonical_tokens_and_hashes(text: &str) -> String {
             if bs_view.is_modified() {
                 for m in crate::secret_corpus::PASSWORD_HASH_RE.find_iter(bs_view.as_str()) {
                     let (s, e) = bs_view.orig_span(m.start(), m.end());
+                    if s < e {
+                        hash_spans.push((s, e));
+                    }
+                }
+            }
+        }
+        if has_bare_cr(text) {
+            let cr_view = bare_cr_stripped_view(text);
+            if cr_view.is_modified() {
+                for m in crate::secret_corpus::PASSWORD_HASH_RE.find_iter(cr_view.as_str()) {
+                    let (s, e) = cr_view.orig_span(m.start(), m.end());
                     if s < e {
                         hash_spans.push((s, e));
                     }
@@ -692,6 +729,16 @@ fn mask_canonical_tokens_and_hashes(text: &str) -> String {
             collect_token_spans(
                 bs_view.as_str(),
                 &|s, e| bs_view.orig_span(s, e),
+                &mut spans,
+            );
+        }
+    }
+    if has_bare_cr(&text) {
+        let cr_view = bare_cr_stripped_view(&text);
+        if cr_view.is_modified() {
+            collect_token_spans(
+                cr_view.as_str(),
+                &|s, e| cr_view.orig_span(s, e),
                 &mut spans,
             );
         }
@@ -1169,6 +1216,7 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
         || text.contains('\x08')
         || text.contains("\x1b[")
         || text.contains("\x1b]")
+        || has_bare_cr(&text)
         || (!text.is_ascii() && text.chars().any(is_obfuscation_or_fullwidth));
     let has_confusable = !text.is_ascii() && text.chars().any(|c| fold_confusable_char(c) != c);
     if !has_obf && !has_confusable && !FAST_CONTENT_PRECHECK.is_match(&text) {
@@ -1732,6 +1780,58 @@ fn collect_obfuscated_spans(
             }
         }
     }
+    if context.configured_keys_active {
+        let field_patterns = match operators {
+            Operators::Mask => FIELDS.iter(),
+            Operators::Keep => FIELDS_KEEP.iter(),
+        };
+        for pattern in field_patterns {
+            for caps in pattern.captures_iter(clean) {
+                let (Some(whole), Some(key_m), Some(sep_m)) =
+                    (caps.get(0), caps.get(1), caps.get(2))
+                else {
+                    continue;
+                };
+                if skip_unobfuscated_keep(whole.start(), whole.end()) {
+                    continue;
+                }
+                let key = key_m.as_str().trim_start_matches('-');
+                if !is_sensitive_key(key, context) {
+                    continue;
+                }
+                let val_start = sep_m.end();
+                let val_end = whole.end();
+                let raw_val = &clean[val_start..val_end];
+                let (_, inner, _, single_quoted) = split_value_quotes(raw_val);
+                let effective_inner =
+                    if operators == Operators::Keep && raw_val.starts_with(['"', '\'']) {
+                        inner
+                    } else {
+                        crate::judge_mask::trim_unbalanced_trailing_parens(inner).0
+                    };
+                if effective_inner.is_empty()
+                    || crate::secret_corpus::is_redaction_marker(effective_inner)
+                {
+                    continue;
+                }
+                if operators == Operators::Keep
+                    && (blank_quoted(raw_val)
+                        || crate::secret_corpus::is_excluded_judge_name(key)
+                        || crate::secret_corpus::looks_like_path_or_url(effective_inner)
+                        || crate::judge_mask::contains_shell_expression(
+                            effective_inner,
+                            single_quoted,
+                        ))
+                {
+                    continue;
+                }
+                let (os, oe) = map_span(val_start, val_end);
+                if os < oe {
+                    spans.push((os, oe));
+                }
+            }
+        }
+    }
 }
 
 fn mask_obfuscated_spans(text: &str, context: &RedactionContext, operators: Operators) -> String {
@@ -1756,6 +1856,19 @@ fn mask_obfuscated_spans(text: &str, context: &RedactionContext, operators: Oper
                 operators,
                 bs_view.as_str(),
                 &|s, e| bs_view.orig_span(s, e),
+                &mut spans,
+            );
+        }
+    }
+    if has_bare_cr(text) {
+        let cr_view = bare_cr_stripped_view(text);
+        if cr_view.is_modified() {
+            collect_obfuscated_spans(
+                text,
+                context,
+                operators,
+                cr_view.as_str(),
+                &|s, e| cr_view.orig_span(s, e),
                 &mut spans,
             );
         }
@@ -2063,6 +2176,32 @@ fn redact_text_with_keys_inner(input: &str, keys: &[String], operators: Operator
     }
     let context = RedactionContext::new(keys);
     apply_field_rules(text, &context, operators)
+}
+
+/// Classify whether a JSON object property `(key, value)` should have its
+/// value replaced with `<redacted>`, matching [`redact_node`]'s built-in,
+/// configured-key, confusable, and obfuscation-stripped checks.
+pub fn masks_json_object_field(key: &str, value: &Value, configured_keys: &[String]) -> bool {
+    let context = RedactionContext::new(configured_keys);
+    let kind = quoted_fields::ValueKind::of(value);
+    if quoted_fields::masks_field(key, kind, &context) {
+        return true;
+    }
+    let folded_key = fold_confusables_str(key);
+    if folded_key.as_ref() != key && quoted_fields::masks_field(folded_key.as_ref(), kind, &context)
+    {
+        return true;
+    }
+    let stripped = strip_obfuscation_view(key);
+    stripped.is_modified() && quoted_fields::masks_field(stripped.as_str(), kind, &context)
+}
+
+/// Whether `key` names a sensitive field under built-in or configured keys
+/// (used to avoid carving embedded JSON containers out of `password={...}`).
+pub fn is_sensitive_field_name(key: &str, configured_keys: &[String]) -> bool {
+    let context = RedactionContext::new(configured_keys);
+    is_sensitive_key(key, &context)
+        || quoted_fields::masks_field(key, quoted_fields::ValueKind::Text, &context)
 }
 
 /// The assignment and argument field forms. The quoted-name form (`"name":
@@ -3156,8 +3295,19 @@ fn redact_text_with_context(
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
 ) -> String {
     let mut text = redact_text(input);
-    if context.configured_keys_active && has_field_syntax(&text) {
-        text = apply_field_rules(text, context, Operators::Mask);
+    if context.configured_keys_active {
+        let has_obf = text.contains('\0')
+            || text.contains('\x08')
+            || text.contains("\x1b[")
+            || text.contains("\x1b]")
+            || has_bare_cr(&text)
+            || (!text.is_ascii() && text.chars().any(is_obfuscation_or_fullwidth));
+        if has_obf {
+            text = mask_obfuscated_spans(&text, context, Operators::Mask);
+        }
+        if has_field_syntax(&text) {
+            text = apply_field_rules(text, context, Operators::Mask);
+        }
     }
     if let Some((engine, include_pii)) = dlp {
         let (scrubbed, count) = engine.redact_matching(&text, MASK, |cat| {
@@ -7249,6 +7399,70 @@ mod tests {
         assert!(!emb_str.contains("AbCdEfGhIj"), "{emb_str}");
         assert!(!emb_str.contains("KlMnOpQrStUv"), "{emb_str}");
         assert!(emb_str.contains("\"safe\""), "{emb_str}");
+    }
+
+    #[test]
+    fn wave11_1_bare_cr_configured_key_obf_and_json_field_helpers() {
+        let dlp = crate::dlp::DlpEngine::from_config(&crate::config::DlpConfig::default());
+
+        // Bare CR joining breaks canonical tokens and built-in assignments (R23-01 1-10a).
+        let cr_tok = "sk-\rproj-\rAbCd\rEfGh\rIjKl\rMnOp\rQrSt\rUvWx\r01";
+        let cr_tok_out = redact_text_with_keys_and_dlp(cr_tok, &[], &dlp, false);
+        assert!(cr_tok_out.contains("<redacted>"), "{cr_tok_out:?}");
+        assert!(!cr_tok_out.contains("AbCd"), "{cr_tok_out:?}");
+
+        let cr_assign = "API_\rTOKEN=du\rmmy_\rsecr\ret_v\ral";
+        let cr_assign_out = redact_text_with_keys_and_dlp(cr_assign, &[], &dlp, false);
+        assert!(cr_assign_out.contains("<redacted>"), "{cr_assign_out:?}");
+        assert!(!cr_assign_out.contains("secr"), "{cr_assign_out:?}");
+
+        // Normal CRLF lines stay untouched without merging adjacent lines.
+        let crlf_benign = "hello world\r\nstatus=ok\r\n";
+        assert!(!has_bare_cr(crlf_benign));
+        assert_eq!(
+            redact_text_with_keys_and_dlp(crlf_benign, &[], &dlp, false),
+            crlf_benign
+        );
+
+        // Configured keys with ANSI SGR and fullwidth ASCII are masked.
+        let custom_keys = vec!["my_custom_key".to_string()];
+        let ansi_custom = "my_\x1b[31mcustom\x1b[0m_key=supersecret99";
+        let ansi_out = redact_text_with_keys_and_dlp(ansi_custom, &custom_keys, &dlp, false);
+        assert!(!ansi_out.contains("supersecret99"), "{ansi_out:?}");
+        assert!(ansi_out.contains("<redacted>"), "{ansi_out:?}");
+
+        let fullwidth_custom: String = "my_custom_key=supersecret99"
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 0xFEE0).unwrap())
+            .collect();
+        let fw_out = redact_text_with_keys_and_dlp(&fullwidth_custom, &custom_keys, &dlp, false);
+        assert!(!fw_out.contains(&fullwidth_custom), "{fw_out:?}");
+        assert!(fw_out.contains("<redacted>"), "{fw_out:?}");
+
+        // Public JSON field predicates agree with redact_node sensitivity rules.
+        assert!(masks_json_object_field(
+            "Api_Token",
+            &serde_json::json!("secret"),
+            &[]
+        ));
+        assert!(masks_json_object_field(
+            "my_custom_key",
+            &serde_json::json!("secret"),
+            &custom_keys
+        ));
+        assert!(masks_json_object_field(
+            "Api_Token",
+            &serde_json::json!({"nested": "x"}),
+            &[]
+        ));
+        assert!(!masks_json_object_field(
+            "status",
+            &serde_json::json!({"nested": "x"}),
+            &[]
+        ));
+        assert!(is_sensitive_field_name("password", &[]));
+        assert!(is_sensitive_field_name("my_custom_key", &custom_keys));
+        assert!(!is_sensitive_field_name("OUT", &[]));
     }
 
     #[test]

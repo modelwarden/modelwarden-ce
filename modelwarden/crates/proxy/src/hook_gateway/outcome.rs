@@ -1868,103 +1868,40 @@ fn collect_candidate_json_spans(input: &str) -> Vec<(usize, usize)> {
     out
 }
 
-fn find_and_redact_embedded_json<'a>(
-    input: &'a str,
+fn redact_plain_leaf_text(
+    input: &str,
     file_read: bool,
     keys: &[String],
     dlp: &mw_core::dlp::DlpEngine,
     include_pii: bool,
-    embedded_depth: usize,
-    depth_exceeded: &mut bool,
-) -> std::borrow::Cow<'a, str> {
-    if embedded_depth >= MAX_EMBEDDED_JSON_DEPTH
-        || !(input.contains('{') || input.contains('['))
-        || !(input.contains('}') || input.contains(']'))
-        || !input.contains('"')
-    {
-        return std::borrow::Cow::Borrowed(input);
+) -> String {
+    let mut out = mw_core::redaction::redact_text_with_keys_and_dlp(input, keys, dlp, include_pii);
+    out = mw_core::redaction::redact_egress_text(&out, keys);
+    if file_read {
+        out = mw_core::redaction::redact_file_text_with_keys(&out, keys);
     }
-    let trimmed = input.trim();
-    if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
-    {
-        let res = redact_value_preserving_shape_root(
-            &parsed,
-            file_read,
-            keys,
-            dlp,
-            include_pii,
-            embedded_depth + 1,
-        );
-        if res.depth_exceeded {
-            *depth_exceeded = true;
-            return std::borrow::Cow::Owned(mw_core::secret_corpus::MASK.to_owned());
-        }
-        if res.modified {
-            let lead = input.len() - input.trim_start().len();
-            let trail = input.len() - input.trim_end().len();
-            let serialized = serde_json::to_string(&res.value)
-                .unwrap_or_else(|_| mw_core::secret_corpus::MASK.to_owned());
-            if lead == 0 && trail == 0 {
-                return std::borrow::Cow::Owned(serialized);
-            }
-            return std::borrow::Cow::Owned(format!(
-                "{}{serialized}{}",
-                &input[..lead],
-                &input[input.len() - trail..]
-            ));
-        }
-        return std::borrow::Cow::Borrowed(input);
-    }
+    redact_invisible_and_wrapped_tokens(&out)
+}
 
-    let candidates = collect_candidate_json_spans(input);
-    if candidates.is_empty() {
-        return std::borrow::Cow::Borrowed(input);
+fn prefix_assigns_sensitive_key(prefix: &str, keys: &[String]) -> bool {
+    let trimmed = prefix.trim_end();
+    let Some(before_sep) = trimmed
+        .strip_suffix('=')
+        .or_else(|| trimmed.strip_suffix(':'))
+    else {
+        return false;
+    };
+    let before_sep = before_sep.trim_end();
+    let ident_len = before_sep
+        .bytes()
+        .rev()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        .count();
+    if ident_len == 0 {
+        return false;
     }
-    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-    let mut covered_until = 0usize;
-    let mut attempts = 0usize;
-    for (s, e) in candidates {
-        if s < covered_until || attempts >= MAX_EMBEDDED_JSON_ATTEMPTS {
-            continue;
-        }
-        attempts += 1;
-        let Ok(parsed) = serde_json::from_str::<Value>(&input[s..e]) else {
-            continue;
-        };
-        if !matches!(parsed, Value::Object(_) | Value::Array(_)) {
-            continue;
-        }
-        covered_until = e;
-        let res = redact_value_preserving_shape_root(
-            &parsed,
-            file_read,
-            keys,
-            dlp,
-            include_pii,
-            embedded_depth + 1,
-        );
-        if res.depth_exceeded {
-            *depth_exceeded = true;
-            replacements.push((s, e, mw_core::secret_corpus::MASK.to_owned()));
-        } else if res.modified {
-            let serialized = serde_json::to_string(&res.value)
-                .unwrap_or_else(|_| mw_core::secret_corpus::MASK.to_owned());
-            replacements.push((s, e, serialized));
-        }
-    }
-    if replacements.is_empty() {
-        return std::borrow::Cow::Borrowed(input);
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-    for (s, e, rep) in replacements {
-        out.push_str(&input[cursor..s]);
-        out.push_str(&rep);
-        cursor = e;
-    }
-    out.push_str(&input[cursor..]);
-    std::borrow::Cow::Owned(out)
+    let ident = &before_sep[before_sep.len() - ident_len..];
+    mw_core::redaction::is_sensitive_field_name(ident, keys)
 }
 
 fn redact_leaf_string_inner(
@@ -1976,22 +1913,112 @@ fn redact_leaf_string_inner(
     embedded_depth: usize,
     depth_exceeded: &mut bool,
 ) -> String {
-    let preprocessed = find_and_redact_embedded_json(
-        input,
-        file_read,
-        keys,
-        dlp,
-        include_pii,
-        embedded_depth,
-        depth_exceeded,
-    );
-    let mut out =
-        mw_core::redaction::redact_text_with_keys_and_dlp(&preprocessed, keys, dlp, include_pii);
-    out = mw_core::redaction::redact_egress_text(&out, keys);
-    if file_read {
-        out = mw_core::redaction::redact_file_text_with_keys(&out, keys);
+    if embedded_depth < MAX_EMBEDDED_JSON_DEPTH
+        && (input.contains('{') || input.contains('['))
+        && (input.contains('}') || input.contains(']'))
+        && input.contains('"')
+    {
+        let trimmed = input.trim();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            && matches!(parsed, Value::Object(_) | Value::Array(_))
+        {
+            let res = redact_value_preserving_shape_root(
+                &parsed,
+                file_read,
+                keys,
+                dlp,
+                include_pii,
+                embedded_depth + 1,
+            );
+            if res.depth_exceeded {
+                *depth_exceeded = true;
+                return mw_core::secret_corpus::MASK.to_owned();
+            }
+            if res.modified {
+                let lead = input.len() - input.trim_start().len();
+                let trail = input.len() - input.trim_end().len();
+                let serialized = serde_json::to_string(&res.value)
+                    .unwrap_or_else(|_| mw_core::secret_corpus::MASK.to_owned());
+                if lead == 0 && trail == 0 {
+                    return serialized;
+                }
+                return format!(
+                    "{}{serialized}{}",
+                    &input[..lead],
+                    &input[input.len() - trail..]
+                );
+            }
+            return input.to_owned();
+        }
+
+        let candidates = collect_candidate_json_spans(input);
+        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+        let mut covered_until = 0usize;
+        let mut attempts = 0usize;
+        for (s, e) in candidates {
+            if s < covered_until || attempts >= MAX_EMBEDDED_JSON_ATTEMPTS {
+                continue;
+            }
+            if prefix_assigns_sensitive_key(&input[..s], keys) {
+                continue;
+            }
+            attempts += 1;
+            let Ok(parsed) = serde_json::from_str::<Value>(&input[s..e]) else {
+                continue;
+            };
+            if !matches!(parsed, Value::Object(_) | Value::Array(_)) {
+                continue;
+            }
+            covered_until = e;
+            let res = redact_value_preserving_shape_root(
+                &parsed,
+                file_read,
+                keys,
+                dlp,
+                include_pii,
+                embedded_depth + 1,
+            );
+            if res.depth_exceeded {
+                *depth_exceeded = true;
+                replacements.push((s, e, mw_core::secret_corpus::MASK.to_owned()));
+            } else if res.modified {
+                let serialized = serde_json::to_string(&res.value)
+                    .unwrap_or_else(|_| mw_core::secret_corpus::MASK.to_owned());
+                replacements.push((s, e, serialized));
+            } else {
+                replacements.push((s, e, input[s..e].to_owned()));
+            }
+        }
+        if !replacements.is_empty() {
+            let mut out = String::with_capacity(input.len());
+            let mut cursor = 0usize;
+            for (s, e, rep) in replacements {
+                if cursor < s {
+                    out.push_str(&redact_plain_leaf_text(
+                        &input[cursor..s],
+                        file_read,
+                        keys,
+                        dlp,
+                        include_pii,
+                    ));
+                }
+                out.push_str(&rep);
+                cursor = e;
+            }
+            if cursor < input.len() {
+                out.push_str(&redact_plain_leaf_text(
+                    &input[cursor..],
+                    file_read,
+                    keys,
+                    dlp,
+                    include_pii,
+                ));
+            }
+            return out;
+        }
     }
-    redact_invisible_and_wrapped_tokens(&out)
+    redact_plain_leaf_text(input, file_read, keys, dlp, include_pii)
 }
 
 pub(crate) struct RedactionScanResult {
@@ -2201,6 +2228,23 @@ fn redact_value_preserving_shape(
                     &mut depth_exceeded,
                 );
                 let key_changed = redacted_key != *k;
+                if embedded_depth > 0
+                    && !matches!(v, Value::Object(_) | Value::Array(_))
+                    && mw_core::redaction::masks_json_object_field(k, v, keys)
+                {
+                    let (next_val, next_mod) = match v {
+                        Value::String(s) if mw_core::secret_corpus::is_redaction_marker(s) => {
+                            (Value::String(s.clone()), false)
+                        }
+                        Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => {
+                            (Value::String(mw_core::secret_corpus::MASK.to_owned()), true)
+                        }
+                        Value::Object(_) | Value::Array(_) => unreachable!(),
+                    };
+                    modified |= key_changed | next_mod;
+                    insert_redacted_key(map, &mut out, redacted_key, next_val);
+                    continue;
+                }
                 let next = redact_value_preserving_shape(
                     v,
                     file_read,
@@ -2923,5 +2967,61 @@ mod redaction_tests {
                 input.len()
             );
         }
+    }
+
+    #[test]
+    fn wave11_1_r23_03_json_quote_preservation_and_bare_cr() {
+        let dlp = mw_core::dlp::DlpEngine::from_config(&mw_core::config::DlpConfig::default());
+        let keys: &[String] = &[];
+
+        // Whole-string titled key JSON preserves valid JSON quotes.
+        let whole = r#"{"Api_Token":"dummy_secret_value"}"#;
+        let scan = redact_hook_tool_result(&json!(whole), Some("Bash"), keys, &dlp, false);
+        assert!(scan.modified);
+        let out = scan.value.as_str().unwrap();
+        let parsed: Value = serde_json::from_str(out).expect("must remain valid JSON");
+        assert_eq!(parsed, json!({"Api_Token": "<redacted>"}));
+
+        // Embedded OUT={...} preserves valid JSON quotes (R23-03 1-14).
+        let embedded = r#"OUT={"Api_Token":"dummy_secret_value"}"#;
+        let scan = redact_hook_tool_result(&json!(embedded), Some("Bash"), keys, &dlp, false);
+        assert!(scan.modified);
+        let out = scan.value.as_str().unwrap();
+        let body = out.strip_prefix("OUT=").expect("keeps OUT= prefix");
+        let parsed: Value = serde_json::from_str(body).expect("must remain valid JSON");
+        assert_eq!(parsed, json!({"Api_Token": "<redacted>"}));
+
+        // Pre-masked JSON stays untouched and valid (R23-03 1-15).
+        for benign in [
+            r#"{"api_token":"<redacted>"}"#,
+            r#"OUT={"api_token":"<redacted>"}"#,
+        ] {
+            let scan = redact_hook_tool_result(&json!(benign), Some("Bash"), keys, &dlp, false);
+            assert!(
+                !scan.modified,
+                "unexpectedly modified {benign}: {:?}",
+                scan.value
+            );
+            assert_eq!(scan.value.as_str().unwrap(), benign);
+        }
+
+        // Sensitive key assigning an embedded object still redacts its contents.
+        let sensitive_assign = r#"password={"a":"secret123"}"#;
+        let scan =
+            redact_hook_tool_result(&json!(sensitive_assign), Some("Bash"), keys, &dlp, false);
+        assert!(scan.modified);
+        assert!(!scan.value.as_str().unwrap().contains("secret123"));
+
+        // Bare-CR-joined secret tokens/assignments are masked (R23-01 1-10a).
+        let cr_tok = "sk-\rproj-\rAbCd\rEfGh\rIjKl\rMnOp\rQrSt\rUvWx\r01";
+        let scan = redact_hook_tool_result(&json!(cr_tok), Some("Bash"), keys, &dlp, false);
+        assert!(scan.modified, "{:?}", scan.value);
+        assert!(scan.value.as_str().unwrap().contains("<redacted>"));
+        assert!(!scan.value.as_str().unwrap().contains("AbCd"));
+
+        let cr_assign = "API_\rTOKEN=du\rmmy_\rsecr\ret_v\ral";
+        let scan = redact_hook_tool_result(&json!(cr_assign), Some("Bash"), keys, &dlp, false);
+        assert!(scan.modified, "{:?}", scan.value);
+        assert!(scan.value.as_str().unwrap().contains("<redacted>"));
     }
 }

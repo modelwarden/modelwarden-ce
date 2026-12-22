@@ -288,8 +288,8 @@ fn an_earlier_long_value_never_hides_a_later_nested_field() {
 }
 
 /// Nesting is followed through up to 16 other fields around the nested one;
-/// past that the text is left as master leaves it (a documented miss: design
-/// part 3, so the overlay's work stays linear). A long chain costs one read.
+/// past that the overlay fails closed (`R13-A-2`, masking the configured
+/// secret rather than leaking it) while still completing in linear time.
 #[test]
 fn nesting_is_followed_up_to_the_owner_limit_in_linear_time() {
     masked(&format!("a=b=c=launch_code={SECRET}"), "a=");
@@ -301,11 +301,13 @@ fn nesting_is_followed_up_to_the_owner_limit_in_linear_time() {
         &format!("{}launch_code=<redacted>", "label=".repeat(16)),
     );
     let past_limit = format!("{}launch_code={SECRET}", "label=".repeat(17));
-    exact(&past_limit, &keys(), &past_limit);
+    let past_limit_expected = format!("{}launch_code=<redacted>", "label=".repeat(17));
+    exact(&past_limit, &keys(), &past_limit_expected);
     let started = std::time::Instant::now();
     let chain = format!("{}launch_code={SECRET}", "label=".repeat(20_000));
-    assert_eq!(redact_text_with_keys(&chain, &keys()), chain);
-    assert_eq!(redact_file_text_with_keys(&chain, &keys()), chain);
+    let chain_expected = format!("{}launch_code=<redacted>", "label=".repeat(20_000));
+    assert_eq!(redact_text_with_keys(&chain, &keys()), chain_expected);
+    assert_eq!(redact_file_text_with_keys(&chain, &keys()), chain_expected);
     // A long sensitive name with no value: every later start in it is also
     // sensitive, so a pass that looked again one byte on would be quadratic.
     let long_name = format!("{}launch_code=;", "a".repeat(200_000));

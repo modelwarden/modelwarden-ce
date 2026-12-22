@@ -319,7 +319,10 @@ class PromptLineTests(unittest.TestCase):
         self.assertEqual(slash_audit["decision"], "block")
         self.assertEqual(proxy.requests[-1]["body"]["mode"], "audit")
         self.assertEqual(proxy.requests[-1]["body"]["duration_secs"], 1800)
-        self.assertIn("/modelwarden-append-extra-judge-instructions", status_out["reason"])
+        self.assertIn("append-extra-judge-instructions", status_out["reason"])
+        self.assertIn("modelwarden: on", status_out["reason"])
+        self.assertIn("$modelwarden-codex:modelwarden-*", status_out["reason"])
+        self.assertNotIn("/modelwarden-on", status_out["reason"])
 
 
 class JudgeInstructionsTests(unittest.TestCase):
@@ -427,6 +430,54 @@ class JudgeInstructionsTests(unittest.TestCase):
         down = hook.user_prompt_submit(json.dumps({"session_id": SESSION, "prompt": "/modelwarden-append-extra-judge-instructions show"}), down_fixture.env())
         self.assertEqual(down["decision"], "block")
         self.assertIn("could not be reached", down["reason"])
+
+    def test_dollar_codex_skill_prefixes_intercept_before_inference(self):
+        proxy = Proxy({"ok": True, "mode": "heuristics_only", "message": "ModelWarden Heuristics-only mode is on (modes fixture)."})
+        self.addCleanup(proxy.close)
+        fixture = Fixture(self, proxy.url)
+
+        out = hook.user_prompt_submit(
+            json.dumps({"session_id": SESSION, "prompt": "$modelwarden-codex:modelwarden-heuristics-only 24h"}),
+            fixture.env(),
+        )
+        self.assertEqual(out["decision"], "block")
+        self.assertEqual(proxy.requests[-1]["path"], "/v1/hooks/session-mode")
+        self.assertEqual(
+            proxy.requests[-1]["body"],
+            {
+                "client": "codex",
+                "session_id": SESSION,
+                "mode": "heuristics_only",
+                "origin": "user_prompt_submit",
+                "duration_secs": 86_400,
+            },
+        )
+
+        status_out = hook.user_prompt_submit(
+            json.dumps({"session_id": SESSION, "prompt": "$modelwarden-codex:modelwarden-status"}),
+            fixture.env(),
+        )
+        self.assertEqual(status_out["decision"], "block")
+        self.assertIn("modelwarden: on", status_out["reason"])
+        self.assertIn("$modelwarden-codex:modelwarden-*", status_out["reason"])
+        self.assertNotIn("/modelwarden-on", status_out["reason"])
+
+        judge_out = hook.user_prompt_submit(
+            json.dumps({"session_id": SESSION, "prompt": "$modelwarden-codex:modelwarden-append-extra-judge-instructions + keep strict"}),
+            fixture.env(),
+        )
+        self.assertEqual(judge_out["decision"], "block")
+        self.assertEqual(proxy.requests[-1]["path"], "/v1/hooks/session-judge-instructions")
+        self.assertEqual(proxy.requests[-1]["body"]["action"], "add")
+        self.assertEqual(proxy.requests[-1]["body"]["instructions"], "keep strict")
+
+        on_out = hook.user_prompt_submit(
+            json.dumps({"session_id": SESSION, "prompt": "$modelwarden-on"}),
+            fixture.env(),
+        )
+        self.assertEqual(on_out["decision"], "block")
+        self.assertEqual(proxy.requests[-1]["path"], "/v1/hooks/session-mode")
+        self.assertEqual(proxy.requests[-1]["body"]["mode"], "on")
 
 
 if __name__ == "__main__":
