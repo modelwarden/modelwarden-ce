@@ -20,7 +20,7 @@ zeroize = "1"
 tempfile = "3"
 # judge-e2e §0a step 6: the SHA-256 of a recognised program in its facts.
 sha2 = "0.10"
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
 
 [target.'cfg(unix)'.dependencies]
 # "process": geteuid for the own-temp-file check (judge-e2e §0a step 5).

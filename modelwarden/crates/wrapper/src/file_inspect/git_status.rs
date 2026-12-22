@@ -118,7 +118,10 @@ fn inspect_repository(
         .update_index(false);
     let relative = root.strip_prefix(anchor).map_err(|_| unavailable())?;
     if !relative.as_os_str().is_empty() {
-        options.disable_pathspec_match(true).pathspec(relative);
+        options
+            .disable_pathspec_match(true)
+            .pathspec(relative)
+            .map_err(|_| unavailable())?;
     }
     let statuses = repository
         .statuses(Some(&mut options))
