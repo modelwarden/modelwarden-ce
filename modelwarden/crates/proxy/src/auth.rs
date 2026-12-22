@@ -26,15 +26,15 @@ pub(crate) fn validate_api_key(
 }
 
 /// Compare a presented client key with the expected one without an early
-/// exit on the first differing byte (the length is not hidden).
+/// exit on differing bytes or length.
 pub(crate) fn constant_time_eq(presented: &[u8], expected: &[u8]) -> bool {
-    if presented.len() != expected.len() {
-        return false;
+    let max_len = presented.len().max(expected.len());
+    let mut difference = (presented.len() ^ expected.len()) as u64;
+    for idx in 0..max_len {
+        let left = presented.get(idx).copied().unwrap_or(0);
+        let right = expected.get(idx).copied().unwrap_or(0);
+        difference |= u64::from(left ^ right);
     }
-    let difference = presented
-        .iter()
-        .zip(expected)
-        .fold(0u8, |acc, (left, right)| acc | (left ^ right));
     std::hint::black_box(difference) == 0
 }
 
@@ -133,4 +133,21 @@ pub(crate) fn extract_model(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|value| extract_model_from_value(&value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn constant_time_eq_handles_matching_differing_and_256_byte_length_diffs() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"mw_key_abc", b"mw_key_abc"));
+        assert!(!constant_time_eq(b"mw_key_abc", b"mw_key_abd"));
+        assert!(!constant_time_eq(b"mw_key_abc", b"mw_key_abcd"));
+        assert!(!constant_time_eq(b"", b"a"));
+        let a = vec![b'x'; 8];
+        let b = vec![b'x'; 8 + 256];
+        assert!(!constant_time_eq(&a, &b));
+    }
 }

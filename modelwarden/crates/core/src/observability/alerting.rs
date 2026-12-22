@@ -288,6 +288,8 @@ pub struct AlertStore {
     subject_open: HashMap<(String, String), String>,
     /// Subject and metric events recorded here awaiting notification delivery.
     pending_dispatch: VecDeque<(AlertEvent, Vec<AlertChannel>)>,
+    /// Count of pending dispatch events evicted due to queue saturation (O-6).
+    dropped_dispatch_count: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -312,6 +314,7 @@ impl AlertStore {
             subject_fired: HashMap::new(),
             subject_open: HashMap::new(),
             pending_dispatch: VecDeque::new(),
+            dropped_dispatch_count: 0,
         }
     }
 
@@ -327,6 +330,7 @@ impl AlertStore {
             subject_fired: HashMap::new(),
             subject_open: HashMap::new(),
             pending_dispatch: VecDeque::new(),
+            dropped_dispatch_count: 0,
         }
     }
 
@@ -635,11 +639,62 @@ impl AlertStore {
         None
     }
 
-    fn push_pending_dispatch(&mut self, event: AlertEvent, channels: Vec<AlertChannel>) {
-        self.pending_dispatch.push_back((event, channels));
-        while self.pending_dispatch.len() > MAX_PENDING_DISPATCH {
-            self.pending_dispatch.pop_front();
+    pub fn dropped_dispatch_count(&self) -> u64 {
+        self.dropped_dispatch_count
+    }
+
+    fn alert_dispatch_priority(event: &AlertEvent) -> u8 {
+        if event.status == AlertStatus::Resolved {
+            return 0;
         }
+        match event.metric_type {
+            AlertMetricType::KillSwitchActivated | AlertMetricType::CircuitBreakerTripped => 3,
+            AlertMetricType::BlockRate
+            | AlertMetricType::ErrorRate
+            | AlertMetricType::JudgeUnavailable
+            | AlertMetricType::ProviderUnhealthy
+            | AlertMetricType::JudgeProviderUnavailable
+            | AlertMetricType::UptimeEndpointDown => 2,
+            _ => 1,
+        }
+    }
+
+    fn push_pending_dispatch(&mut self, event: AlertEvent, channels: Vec<AlertChannel>) {
+        if self.pending_dispatch.len() >= MAX_PENDING_DISPATCH {
+            let incoming_priority = Self::alert_dispatch_priority(&event);
+            let evict_idx = self
+                .pending_dispatch
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (queued, _))| Self::alert_dispatch_priority(queued))
+                .map(|(idx, (queued, _))| (idx, Self::alert_dispatch_priority(queued)));
+            match evict_idx {
+                Some((idx, lowest_priority)) if lowest_priority <= incoming_priority => {
+                    if let Some((dropped, _)) = self.pending_dispatch.remove(idx) {
+                        self.dropped_dispatch_count = self.dropped_dispatch_count.saturating_add(1);
+                        tracing::warn!(
+                            dropped_rule_id = %dropped.rule_id,
+                            dropped_metric_type = ?dropped.metric_type,
+                            dropped_status = ?dropped.status,
+                            dropped_total = self.dropped_dispatch_count,
+                            "alert dispatch queue full; dropped lowest-priority pending alert"
+                        );
+                    }
+                }
+                _ => {
+                    self.dropped_dispatch_count = self.dropped_dispatch_count.saturating_add(1);
+                    tracing::warn!(
+                        dropped_rule_id = %event.rule_id,
+                        dropped_metric_type = ?event.metric_type,
+                        dropped_status = ?event.status,
+                        dropped_total = self.dropped_dispatch_count,
+                        "alert dispatch queue full; dropped lower-priority incoming alert"
+                    );
+                    return;
+                }
+            }
+        }
+        self.pending_dispatch.push_back((event, channels));
     }
 
     /// Record an event into history and enqueue it for notification dispatch on
@@ -716,13 +771,23 @@ impl AlertStore {
                 continue;
             }
             let holds = rule.comparison.evaluate(metric_value, rule.threshold);
+            let cooling = self
+                .subject_fired
+                .get(&key)
+                .is_some_and(|last| now_unix.saturating_sub(*last) < rule.cooldown_seconds as i64);
             let status = match (holds, self.subject_open.get(&key)) {
                 (true, Some(open)) if open == state => continue,
-                (true, Some(_)) => AlertStatus::Firing,
+                (true, Some(open)) => {
+                    let allow_immediate_escalation = rule.metric_type
+                        == AlertMetricType::CronJobAlert
+                        && open == "delayed"
+                        && state == "missed";
+                    if cooling && !allow_immediate_escalation {
+                        continue;
+                    }
+                    AlertStatus::Firing
+                }
                 (true, None) => {
-                    let cooling = self.subject_fired.get(&key).is_some_and(|last| {
-                        now_unix.saturating_sub(*last) < rule.cooldown_seconds as i64
-                    });
                     if cooling {
                         continue;
                     }
@@ -1478,6 +1543,90 @@ mod tests {
                 .rules()
                 .iter()
                 .all(|rule| rule.id != RETIRED_JUDGE_UNAVAILABLE_ID)
+        );
+    }
+
+    #[test]
+    fn subject_cooldown_blocks_flapping_state_changes() {
+        let mut store = AlertStore::new();
+        let now = 1_800_000_000;
+        let first = store.report_subject_state(
+            &AlertMetricType::UptimeEndpointDown,
+            "api",
+            "degraded",
+            1.0,
+            "404",
+            now,
+        );
+        assert_eq!(first.len(), 1);
+        // Alternating degraded <-> down inside the 600s cooldown is suppressed.
+        assert!(
+            store
+                .report_subject_state(
+                    &AlertMetricType::UptimeEndpointDown,
+                    "api",
+                    "down",
+                    1.0,
+                    "500",
+                    now + 30,
+                )
+                .is_empty()
+        );
+        // Once cooldown elapses, the new state can fire.
+        let after = store.report_subject_state(
+            &AlertMetricType::UptimeEndpointDown,
+            "api",
+            "down",
+            1.0,
+            "500",
+            now + 600,
+        );
+        assert_eq!(after.len(), 1);
+    }
+
+    #[test]
+    fn pending_dispatch_preserves_critical_alerts_and_counts_drops() {
+        let mut store = AlertStore::new();
+        let critical = AlertEvent {
+            id: "crit-1".into(),
+            rule_id: DEFAULT_KILL_SWITCH_ACTIVATED_ID.into(),
+            rule_name: "Kill Switch".into(),
+            metric_type: AlertMetricType::KillSwitchActivated,
+            metric_value: 1.0,
+            threshold: 0.0,
+            comparison: "GreaterThan".into(),
+            triggered_at: 1_000,
+            resolved_at: None,
+            status: AlertStatus::Firing,
+            message: "kill switch active".into(),
+            subject: None,
+        };
+        store.enqueue_event_with_channels(critical, vec![AlertChannel::History]);
+        for i in 0..(MAX_PENDING_DISPATCH + 10) {
+            store.enqueue_event_with_channels(
+                AlertEvent {
+                    id: format!("res-{i}"),
+                    rule_id: "noisy".into(),
+                    rule_name: "Noisy".into(),
+                    metric_type: AlertMetricType::TotalCalls,
+                    metric_value: 0.0,
+                    threshold: 1.0,
+                    comparison: "GreaterThan".into(),
+                    triggered_at: 1_001 + i as i64,
+                    resolved_at: Some(1_001 + i as i64),
+                    status: AlertStatus::Resolved,
+                    message: "resolved".into(),
+                    subject: None,
+                },
+                vec![AlertChannel::History],
+            );
+        }
+        assert_eq!(store.dropped_dispatch_count(), 11);
+        let drained = store.take_pending_dispatch();
+        assert_eq!(drained.len(), MAX_PENDING_DISPATCH);
+        assert!(
+            drained.iter().any(|ev| ev.id == "crit-1"),
+            "critical firing alert must survive lower-priority flood"
         );
     }
 }

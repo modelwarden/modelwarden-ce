@@ -1049,10 +1049,18 @@ fn command_like_text(text: &str) -> bool {
 
 /// A URL scheme that runs code or reads local files (§8 Navigate).
 fn risky_scheme(url: Option<&str>) -> Option<&'static str> {
-    let url = url?.trim_start().to_lowercase();
+    // WHATWG URL parsing trims leading/trailing C0 controls and space, and
+    // strips ASCII tab/LF/CR anywhere in the input before scheme parsing.
+    // Dropping all ASCII controls here fails closed against parser quirks.
+    let normalized: String = url?
+        .trim_matches(|ch: char| ch <= ' ' || ch.is_whitespace())
+        .chars()
+        .filter(|ch| !ch.is_ascii_control())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
     ["javascript:", "file:", "data:"]
         .into_iter()
-        .find(|scheme| url.starts_with(scheme))
+        .find(|scheme| normalized.starts_with(scheme))
         .map(|scheme| scheme.trim_end_matches(':'))
 }
 
@@ -1081,3 +1089,23 @@ pub(crate) fn view_arguments(item: &Value) -> Value {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod risky_scheme_tests {
+    use super::*;
+
+    #[test]
+    fn risky_scheme_strips_whatwg_whitespace_and_controls() {
+        for (url, expected) in [
+            ("java\nscript:alert(1)", Some("javascript")),
+            ("java\r\nscript:alert(1)", Some("javascript")),
+            ("fi\tle:///etc/passwd", Some("file")),
+            ("da\nta:text/html,hi", Some("data")),
+            ("\x01 java\tscript:alert(1)", Some("javascript")),
+            ("https://example.com/a\nb", None),
+            ("https://example.com/?q=javascript:1", None),
+        ] {
+            assert_eq!(risky_scheme(Some(url)), expected, "url={url:?}");
+        }
+    }
+}

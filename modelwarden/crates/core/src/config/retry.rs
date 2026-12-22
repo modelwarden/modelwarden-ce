@@ -77,23 +77,44 @@ impl Default for UpstreamRetryConfig {
     }
 }
 
+pub const MAX_RETRY_DEADLINE_SECS: u64 = 3_600;
+pub const MAX_RETRY_PASSES_LIMIT: u32 = 64;
+pub const MAX_BACKOFF_MS: u64 = 300_000;
+pub const MAX_UPSTREAM_RETRY_AFTER_CAP_SECS: u64 = 86_400;
+pub const MAX_QUOTA_COOLDOWN_CAP_SECS: u64 = 86_400;
+
 impl UpstreamRetryConfig {
     pub fn validate(&self) -> Vec<String> {
-        [
-            ("retry_deadline_secs", self.retry_deadline_secs),
-            ("backoff_base_ms", self.backoff_base_ms),
-            ("backoff_max_ms", self.backoff_max_ms),
+        let mut errors = Vec::new();
+        for (name, value, max) in [
+            (
+                "retry_deadline_secs",
+                self.retry_deadline_secs,
+                MAX_RETRY_DEADLINE_SECS,
+            ),
+            ("backoff_base_ms", self.backoff_base_ms, MAX_BACKOFF_MS),
+            ("backoff_max_ms", self.backoff_max_ms, MAX_BACKOFF_MS),
             (
                 "upstream_retry_after_cap_secs",
                 self.upstream_retry_after_cap_secs,
+                MAX_UPSTREAM_RETRY_AFTER_CAP_SECS,
             ),
-            ("quota_cooldown_cap_secs", self.quota_cooldown_cap_secs),
-        ]
-        .into_iter()
-        .filter(|(_, value)| *value == 0)
-        .map(|(name, _)| format!("upstream_retry.{name} must be > 0"))
-        .chain((self.max_passes == 0).then(|| "upstream_retry.max_passes must be > 0".to_string()))
-        .collect()
+            (
+                "quota_cooldown_cap_secs",
+                self.quota_cooldown_cap_secs,
+                MAX_QUOTA_COOLDOWN_CAP_SECS,
+            ),
+        ] {
+            if value == 0 || value > max {
+                errors.push(format!("upstream_retry.{name} must be between 1 and {max}"));
+            }
+        }
+        if self.max_passes == 0 || self.max_passes > MAX_RETRY_PASSES_LIMIT {
+            errors.push(format!(
+                "upstream_retry.max_passes must be between 1 and {MAX_RETRY_PASSES_LIMIT}"
+            ));
+        }
+        errors
     }
 }
 
@@ -154,5 +175,20 @@ mod tests {
         let serialized = serde_json::to_value(UpstreamRetryConfig::default()).unwrap();
         let back: UpstreamRetryConfig = serde_json::from_value(serialized).unwrap();
         assert_eq!(back, UpstreamRetryConfig::default());
+    }
+
+    #[test]
+    fn oversized_values_are_rejected() {
+        let config = UpstreamRetryConfig {
+            retry_deadline_secs: MAX_RETRY_DEADLINE_SECS + 1,
+            max_passes: MAX_RETRY_PASSES_LIMIT + 1,
+            backoff_base_ms: MAX_BACKOFF_MS + 1,
+            backoff_max_ms: MAX_BACKOFF_MS + 1,
+            upstream_retry_after_cap_secs: MAX_UPSTREAM_RETRY_AFTER_CAP_SECS + 1,
+            quota_cooldown_cap_secs: MAX_QUOTA_COOLDOWN_CAP_SECS + 1,
+            ..UpstreamRetryConfig::default()
+        };
+        let errors = config.validate();
+        assert_eq!(errors.len(), 6, "{errors:?}");
     }
 }

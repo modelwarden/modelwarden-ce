@@ -151,12 +151,12 @@ pub fn decayed_confidence(raw: u8, last_success_at: Option<i64>, now: i64) -> f6
 }
 
 /// Pure decision helper mirroring the store's `is_trusted`.
+///
+/// Transport facts are exempt from decay only for transport consumers
+/// (`JudgeLearnedStore::learned_transport` reads `entry.transport` directly);
+/// budget and reasoning trust always obeys idle decay and error penalties.
 pub fn is_trusted_value(entry: &LearnedAdaptation, now: i64) -> bool {
     if entry.user_override {
-        return true;
-    }
-    if entry.transport.is_some() {
-        // Proven endpoint-shape facts do not expire with disuse.
         return true;
     }
     // Facts anchor on their LEARN time until first proven use, then on their
@@ -855,8 +855,9 @@ impl LearningFileEnvelope {
         serde_json::to_vec_pretty(&envelope).expect("learning envelope serialization cannot fail")
     }
 
-    /// Decode with a strict schema-version gate; unknown future versions are
-    /// rejected (fail-safe: fresh empty learning rather than misinterpretation).
+    /// Decode with a strict schema-version gate and value validation; unknown
+    /// future versions or oversized/invalid entries are rejected or clamped,
+    /// and `user_override` flags from unauthenticated disk bytes are ignored.
     pub fn decode(bytes: &[u8]) -> Result<BTreeMap<LearnedKey, LearnedAdaptation>, String> {
         let envelope: Self = serde_json::from_slice(bytes)
             .map_err(|error| format!("judge-learning sidecar parse failed: {error}"))?;
@@ -866,7 +867,42 @@ impl LearningFileEnvelope {
                 envelope.schema_version, JUDGE_LEARNING_SCHEMA_VERSION
             ));
         }
-        Ok(deserialize_entries(envelope.entries))
+        if envelope.entries.len() > MAX_LEARNED_ENTRIES {
+            return Err(format!(
+                "judge-learning sidecar has {} entries, exceeding limit {}",
+                envelope.entries.len(),
+                MAX_LEARNED_ENTRIES
+            ));
+        }
+        let max_budget = crate::judge_core::MAX_JUDGE_BUDGET;
+        let mut sanitized = Vec::with_capacity(envelope.entries.len());
+        for mut entry in envelope.entries {
+            if entry.endpoint.is_empty()
+                || entry.endpoint.len() > MAX_LEARNING_KEY_BYTES
+                || entry.model.is_empty()
+                || entry.model.len() > MAX_LEARNING_KEY_BYTES
+            {
+                return Err("judge-learning sidecar contains invalid slot key length".to_string());
+            }
+            if entry.adaptation.effective_max_tokens != BUDGET_UNKNOWN {
+                entry.adaptation.effective_max_tokens =
+                    entry.adaptation.effective_max_tokens.clamp(1, max_budget);
+            }
+            entry.adaptation.confidence = entry.adaptation.confidence.min(MAX_ORGANIC_CONFIDENCE);
+            // Sidecars carry no at-rest integrity protection; never trust
+            // disk-supplied manual overrides to bypass decay/startup policy.
+            entry.adaptation.user_override = false;
+            entry.adaptation.override_errors = 0;
+            if entry.adaptation.recent_working_budgets.len() > BUDGET_SAMPLE_WINDOW {
+                let excess = entry.adaptation.recent_working_budgets.len() - BUDGET_SAMPLE_WINDOW;
+                entry.adaptation.recent_working_budgets.drain(..excess);
+            }
+            for sample in &mut entry.adaptation.recent_working_budgets {
+                *sample = (*sample).clamp(1, max_budget);
+            }
+            sanitized.push(entry);
+        }
+        Ok(deserialize_entries(sanitized))
     }
 }
 
@@ -980,6 +1016,74 @@ mod learning_persistence_tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("'stale'"), "warning names the slot");
         assert!(warnings[0].contains("re-learn"));
+    }
+
+    #[test]
+    fn transport_does_not_make_budget_facts_immortal_or_error_immune() {
+        let store = JudgeLearnedStore::new();
+        let now = NOW;
+        store.learn_transport(
+            "https://a/v1",
+            "m1",
+            ProviderTransport::OpenAiResponses,
+            now,
+        );
+        store.record_success("https://a/v1", "m1", 4096, now);
+
+        // Idle decay de-trusts budget use while transport remains known.
+        let later = now + 100 * DAY;
+        assert!(!store.is_trusted("https://a/v1", "m1", later));
+        assert_eq!(
+            store.effective_budget_for("https://a/v1", "m1", 2048, later),
+            2048
+        );
+        assert_eq!(
+            store.learned_transport("https://a/v1", "m1"),
+            Some(ProviderTransport::OpenAiResponses)
+        );
+
+        // Repeated errors also drop confidence below trust even with transport set.
+        store.record_success("https://a/v1", "m1", 4096, now);
+        for tick in 1..=3 {
+            store.record_error("https://a/v1", "m1", now + tick);
+        }
+        assert!(!store.is_trusted("https://a/v1", "m1", now + 4));
+    }
+
+    #[test]
+    fn decode_clamps_values_strips_disk_override_and_caps_entries() {
+        let mut entry = LearnedAdaptation::fresh(NOW, u32::MAX);
+        entry.user_override = true;
+        entry.override_errors = 2;
+        entry.confidence = 100;
+        entry.recent_working_budgets = vec![0; BUDGET_SAMPLE_WINDOW + 3];
+        let mut map = BTreeMap::new();
+        map.insert(("https://a/v1".into(), "m1".into()), entry);
+        let bytes = LearningFileEnvelope::encode(&map);
+        let decoded = LearningFileEnvelope::decode(&bytes).expect("clamped decode succeeds");
+        let loaded = decoded.get(&("https://a/v1".into(), "m1".into())).unwrap();
+        assert_eq!(loaded.effective_max_tokens, MAX_JUDGE_BUDGET);
+        assert!(!loaded.user_override);
+        assert_eq!(loaded.override_errors, 0);
+        assert_eq!(loaded.confidence, MAX_ORGANIC_CONFIDENCE);
+        assert_eq!(loaded.recent_working_budgets.len(), BUDGET_SAMPLE_WINDOW);
+        assert!(
+            loaded
+                .recent_working_budgets
+                .iter()
+                .all(|v| *v >= 1 && *v <= MAX_JUDGE_BUDGET)
+        );
+
+        // Excess entries are rejected outright.
+        let mut too_many = BTreeMap::new();
+        for i in 0..=MAX_LEARNED_ENTRIES {
+            too_many.insert(
+                ("https://a/v1".into(), format!("m-{i}")),
+                LearnedAdaptation::fresh(NOW, 2048),
+            );
+        }
+        let oversized = LearningFileEnvelope::encode(&too_many);
+        assert!(LearningFileEnvelope::decode(&oversized).is_err());
     }
 }
 

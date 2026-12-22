@@ -132,7 +132,7 @@ fn decode_json_escapes_for_indicator_scan(data: &str) -> (Cow<'_, str>, bool) {
 /// tool-call wire shape (raw or after `\uXXXX`/JSON-escape decoding), or
 /// contains a truncated/invalid `\u` escape inside a JSON frame; prevents
 /// truncated JSON smuggling through lenient downstream decoders.
-fn raw_data_contains_tool_indicator(data: &str) -> bool {
+pub(crate) fn raw_data_contains_tool_indicator(data: &str) -> bool {
     const INDICATORS: &[&str] = &[
         "functionCall",
         "function_call",
@@ -1064,21 +1064,32 @@ fn responses_output_item_event(raw_event: &[u8], value: &Value) -> ProviderStrea
         return ProviderStreamEvent::Passthrough;
     };
     let item_done = value.get("type").and_then(Value::as_str) == Some("response.output_item.done");
-    match crate::builtin_items::classify_responses_item(item) {
-        crate::builtin_items::Classification::Legacy => {}
-        crate::builtin_items::Classification::Builtin(kind) => {
-            // Complete-item identity (B1.1): every item frame is parsed and
-            // carries the whole item; its raw bytes are never released.
-            return ProviderStreamEvent::ToolCallChunks(vec![builtin_item_chunk(
-                responses_output_index(value),
-                item,
-                kind,
-                item_done,
-                raw_event.to_vec(),
-            )]);
-        }
+    let classification = crate::builtin_items::classify_responses_item(item);
+    if matches!(
+        classification,
+        crate::builtin_items::Classification::Passthrough
+    ) {
         // `KnownDeferred` (M3) and hosted items stay byte-identical.
-        _ => return ProviderStreamEvent::Passthrough,
+        return ProviderStreamEvent::Passthrough;
+    }
+    let Some(index) = responses_event_output_index(value) else {
+        return ProviderStreamEvent::ProtocolError {
+            code: "responses_missing_output_index",
+            message:
+                "upstream Responses output_item event omitted or carried an invalid output_index"
+                    .into(),
+        };
+    };
+    if let crate::builtin_items::Classification::Builtin(kind) = classification {
+        // Complete-item identity (B1.1): every item frame is parsed and
+        // carries the whole item; its raw bytes are never released.
+        return ProviderStreamEvent::ToolCallChunks(vec![builtin_item_chunk(
+            index,
+            item,
+            kind,
+            item_done,
+            raw_event.to_vec(),
+        )]);
     }
     let item_type = item.get("type").and_then(Value::as_str);
 
@@ -1106,7 +1117,7 @@ fn responses_output_item_event(raw_event: &[u8], value: &Value) -> ProviderStrea
 
     let update = StreamToolUpdate {
         arguments_are_text: item_type == Some("custom_tool_call"),
-        index: responses_output_index(value),
+        index,
         call_id: item
             .get("call_id")
             .or_else(|| item.get("id"))
@@ -1135,8 +1146,16 @@ fn responses_output_item_event(raw_event: &[u8], value: &Value) -> ProviderStrea
 }
 
 fn responses_arguments_delta_event(raw_event: &[u8], value: &Value) -> ProviderStreamEvent {
+    let Some(index) = responses_event_output_index(value) else {
+        return ProviderStreamEvent::ProtocolError {
+            code: "responses_missing_output_index",
+            message:
+                "upstream Responses arguments delta omitted or carried an invalid output_index"
+                    .into(),
+        };
+    };
     let update = StreamToolUpdate {
-        index: responses_output_index(value),
+        index,
         call_id: None,
         name: None,
         item_id: value
@@ -1154,11 +1173,19 @@ fn responses_arguments_delta_event(raw_event: &[u8], value: &Value) -> ProviderS
 }
 
 fn responses_arguments_done_event(raw_event: &[u8], value: &Value) -> ProviderStreamEvent {
+    let Some(index) = responses_event_output_index(value) else {
+        return ProviderStreamEvent::ProtocolError {
+            code: "responses_missing_output_index",
+            message:
+                "upstream Responses arguments done event omitted or carried an invalid output_index"
+                    .into(),
+        };
+    };
     let arguments = value
         .get("arguments")
         .and_then(|raw| responses_arguments_value(raw, true));
     let update = StreamToolUpdate {
-        index: responses_output_index(value),
+        index,
         call_id: None,
         name: None,
         item_id: value
@@ -1177,9 +1204,15 @@ fn responses_arguments_done_event(raw_event: &[u8], value: &Value) -> ProviderSt
 }
 
 fn responses_custom_input_delta_event(raw_event: &[u8], value: &Value) -> ProviderStreamEvent {
+    let Some(index) = responses_event_output_index(value) else {
+        return ProviderStreamEvent::ProtocolError {
+            code: "responses_missing_output_index",
+            message: "upstream Responses custom_tool_call input delta omitted or carried an invalid output_index".into(),
+        };
+    };
     let update = StreamToolUpdate {
         arguments_are_text: true,
-        index: responses_output_index(value),
+        index,
         call_id: None,
         name: None,
         args_chunk: value.get("delta").and_then(Value::as_str).map(String::from),
@@ -1193,6 +1226,12 @@ fn responses_custom_input_delta_event(raw_event: &[u8], value: &Value) -> Provid
 }
 
 fn responses_custom_input_done_event(raw_event: &[u8], value: &Value) -> ProviderStreamEvent {
+    let Some(index) = responses_event_output_index(value) else {
+        return ProviderStreamEvent::ProtocolError {
+            code: "responses_missing_output_index",
+            message: "upstream Responses custom_tool_call input done event omitted or carried an invalid output_index".into(),
+        };
+    };
     let input = value
         .get("input")
         .or_else(|| value.get("arguments"))
@@ -1203,7 +1242,7 @@ fn responses_custom_input_done_event(raw_event: &[u8], value: &Value) -> Provide
     let update = StreamToolUpdate {
         arguments_are_text: true,
         replace_previous: false,
-        index: responses_output_index(value),
+        index,
         call_id: None,
         name: None,
         item_id: value
@@ -1357,23 +1396,13 @@ pub(crate) fn builtin_snapshot_chunk(
     chunk
 }
 
-/// The output position of one Responses event when it names one, read the
-/// way [`responses_output_index`] reads it.
+/// The output position of one Responses event when it names a valid non-negative integer.
 pub(crate) fn responses_event_output_index(value: &Value) -> Option<usize> {
     value
         .get("output_index")
         .or_else(|| value.get("index"))
         .and_then(Value::as_u64)
         .and_then(|index| usize::try_from(index).ok())
-}
-
-fn responses_output_index(value: &Value) -> usize {
-    value
-        .get("output_index")
-        .or_else(|| value.get("index"))
-        .and_then(Value::as_u64)
-        .map(|index| index as usize)
-        .unwrap_or(0)
 }
 
 fn responses_arguments_value(value: &Value, is_done: bool) -> Option<Value> {
@@ -2739,5 +2768,36 @@ data: {"type":"content_block_stop","index":-1}
             panic!("expected legacy tool chunk");
         };
         assert!(legacy_chunks[0].update.legacy_function_call);
+    }
+
+    #[test]
+    fn responses_events_reject_missing_or_invalid_output_index() {
+        let templates = [
+            json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"c1","name":"bash","arguments":""}}),
+            json!({"type":"response.function_call_arguments.delta","delta":"{}"}),
+            json!({"type":"response.function_call_arguments.done","arguments":"{}"}),
+            json!({"type":"response.custom_tool_call_input.delta","delta":"ls"}),
+            json!({"type":"response.custom_tool_call_input.done","input":"ls"}),
+        ];
+        for template in templates {
+            let mut cases = vec![template.clone()];
+            let mut neg = template.clone();
+            neg["output_index"] = json!(-1);
+            cases.push(neg);
+            let mut bad_type = template.clone();
+            bad_type["output_index"] = json!("zero");
+            cases.push(bad_type);
+            for payload in cases {
+                let raw = format!("data: {payload}\n\n");
+                match parse_stream_event(ProviderFormat::OpenAIResponses, raw.as_bytes()) {
+                    ProviderStreamEvent::ProtocolError { code, .. } => {
+                        assert_eq!(code, "responses_missing_output_index", "{payload}");
+                    }
+                    other => panic!(
+                        "expected responses_missing_output_index for {payload}, got {other:?}"
+                    ),
+                }
+            }
+        }
     }
 }

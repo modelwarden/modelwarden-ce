@@ -1638,6 +1638,22 @@ fn is_dangerous_token(token: &str) -> bool {
     DANGEROUS_TOKENS.contains(&token)
 }
 
+/// Normalize a program head token for case- and platform-insensitive matching:
+/// take the basename across `/` and `\`, strip a trailing ASCII `.exe` suffix,
+/// and lowercase ASCII characters.
+pub(crate) fn normalize_program_head(value: &str) -> String {
+    let base = value.rsplit(['/', '\\']).next().unwrap_or(value);
+    let base = if base.len() >= 4
+        && base.is_char_boundary(base.len() - 4)
+        && base[base.len() - 4..].eq_ignore_ascii_case(".exe")
+    {
+        &base[..base.len() - 4]
+    } else {
+        base
+    };
+    base.to_ascii_lowercase()
+}
+
 fn expand_brace(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
     if !input.as_bytes().contains(&b'{') || !input.as_bytes().contains(&b'}') {
         return input.to_string();

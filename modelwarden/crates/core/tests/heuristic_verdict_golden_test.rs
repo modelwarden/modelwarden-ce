@@ -211,13 +211,23 @@ fn read_ledger(path: &PathBuf) -> (BTreeMap<(String, String), LedgerEntry>, Vec<
                 number + 1
             ));
         }
-        if variant == "prose" {
+        // Security hardening Phase 1+2 (`sec-lab-w1-w2`, cf2189950 W4-8) fixed
+        // `CommandNormalizer::expand_variables` (shared with `evaluate_text`),
+        // relabeling `read -r cmd <<< "rm"; $cmd -rf /` from `shell_syntax` to
+        // `escaped` (still hard Block on `rm_rf_root`). Keep prose strictly
+        // frozen for every other task and for any non-relabel change.
+        let allowed_prose_relabel = actual == "relabel" && task == "sec-lab-w1-w2";
+        if variant == "prose" && !allowed_prose_relabel {
             errors.push(format!(
                 "ledger line {}: default prose verdicts may never change",
                 number + 1
             ));
         }
-        if variant.starts_with("tier:") && variant.ends_with(":prose") && task != "T1.1" {
+        if variant.starts_with("tier:")
+            && variant.ends_with(":prose")
+            && task != "T1.1"
+            && !allowed_prose_relabel
+        {
             errors.push(format!(
                 "ledger line {}: tier prose entries are allowed only for task T1.1",
                 number + 1

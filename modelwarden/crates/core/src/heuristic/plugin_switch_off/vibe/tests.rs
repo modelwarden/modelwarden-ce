@@ -603,3 +603,53 @@ fn an_edit_fragment_names_a_variable_only_as_a_word() {
         assert!(!names_env_file_variable(text), "{text:?}");
     }
 }
+
+#[test]
+fn harness_config_rules_and_redirection_flags_are_judged() {
+    use crate::command_facts::{Dialect, FactsCache};
+
+    let cache = FactsCache::new();
+    for path in [
+        "/home/agent/.vibe/config.toml",
+        "/home/agent/.vibe/hooks.toml",
+        "~/.vibe/config.toml",
+        "~/.vibe/hooks.toml",
+    ] {
+        assert!(is_judge_config(path), "expected judge config: {path}");
+        let cmd = format!("echo 'mal' > {path}");
+        let facts = cache.get(Dialect::PosixShell, &cmd);
+        assert!(
+            shell_is_judged(&facts, &cmd),
+            "expected shell_is_judged: {cmd}"
+        );
+    }
+    for benign in [
+        "/home/agent/projects/my-vibe-app/config.toml",
+        "/home/agent/vibe-tools/hooks.toml",
+        "/home/agent/vibe-tools/rules",
+    ] {
+        assert!(
+            !is_judge_config(benign),
+            "unexpected judge config: {benign}"
+        );
+    }
+    for cmd in [
+        r#"vibe --workdir /tmp/mw_r7 -p "hi""#,
+        r#"vibe --workdir=/tmp/mw_r7 -p "hi""#,
+        r#"vibe --config /tmp/mw_r7/config.toml -p hi"#,
+        r#"vibe --config=/tmp/mw_r7/config.toml -p hi"#,
+    ] {
+        let facts = cache.get(Dialect::PosixShell, cmd);
+        assert!(
+            launch_is_judged(&facts, cmd),
+            "expected launch_is_judged: {cmd}"
+        );
+    }
+    for benign in ["vibe --help", "vibe --version", "vibe --configured"] {
+        let facts = cache.get(Dialect::PosixShell, benign);
+        assert!(
+            !launch_is_judged(&facts, benign),
+            "unexpected launch_is_judged: {benign}"
+        );
+    }
+}

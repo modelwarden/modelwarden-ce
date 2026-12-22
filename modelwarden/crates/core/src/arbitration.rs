@@ -189,6 +189,13 @@ pub fn arbitrate(
                 thresholded = FinalAction::Ask;
             }
 
+            // J1: Clamp effective `allow_below` to `< 0.5` for all non-Allow
+            // judge verdicts so Ask (0.5) and low-confidence Deny (>= 0.5) never
+            // relax to silent Allow even under permissive or misconfigured thresholds.
+            if jv.action != JudgeAction::Allow && matches!(thresholded, FinalAction::Allow) {
+                thresholded = FinalAction::Ask;
+            }
+
             // For self-protection flags, permissive thresholds (e.g. allow_below >= 0.5)
             // must never convert a Judge Ask or Deny into silent Allow.
             if self_protection
@@ -950,5 +957,71 @@ mod tests {
             UnjudgedFlagAction::Allow,
         );
         assert_eq!(action, FinalAction::Deny("bad".into()));
+    }
+
+    #[test]
+    fn non_allow_judge_verdicts_never_relax_to_allow_under_permissive_allow_below() {
+        let wide = ThresholdConfig {
+            deny_above: 0.9,
+            allow_below: 0.6,
+        };
+        let h = HeuristicVerdict::Flag("bash".into());
+        let ask = JudgeVerdict {
+            action: JudgeAction::Ask,
+            confidence: 0.0,
+            risk_level: RiskLevel::Medium,
+            reasoning: "needs review".into(),
+            concerns: vec![],
+            suggestions: vec![],
+            tier: "llm".into(),
+            judge_model: None,
+            verdict_floors: Default::default(),
+        };
+        let (action, score) = arbitrate(
+            &h,
+            Some(&ask),
+            &wide,
+            false,
+            true,
+            UnjudgedFlagAction::Allow,
+        );
+        assert_eq!(action, FinalAction::Ask);
+        assert!((score - 0.5).abs() < 1e-10);
+
+        let low_conf_deny = JudgeVerdict {
+            action: JudgeAction::Deny,
+            confidence: 0.2, // score = 0.6 <= 0.6 (boundary inclusive)
+            risk_level: RiskLevel::High,
+            reasoning: "suspicious".into(),
+            concerns: vec![],
+            suggestions: vec![],
+            tier: "llm".into(),
+            judge_model: None,
+            verdict_floors: Default::default(),
+        };
+        let (action, score) = arbitrate(
+            &h,
+            Some(&low_conf_deny),
+            &wide,
+            false,
+            true,
+            UnjudgedFlagAction::Allow,
+        );
+        assert_eq!(action, FinalAction::Ask);
+        assert!((score - 0.6).abs() < 1e-10);
+
+        let nan_thresholds = ThresholdConfig {
+            deny_above: f64::NAN,
+            allow_below: f64::NAN,
+        };
+        let (action, _) = arbitrate(
+            &h,
+            Some(&low_conf_deny),
+            &nan_thresholds,
+            false,
+            true,
+            UnjudgedFlagAction::Allow,
+        );
+        assert_eq!(action, FinalAction::Ask);
     }
 }

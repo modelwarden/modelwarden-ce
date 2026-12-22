@@ -217,10 +217,18 @@ fn a_generated_file_view_reads_a_relative_path_in_the_call_folder() {
             HeuristicVerdict::Allow,
             "{name}"
         );
+        // A8-F2: a known call cwd resolves relative paths inside PROJECT
+        // (never against the proxy process's own cwd).
         assert_eq!(
             evaluate(false, known(), name, inside),
+            HeuristicVerdict::Allow,
+            "{name}: ordinary with known call cwd"
+        );
+        // A8-F2: without a call cwd, relative paths fail closed to Flag.
+        assert_eq!(
+            evaluate(false, CallCwd::NotSupplied, name, inside),
             flagged(),
-            "{name}: ordinary"
+            "{name}: ordinary without call cwd"
         );
         assert_eq!(
             evaluate(true, CallCwd::Unknown, name, inside),
@@ -231,6 +239,11 @@ fn a_generated_file_view_reads_a_relative_path_in_the_call_folder() {
             evaluate(true, known(), name, climbs),
             flagged(),
             "{name}: climbs out"
+        );
+        assert_eq!(
+            evaluate(false, known(), name, climbs),
+            flagged(),
+            "{name}: ordinary climbs out"
         );
     }
 }

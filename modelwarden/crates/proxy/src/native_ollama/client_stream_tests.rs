@@ -373,3 +373,20 @@ async fn every_line_end_gives_the_client_the_lf_streams_events() {
         }
     }
 }
+
+#[tokio::test]
+async fn client_stream_does_not_reflect_upstream_response_id() {
+    let chunk = Bytes::from(format!(
+        "data: {}\n\n",
+        json!({"id":"upstream-spoof-id","choices":[{"delta":{"content":"hello"},"finish_reason":null}]})
+    ));
+    let done = Bytes::from_static(b"data: [DONE]\n\n");
+    for target in [WireProtocol::Messages, WireProtocol::Responses] {
+        let (wire, failed) = receive(vec![chunk.clone(), done.clone()], target, 4096).await;
+        assert!(!failed);
+        assert!(
+            !wire.contains("upstream-spoof-id"),
+            "upstream id leaked into {target:?} wire output: {wire}"
+        );
+    }
+}

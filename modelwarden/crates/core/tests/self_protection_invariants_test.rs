@@ -266,10 +266,13 @@ fn prop_pattern_tiers_and_stage_matrix() {
         let verdict = engine.evaluate(call);
 
         // Compute expected stage by strict precedence:
+        // 0. S-4: corrupt or symlinked anchor always fails closed to hard Block
         // 1. pattern_tiers override (Bug #1: MUST NEVER disable Block/Judge!)
         // 2. explicit heuristic_patterns row
         // 3. self_protection.mode + anchor
-        let expected_stage = if let Some(t) = tier {
+        let expected_stage = if matches!(anchor_kind, AnchorKind::Corrupt | AnchorKind::Symlink) {
+            EffectiveStage::Block
+        } else if let Some(t) = tier {
             match t {
                 PatternTier::Block => EffectiveStage::Block,
                 PatternTier::Judge => EffectiveStage::Judge,
@@ -767,7 +770,13 @@ fn hold4_concurrent_cold_start_and_v1_migration_converge_without_corrupt_key_rac
     let v1_dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let v1_cfg = v1_dir.path().join("config.json");
     std::fs::write(&v1_cfg, "{}").unwrap();
-    let legacy_ts = 1_750_000_000u64;
+    let legacy_ts = std::fs::metadata(&v1_cfg)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     std::fs::write(
         v1_dir.path().join(SELF_PROTECTION_STATE_FILE),
         format!(r#"{{"version":1,"first_started_at":{legacy_ts}}}"#),

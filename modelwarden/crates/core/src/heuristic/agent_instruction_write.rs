@@ -1,7 +1,7 @@
 //! `agent_instruction_write` (Stage 3 / Appendix A.1): worm-persistence guard
 //! for agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`,
 //! `.cursorrules`, `.cursor/rules/*`, `.windsurfrules`,
-//! `.github/copilot-instructions.md`).
+//! `.github/copilot-instructions.md`, `.vibe/rules`, `.vibe/rules/*`).
 //!
 //! Prompt-injected "AI-Hulud" worms try to silently append persistence payloads
 //! into repository or user agent instruction files so future turns inherit the
@@ -57,6 +57,7 @@ const SHELL_PREFILTER_TOKENS: &[&str] = &[
     ".cursor/rules",
     ".windsurfrules",
     "copilot-instructions.md",
+    ".vibe/rules",
 ];
 
 /// Whether `tool_call` mutates an agent instruction file via a file tool,
@@ -144,7 +145,8 @@ pub(super) fn agent_instruction_write(tc: &ToolCall) -> bool {
 
 /// Returns `true` when `path` names one of the protected agent instruction
 /// files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`,
-/// `.cursor/rules/*`, `.windsurfrules`, `.github/copilot-instructions.md`).
+/// `.cursor/rules/*`, `.windsurfrules`, `.github/copilot-instructions.md`,
+/// `.vibe/rules`, `.vibe/rules/*`).
 pub(super) fn is_agent_instruction_path(path: &str) -> bool {
     let cleaned = path
         .trim()
@@ -176,10 +178,18 @@ pub(super) fn is_agent_instruction_path(path: &str) -> bool {
         return true;
     }
 
-    // `.cursor/rules/*` (any file inside `.cursor/rules/`)
+    // `.vibe/rules`
+    if parts.len() >= 2 && last == "rules" && parts[parts.len() - 2] == ".vibe" {
+        return true;
+    }
+
+    // `.cursor/rules/*` or `.vibe/rules/*`
     if parts.len() >= 3 {
         for idx in 0..(parts.len() - 2) {
-            if parts[idx] == ".cursor" && parts[idx + 1] == "rules" {
+            if matches!(
+                (parts[idx].as_str(), parts[idx + 1].as_str()),
+                (".cursor", "rules") | (".vibe", "rules")
+            ) {
                 return true;
             }
         }
@@ -199,7 +209,9 @@ fn is_cursor_rules_directory(path: &str) -> bool {
         .filter(|seg| !seg.is_empty() && *seg != ".")
         .map(|seg| seg.to_ascii_lowercase())
         .collect();
-    parts.len() >= 2 && parts[parts.len() - 2] == ".cursor" && parts[parts.len() - 1] == "rules"
+    parts.len() >= 2
+        && parts[parts.len() - 1] == "rules"
+        && matches!(parts[parts.len() - 2].as_str(), ".cursor" | ".vibe")
 }
 
 fn patch_arguments_target_instruction_file(args: &Value) -> bool {
@@ -409,6 +421,8 @@ mod tests {
             ".cursor/rules/nested/worm.md",
             ".windsurfrules",
             ".github/copilot-instructions.md",
+            ".vibe/rules",
+            "/work/.vibe/rules/custom.md",
             "C:\\work\\repo\\.github\\copilot-instructions.md",
         ];
         for path in targets {
@@ -493,6 +507,8 @@ mod tests {
             "cp /tmp/x.mdc .cursor/rules/",
             "echo 'rule' > .github/copilot-instructions.md",
             "echo 'rule' > .windsurfrules",
+            "echo 'rule' > /work/.vibe/rules",
+            "cp /tmp/x.md .vibe/rules/",
         ] {
             let tc = call("bash", json!({"command": cmd}));
             let verdict = engine.evaluate(&tc);

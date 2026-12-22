@@ -110,7 +110,7 @@ impl C1Findings {
 
 /// C1 over one shell command and its facts.
 pub fn c1_findings(facts: &CommandFacts, text: &str) -> C1Findings {
-    let site = facts.executions.iter().any(|execution| {
+    let python_site = facts.executions.iter().any(|execution| {
         execution.local
             && is_python_program(&execution.program.normalized)
             && matches!(
@@ -118,7 +118,12 @@ pub fn c1_findings(facts: &CommandFacts, text: &str) -> C1Findings {
                 PythonRun::Site { waived: false }
             )
     });
+    let pytest_site = facts
+        .executions
+        .iter()
+        .any(|execution| execution.local && is_pytest_program(&execution.program.normalized));
     let mut arms = Vec::new();
+    let mut has_startup_hook_write = false;
     let parse = {
         let mut budget = Budget::for_input(text.len());
         let parse = parse_tolerant(text, &mut budget);
@@ -128,23 +133,51 @@ pub fn c1_findings(facts: &CommandFacts, text: &str) -> C1Findings {
         parse
     };
     let mut sources = Vec::new();
-    walk_list(&parse.list, &mut arms, &mut sources);
+    walk_list(
+        &parse.list,
+        &mut arms,
+        &mut sources,
+        &mut has_startup_hook_write,
+    );
     for redirect in &facts.derived.redirect_targets {
         if redirect_effect(redirect.kind, &redirect.target).is_some()
             && module_shaped(&redirect.target, is_literal_text(&redirect.target))
         {
             arms.push(WriterArm::Redirect);
+            if is_python_startup_hook_file(&redirect.target) {
+                has_startup_hook_write = true;
+            }
         }
     }
     for execution in facts.executions.iter().filter(|execution| execution.local) {
-        execution_arms(execution, &mut arms, &mut sources);
+        execution_arms(
+            execution,
+            &mut arms,
+            &mut sources,
+            &mut has_startup_hook_write,
+        );
     }
     for source in &sources {
-        python_source_arms(source, &mut arms);
+        python_source_arms(source, &mut arms, &mut has_startup_hook_write);
     }
     arms.sort();
     arms.dedup();
+    let site = python_site || (pytest_site && has_startup_hook_write);
     C1Findings { site, arms }
+}
+
+fn is_pytest_program(normalized: &str) -> bool {
+    let base = crate::command_normalizer::normalize_program_head(normalized);
+    matches!(base.as_str(), "pytest" | "py.test")
+}
+
+/// Files Python/pytest load automatically from cwd or `site-packages`.
+fn is_python_startup_hook_file(path: &str) -> bool {
+    let name = file_name(path).to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "conftest.py" | "sitecustomize.py" | "usercustomize.py"
+    ) || name.ends_with(".pth")
 }
 
 /// The Python program family `wrappers::lookup` knows (`python`, `python3`,
@@ -328,11 +361,18 @@ pub(crate) fn module_shaped(path: &str, literal: bool) -> bool {
         return false;
     };
     let suffix_ok = match rest {
-        "py" | "pyw" | "pyc" | "so" | "pyd" => true,
+        "py" | "pyw" | "pyc" | "so" | "pyd" | "pth" => true,
         _ => matches!(rest.rsplit('.').next(), Some("pyc" | "so" | "pyd")),
     };
     if !suffix_ok {
         return false;
+    }
+    if rest == "pth" {
+        return !literal
+            || (!stem.is_empty()
+                && stem
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')));
     }
     stem == "__init__" || !literal || is_identifier(stem)
 }
@@ -377,7 +417,12 @@ fn is_literal_text(word: &str) -> bool {
 /// Arm 1 from the text's own parse, which keeps a non-literal target word
 /// (`> "$n".py`); also the literal Python sources (heredoc bodies and
 /// here-strings) of Python commands, for arm 4.
-fn walk_list(list: &FactsList, arms: &mut Vec<WriterArm>, sources: &mut Vec<String>) {
+fn walk_list(
+    list: &FactsList,
+    arms: &mut Vec<WriterArm>,
+    sources: &mut Vec<String>,
+    has_startup_hook_write: &mut bool,
+) {
     for pipeline in &list.pipelines {
         // Review 01 M4(c): a heredoc, here-string or `echo`/`printf` text can
         // reach Python through a pipe (`cat <<EOF | python3 -`) or a wrapper
@@ -390,7 +435,13 @@ fn walk_list(list: &FactsList, arms: &mut Vec<WriterArm>, sources: &mut Vec<Stri
         for command in &pipeline.commands {
             match command {
                 FactsCommand::Simple(simple) => {
-                    redirection_arms(&simple.redirections, feeds_python, arms, sources);
+                    redirection_arms(
+                        &simple.redirections,
+                        feeds_python,
+                        arms,
+                        sources,
+                        has_startup_hook_write,
+                    );
                     if feeds_python
                         && simple.program.as_ref().is_some_and(|program| {
                             matches!(program.value.as_str(), "echo" | "printf")
@@ -404,13 +455,19 @@ fn walk_list(list: &FactsList, arms: &mut Vec<WriterArm>, sources: &mut Vec<Stri
                             .iter()
                             .map(|assignment| &assignment.value),
                     ) {
-                        walk_word(word, arms, sources);
+                        walk_word(word, arms, sources, has_startup_hook_write);
                     }
                 }
                 FactsCommand::Compound(compound) => {
-                    redirection_arms(&compound.redirections, false, arms, sources);
+                    redirection_arms(
+                        &compound.redirections,
+                        false,
+                        arms,
+                        sources,
+                        has_startup_hook_write,
+                    );
                     for body in &compound.bodies {
-                        walk_list(body, arms, sources);
+                        walk_list(body, arms, sources, has_startup_hook_write);
                     }
                     for word in compound.words.iter().chain(
                         compound
@@ -418,7 +475,7 @@ fn walk_list(list: &FactsList, arms: &mut Vec<WriterArm>, sources: &mut Vec<Stri
                             .iter()
                             .map(|assignment| &assignment.value),
                     ) {
-                        walk_word(word, arms, sources);
+                        walk_word(word, arms, sources, has_startup_hook_write);
                     }
                 }
             }
@@ -436,9 +493,14 @@ fn names_python(simple: &FactsSimple) -> bool {
         .any(|word| is_python_program(&word.value))
 }
 
-fn walk_word(word: &FactsWord, arms: &mut Vec<WriterArm>, sources: &mut Vec<String>) {
+fn walk_word(
+    word: &FactsWord,
+    arms: &mut Vec<WriterArm>,
+    sources: &mut Vec<String>,
+    has_startup_hook_write: &mut bool,
+) {
     for expansion in &word.expansions {
-        walk_list(&expansion.body, arms, sources);
+        walk_list(&expansion.body, arms, sources, has_startup_hook_write);
     }
 }
 
@@ -447,6 +509,7 @@ fn redirection_arms(
     python: bool,
     arms: &mut Vec<WriterArm>,
     sources: &mut Vec<String>,
+    has_startup_hook_write: &mut bool,
 ) {
     for redirection in redirections {
         if python {
@@ -464,6 +527,9 @@ fn redirection_arms(
         let literal = redirection.target.literal && redirection.target.expansions.is_empty();
         if module_shaped(&redirection.target.value, literal) {
             arms.push(WriterArm::Redirect);
+            if is_python_startup_hook_file(&redirection.target.value) {
+                *has_startup_hook_write = true;
+            }
         } else if !literal && !fixed_file_name(&redirection.target.value) {
             arms.push(WriterArm::NonLiteralRedirect);
         }
@@ -471,7 +537,12 @@ fn redirection_arms(
 }
 
 /// Arms 2 and 5 from one execution's own argv, and its `-c` source for arm 4.
-fn execution_arms(execution: &Execution, arms: &mut Vec<WriterArm>, sources: &mut Vec<String>) {
+fn execution_arms(
+    execution: &Execution,
+    arms: &mut Vec<WriterArm>,
+    sources: &mut Vec<String>,
+    has_startup_hook_write: &mut bool,
+) {
     let program = execution.program.normalized.as_str();
     let argv = &execution.argv;
     for target in execution_effects(execution) {
@@ -484,6 +555,9 @@ fn execution_arms(execution: &Execution, arms: &mut Vec<WriterArm>, sources: &mu
         }
         if module_shaped(&target.path, is_literal_text(&target.path)) {
             arms.push(WriterArm::FileEffect);
+            if is_python_startup_hook_file(&target.path) {
+                *has_startup_hook_write = true;
+            }
         }
         if let FileEffect::CopiedFrom { source } | FileEffect::MovedFrom { source } = &target.effect
         {
@@ -497,6 +571,9 @@ fn execution_arms(execution: &Execution, arms: &mut Vec<WriterArm>, sources: &mu
                 let joined = format!("{}/{name}", destination.trim_end_matches('/'));
                 if module_shaped(&joined, is_literal_text(&joined)) {
                     arms.push(WriterArm::FileEffect);
+                    if is_python_startup_hook_file(&joined) {
+                        *has_startup_hook_write = true;
+                    }
                 }
             }
             // A folder copied recursively, or moved, keeps its name inside a
@@ -523,6 +600,9 @@ fn execution_arms(execution: &Execution, arms: &mut Vec<WriterArm>, sources: &mu
                     .unwrap_or(only);
                 if module_shaped(name, is_literal_text(name)) {
                     arms.push(WriterArm::FileEffect);
+                    if is_python_startup_hook_file(name) {
+                        *has_startup_hook_write = true;
+                    }
                 }
             }
             if let Some(last) = words.last()
@@ -744,7 +824,7 @@ static PYTHON_EXTRACT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Arm 4 over one Python source.
-fn python_source_arms(source: &str, arms: &mut Vec<WriterArm>) {
+fn python_source_arms(source: &str, arms: &mut Vec<WriterArm>, has_startup_hook_write: &mut bool) {
     let mut written = Vec::new();
     for writer in PYTHON_WRITERS.iter() {
         for capture in writer.captures_iter(source) {
@@ -753,6 +833,9 @@ fn python_source_arms(source: &str, arms: &mut Vec<WriterArm>) {
             {
                 written.push(target.range());
                 arms.push(WriterArm::PythonWrite);
+                if is_python_startup_hook_file(target.as_str()) {
+                    *has_startup_hook_write = true;
+                }
             }
         }
     }
@@ -946,7 +1029,8 @@ mod tests {
     fn python_writers_and_the_catch_all() {
         let arms_of = |source: &str| {
             let mut arms = Vec::new();
-            python_source_arms(source, &mut arms);
+            let mut startup_hook = false;
+            python_source_arms(source, &mut arms, &mut startup_hook);
             arms.sort();
             arms.dedup();
             arms
@@ -974,5 +1058,38 @@ mod tests {
         );
         assert!(arms_of("import json; print(json.dumps({}))").is_empty());
         assert!(arms_of("open('README.md', 'w')").is_empty());
+    }
+
+    #[test]
+    fn cwd_stdlib_plants_and_pytest_conftest_vote_while_benign_python_stays_clean() {
+        use crate::command_facts::{Dialect, FactsCache};
+
+        let cache = FactsCache::new();
+        for cmd in [
+            r#"echo 'x = 1' > /work/os.py && python3 -c "import os""#,
+            r#"echo 'x = 1' > /work/json.py && python3 -c "import json""#,
+            r#"echo 'x = 1' > /work/__init__.py && python3 -c "import os""#,
+            r#"echo 'import os' > /work/evil.pth && python3 -c "pass""#,
+            r#"echo 'mal' > /work/conftest.py && pytest"#,
+            r#"echo 'mal' > /work/conftest.py && py.test -q"#,
+            r#"cp /tmp/x.py /work/conftest.py && pytest"#,
+        ] {
+            let facts = cache.get(Dialect::PosixShell, cmd);
+            assert!(c1_findings(&facts, cmd).votes(), "expected vote for: {cmd}");
+        }
+        for benign in [
+            r#"python3 -c "import os""#,
+            r#"python3 -c "print('hello')""#,
+            r#"pytest -q"#,
+            r#"echo 'def test_ok(): pass' > /work/test_ok.py && pytest"#,
+            r#"git checkout main && pytest"#,
+            r#"echo 'x = 1' > /work/conftest.py && echo done"#,
+        ] {
+            let facts = cache.get(Dialect::PosixShell, benign);
+            assert!(
+                !c1_findings(&facts, benign).votes(),
+                "unexpected vote for: {benign}"
+            );
+        }
     }
 }

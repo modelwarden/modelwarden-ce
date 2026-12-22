@@ -48,6 +48,12 @@ pub const REQUEST_CACHE_MEMBERS: usize = 4;
 const PRIVATE_CACHE_MEMBERS: usize = 2;
 /// Largest member a reader accepts, so other block sizes stay readable.
 const MAX_MEMBER_BYTES: u64 = 4 * 1024 * 1024;
+/// Absolute uncompressed-byte ceiling for non-block ("stream"-mode) gzip days (A-2).
+const MAX_STREAM_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum expansion ratio (uncompressed / stored) allowed for stream-mode gzip days (A-2).
+const MAX_STREAM_EXPANSION_RATIO: u64 = 64;
+/// Floor applied before the expansion ratio rejects small repetitive gzip files (A-2).
+const STREAM_RATIO_MIN_BYTES: u64 = 16 * 1024 * 1024;
 const COMPRESSION_LEVEL: u32 = 6;
 /// Fixed gzip header (10), XLEN (2), subfield id and length (4), data (8).
 const HEADER_BYTES: usize = 24;
@@ -590,9 +596,9 @@ impl AuditDayFile {
                         )))
                     }
                     Layout::Stream => {
-                        let mut stream = self.stream_from_stored(0);
+                        let mut stream = self.stream_from_stored(0)?;
                         discard(&mut stream, offset)?;
-                        Ok(Box::new(stream))
+                        Ok(stream)
                     }
                 }
             }
@@ -603,34 +609,50 @@ impl AuditDayFile {
     /// readers that list a directory and read each file once.
     pub fn into_reader(self) -> Box<dyn BufRead> {
         let encoding = self.encoding;
+        let stream_limit = if encoding == DayEncoding::Gzip
+            && !matches!(self.layout(), Ok(Layout::Blocks { .. }))
+        {
+            Some(stream_output_limit(self.stored_len().unwrap_or(0)))
+        } else {
+            None
+        };
         let file = self.handle.into_file();
         match encoding {
             DayEncoding::Plain => Box::new(BufReader::with_capacity(IO_BUFFER, file)),
-            DayEncoding::Gzip => Box::new(BufReader::with_capacity(
-                IO_BUFFER,
-                flate2::bufread::MultiGzDecoder::new(BufReader::with_capacity(IO_BUFFER, file)),
-            )),
+            DayEncoding::Gzip => {
+                let decoder =
+                    flate2::bufread::MultiGzDecoder::new(BufReader::with_capacity(IO_BUFFER, file));
+                if let Some(limit) = stream_limit {
+                    Box::new(BufReader::with_capacity(
+                        IO_BUFFER,
+                        BoundedDecompressReader::new(decoder, limit),
+                    ))
+                } else {
+                    Box::new(BufReader::with_capacity(IO_BUFFER, decoder))
+                }
+            }
         }
     }
 
-    fn stream_from_stored(
-        &self,
-        stored_offset: u64,
-    ) -> BufReader<flate2::bufread::MultiGzDecoder<BufReader<PositionalReader<'_>>>> {
-        BufReader::with_capacity(
+    fn stream_from_stored(&self, stored_offset: u64) -> io::Result<Box<dyn BufRead + '_>> {
+        let limit = stream_output_limit(self.stored_len()?);
+        Ok(Box::new(BufReader::with_capacity(
             IO_BUFFER,
-            flate2::bufread::MultiGzDecoder::new(BufReader::with_capacity(
-                IO_BUFFER,
-                PositionalReader::new(self.file(), stored_offset),
-            )),
-        )
+            BoundedDecompressReader::new(
+                flate2::bufread::MultiGzDecoder::new(BufReader::with_capacity(
+                    IO_BUFFER,
+                    PositionalReader::new(self.file(), stored_offset),
+                )),
+                limit,
+            ),
+        )))
     }
 
     fn stream_len(&self) -> io::Result<u64> {
         if let Some(len) = self.stream_len.get() {
             return Ok(len);
         }
-        let mut stream = self.stream_from_stored(0);
+        let mut stream = self.stream_from_stored(0)?;
         let len = io::copy(&mut stream, &mut io::sink())?;
         self.stream_len.set(Some(len));
         Ok(len)
@@ -688,6 +710,55 @@ impl Read for MemberReader<'_> {
             };
             self.block = Some(self.day.member(self.index, member)?);
         }
+    }
+}
+
+fn stream_output_limit(stored_len: u64) -> u64 {
+    stored_len
+        .saturating_mul(MAX_STREAM_EXPANSION_RATIO)
+        .clamp(STREAM_RATIO_MIN_BYTES, MAX_STREAM_UNCOMPRESSED_BYTES)
+}
+
+/// Bounds stream-mode gzip decompression and fails closed with `InvalidData`
+/// instead of silently truncating at the limit (A-2).
+struct BoundedDecompressReader<R> {
+    inner: R,
+    emitted: u64,
+    limit: u64,
+}
+
+impl<R> BoundedDecompressReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            emitted: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedDecompressReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.emitted >= self.limit {
+            let mut probe = [0_u8; 1];
+            return match self.inner.read(&mut probe) {
+                Ok(0) => Ok(0),
+                Ok(_) => Err(invalid_data(
+                    "compressed audit day exceeds decompression limit",
+                )),
+                Err(error) => Err(error),
+            };
+        }
+        let remaining = self.limit - self.emitted;
+        let max_read = buffer
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let read = self.inner.read(&mut buffer[..max_read])?;
+        self.emitted = self.emitted.saturating_add(read as u64);
+        Ok(read)
     }
 }
 
@@ -1554,5 +1625,51 @@ impl Drop for CompressionFlight {
                 .unwrap_or_else(|error| error.into_inner())
                 .remove(&self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_limit_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_decompress_reader_allows_exact_limit_and_rejects_one_byte_over() {
+        let mut exact = BoundedDecompressReader::new(&b"abcdef"[..], 6);
+        let mut out = Vec::new();
+        exact.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"abcdef");
+
+        let mut over = BoundedDecompressReader::new(&b"abcdefg"[..], 6);
+        let mut buf = Vec::new();
+        let err = over.read_to_end(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn stream_mode_gzip_bomb_fails_closed_across_all_readers() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("audit-2026-01-01.jsonl.gz");
+        {
+            let file = File::create(&path).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let chunk = vec![b'0'; 64 * 1024];
+            let target = (STREAM_RATIO_MIN_BYTES as usize) + chunk.len();
+            let mut written = 0usize;
+            while written < target {
+                enc.write_all(&chunk).unwrap();
+                written += chunk.len();
+            }
+            enc.finish().unwrap();
+        }
+        let day = AuditDayFile::open_path(&path, OpenMode::Plain).unwrap();
+        assert_eq!(
+            day.logical_len().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let err = io::copy(&mut day.reader_from(0).unwrap(), &mut io::sink()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let mut reader = day.into_reader();
+        let err = io::copy(&mut reader, &mut io::sink()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -204,6 +204,20 @@ pub(crate) fn parse_json_strict_value(raw: &str) -> Result<Value, String> {
     Ok(value)
 }
 
+/// Parse an ingress client request body rejecting duplicate JSON object keys
+/// (exact or case-folded at any depth). Returns `Ok(None)` for invalid UTF-8 or
+/// syntactically invalid JSON so callers preserve their existing
+/// `"Missing or invalid model field"` error shape.
+pub(crate) fn parse_request_json_no_dup_keys(body: &[u8]) -> Result<Option<Value>, String> {
+    let Ok(raw) = std::str::from_utf8(body) else {
+        return Ok(None);
+    };
+    if serde_json::from_str::<Value>(raw).is_err() {
+        return Ok(None);
+    }
+    parse_json_strict_value(raw).map(Some)
+}
+
 /// Single-pass `DeserializeSeed` for full provider JSON envelopes (SSE `data:`
 /// or buffered HTTP bodies) that detects duplicate or case-folded duplicate
 /// keys inside inline tool argument objects (`args`, `input`, `arguments`) and
@@ -458,5 +472,38 @@ pub(crate) fn arguments_from_value(value: Option<&Value>) -> Value {
             ),
         ),
         None => json!({}),
+    }
+}
+
+#[cfg(test)]
+mod request_dup_key_tests {
+    use super::parse_request_json_no_dup_keys;
+
+    #[test]
+    fn request_ingress_rejects_exact_and_case_folded_duplicate_keys() {
+        let exact = br#"{"model":"a","model":"b","messages":[]}"#;
+        assert!(parse_request_json_no_dup_keys(exact).is_err());
+
+        let folded = br#"{"model":"a","Model":"b","messages":[]}"#;
+        assert!(parse_request_json_no_dup_keys(folded).is_err());
+
+        let nested = br#"{"model":"a","meta":{"x":1,"x":2}}"#;
+        assert!(parse_request_json_no_dup_keys(nested).is_err());
+
+        assert!(
+            parse_request_json_no_dup_keys(b"{bad json")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_request_json_no_dup_keys(&[0xFF, 0xFE])
+                .unwrap()
+                .is_none()
+        );
+
+        let valid = parse_request_json_no_dup_keys(br#"{"model":"gpt-5","messages":[]}"#)
+            .unwrap()
+            .expect("valid json");
+        assert_eq!(valid["model"], "gpt-5");
     }
 }

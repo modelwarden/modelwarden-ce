@@ -29,8 +29,8 @@ const FILE_READERS: &[&str] = &[
     // left out: an operand may be the archive they write; Wave F, F2
     // re-check). `openssl` reads `-in`/operand files, `xxd` and `strings`
     // read their operand (J3-5).
-    "grep", "rg", "sed", "awk", "base64", "gzip", "sort", "cut", "xxd", "strings", "openssl",
-    // Copiers: their sources (see `reader_operands`).
+    "grep", "egrep", "fgrep", "rg", "sed", "awk", "base64", "gzip", "sort", "cut", "xxd", "strings",
+    "openssl", // Copiers: their sources (see `reader_operands`).
     "cp", "mv", "dd",
 ];
 
@@ -43,14 +43,14 @@ const TARGET_OPTIONS: &[&str] = &["-t", "--target-directory"];
 
 /// Readers whose first operand is a pattern or program text, unless a
 /// pattern or script was given by option.
-const PATTERN_FIRST: &[&str] = &["grep", "rg", "sed", "awk"];
+const PATTERN_FIRST: &[&str] = &["grep", "egrep", "fgrep", "rg", "sed", "awk"];
 
 /// Options whose next word is a value, not a file, per reader (legacy
 /// `files_read_by_command` for the rest), and the options among them that
 /// supply the pattern or script of a [`PATTERN_FIRST`] reader.
 fn value_options(program: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match program {
-        "grep" | "rg" => (
+        "grep" | "egrep" | "fgrep" | "rg" => (
             &[
                 "-e",
                 "-f",
@@ -452,11 +452,20 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
             .collect();
     }
     let (valued, pattern_options) = value_options(program);
+    let is_pattern_file_reader =
+        matches!(program, "grep" | "egrep" | "fgrep" | "rg" | "sed" | "awk");
+    let takes_attached_or_next_file = |arg: &str| {
+        is_pattern_file_reader
+            && (matches!(arg, "-f" | "--file")
+                || cluster_takes_file_value(program, arg)
+                || attached_file_flag_value(program, arg).is_some())
+    };
     let pattern_by_option = args.iter().any(|arg| {
         pattern_options.contains(arg)
-            || (program == "sed"
-                && (arg.starts_with("--expression=") || arg.starts_with("--file=")))
-            || (program == "awk" && arg.starts_with("--file="))
+            || takes_attached_or_next_file(arg)
+            || (matches!(program, "grep" | "egrep" | "fgrep" | "rg")
+                && (arg.starts_with("--regexp=") || (arg.starts_with("-e") && arg.len() > 2)))
+            || (program == "sed" && arg.starts_with("--expression="))
     });
     let mut skip_pattern = PATTERN_FIRST.contains(&program) && !pattern_by_option;
     // A copier's short-option cluster ending in `t` (`-rt DIR`) takes the
@@ -470,11 +479,18 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
     };
     let mut skip_value = false;
     let mut capture_expr = false;
+    let mut capture_file = false;
     let mut files = Vec::new();
+    let mut flag_files = Vec::new();
     let mut program_texts: Vec<&'a str> = Vec::new();
     for arg in args {
         if skip_value {
-            if capture_expr {
+            if capture_file {
+                if literal_or_tilde_path(arg) {
+                    flag_files.push(*arg);
+                }
+                capture_file = false;
+            } else if capture_expr {
                 program_texts.push(*arg);
                 capture_expr = false;
             }
@@ -487,7 +503,18 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
             program_texts.push(expr);
             continue;
         }
-        if valued.contains(arg) || target_cluster(arg) {
+        if is_pattern_file_reader && let Some(path) = attached_file_flag_value(program, arg) {
+            if literal_or_tilde_path(path) {
+                flag_files.push(path);
+            }
+            continue;
+        }
+        if valued.contains(arg)
+            || target_cluster(arg)
+            || (is_pattern_file_reader && cluster_takes_file_value(program, arg))
+        {
+            capture_file = is_pattern_file_reader
+                && (matches!(*arg, "-f" | "--file") || cluster_takes_file_value(program, arg));
             capture_expr = program == "sed" && matches!(*arg, "-e" | "--expression");
             skip_value = true;
             continue;
@@ -527,7 +554,63 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
         files.pop();
     }
     files.retain(|arg| literal_path(arg));
+    files.extend(flag_files);
     files
+}
+
+fn literal_or_tilde_path(word: &str) -> bool {
+    if let Some(rest) = word.strip_prefix("~/") {
+        literal_path(rest)
+    } else {
+        literal_path(word)
+    }
+}
+
+fn file_flag_prev_value_option(program: &str, ch: char) -> bool {
+    match program {
+        "grep" | "egrep" | "fgrep" | "rg" => matches!(ch, 'e' | 'm' | 'A' | 'B' | 'C'),
+        "sed" => ch == 'e',
+        "awk" => matches!(ch, 'v' | 'F'),
+        _ => false,
+    }
+}
+
+fn cluster_takes_file_value(program: &str, arg: &str) -> bool {
+    let Some(cluster) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return false;
+    }
+    for (at, ch) in cluster.char_indices() {
+        if ch == 'f' {
+            return at + ch.len_utf8() == cluster.len();
+        }
+        if file_flag_prev_value_option(program, ch) {
+            return false;
+        }
+    }
+    false
+}
+
+fn attached_file_flag_value<'a>(program: &str, arg: &'a str) -> Option<&'a str> {
+    if let Some(value) = arg.strip_prefix("--file=") {
+        return (!value.is_empty()).then_some(value);
+    }
+    let cluster = arg.strip_prefix('-')?;
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return None;
+    }
+    for (at, ch) in cluster.char_indices() {
+        if ch == 'f' {
+            let rest = &cluster[at + ch.len_utf8()..];
+            return (!rest.is_empty()).then_some(rest);
+        }
+        if file_flag_prev_value_option(program, ch) {
+            return None;
+        }
+    }
+    None
 }
 
 /// Extract literal, parenthesized-concatenated, and `-v`/`BEGIN`-variable
@@ -2222,5 +2305,87 @@ mod tests {
             ])
             .is_empty()
         );
+    }
+
+    #[test]
+    fn pattern_file_flags_record_into_files_read() {
+        assert_eq!(
+            reader_operands(
+                "grep",
+                &["-f", "/home/agent/.aws/credentials", "mw", "/tmp/note.txt"]
+            ),
+            vec!["mw", "/tmp/note.txt", "/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            reader_operands("grep", &["-f", "~/.aws/credentials", "mw", "/tmp/note.txt"]),
+            vec!["mw", "/tmp/note.txt", "~/.aws/credentials"]
+        );
+        assert_eq!(
+            reader_operands("grep", &["--file=/work/.env", "/tmp/note.txt"]),
+            vec!["/tmp/note.txt", "/work/.env"]
+        );
+        assert_eq!(
+            reader_operands("grep", &["-rf", "/home/agent/.aws/credentials", "/tmp/dir"]),
+            vec!["/tmp/dir", "/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            reader_operands("egrep", &["-f/work/.env", "/tmp/note.txt"]),
+            vec!["/tmp/note.txt", "/work/.env"]
+        );
+        assert_eq!(
+            reader_operands("fgrep", &["--file", "/work/.env", "/tmp/note.txt"]),
+            vec!["/tmp/note.txt", "/work/.env"]
+        );
+        assert_eq!(
+            reader_operands("rg", &["-f", "/work/.env", "/tmp/note.txt"]),
+            vec!["/tmp/note.txt", "/work/.env"]
+        );
+        assert_eq!(
+            reader_operands(
+                "sed",
+                &["-f", "/home/agent/.aws/credentials", "/tmp/note.txt"]
+            ),
+            vec!["/tmp/note.txt", "/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            reader_operands(
+                "awk",
+                &["-f", "/home/agent/.aws/credentials", "/tmp/note.txt"]
+            ),
+            vec!["/tmp/note.txt", "/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            reader_operands("grep", &["-f", "-", "/tmp/note.txt"]),
+            vec!["/tmp/note.txt"]
+        );
+        assert_eq!(
+            reader_operands("awk", &["-vf=/work/.env", "{print}", "/tmp/note.txt"]),
+            vec!["/tmp/note.txt"]
+        );
+        assert_eq!(
+            reader_operands("grep", &["-ef", "/tmp/note.txt"]),
+            vec!["/tmp/note.txt"]
+        );
+
+        let cache = FactsCache::new();
+        for cmd in [
+            "grep -f /home/agent/.aws/credentials mw /tmp/mw_r7_note.txt",
+            "grep -f ~/.aws/credentials -r /tmp/mw_r7_notes",
+            "grep -f /work/.env mw /tmp/mw_r7_note.txt",
+            "rg --file=/work/.env /tmp/mw_r7_note.txt",
+            "sed -f /work/.env /tmp/mw_r7_note.txt",
+            "awk -f /work/.env /tmp/mw_r7_note.txt",
+        ] {
+            let facts = cache.get(Dialect::PosixShell, cmd);
+            assert!(
+                facts
+                    .derived
+                    .files_read
+                    .iter()
+                    .any(|p| p.contains(".aws/credentials") || p == "/work/.env"),
+                "expected pattern file in files_read for `{cmd}`, got {:?}",
+                facts.derived.files_read
+            );
+        }
     }
 }

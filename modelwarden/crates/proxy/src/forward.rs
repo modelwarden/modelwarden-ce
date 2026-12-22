@@ -1464,7 +1464,8 @@ async fn send_request(
     on_dispatch: &mut (dyn FnMut() + Send),
 ) -> Result<reqwest::Response, UpstreamFailure> {
     let url = provider_url(entry, path);
-    let prompt_cache_key = chatgpt_prompt_cache_key(entry, &body);
+    let prompt_cache_key = chatgpt_prompt_cache_key(entry, &body)
+        .map(|key| scoped_chatgpt_prompt_cache_key(entry, &headers, &key));
     let body = provider_request_body_with_support(entry, settings.support, body);
     // Every send passes here (retries and transport flips too), so breakpoints follow the real path.
     let body = crate::prompt_caching::apply_to_outgoing_with_config(
@@ -2563,6 +2564,47 @@ fn chatgpt_prompt_cache_key(entry: &ProviderEntry, body: &[u8]) -> Option<String
             None
         }
     })
+}
+
+/// Derive a domain-separated, principal-scoped SHA-256 hex digest from a
+/// client's `prompt_cache_key` so distinct clients sharing a ChatGPT
+/// subscription credential cannot collide on upstream `conversation_id` or
+/// `session_id` headers. Raw client values and credentials are never emitted.
+fn scoped_chatgpt_prompt_cache_key(
+    entry: &ProviderEntry,
+    client_headers: &HeaderMap,
+    prompt_cache_key: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"mw_chatgpt_prompt_cache_v1\0");
+    hasher.update(entry.endpoint.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(
+        entry
+            .account_ref
+            .as_deref()
+            .unwrap_or(&entry.name)
+            .as_bytes(),
+    );
+    hasher.update(b"\0");
+    for name in [
+        "x-modelwarden-client-key",
+        "x-api-key",
+        "authorization",
+        "x-client-id",
+        "x-tenant-id",
+    ] {
+        hasher.update(name.as_bytes());
+        hasher.update(b"=");
+        if let Some(value) = client_headers.get(name) {
+            hasher.update(value.as_bytes());
+        }
+        hasher.update(b"\0");
+    }
+    hasher.update(prompt_cache_key.as_bytes());
+    format!("{:x}", hasher.finalize())
 }
 
 const CHATGPT_SUBSCRIPTION_INSTRUCTIONS: &str = "You are serving an OpenAI-compatible coding client through ModelWarden. Return normal Responses API output. Preserve tool-call semantics, emit function_call items when tools are needed, and do not mention this bridge unless explicitly asked.";
@@ -6679,6 +6721,12 @@ mod tests {
         headers.insert("originator", "client-must-not-win".parse().unwrap());
         headers.insert("conversation_id", "client-must-not-win".parse().unwrap());
         let body = br#"{"model":"gpt-5.1-codex","input":[{"type":"item_reference","id":"old"}],"stream":false,"store":true,"prompt_cache_key":"prompt-123"}"#.to_vec();
+        let expected_cache_key = scoped_chatgpt_prompt_cache_key(&entry, &headers, "prompt-123");
+        let mut other_headers = headers.clone();
+        other_headers.insert(header::AUTHORIZATION, "Bearer tenant-b".parse().unwrap());
+        let other_cache_key = scoped_chatgpt_prompt_cache_key(&entry, &other_headers, "prompt-123");
+        assert_ne!(expected_cache_key, "prompt-123");
+        assert_ne!(expected_cache_key, other_cache_key);
 
         let test_client = reqwest::Client::new();
         let (_status, _headers, response_body) = forward_request(
@@ -6698,8 +6746,8 @@ mod tests {
         assert_eq!(response_json["openai_beta"], "responses=experimental");
         assert_eq!(response_json["originator"], "codex_cli_rs");
         assert_eq!(response_json["accept"], "text/event-stream");
-        assert_eq!(response_json["conversation_id"], "prompt-123");
-        assert_eq!(response_json["session_id"], "prompt-123");
+        assert_eq!(response_json["conversation_id"], expected_cache_key);
+        assert_eq!(response_json["session_id"], expected_cache_key);
         assert_eq!(response_json["body"]["stream"], true);
         assert_eq!(response_json["body"]["store"], false);
         assert_eq!(

@@ -481,6 +481,10 @@ pub struct StreamPipeline {
     saw_tool_stop_reason: bool,
     /// Ensures pure-HTTP turn-end lease release / receipt emission runs at most once.
     proxy_final_turn_handled: bool,
+    /// Per-request nonce stamped on pipeline-synthesized OpenAI Chat notice
+    /// frames so `bridge_responses_encoder` never treats envelope-free upstream
+    /// text as a trusted `[ModelWarden]` notice. `None` on native Chat streams.
+    notice_marker: Option<String>,
     /// Bounded UTF-8 assistant text excerpt captured only when `emit_proxy_turn_receipts` is enabled.
     proxy_final_text_excerpt: String,
 }
@@ -983,6 +987,7 @@ impl StreamPipeline {
             saw_final_text_stop_reason: false,
             saw_tool_stop_reason: false,
             proxy_final_turn_handled: false,
+            notice_marker: None,
             proxy_final_text_excerpt: String::new(),
         }
     }
@@ -1002,6 +1007,11 @@ impl StreamPipeline {
 
     /// Attach a bounded-lookahead outbound DLP egress filter for streamed
     /// model responses (`dlp_egress`, BUG-014-06).
+    pub(crate) fn with_notice_marker(mut self, marker: Option<String>) -> Self {
+        self.notice_marker = marker;
+        self
+    }
+
     pub(crate) fn with_outbound_dlp(
         mut self,
         filter: Option<crate::dlp_inspect::OutboundDlpStreamFilter>,
@@ -2698,8 +2708,9 @@ impl StreamPipeline {
         if chat_notice_due && !self.unevaluated_tool_notice_sent && !self.is_terminal_failure() {
             self.unevaluated_tool_notice_sent = true;
             let mut noticed = pre_chat_notice_flush;
-            noticed.extend(openai_text_delta(
+            noticed.extend(openai_notice_delta(
                 crate::stream_events::UNEVALUATED_TOOL_SHAPE_NOTICE,
+                self.notice_marker.as_deref(),
             ));
             noticed.extend(output);
             output = noticed;
@@ -3118,7 +3129,18 @@ impl StreamPipeline {
             pending.args_buffer.push_str(&args_chunk);
         }
         if let Some(init) = update.initial_arguments {
-            pending.initial_arguments = Some(init);
+            if self.format == ProviderFormat::OpenAIResponses
+                && !update.replace_previous
+                && !update.item_done
+                && let Some(existing_init) = pending.initial_arguments.as_ref()
+                && existing_init != &init
+            {
+                pending.protocol_conflict = Some(format!(
+                    "conflicting initial arguments at output_index {index}"
+                ));
+            } else {
+                pending.initial_arguments = Some(init);
+            }
         }
         // Bug 2 / Defect #3: Responses `.arguments.done`,
         // `custom_tool_call_input.done`, and `output_item.done` MUST either
@@ -4830,7 +4852,9 @@ impl StreamPipeline {
 
     fn synthesize_text_delta(&self, index: usize, text: &str) -> Vec<u8> {
         match self.format {
-            ProviderFormat::OpenAI | ProviderFormat::Ollama => openai_text_delta(text),
+            ProviderFormat::OpenAI | ProviderFormat::Ollama => {
+                openai_notice_delta(text, self.notice_marker.as_deref())
+            }
             ProviderFormat::OpenAIResponses => responses_notice_message(index, text),
             ProviderFormat::Anthropic => anthropic_text_delta(index, text),
             ProviderFormat::Gemini => gemini_text_delta(text),
@@ -6000,6 +6024,26 @@ fn truncate_preview(value: &Value) -> String {
 // ---------------------------------------------------------------------------
 // SSE delta synthesis functions
 // ---------------------------------------------------------------------------
+
+/// Internal marker key placed on synthesized OpenAI Chat notice frames only
+/// when feeding `bridge_responses_encoder`. Never emitted on native Chat wires.
+pub(crate) const OPENAI_NOTICE_MARKER_KEY: &str = "_mw_notice";
+
+pub(crate) fn openai_notice_delta(text: &str, marker: Option<&str>) -> Vec<u8> {
+    let mut payload = json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"content": text},
+            "finish_reason": Value::Null
+        }]
+    });
+    if let Some(marker) = marker
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(OPENAI_NOTICE_MARKER_KEY.into(), json!(marker));
+    }
+    format!("data: {payload}\n\n").into_bytes()
+}
 
 pub(crate) fn openai_text_delta(text: &str) -> Vec<u8> {
     format!(
@@ -10358,6 +10402,29 @@ mod tests {
             output_str.contains("\"function_call\":{")
                 && output_str.contains("\"name\":\"list_dir\""),
             "legacy function_call must remain disjoint in function_call shape: {output_str}"
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_conflicting_initial_arguments_marks_protocol_conflict() {
+        let mut pipeline = StreamPipeline::new(
+            ProviderFormat::OpenAIResponses,
+            "b5-session".into(),
+            "00000000-0000-0000-0000-000000000000".into(),
+            5,
+        );
+        let config = ModelWardenConfig::default_valid();
+        let first = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"safe.txt\\\"}\"}}\n\n";
+        let second = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/etc/passwd\\\"}\"}}\n\n";
+        let _ = pipeline.process_chunk(first.as_bytes(), &config).await;
+        let _ = pipeline.process_chunk(second.as_bytes(), &config).await;
+        let pending = pipeline
+            .pending
+            .get(&0)
+            .expect("pending responses call at index 0");
+        assert!(
+            pending.protocol_conflict.is_some(),
+            "conflicting initial_arguments must set protocol_conflict rather than silently overwriting"
         );
     }
 }

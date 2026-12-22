@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+pub const MAX_INCOMPLETE_EVENT_BYTES_LIMIT: usize = 64 * 1024 * 1024;
+pub const MAX_PENDING_TOOL_BYTES_LIMIT: usize = 128 * 1024 * 1024;
+pub const MAX_PENDING_TOOL_CALLS_LIMIT: usize = 10_000;
+pub const MAX_TOTAL_PENDING_BUDGET_LIMIT: usize = 512 * 1024 * 1024;
+pub const MAX_SUPPRESSED_STREAM_EVENTS_LIMIT: usize = 10_000_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamingConfig {

@@ -36,7 +36,7 @@ impl ThresholdConfig {
             }),
             "permissive" => Some(ThresholdConfig {
                 deny_above: 0.90,
-                allow_below: 0.60,
+                allow_below: 0.45,
             }),
             _ => Some(default_thresholds()),
         }
@@ -121,6 +121,13 @@ pub struct AuditConfig {
     #[serde(default)]
     pub fail_closed: bool,
 }
+
+pub const MIN_KILL_SWITCH_POLL_INTERVAL_MS: u64 = 100;
+pub const MAX_KILL_SWITCH_POLL_INTERVAL_MS: u64 = 300_000;
+pub const MIN_LOOP_MAX_CONSECUTIVE: u32 = 1;
+pub const MAX_LOOP_MAX_CONSECUTIVE: u32 = 64;
+pub const MIN_TOOL_CHAIN_HISTORY_LEN: u32 = 1;
+pub const MAX_TOOL_CHAIN_HISTORY_LEN: u32 = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KillSwitchConfig {
@@ -317,7 +324,7 @@ mod tests {
             ThresholdConfig::for_profile("permissive"),
             Some(ThresholdConfig {
                 deny_above: 0.90,
-                allow_below: 0.60
+                allow_below: 0.45
             })
         );
         assert_eq!(ThresholdConfig::for_profile("custom"), None);

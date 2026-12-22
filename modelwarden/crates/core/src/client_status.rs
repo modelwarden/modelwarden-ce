@@ -224,6 +224,19 @@ pub struct ClientStatusStore {
     inner: Mutex<Inner>,
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn sha256_hex(value: &str) -> String {
     let digest = Sha256::digest(value.as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -465,7 +478,7 @@ impl Inner {
         new_class: Option<Class>,
         now: u64,
     ) -> Outcome {
-        let matches = entry.secret_hash == secret_hash;
+        let matches = constant_time_eq(&entry.secret_hash, secret_hash);
         let from = Some(entry.class);
         let quiet = now.saturating_sub(entry.last_audit) >= AUDIT_QUIET_SECS;
         if report.kind == Kind::Ended {
@@ -508,6 +521,31 @@ impl Inner {
         if !raising && !matches {
             // A move toward green, and even a refresh that would keep a silent entry alive.
             return self.mismatch(key, entry, now);
+        }
+        if raising && !matches {
+            // Class-only unauthenticated raise (P-3): keep fail-loud escalation
+            // without letting a reporter lacking the instance secret overwrite
+            // displayed metadata or refresh `last_seen`.
+            let changed = class != entry.class || report.reason != entry.reason;
+            entry.state = report.state;
+            entry.reason = report.reason;
+            entry.class = class;
+            if class == Class::Red {
+                entry.ever_red = true;
+            }
+            if changed {
+                entry.changed_at = now;
+            }
+            entry.last_audit = now;
+            entry.mismatches = entry.mismatches.saturating_add(1);
+            self.entries.insert(key, entry);
+            return Outcome::Stored {
+                tag: String::new(),
+                from,
+                to: Some(class),
+                reason: report.reason,
+                audit: true,
+            };
         }
         let changed = class != entry.class || report.reason != entry.reason;
         apply(&mut entry, report, class, now);
@@ -710,3 +748,94 @@ fn apply(entry: &mut Entry, report: &Report, class: Class, now: u64) {
 #[cfg(test)]
 #[path = "client_status_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p3_tests {
+    use super::*;
+
+    #[test]
+    fn unauthenticated_raise_escalates_class_without_overwriting_metadata_or_liveness() {
+        let store = ClientStatusStore::in_memory();
+        let original = Report {
+            client: "codex".into(),
+            kind: Kind::State,
+            instance: format!("{:032x}", 7),
+            secret: format!("{:064x}", 11),
+            state: WatchState::Current,
+            reason: Reason::None,
+            plugin_version: "0.4.22".into(),
+            mode: "hooks".into(),
+            trust_kind: "content".into(),
+            fail_open: false,
+            state_file: "ok".into(),
+            home: "1111111111111111".into(),
+            resolved_home: "1111111111111111".into(),
+            host: Some("legit-host".into()),
+        };
+        assert!(matches!(
+            store.report("key:1", &original, 100),
+            Outcome::Stored {
+                to: Some(Class::Green),
+                ..
+            }
+        ));
+
+        let forged_raise = Report {
+            client: "spoofed".into(),
+            secret: format!("{:064x}", 99),
+            state: WatchState::Off,
+            reason: Reason::FilesChanged,
+            plugin_version: "9.9.9".into(),
+            mode: "both".into(),
+            trust_kind: "legacy".into(),
+            fail_open: true,
+            state_file: "invalid".into(),
+            resolved_home: "2222222222222222".into(),
+            host: Some("evil-host".into()),
+            ..original.clone()
+        };
+        assert!(matches!(
+            store.report("key:1", &forged_raise, 200),
+            Outcome::Stored {
+                from: Some(Class::Green),
+                to: Some(Class::Red),
+                reason: Reason::FilesChanged,
+                audit: true,
+                ..
+            }
+        ));
+
+        let entry = store.snapshot(200).0.remove(0);
+        assert_eq!(entry.class, Class::Red);
+        assert_eq!(entry.reason, Reason::FilesChanged);
+        assert!(entry.ever_red);
+        assert_eq!(entry.changed_at, 200);
+        assert_eq!(entry.last_seen, 100);
+        assert_eq!(entry.mismatches, 1);
+        assert_eq!(entry.client, "codex");
+        assert_eq!(entry.plugin_version, "0.4.22");
+        assert_eq!(entry.mode, "hooks");
+        assert_eq!(entry.trust_kind, "content");
+        assert!(!entry.fail_open);
+        assert_eq!(entry.state_file, "ok");
+        assert!(!entry.home_mismatch);
+        assert_eq!(entry.host.as_deref(), Some("legit-host"));
+
+        // Original secret still clears the entry.
+        assert!(matches!(
+            store.report("key:1", &original, 300),
+            Outcome::Stored {
+                from: Some(Class::Red),
+                to: Some(Class::Green),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn constant_time_eq_checks_exact_equality() {
+        assert!(constant_time_eq("abcd", "abcd"));
+        assert!(!constant_time_eq("abcd", "abce"));
+        assert!(!constant_time_eq("abcd", "abc"));
+    }
+}

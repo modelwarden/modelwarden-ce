@@ -384,6 +384,21 @@ impl ClientDiscoveryConfig {
                     Ok(parsed) => {
                         if parsed.host_str().is_none_or(str::is_empty) {
                             errors.push(format!("{prefix}.base_url must include a non-empty host"));
+                        } else if parsed.scheme() == "http" {
+                            let host = parsed.host_str().unwrap_or("");
+                            let bare = host
+                                .strip_prefix('[')
+                                .and_then(|s| s.strip_suffix(']'))
+                                .unwrap_or(host);
+                            let is_loopback = bare.eq_ignore_ascii_case("localhost")
+                                || bare
+                                    .parse::<std::net::IpAddr>()
+                                    .is_ok_and(|ip| ip.is_loopback());
+                            if !is_loopback {
+                                errors.push(format!(
+                                    "{prefix}.base_url must use https:// for non-loopback host {bare:?}"
+                                ));
+                            }
                         }
                         if !parsed.username().is_empty() || parsed.password().is_some() {
                             errors.push(format!(
@@ -811,12 +826,38 @@ mod tests {
                 ca_cert_path: None,
                 api_key_file: Some(PathBuf::from("   ")),
             },
+            ClientDiscoveryEndpoint {
+                base_url: "http://standby.example.test:3758".into(),
+                priority: 2,
+                ca_cert_path: None,
+                api_key_file: None,
+            },
+            ClientDiscoveryEndpoint {
+                base_url: "http://10.0.0.5:3758".into(),
+                priority: 2,
+                ca_cert_path: None,
+                api_key_file: None,
+            },
         ] {
             let mut bad_cfg = ModelWardenConfig::default_valid();
             bad_cfg.proxy.client_discovery.failover_endpoints = vec![bad.clone()];
             assert!(
                 validate_config(&bad_cfg).is_err(),
                 "invalid failover endpoint must be rejected: {bad:?}"
+            );
+        }
+
+        for loopback in ["http://localhost:3759", "http://[::1]:3759"] {
+            let mut ok_cfg = ModelWardenConfig::default_valid();
+            ok_cfg.proxy.client_discovery.failover_endpoints = vec![ClientDiscoveryEndpoint {
+                base_url: loopback.into(),
+                priority: 2,
+                ca_cert_path: None,
+                api_key_file: None,
+            }];
+            assert!(
+                validate_config(&ok_cfg).is_ok(),
+                "loopback http failover endpoint must stay valid: {loopback}"
             );
         }
     }

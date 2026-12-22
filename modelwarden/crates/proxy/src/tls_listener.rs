@@ -206,7 +206,13 @@ impl axum::serve::Listener for TlsListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         match self.ready_rx.recv().await {
             Some(accepted) => accepted,
-            None => std::future::pending().await,
+            None => {
+                tracing::error!(
+                    local_addr = %self.local_addr,
+                    "TLS accept task exited unexpectedly; stopping listener"
+                );
+                panic!("TLS accept task exited unexpectedly");
+            }
         }
     }
 

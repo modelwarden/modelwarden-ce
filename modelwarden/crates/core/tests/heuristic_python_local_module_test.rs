@@ -104,10 +104,25 @@ fn only_isolated_mode_or_e_with_p_waives_a_site() {
     // pmr_probes3.py: -P keeps PYTHONPATH, -W takes the next word as its
     // value, a -I after the source does not count; Oracle r5 BLOCKER 1's
     // clearing rows.
+    // Wave 1 R3-1/R4 (`env_code_loading`) matches `PYTHONPATH=...` before
+    // `python_local_module` in the full engine; assert both detectors hold.
     for command in [
         format!("export PYTHONPATH=.; cp {P} json.py; python3 -P -c 'import json'"),
         format!("cp {P} json.py; env PYTHONPATH=. python3 -P -c 'import json'"),
         format!("cp {P} src/json.py && PYTHONPATH=src python3 -P -c 'import json'"),
+    ] {
+        let (site, writer_arms) = arms(&command);
+        assert!(
+            site && !writer_arms.is_empty(),
+            "python_local_module detector missed: {command}"
+        );
+        let got = verdict(&command);
+        assert!(
+            matches!(&got, HeuristicVerdict::Flag(r) if r == PYTHON_LOCAL_MODULE || r == "env_code_loading"),
+            "{command}: {got:?}"
+        );
+    }
+    for command in [
         format!("cp {P} json.py && python3 -W -I -c 'import json'"),
         format!("cp {P} json.py && python3 -c 'import json' -I"),
         format!("cp {P} json.py && PYTHONSAFEPATH=1 python3 -c 'import json'"),

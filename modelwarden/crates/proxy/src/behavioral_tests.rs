@@ -280,7 +280,7 @@ impl World {
             "judge":{"provider_chain":[]},
             "audit":{"enabled":true,"persist_enabled":false,"log_allowed":true,"log_denied":true,"log_dir":temp.path().join("audit")},
             "logging":{"folder":temp.path().join("logs")},
-            "loop_prevention":{"enabled":true,"max_consecutive":100,"behavioral":{"enabled":true,"max_tool_calls":2,"max_category_calls":100,"window_secs":60}}
+            "loop_prevention":{"enabled":true,"max_consecutive":64,"behavioral":{"enabled":true,"max_tool_calls":2,"max_category_calls":100,"window_secs":60}}
         })).unwrap();
         configure(&mut config);
         mw_core::config::validate_config(&config).unwrap();

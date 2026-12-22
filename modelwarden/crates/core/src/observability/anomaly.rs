@@ -338,9 +338,41 @@ impl AnomalyDetector {
                 .as_ref()
                 .is_some_and(|b| b.rolling_count >= self.config.window_minutes.max(1));
 
+            let rate_of_change = self.previous_snapshot.as_ref().map(|prev| {
+                if prev.total_calls == 0 {
+                    return 0.0;
+                }
+                let (current, previous) = match metric_type {
+                    AlertMetricType::AnomalyBlockRate => (block_rate, prev.block_rate),
+                    AlertMetricType::AnomalyErrorRate => (error_rate, prev.error_rate),
+                    AlertMetricType::AnomalyLatency => (latency, prev.avg_latency_ms),
+                    _ => return 0.0,
+                };
+                if previous > 0.0 {
+                    let raw = (current - previous) / previous;
+                    if raw.is_finite() { raw } else { 0.0 }
+                } else if current > 0.0 {
+                    // Bounded finite jump when rising from an exact zero baseline.
+                    ((current - previous) / 0.001_f64).min(1_000.0)
+                } else {
+                    0.0
+                }
+            });
+
             if !z_warm && !roc_ready {
-                self.baseline_store
-                    .ingest(metric_type, key, value, now_unix);
+                let warmup_roc_spike = rate_of_change.is_some_and(|roc| {
+                    roc.is_finite() && roc.abs() > self.config.rate_change_factor
+                });
+                let warmup_rate_jump = matches!(
+                    metric_type,
+                    AlertMetricType::AnomalyBlockRate | AlertMetricType::AnomalyErrorRate
+                ) && pre_baseline
+                    .as_ref()
+                    .is_some_and(|b| (value - b.rolling_mean).abs() >= 0.5);
+                if !warmup_roc_spike && !warmup_rate_jump {
+                    self.baseline_store
+                        .ingest(metric_type, key, value, now_unix);
+                }
                 continue;
             }
 
@@ -373,27 +405,6 @@ impl AnomalyDetector {
                 } else {
                     0.0
                 };
-
-            let rate_of_change = self.previous_snapshot.as_ref().map(|prev| {
-                if prev.total_calls == 0 {
-                    return 0.0;
-                }
-                let (current, previous) = match metric_type {
-                    AlertMetricType::AnomalyBlockRate => (block_rate, prev.block_rate),
-                    AlertMetricType::AnomalyErrorRate => (error_rate, prev.error_rate),
-                    AlertMetricType::AnomalyLatency => (latency, prev.avg_latency_ms),
-                    _ => return 0.0,
-                };
-                if previous > 0.0 {
-                    let raw = (current - previous) / previous;
-                    if raw.is_finite() { raw } else { 0.0 }
-                } else if current > 0.0 {
-                    // Bounded finite jump when rising from an exact zero baseline.
-                    ((current - previous) / 0.001_f64).min(1_000.0)
-                } else {
-                    0.0
-                }
-            });
 
             let mut reasons = Vec::new();
 
@@ -433,9 +444,9 @@ impl AnomalyDetector {
                 ));
             }
 
-            // Only update the long-lived baseline with normal observations (or
-            // while still warming) so sustained spikes do not pollute baselines.
-            if reasons.is_empty() || !z_warm {
+            // Only update the long-lived baseline with normal observations (never
+            // anomalous ones, including during warm-up) so spikes cannot poison it.
+            if reasons.is_empty() {
                 self.baseline_store
                     .ingest(metric_type, key, value, now_unix);
             }
@@ -951,5 +962,40 @@ mod tests {
             .iter()
             .any(|r| matches!(r.metric_type, AlertMetricType::AnomalyErrorRate));
         assert!(has_error, "should detect error rate anomaly");
+    }
+
+    #[test]
+    fn warmup_rejects_alternating_block_rate_poisoning() {
+        let config = AnomalyConfig {
+            z_score_threshold: 3.0,
+            window_minutes: 5,
+            rate_change_factor: 10.0,
+        };
+        let mut detector = AnomalyDetector::new(config);
+        let now = now_unix();
+
+        // Alternate 0% and 100% block rates throughout warm-up.
+        for i in 0..20 {
+            let denied = if i % 2 == 0 { 0 } else { 100 };
+            detector.evaluate(&make_snapshot(100, denied, 0), now + i);
+        }
+
+        let baseline = detector
+            .baseline_store()
+            .get_baseline(AlertMetricType::AnomalyBlockRate, "global", now)
+            .expect("baseline warmed by clean samples");
+        assert!(
+            baseline.rolling_stddev < 0.05,
+            "poisoning spikes must not inflate warm-up stddev: {}",
+            baseline.rolling_stddev
+        );
+
+        let results = detector.evaluate(&make_snapshot(100, 100, 0), now + 21);
+        assert!(
+            results
+                .iter()
+                .any(|r| r.metric_type == AlertMetricType::AnomalyBlockRate),
+            "block storm must still fire after warm-up poisoning attempt"
+        );
     }
 }

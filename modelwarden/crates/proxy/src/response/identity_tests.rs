@@ -241,15 +241,23 @@ fn headerless_or_oversized_session_rows_have_no_identity() {
     assert!(display_only.host.is_none());
     assert!(display_only.terminal_name.is_none());
 
-    // An explicit session header over the hook limit (256 bytes) is still
-    // the session, but it gets no identity; exactly 256 bytes does.
+    // An explicit session header over the hook limit (256 bytes) is rejected
+    // as an explicit session (falling back to display-only identity with no
+    // cwd/host/project_dir/terminal_name); exactly 256 bytes is accepted.
     let oversized = "s".repeat(257);
     let oversized_scope = scope(
         &extended(&[("x-modelwarden-session", oversized.as_str())], &DISPLAY),
         &json!({}),
     );
-    assert!(oversized_scope.is_explicit);
-    assert!(oversized_scope.client_identity.is_none());
+    assert!(!oversized_scope.is_explicit);
+    if let Some(id) = oversized_scope.client_identity {
+        assert_eq!(id.source, IdentitySource::UserAgent);
+        assert!(id.cwd.is_none());
+        assert!(id.cwd_source.is_none());
+        assert!(id.project_dir.is_none());
+        assert!(id.host.is_none());
+        assert!(id.terminal_name.is_none());
+    }
     let at_cap = "s".repeat(256);
     assert!(
         identity(

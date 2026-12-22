@@ -213,7 +213,7 @@ async fn fixture(configure: impl FnOnce(&mut ModelWardenConfig)) -> Fixture {
         "audit": {"enabled": true, "persist_enabled": false, "log_allowed": true,
             "log_denied": true, "log_dir": directory.path().join("audit")},
         "logging": {"folder": directory.path().join("logs")},
-        "loop_prevention": {"enabled": true, "max_consecutive": 100,
+        "loop_prevention": {"enabled": true, "max_consecutive": 64,
             "behavioral": {"enabled": false, "max_tool_calls": 100,
                 "max_category_calls": 100, "window_secs": 60}}
     }))

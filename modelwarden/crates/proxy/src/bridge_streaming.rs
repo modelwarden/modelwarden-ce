@@ -3767,7 +3767,7 @@ async fn reconstruct_terminal_only_output(
             ReconstructedOutput::Reasoning(text) => {
                 if reconstruct_text {
                     state.saw_relevant_content = true;
-                    output.extend(openai_reasoning_delta(&text));
+                    output.extend(state.filter_outbound_dlp_bytes(openai_reasoning_delta(&text)));
                 }
             }
             ReconstructedOutput::Tool {
@@ -3972,7 +3972,7 @@ async fn process_bridge_event(
         BridgeEvent::Reasoning(text) => {
             state.saw_relevant_content = true;
             ProcessResult::Output {
-                bytes: openai_reasoning_delta(&text),
+                bytes: state.filter_outbound_dlp_bytes(openai_reasoning_delta(&text)),
                 emitted_tool: false,
             }
         }
@@ -12002,6 +12002,53 @@ mod tests {
             assert!(ev.dlp_redacted_span_count >= 2, "{ev:?}");
             let ev_json = serde_json::to_string(ev).unwrap();
             assert!(!ev_json.contains(text_secret) && !ev_json.contains(tool_secret));
+        }
+
+        #[tokio::test]
+        async fn bridge_streaming_body_redacts_dlp_secret_in_reasoning_channel() {
+            let reasoning_secret = "sk-proj-0123456789abcdefghijklmno";
+            let terminal_secret = "gho_0123456789abcdefghijkl";
+            let sse = format!(
+                concat!(
+                    "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_rsn_1\",\"model\":\"gpt-4o\"}}}}\n\n",
+                    "event: response.reasoning_summary_text.delta\ndata: {{\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"summary_index\":0,\"delta\":{d1}}}\n\n",
+                    "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_rsn_1\",\"status\":\"completed\",\"output\":[{{\"type\":\"reasoning\",\"summary\":[{{\"type\":\"summary_text\",\"text\":{d2}}}]}}]}}}}\n\n"
+                ),
+                d1 = serde_json::to_string(&format!("thinking with {reasoning_secret}")).unwrap(),
+                d2 = serde_json::to_string(&format!("terminal reasoning {terminal_secret}"))
+                    .unwrap(),
+            );
+            let addr = spawn_sse_server(leak_static(sse.into_bytes())).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let config = bridge_config_from_json(serde_json::json!({
+                "heuristics_only": true,
+                "dlp": {
+                    "enabled": true,
+                    "actions": {
+                        "secrets": "redact",
+                        "pii": "off",
+                        "prompt_injection": "off"
+                    }
+                }
+            }));
+            let entry = bridge_test_entry();
+            let upstream = reqwest::Client::new()
+                .get(format!("http://{addr}"))
+                .send()
+                .await
+                .unwrap();
+            let context = make_bridge_context(upstream, &entry, &config, None, None, None, None);
+            let out = collect_body(bridge_streaming_body(context)).await.unwrap();
+            let text = String::from_utf8(out).expect("utf8");
+            assert!(
+                !text.contains(reasoning_secret) && !text.contains(terminal_secret),
+                "bridge reasoning channel leaked outbound DLP secret:\n{text}"
+            );
+            assert!(
+                text.contains("[redacted]"),
+                "bridge reasoning channel must redact outbound DLP secret:\n{text}"
+            );
         }
     }
 }

@@ -1485,7 +1485,33 @@ pub(crate) struct ProviderResponseContext<'a> {
     pub(crate) health_outcome: Option<BindingHealthOutcomeTracker>,
 }
 
-pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) -> Response {
+#[derive(Debug)]
+enum BufferedBodyError {
+    Allocation(allocation_failure::BufferedFailure),
+    StrictResponseRejected { code: &'static str, message: String },
+}
+
+fn strict_response_rejected_response(
+    code: &str,
+    message: &str,
+    target_protocol: crate::protocol_bridge::WireProtocol,
+) -> Response {
+    let body = wire_error_body(message, "api_error", code, "api_error", target_protocol);
+    Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .expect("strict response rejection should build")
+}
+
+pub(crate) async fn provider_response(context: ProviderResponseContext<'_>) -> Response {
+    provider_response_inner(context, None).await
+}
+
+async fn provider_response_inner(
+    mut context: ProviderResponseContext<'_>,
+    notice_marker: Option<String>,
+) -> Response {
     let client_protocol = match context.parser_format {
         ProviderFormat::Anthropic => crate::protocol_bridge::WireProtocol::Messages,
         ProviderFormat::OpenAIResponses => crate::protocol_bridge::WireProtocol::Responses,
@@ -1612,7 +1638,7 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
             .await;
             let (body_bytes, limit_exceeded, file_lease_warning) = match buffered_result {
                 Ok(result) => result,
-                Err(failure) => {
+                Err(BufferedBodyError::Allocation(failure)) => {
                     return Box::pin(allocation_failure::buffered_response(
                         allocation_failure::BufferedFailureContext {
                             failure,
@@ -1630,6 +1656,9 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
                         },
                     ))
                     .await;
+                }
+                Err(BufferedBodyError::StrictResponseRejected { code, message }) => {
+                    return strict_response_rejected_response(code, &message, client_protocol);
                 }
             };
             if let Some((goals, scope)) = &proxy_goal_scope
@@ -1685,7 +1714,7 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
                     None,
                 );
             }
-            provider_streaming_body_with_health(
+            provider_streaming_body_with_health_and_notice_marker(
                 StreamingProviderResponse {
                     allocation_view,
                     parser_format,
@@ -1728,6 +1757,7 @@ pub(crate) async fn provider_response(mut context: ProviderResponseContext<'_>) 
                     pipeline,
                 },
                 health_outcome,
+                notice_marker,
             )
         }
     };
@@ -2523,9 +2553,12 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
             // The native Chat pipeline keeps every safety decision (evaluation,
             // holds, audit, trace, usage, replay). The encoder only re-frames its
             // safety-processed output as Responses events.
+            let contiguous_tools = context.config.enabled && !context.config.audit_only;
+            let notice_marker = contiguous_tools.then(|| Uuid::new_v4().to_string());
             let encoder_context = crate::bridge_responses_encoder::EncoderContext {
                 requested_model: requested_model.to_string(),
-                contiguous_tools: context.config.enabled && !context.config.audit_only,
+                contiguous_tools,
+                notice_marker: notice_marker.clone(),
                 max_incomplete_event_bytes: context.config.streaming.max_incomplete_event_bytes,
                 error_store: context.error_store.clone(),
                 trace_id: context.trace_id,
@@ -2537,7 +2570,9 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
                     client_request_body,
                 ),
             };
-            let (mut parts, body) = Box::pin(provider_response(context)).await.into_parts();
+            let (mut parts, body) = Box::pin(provider_response_inner(context, notice_marker))
+                .await
+                .into_parts();
             // The body is re-encoded: upstream length, type and encoding no
             // longer describe it.
             let upstream_headers = std::mem::take(&mut parts.headers);
@@ -3071,7 +3106,7 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
         .await;
         let (processed, limit_exceeded, file_lease_warning) = match buffered_result {
             Ok(result) => result,
-            Err(failure) => {
+            Err(BufferedBodyError::Allocation(failure)) => {
                 return Box::pin(allocation_failure::buffered_response(
                     allocation_failure::BufferedFailureContext {
                         failure,
@@ -3089,6 +3124,9 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
                     },
                 ))
                 .await;
+            }
+            Err(BufferedBodyError::StrictResponseRejected { code, message }) => {
+                return strict_response_rejected_response(code, &message, target_protocol);
             }
         };
         if limit_exceeded && config.loop_prevention.drop_connection_on_denial_limit {
@@ -4141,7 +4179,7 @@ async fn record_fitted_shortcut_trace(
 #[cfg_attr(not(test), allow(dead_code))]
 async fn provider_buffered_body(
     context: BufferedProviderResponse<'_>,
-) -> Result<(Vec<u8>, bool), allocation_failure::BufferedFailure> {
+) -> Result<(Vec<u8>, bool), BufferedBodyError> {
     provider_buffered_body_with_file_lease(context)
         .await
         .map(|(body, limit_exceeded, _)| (body, limit_exceeded))
@@ -4149,7 +4187,7 @@ async fn provider_buffered_body(
 
 async fn provider_buffered_body_with_file_lease(
     context: BufferedProviderResponse<'_>,
-) -> Result<(Vec<u8>, bool, Option<String>), allocation_failure::BufferedFailure> {
+) -> Result<(Vec<u8>, bool, Option<String>), BufferedBodyError> {
     let BufferedProviderResponse {
         allocation_view,
         parser_format,
@@ -5628,12 +5666,13 @@ fn stream_finish<'a>(
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn provider_streaming_body(context: StreamingProviderResponse<'_>) -> Body {
-    provider_streaming_body_with_health(context, None)
+    provider_streaming_body_with_health_and_notice_marker(context, None, None)
 }
 
-fn provider_streaming_body_with_health(
+fn provider_streaming_body_with_health_and_notice_marker(
     context: StreamingProviderResponse<'_>,
     health_outcome: Option<BindingHealthOutcomeTracker>,
+    notice_marker: Option<String>,
 ) -> Body {
     let StreamingProviderResponse {
         allocation_view,
@@ -5779,6 +5818,7 @@ fn provider_streaming_body_with_health(
         trace_id_str,
         config.loop_prevention.max_consecutive,
     )
+    .with_notice_marker(notice_marker)
     // S9b: first, since it replaces the safety pipeline. The stream
     // evaluates on a request pipeline from the template admitted with
     // `config` (its heuristic engine, tool-chain detector, circuit breaker
@@ -6810,6 +6850,43 @@ fn transparent_stream_body_with_health(
     ))
 }
 
+fn parse_buffered_response_json(body: &[u8]) -> Result<Option<Value>, BufferedBodyError> {
+    match std::str::from_utf8(body) {
+        Ok(raw) => match crate::providers::parse_json_value_checking_tool_dups(raw) {
+            Ok(value) => Ok(Some(value)),
+            Err(err) => {
+                if serde_json::from_str::<Value>(raw).is_ok() {
+                    return Err(BufferedBodyError::StrictResponseRejected {
+                        code: "duplicate_json_key_response",
+                        message: format!("upstream response rejected by strict JSON check: {err}"),
+                    });
+                }
+                if crate::stream_events::raw_data_contains_tool_indicator(raw) {
+                    return Err(BufferedBodyError::StrictResponseRejected {
+                        code: "malformed_tool_json_response",
+                        message: format!(
+                            "upstream response contained malformed JSON with tool-call syntax: {err}"
+                        ),
+                    });
+                }
+                Ok(None)
+            }
+        },
+        Err(utf8_err) => {
+            let lossy = String::from_utf8_lossy(body);
+            if crate::stream_events::raw_data_contains_tool_indicator(&lossy) {
+                return Err(BufferedBodyError::StrictResponseRejected {
+                    code: "malformed_tool_json_response",
+                    message: format!(
+                        "upstream response contained invalid UTF-8 with tool-call syntax: {utf8_err}"
+                    ),
+                });
+            }
+            Ok(None)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_pipeline(
     body: Vec<u8>,
@@ -6845,13 +6922,9 @@ async fn apply_pipeline(
         BuiltinItems,
         Option<LiftedLegacyFunctionCall>,
     ),
-    allocation_failure::BufferedFailure,
+    BufferedBodyError,
 > {
-    let Ok(mut body_value) = std::str::from_utf8(&body)
-        .ok()
-        .and_then(|s| crate::providers::parse_json_value_checking_tool_dups(s).ok())
-        .ok_or(())
-    else {
+    let Some(mut body_value) = parse_buffered_response_json(&body)? else {
         return Ok((body, Vec::new(), BuiltinItems::new(), None));
     };
     let mut body = body;
@@ -6933,10 +7006,10 @@ async fn apply_pipeline(
     let trace_id_str = trace_id.to_string();
     let permit = match allocation_view.as_ref() {
         Some(view) => Some(view.begin_evaluation().await.map_err(|error| {
-            allocation_failure::BufferedFailure {
+            BufferedBodyError::Allocation(allocation_failure::BufferedFailure {
                 cause: crate::allocations_runtime::AllocationFailure::Admission(error),
                 evaluations: Vec::new(),
-            }
+            })
         })?),
         None => None,
     };
@@ -7056,10 +7129,12 @@ async fn apply_pipeline(
     drop(allocation_scope);
     drop(locked_pipeline);
     if failure.is_some() {
-        return Err(allocation_failure::BufferedFailure {
-            cause: crate::allocations_runtime::AllocationFailure::Observation,
-            evaluations: result.evaluations,
-        });
+        return Err(BufferedBodyError::Allocation(
+            allocation_failure::BufferedFailure {
+                cause: crate::allocations_runtime::AllocationFailure::Observation,
+                evaluations: result.evaluations,
+            },
+        ));
     }
 
     if let Some(counter) = total_blocks {
@@ -15987,7 +16062,8 @@ mod legacy_function_call_tests {
 #[cfg(test)]
 mod session_header_validation_tests {
     use super::{
-        MAX_NATIVE_SESSION_ID_BYTES, session_identity_from_headers, valid_native_session_str,
+        BufferedBodyError, MAX_NATIVE_SESSION_ID_BYTES, parse_buffered_response_json,
+        session_identity_from_headers, valid_native_session_str,
     };
     use axum::http::HeaderMap;
     use serde_json::json;
@@ -16021,5 +16097,45 @@ mod session_header_validation_tests {
         let scope = session_identity_from_headers(&headers, "gpt-5", &json!({}));
         assert!(scope.is_explicit);
         assert_eq!(scope.session_id, "sess-ok_1.2:a");
+    }
+
+    #[test]
+    fn buffered_response_json_fails_closed_on_duplicate_keys_and_malformed_tools() {
+        let dup_body =
+            br#"{"id":"a","id":"b","choices":[{"message":{"tool_calls":[{"id":"c1"}]}}]}"#;
+        match parse_buffered_response_json(dup_body) {
+            Err(BufferedBodyError::StrictResponseRejected { code, .. }) => {
+                assert_eq!(code, "duplicate_json_key_response");
+            }
+            other => panic!("expected duplicate_json_key_response, got {other:?}"),
+        }
+
+        let malformed_tool = br#"{"choices":[{"message":{"tool_calls":[{"id":"c1""#;
+        match parse_buffered_response_json(malformed_tool) {
+            Err(BufferedBodyError::StrictResponseRejected { code, .. }) => {
+                assert_eq!(code, "malformed_tool_json_response");
+            }
+            other => panic!("expected malformed_tool_json_response, got {other:?}"),
+        }
+
+        let mut invalid_utf8_tool = b"{\"tool_calls\":\"".to_vec();
+        invalid_utf8_tool.push(0xFF);
+        match parse_buffered_response_json(&invalid_utf8_tool) {
+            Err(BufferedBodyError::StrictResponseRejected { code, .. }) => {
+                assert_eq!(code, "malformed_tool_json_response");
+            }
+            other => panic!("expected malformed_tool_json_response for bad utf8, got {other:?}"),
+        }
+
+        assert!(
+            parse_buffered_response_json(b"plain text")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_buffered_response_json(br#"{"id":"ok","choices":[]}"#)
+                .unwrap()
+                .is_some()
+        );
     }
 }

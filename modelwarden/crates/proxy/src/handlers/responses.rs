@@ -781,7 +781,15 @@ async fn responses_with_transport(
         let retry_controller =
             std::sync::Arc::new(std::sync::Mutex::new(crate::retry::RetryController::new()));
 
-        let mut request_body_value = serde_json::from_slice::<serde_json::Value>(&body).ok();
+        let mut request_body_value = match crate::providers::parse_request_json_no_dup_keys(&body) {
+            Ok(value) => value,
+            Err(error) => {
+                return super::request_errors::invalid_request_response(
+                    WireProtocol::Responses,
+                    &format!("Duplicate JSON object key rejected: {error}"),
+                );
+            }
+        };
         let Some(model) = request_body_value
             .as_ref()
             .and_then(extract_model_from_value)

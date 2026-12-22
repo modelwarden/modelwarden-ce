@@ -1826,7 +1826,7 @@ pub fn first_command_token_strict(command: &str) -> Option<String> {
     let mut rtk_depth = 0usize;
     let mut transparent_depth = 0usize;
     while let Some(t) = tokens.peek().cloned() {
-        let basename = t.rsplit('/').next().unwrap_or(&t);
+        let basename = crate::command_normalizer::normalize_program_head(&t);
         if basename == "rtk" {
             if rtk_depth >= MAX_RTK_PREFIX_DEPTH
                 || transparent_depth >= MAX_TRANSPARENT_PREFIX_DEPTH
@@ -1840,7 +1840,7 @@ pub fn first_command_token_strict(command: &str) -> Option<String> {
             }
             break;
         }
-        if PRIVESC_TOOLS.contains(&basename) {
+        if PRIVESC_TOOLS.contains(&basename.as_str()) {
             if basename == "env" {
                 if transparent_depth >= MAX_TRANSPARENT_PREFIX_DEPTH {
                     break;
@@ -1913,8 +1913,8 @@ pub fn first_command_token_strict(command: &str) -> Option<String> {
     }
 
     let head = tokens.next()?;
-    let basename = head.rsplit('/').next().unwrap_or(&head);
-    Some(basename.to_string())
+    let basename = crate::command_normalizer::normalize_program_head(&head);
+    Some(basename)
 }
 
 pub const MAX_COMMAND_RECURSION_DEPTH: usize = 10;
@@ -2424,6 +2424,10 @@ mod tests {
         assert_eq!(
             first_command_token_strict("sudo env FOO=1 bar baz"),
             Some("bar".into())
+        );
+        assert_eq!(
+            first_command_token_strict(r"SUDO 'C:\Tools\RM.EXE' /tmp/x"),
+            Some("rm".into())
         );
     }
 

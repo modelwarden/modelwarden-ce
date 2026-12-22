@@ -98,67 +98,21 @@ pub(crate) struct ConfigWatcher {
 
 /// Protected, proxy-owned files derived from the config. The config file is
 /// first (metadata-only: content edits are apply-and-audit events); the
-/// others are the file-based credential references the config carries.
+/// others are every file-based credential/signing reference returned by the
+/// canonical `mw_core::credentials::config_secret_files` walker (W7-7),
+/// deduplicated while preserving order.
 fn protected_files(config: &ModelWardenConfig, config_path: &Path) -> Vec<PathBuf> {
-    let mut files = vec![config_path.to_path_buf()];
-    collect_secret_file_refs(config, &mut files);
+    let mut seen = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    for path in [config_path.to_path_buf()]
+        .into_iter()
+        .chain(mw_core::credentials::config_secret_files(config))
+    {
+        if seen.insert(path.clone()) {
+            files.push(path);
+        }
+    }
     files
-}
-
-/// File-based secret references across the whole config surface: client key,
-/// operator bearer, provider accounts (incl. key pools), legacy route-binding
-/// provider entries, manual judge keys, MCP gateway command/env references,
-/// and Email/Webhook notification credentials. The set is re-derived from the
-/// running config on every pass, so
-/// an apply that changes references starts watching the new files without a
-/// restart.
-fn collect_secret_file_refs(config: &ModelWardenConfig, out: &mut Vec<PathBuf>) {
-    use mw_core::credentials::SecretReference;
-    fn push(reference: Option<&SecretReference>, out: &mut Vec<PathBuf>) {
-        if let Some(SecretReference::File { path }) = reference {
-            out.push(path.clone());
-        }
-    }
-    fn push_notification_refs(
-        refs: &mw_core::notification_credentials::NotificationCredentialReferences,
-        out: &mut Vec<PathBuf>,
-    ) {
-        push(refs.endpoint.as_ref(), out);
-        for reference in refs.headers.values() {
-            push(Some(reference), out);
-        }
-        push(refs.smtp_password.as_ref(), out);
-    }
-
-    push(config.api_key_ref.as_ref(), out);
-    if let Some(authentication) = &config.dashboard.authentication {
-        push(Some(&authentication.admin_bearer_ref), out);
-    }
-    for account in config.provider_accounts.values() {
-        push(account.api_key_ref.as_ref(), out);
-        for reference in account.api_key_refs.iter() {
-            push(Some(reference), out);
-        }
-    }
-    for providers in config.route.values() {
-        for provider in providers {
-            push(provider.api_key_ref.as_ref(), out);
-        }
-    }
-    for slot in config.judge.provider_chain.iter() {
-        push(slot.api_key_ref.as_ref(), out);
-    }
-    for server in config.mcp_gateway.servers.iter() {
-        for reference in server.command_refs.values() {
-            push(Some(reference), out);
-        }
-        for reference in server.env_refs.values() {
-            push(Some(reference), out);
-        }
-    }
-    for channel in config.alerting.notification_channels.iter() {
-        push_notification_refs(&channel.credential_refs, out);
-    }
 }
 
 impl ConfigWatcher {
@@ -1737,6 +1691,10 @@ pub(crate) fn file_watcher_security_posture_refusals(
                     push(setting);
                 }
             }
+            // Directional downgrade checks for these three run directly below,
+            // so strictly tightening edits (e.g. `on_error: allow -> deny`)
+            // remain admissible while all downgrades are still refused.
+            "heuristics_only" | "enforcement" | "on_error" => {}
             _ => push(setting),
         }
     }
@@ -1824,6 +1782,26 @@ pub(crate) fn file_watcher_security_posture_refusals(
     }
     if baseline.command_normalizer.enabled && !candidate.command_normalizer.enabled {
         push("command_normalizer.enabled".to_owned());
+    }
+    // W7-8: refuse disk-originated downgrades of watcher self-monitoring and
+    // redaction key coverage.
+    if baseline.config_watch.enabled && !candidate.config_watch.enabled {
+        push("config_watch.enabled".to_owned());
+    }
+    if baseline.config_watch.tamper_alerts && !candidate.config_watch.tamper_alerts {
+        push("config_watch.tamper_alerts".to_owned());
+    }
+    let candidate_redact: std::collections::HashSet<String> = candidate
+        .redact_keys
+        .iter()
+        .map(|k| k.trim().to_ascii_lowercase())
+        .collect();
+    if baseline
+        .redact_keys
+        .iter()
+        .any(|k| !candidate_redact.contains(&k.trim().to_ascii_lowercase()))
+    {
+        push("redact_keys".to_owned());
     }
 
     for (name, shipped_rank) in builtin_pattern_defaults() {
@@ -5934,5 +5912,94 @@ mod tests {
             listener_binding_changed(&running, &serde_json::to_vec(&candidate).unwrap()),
             Some(vec!["proxy.tls"])
         );
+    }
+
+    #[test]
+    fn wave2_protected_files_cover_canonical_secret_inventory_and_dedup() {
+        let mut cfg = ModelWardenConfig::default_valid();
+        let config_path = PathBuf::from("/etc/modelwarden/config.json");
+        let tls_key = PathBuf::from("/etc/modelwarden/tls.key");
+        let signing_key = PathBuf::from("/etc/modelwarden/audit.key");
+        let mcp_auth = PathBuf::from("/etc/modelwarden/mcp-auth.secret");
+        let mcp_hdr = PathBuf::from("/etc/modelwarden/mcp-hdr.secret");
+        let admin_bearer = PathBuf::from("/etc/modelwarden/admin-bearer.secret");
+        cfg.proxy.tls.key_path = tls_key.display().to_string();
+        cfg.audit_chain.signing_key_path = signing_key.display().to_string();
+        cfg.dashboard.authentication = Some(mw_core::credentials::DashboardAuthenticationConfig {
+            version: 1,
+            password_verifier: "fixture-verifier".into(),
+            admin_bearer_ref: mw_core::credentials::SecretReference::File {
+                path: admin_bearer.clone(),
+            },
+            legacy_admin_bearer: false,
+        });
+        cfg.mcp_gateway
+            .servers
+            .push(mw_core::config::McpServerConfig {
+                name: "srv".into(),
+                transport: mw_core::config::McpServerTransport::StreamableHttp,
+                command: Vec::new(),
+                command_refs: std::collections::BTreeMap::new(),
+                env: std::collections::BTreeMap::new(),
+                env_refs: std::collections::BTreeMap::new(),
+                url: Some("https://mcp.example.test".into()),
+                auth_ref: Some(mw_core::credentials::SecretReference::File {
+                    path: mcp_auth.clone(),
+                }),
+                headers: std::collections::BTreeMap::new(),
+                headers_refs: std::collections::BTreeMap::from([(
+                    "X-Api-Key".into(),
+                    mw_core::credentials::SecretReference::File {
+                        path: mcp_hdr.clone(),
+                    },
+                )]),
+                allow_loopback: false,
+                tools_deny: Vec::new(),
+                evaluate: "pipeline".into(),
+            });
+        // Duplicate an existing path to verify deduplication.
+        cfg.api_key_ref = Some(mw_core::credentials::SecretReference::File {
+            path: admin_bearer.clone(),
+        });
+        let files = protected_files(&cfg, &config_path);
+        for expected in [&tls_key, &signing_key, &mcp_auth, &mcp_hdr, &admin_bearer] {
+            assert!(
+                files.contains(expected),
+                "missing protected file {expected:?} in {files:?}"
+            );
+        }
+        let unique: std::collections::HashSet<&PathBuf> = files.iter().collect();
+        assert_eq!(
+            unique.len(),
+            files.len(),
+            "protected files must be deduplicated"
+        );
+    }
+
+    #[test]
+    fn wave2_posture_refusals_block_watcher_and_redact_key_downgrades() {
+        let mut base = ModelWardenConfig::default_valid();
+        base.config_watch.enabled = true;
+        base.config_watch.tamper_alerts = true;
+        base.redact_keys = vec!["team_token".into(), "org_secret".into()];
+
+        let mut cand = base.clone();
+        cand.config_watch.enabled = false;
+        cand.config_watch.tamper_alerts = false;
+        cand.redact_keys = vec!["team_token".into()];
+        let refused = file_watcher_security_posture_refusals(&base, &cand);
+        assert!(
+            refused.contains(&"config_watch.enabled".to_owned()),
+            "{refused:?}"
+        );
+        assert!(
+            refused.contains(&"config_watch.tamper_alerts".to_owned()),
+            "{refused:?}"
+        );
+        assert!(refused.contains(&"redact_keys".to_owned()), "{refused:?}");
+
+        let mut add_only = base.clone();
+        add_only.redact_keys.push("extra_secret".into());
+        assert!(file_watcher_security_posture_refusals(&base, &add_only).is_empty());
     }
 }

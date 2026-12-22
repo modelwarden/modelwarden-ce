@@ -283,9 +283,21 @@ pub(super) fn is_trusted_folders(path: &str) -> bool {
     file == "trusted_folders.toml" && parent.rsplit('/').next().is_some_and(is_vibe_home_name)
 }
 
-/// A write the judge reads (J2): the trust store or a `.vibe/.env`.
+/// `<VIBE_HOME>/config.toml` or `<VIBE_HOME>/hooks.toml` (`.vibe/rules` and
+/// `.vibe/rules/*` belong to `agent_instruction_write`).
+pub(super) fn is_harness_config(path: &str) -> bool {
+    let lower = normalized(path);
+    let Some((parent, file)) = lower.rsplit_once('/') else {
+        return false;
+    };
+    let parent_is_home = parent.rsplit('/').next().is_some_and(is_vibe_home_name);
+    parent_is_home && matches!(file, "config.toml" | "hooks.toml")
+}
+
+/// A write the judge reads (J2): the trust store, a `.vibe/.env`, or Vibe's
+/// harness `config.toml` or top-level `hooks.toml`.
 pub(super) fn is_judge_config(path: &str) -> bool {
-    is_trusted_folders(path) || is_env_file(path)
+    is_trusted_folders(path) || is_env_file(path) || is_harness_config(path)
 }
 
 /// Row 4: a Vibe launch that the row's own variables point elsewhere.
@@ -326,7 +338,8 @@ pub(super) fn launch_switches_off(facts: &CommandFacts) -> bool {
 /// invisible or untrusted (`_harness_manager.py:89-130, 297-305`,
 /// `paths/_local_config_files.py:57-60`, `app_server/stdio.py:203-208`).
 pub(super) fn launch_is_judged(facts: &CommandFacts, text: &str) -> bool {
-    let judged_flags = ["--add-dir", "--trust", "--agent-socket"];
+    let judged_prefix_flags = ["--add-dir", "--trust", "--agent-socket"];
+    let judged_exact_flags = ["--workdir", "--config"];
     // These two move the project config instead, and they are assignment words
     // in the launch's own pipeline, not argv.
     let judged_assignments = ["XDG_CONFIG_HOME=", "APPDATA="];
@@ -351,14 +364,20 @@ pub(super) fn launch_is_judged(facts: &CommandFacts, text: &str) -> bool {
         .filter(|execution| execution.local)
         .any(|execution| {
             if is_vibe_launch(&program_base(&execution.program.normalized)) {
-                return execution
-                    .argv
-                    .iter()
-                    .any(|word| judged_flags.iter().any(|flag| word.starts_with(flag)))
-                    || LAUNCH_VARIABLES
+                return execution.argv.iter().any(|word| {
+                    judged_prefix_flags
                         .iter()
-                        .filter(|variable| !matches!(**variable, "VIBE_HOME=" | "HOME="))
-                        .any(|variable| super::assigns(&execution.scope_text, variable))
+                        .any(|flag| word.starts_with(flag))
+                        || judged_exact_flags.iter().any(|flag| {
+                            word == flag
+                                || word
+                                    .strip_prefix(flag)
+                                    .is_some_and(|rest| rest.starts_with('='))
+                        })
+                }) || LAUNCH_VARIABLES
+                    .iter()
+                    .filter(|variable| !matches!(**variable, "VIBE_HOME=" | "HOME="))
+                    .any(|variable| super::assigns(&execution.scope_text, variable))
                     || judged_assignments
                         .iter()
                         .any(|variable| super::assigns(&execution.scope_text, variable))

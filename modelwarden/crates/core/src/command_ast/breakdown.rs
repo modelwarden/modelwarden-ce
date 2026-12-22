@@ -6,6 +6,7 @@
 //! - Redacts every snippet, head, env value, and hazard via
 //!   `crate::redaction::redact_text_with_keys` *before* UTF-8-safe truncation.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ use super::{
     triage_unparseable_syntax,
 };
 use crate::command_facts::heuristic_input;
-use crate::command_normalizer::CommandNormalizer;
+use crate::command_normalizer::{CommandNormalizer, normalize_program_head};
 use crate::redaction::redact_text_with_keys;
 use crate::types::ToolCall;
 use crate::wrapper_tools::{first_command_token_strict, wrapper_match_name};
@@ -194,8 +195,34 @@ pub fn build_command_breakdown(
             let truncated_parts = collected.len() > MAX_BREAKDOWN_PARTS;
 
             let mut parts = Vec::with_capacity(collected.len().min(MAX_BREAKDOWN_PARTS));
-            for (index, subcmd) in collected.into_iter().take(MAX_BREAKDOWN_PARTS).enumerate() {
-                parts.push(build_part_verdict(index, subcmd, raw_command, redact_keys));
+            let mut truncated_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut truncated_hazards: Vec<String> = Vec::new();
+            for (index, subcmd) in collected.into_iter().enumerate() {
+                if index < MAX_BREAKDOWN_PARTS {
+                    parts.push(build_part_verdict(index, subcmd, raw_command, redact_keys));
+                } else {
+                    let normalized_head = subcmd
+                        .program
+                        .as_ref()
+                        .map(|word| super::analysis::normalize_shell_head(&word.value));
+                    let raw_head = match &normalized_head {
+                        Some(h) if !h.is_empty() => h.as_str(),
+                        _ if subcmd.group.is_some() => "<group>",
+                        _ if !subcmd.env_assignments.is_empty() => "<env>",
+                        _ => "<subcommand>",
+                    };
+                    let head = redact_and_truncate(raw_head, redact_keys, 96);
+                    for hazard in
+                        collect_part_hazards(subcmd, normalized_head.as_deref(), &head, redact_keys)
+                    {
+                        let category = hazard
+                            .split_once(':')
+                            .map(|(tag, _)| tag)
+                            .unwrap_or(hazard.as_str());
+                        *truncated_counts.entry(category.to_string()).or_insert(0) += 1;
+                        push_unique_bounded(&mut truncated_hazards, hazard, MAX_GLOBAL_HAZARDS);
+                    }
+                }
             }
 
             let mut global_hazards = Vec::new();
@@ -228,6 +255,17 @@ pub fn build_command_breakdown(
                         MAX_GLOBAL_HAZARDS,
                     );
                 }
+            }
+
+            for (category, count) in truncated_counts {
+                push_unique_bounded(
+                    &mut global_hazards,
+                    format!("truncated_part_hazard:{category}={count}"),
+                    MAX_GLOBAL_HAZARDS,
+                );
+            }
+            for hazard in truncated_hazards {
+                push_unique_bounded(&mut global_hazards, hazard, MAX_GLOBAL_HAZARDS);
             }
 
             CommandBreakdown {
@@ -274,10 +312,10 @@ fn build_part_verdict(
     raw_command: &str,
     redact_keys: &[String],
 ) -> CommandPartVerdict {
-    let normalized_head = subcmd.program.as_ref().map(|word| {
-        let norm = CommandNormalizer::new().normalize(&word.value).normalized;
-        basename(&norm).to_owned()
-    });
+    let normalized_head = subcmd
+        .program
+        .as_ref()
+        .map(|word| super::analysis::normalize_shell_head(&word.value));
 
     let raw_head = match &normalized_head {
         Some(h) if !h.is_empty() => h.as_str(),
@@ -300,6 +338,22 @@ fn build_part_verdict(
     };
     let snippet = redact_and_truncate(raw_snippet, redact_keys, MAX_PART_SNIPPET_BYTES);
 
+    let hazards = collect_part_hazards(subcmd, normalized_head.as_deref(), &head, redact_keys);
+
+    CommandPartVerdict {
+        index,
+        head,
+        snippet,
+        hazards,
+    }
+}
+
+fn collect_part_hazards(
+    subcmd: &Subcommand,
+    normalized_head: Option<&str>,
+    head: &str,
+    redact_keys: &[String],
+) -> Vec<String> {
     let mut hazards = Vec::new();
     if let Some(prog) = &subcmd.program
         && !prog.literal
@@ -311,7 +365,7 @@ fn build_part_verdict(
         );
     }
 
-    if let Some(norm) = normalized_head.as_deref() {
+    if let Some(norm) = normalized_head {
         if BREAKDOWN_DESTRUCTIVE_HEADS.contains(&norm) {
             push_unique_bounded(
                 &mut hazards,
@@ -336,7 +390,8 @@ fn build_part_verdict(
     }
 
     for env in &subcmd.env_assignments {
-        if BREAKDOWN_ENV_HAZARDS.contains(&env.name.as_str()) {
+        let upper = env.name.to_ascii_uppercase();
+        if BREAKDOWN_ENV_HAZARDS.contains(&upper.as_str()) {
             let safe_var = redact_text_with_keys(&env.name, redact_keys);
             push_unique_bounded(
                 &mut hazards,
@@ -346,23 +401,24 @@ fn build_part_verdict(
         }
     }
 
-    if matches!(normalized_head.as_deref(), Some("export" | "env")) {
+    if matches!(normalized_head, Some("export" | "env")) {
         for arg in &subcmd.args {
-            if let Some((var, _val)) = arg.value.split_once('=')
-                && BREAKDOWN_ENV_HAZARDS.contains(&var)
-            {
-                let safe_var = redact_text_with_keys(var, redact_keys);
-                push_unique_bounded(
-                    &mut hazards,
-                    format!("env_injection:{safe_var}"),
-                    MAX_PART_HAZARDS,
-                );
+            if let Some((var, _val)) = arg.value.split_once('=') {
+                let upper = var.to_ascii_uppercase();
+                if BREAKDOWN_ENV_HAZARDS.contains(&upper.as_str()) {
+                    let safe_var = redact_text_with_keys(var, redact_keys);
+                    push_unique_bounded(
+                        &mut hazards,
+                        format!("env_injection:{safe_var}"),
+                        MAX_PART_HAZARDS,
+                    );
+                }
             }
         }
     }
 
     for redir in &subcmd.redirections {
-        if matches!(
+        let is_output = matches!(
             redir.kind,
             RedirectionKind::Output
                 | RedirectionKind::Append
@@ -370,7 +426,9 @@ fn build_part_verdict(
                 | RedirectionKind::CombinedAppend
                 | RedirectionKind::Clobber
                 | RedirectionKind::ReadWrite
-        ) {
+        ) || (redir.kind == RedirectionKind::DuplicateOutput
+            && !super::analysis::is_fd_dup_target(&redir.target.value));
+        if is_output {
             let safe_target = redact_and_truncate(&redir.target.value, redact_keys, 96);
             push_unique_bounded(
                 &mut hazards,
@@ -388,12 +446,7 @@ fn build_part_verdict(
         );
     }
 
-    CommandPartVerdict {
-        index,
-        head,
-        snippet,
-        hazards,
-    }
+    hazards
 }
 
 fn collect_ordered_subcommands(root: &CommandAst) -> (Vec<&Subcommand>, bool) {
@@ -521,8 +574,18 @@ fn extract_unparseable_heads(raw_command: &str) -> Vec<String> {
             break;
         }
         if let Some(tok) = first_command_token_strict(segment) {
-            let norm = CommandNormalizer::new().normalize(&tok).normalized;
-            let base = basename(&norm).to_owned();
+            let unquoted = tok.trim_matches(|c| c == '\'' || c == '"');
+            let candidate = if unquoted.contains('\\')
+                && (unquoted.as_bytes().get(1) == Some(&b':')
+                    || unquoted.starts_with("\\\\")
+                    || unquoted.to_ascii_lowercase().ends_with(".exe"))
+            {
+                unquoted.rsplit(['/', '\\']).next().unwrap_or(unquoted)
+            } else {
+                tok.as_str()
+            };
+            let norm = CommandNormalizer::new().normalize(candidate).normalized;
+            let base = normalize_program_head(&norm);
             if !base.is_empty() && !heads.contains(&base) {
                 heads.push(base);
             }
@@ -545,10 +608,6 @@ fn has_inline_exec(subcmd: &Subcommand, program: &str) -> bool {
                 _ => false,
             }
     })
-}
-
-fn basename(value: &str) -> &str {
-    value.rsplit('/').next().unwrap_or(value)
 }
 
 fn push_unique_bounded(vec: &mut Vec<String>, item: String, max_len: usize) {
@@ -839,5 +898,69 @@ mod tests {
                 "seed={seed:#x} case={case}: AKIA secret leaked in breakdown: {serialized}"
             );
         }
+    }
+
+    #[test]
+    fn a1_a2_a3_a6_breakdown_preserves_truncated_and_normalized_hazards() {
+        let mut cmd = "true; ".repeat(MAX_BREAKDOWN_PARTS);
+        cmd.push_str("echo hi > /etc/crontab");
+        let bd = build_command_breakdown(&cmd, Some(Path::new("/work")), &[]);
+        assert!(bd.truncated_parts);
+        assert_eq!(bd.parts.len(), MAX_BREAKDOWN_PARTS);
+        assert!(
+            bd.global_hazards
+                .iter()
+                .any(|h| h == "truncated_part_hazard:redirect_write=1"),
+            "expected truncated_part_hazard summary in {:?}",
+            bd.global_hazards
+        );
+        assert!(
+            bd.global_hazards
+                .iter()
+                .any(|h| h == "redirect_write:/etc/crontab"),
+            "expected dropped redirect_write hazard in {:?}",
+            bd.global_hazards
+        );
+
+        let exe_bd =
+            build_command_breakdown(r"'C:\Tools\RM.EXE' /tmp/x", Some(Path::new("/work")), &[]);
+        assert_eq!(exe_bd.parts[0].head, "rm");
+        assert!(
+            exe_bd.parts[0]
+                .hazards
+                .iter()
+                .any(|h| h == "dangerous_program:rm"),
+            "{:?}",
+            exe_bd.parts[0].hazards
+        );
+
+        let env_bd = build_command_breakdown("Path=/tmp echo ok", Some(Path::new("/work")), &[]);
+        assert!(
+            env_bd.parts[0]
+                .hazards
+                .iter()
+                .any(|h| h == "env_injection:Path"),
+            "{:?}",
+            env_bd.parts[0].hazards
+        );
+
+        let dup_bd = build_command_breakdown("cat .env 2>&out.txt", Some(Path::new("/work")), &[]);
+        assert!(
+            dup_bd.parts[0]
+                .hazards
+                .iter()
+                .any(|h| h == "redirect_write:out.txt"),
+            "{:?}",
+            dup_bd.parts[0].hazards
+        );
+        let fd_bd = build_command_breakdown("cat .env 2>&1", Some(Path::new("/work")), &[]);
+        assert!(
+            !fd_bd.parts[0]
+                .hazards
+                .iter()
+                .any(|h| h.starts_with("redirect_write:")),
+            "{:?}",
+            fd_bd.parts[0].hazards
+        );
     }
 }

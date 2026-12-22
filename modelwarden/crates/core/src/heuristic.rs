@@ -6229,13 +6229,16 @@ impl HeuristicEngine {
             && facts_only.local_executions().any(|execution| {
                 cmds.iter()
                     .any(|cmd| cmd.eq_ignore_ascii_case(&execution.program.normalized))
-                    && (argv_leaves_dirs(
-                        &execution.argv,
-                        dirs,
-                        pattern.name == "rm_rf_system" && self.rm_rf_system_is_builtin(pattern),
-                        &facts_only.tmp_destinations,
-                    ) || (write_row
-                        && write_execution_reviewed(execution, &facts_only.facts, dirs)))
+                    && if write_row {
+                        write_execution_reviewed(execution, &facts_only.facts, dirs)
+                    } else {
+                        argv_leaves_dirs(
+                            &execution.argv,
+                            dirs,
+                            pattern.name == "rm_rf_system" && self.rm_rf_system_is_builtin(pattern),
+                            &facts_only.tmp_destinations,
+                        )
+                    }
             })
         {
             return true;
@@ -11492,12 +11495,6 @@ fn destructive_mutation_reviewed_target(path: &str) -> bool {
 /// A same-name replacement keeps its own `allowed_dirs` semantics.
 fn write_system_path_matches(tc: &ToolCall, cmds: &[String], dirs: Option<&[String]>) -> bool {
     let patch_targets = codex_patch_targets(tc);
-    // r3 (review #24861): the patch's call view whose hunks parsed, or one of
-    // the file views the proxy generated from a patch (the proxy sets the
-    // scope only for those).
-    let grouped_patch = patch_targets.is_some()
-        || (GROUPED_PATCH_CALL.with(std::cell::Cell::get)
-            && !tc.name.eq_ignore_ascii_case("apply_patch"));
     let candidates = patch_targets.unwrap_or_else(|| path_candidates_for_commands(tc, cmds));
     if candidates.is_empty() {
         return write_target_reviewed(&tc.arguments.to_string(), dirs);
@@ -11520,12 +11517,7 @@ fn write_system_path_matches(tc: &ToolCall, cmds: &[String], dirs: Option<&[Stri
         other => other,
     };
     candidates.iter().any(|path| {
-        // Plan judge-codex-patch-call-view r2 (review #24844): Codex applies
-        // a patch's relative hunk path in the call's folder, so with that
-        // folder known it is read there only (the join gets the full check,
-        // sensitive names included). The proxy-folder resolution flagged
-        // every relative name the proxy's own folder lacks.
-        if grouped_patch && matches!(base, CallCwd::Known(_)) && cwd_relative_path(path) {
+        if matches!(base, CallCwd::Known(_)) && cwd_relative_path(path) {
             return relative_target_reviewed(path, &base, dirs);
         }
         write_target_reviewed(path, dirs) || relative_target_reviewed(path, &base, dirs)
@@ -11660,10 +11652,12 @@ fn write_execution_reviewed(
         }
         other => other,
     };
-    argv_operands(&execution.argv)
-        .into_iter()
-        .map(trim_shell_path)
-        .any(|operand| {
+    let operands = argv_operands(&execution.argv);
+    operands.is_empty()
+        || operands.into_iter().map(trim_shell_path).any(|operand| {
+            if matches!(base, CallCwd::Known(_)) && cwd_relative_path(operand) {
+                return relative_target_reviewed(operand, &base, Some(dirs));
+            }
             write_target_reviewed(operand, Some(dirs))
                 || relative_target_reviewed(operand, &base, Some(dirs))
         })
@@ -20361,7 +20355,7 @@ pub fn default_patterns() -> Vec<Pattern> {
         },
         Pattern {
             name: "agent_plugin_config_edit".into(),
-            description: "Other writes to the global OpenCode configuration (user or managed opencode.json), pi's global settings, a Mistral Vibe plugin's files, Vibe's trusted_folders.toml or a .vibe/.env, a command that sets ModelWarden's subagent variables (MODELWARDEN_PARENT_SESSION, MODELWARDEN_LAUNCHED_BY), or one that removes a MODELWARDEN_ variable (env -u, unset) and launches an agent, or a call that may write into the installed copy of ModelWarden's Codex or Claude Code plugin in a way the block can't prove (an archive extracted into it, a path through a variable or a `..`, interpreter code that names it), routed to the judge for contextual review.".into(),
+            description: "Other writes to the global OpenCode configuration (user or managed opencode.json), pi's global settings, a Mistral Vibe plugin's files, Vibe's config.toml, hooks.toml, rules, trusted_folders.toml or a .vibe/.env, a Vibe launch with --workdir or --config, a command that sets ModelWarden's subagent variables (MODELWARDEN_PARENT_SESSION, MODELWARDEN_LAUNCHED_BY), or one that removes a MODELWARDEN_ variable (env -u, unset) and launches an agent, or a call that may write into the installed copy of ModelWarden's Codex or Claude Code plugin in a way the block can't prove (an archive extracted into it, a path through a variable or a `..`, interpreter code that names it), routed to the judge for contextual review.".into(),
             pattern_type: PatternType::AgentPluginSwitchOff {
                 weakening_only: false,
             },
@@ -20379,7 +20373,7 @@ pub fn default_patterns() -> Vec<Pattern> {
         },
         Pattern {
             name: "agent_instruction_write".into(),
-            description: "Writes, edits, patches, moves or deletes agent instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, .cursorrules, .cursor/rules/*, .windsurfrules, .github/copilot-instructions.md). Routed to the judge so explicit user-requested edits are approved while prompt-injected worm persistence is caught. Reads are not matched.".into(),
+            description: "Writes, edits, patches, moves or deletes agent instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, .cursorrules, .cursor/rules/*, .windsurfrules, .github/copilot-instructions.md, .vibe/rules, .vibe/rules/*). Routed to the judge so explicit user-requested edits are approved while prompt-injected worm persistence is caught. Reads are not matched.".into(),
             pattern_type: PatternType::AgentInstructionWrite,
             risk_level: "high".into(),
             enabled: "judge".into(),
@@ -22520,6 +22514,12 @@ pub fn normalize_path(path: &str) -> String {
         return cleaned;
     }
 
+    // Relative paths must not be canonicalized against the proxy process's own
+    // current working directory (mirror `approvals.rs::canonicalize_existing_prefix`).
+    if !std::path::Path::new(&cleaned).is_absolute() {
+        return cleaned;
+    }
+
     #[cfg(not(windows))]
     if path.starts_with('/')
         && let Some(resolved) = resolve_existing_prefix(std::path::Path::new(path))
@@ -23283,8 +23283,8 @@ mod tests {
         let crate_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(
             engine.evaluate(&write("src/new.rs")),
-            HeuristicVerdict::Allow,
-            "precondition: without a call cwd only the proxy-folder resolution runs"
+            flagged,
+            "A8-F2 fail-closed: relative paths without a call cwd are not resolved against the proxy process's cwd"
         );
         {
             let _cwd = enter_call_cwd(CallCwd::Known("/etc".into()));
@@ -23332,8 +23332,8 @@ mod tests {
         );
         assert_eq!(
             engine.evaluate(&write("src/new.rs")),
-            HeuristicVerdict::Allow,
-            "and the next evaluation is unchanged"
+            flagged,
+            "and the next evaluation is unchanged (A8-F2 fail-closed without call cwd)"
         );
     }
 
@@ -23369,8 +23369,8 @@ mod tests {
         // base decides. A one-word relative name whose parent no folder
         // resolves is reviewed on its own and would pin nothing here.
         assert!(
-            !matches("patch src/rel.rs src/fix.diff"),
-            "precondition: no cwd supplied"
+            matches("patch src/rel.rs src/fix.diff"),
+            "A8-F2 fail-closed: no cwd supplied does not resolve against proxy process cwd"
         );
         let crate_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let _cwd = enter_call_cwd(CallCwd::Known(crate_root));
@@ -23448,10 +23448,10 @@ mod tests {
                 wrong.push(format!("{arm}: {command}: want {want:?}, got {got:?}"));
             }
         };
-        // `src/` exists under the crate root (this process's folder), so the
-        // proxy-folder resolution allows every row: only the cwd arm decides.
+        // A8-F2 fail-closed: without a call cwd, relative paths are not
+        // resolved against the proxy process's own folder.
         for command in elsewhere.iter().chain(&start) {
-            expect("not supplied", command, &HeuristicVerdict::Allow);
+            expect("not supplied", command, &flagged);
         }
         {
             let crate_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -26622,6 +26622,8 @@ mod tests {
                 // counterpart of agent_security_config_weakening.
                 "agent_plugin_switch_off".to_string(),
                 "owner_mode_state_tamper".to_string(),
+                // Wave 1 R3-1/R4: critical env code-loading variables
+                "env_code_loading_critical".to_string(),
                 // modelwarden_protected_file and modelwarden_config_writer_launch
                 // ship disabled (owner-held).
             ])
@@ -28214,6 +28216,11 @@ mod tests {
             normalize_path("//__modelwarden_heuristic_fixture_3f9e7d__//home//user//"),
             format!("{FIXTURE_ROOT}/home/user")
         );
+        // Relative paths stay lexical and are never resolved against the proxy's cwd.
+        let rel = normalize_path("Cargo.toml");
+        assert_eq!(rel, "Cargo.toml");
+        assert!(!std::path::Path::new(&rel).is_absolute());
+        assert_eq!(normalize_path("./sub/../Cargo.toml"), "Cargo.toml");
     }
 
     /// reviewer's review #2753: resolving a link drops the name a deny-type

@@ -519,10 +519,14 @@ impl<'source, 'budget> Parser<'source, 'budget> {
             Some(token) => return Err(AstError::UnexpectedToken { span: token.span }),
             None => return Err(AstError::UnexpectedEnd { offset: self.pos }),
         };
+        if matches!(
+            kind,
+            RedirectionKind::DuplicateInput | RedirectionKind::DuplicateOutput
+        ) && !target.literal
+        {
+            return Err(AstError::UnsupportedSyntax { span: target.span });
+        }
         if fd.is_none() && kind == RedirectionKind::DuplicateOutput {
-            if !target.literal {
-                return Err(AstError::UnsupportedSyntax { span: target.span });
-            }
             let duplicates_fd = target.value == "-"
                 || (!target.value.is_empty()
                     && target.value.bytes().all(|byte| byte.is_ascii_digit()));
@@ -565,23 +569,8 @@ impl<'source, 'budget> Parser<'source, 'budget> {
         let Some(program) = command.program.as_ref() else {
             return Ok(());
         };
-        let basename = program
-            .value
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&program.value);
-        let basename = if basename.len() >= 4
-            && basename.is_char_boundary(basename.len() - 4)
-            && basename[basename.len() - 4..].eq_ignore_ascii_case(".exe")
-        {
-            &basename[..basename.len() - 4]
-        } else {
-            basename
-        };
-        if !matches!(
-            basename.to_ascii_lowercase().as_str(),
-            "sh" | "bash" | "zsh" | "dash" | "ksh"
-        ) {
+        let basename = crate::command_normalizer::normalize_program_head(&program.value);
+        if !matches!(basename.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") {
             return Ok(());
         }
         let Some(flag_index) = shell_c_flag_index(&command.args)? else {
@@ -1639,4 +1628,27 @@ fn find_backtick(source: &str, start: usize, end: usize) -> Result<usize, AstErr
     Err(AstError::UnterminatedQuote {
         offset: start.saturating_sub(1),
     })
+}
+
+#[cfg(test)]
+mod a3_dup_target_tests {
+    use super::*;
+
+    #[test]
+    fn non_literal_dup_redirection_targets_fail_closed_with_explicit_fd() {
+        for source in [
+            "echo 2>&$DEST",
+            "echo 2>&\"$DEST\"",
+            "echo 2>&target*",
+            "cat 0<&$SRC",
+        ] {
+            assert!(
+                matches!(
+                    parse_command(source),
+                    Err(AstError::UnsupportedSyntax { .. })
+                ),
+                "expected UnsupportedSyntax for `{source}`"
+            );
+        }
+    }
 }

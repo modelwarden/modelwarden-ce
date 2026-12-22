@@ -609,25 +609,25 @@ impl PagerDutySender {
     }
 }
 
-/// One PagerDuty incident per rule, and per cron job or uptime endpoint for a
-/// subject alert, so one subject's Resolved never closes another's incident.
-/// PagerDuty caps the key at 255 characters; a longer subject (endpoint names
-/// are the user's) is replaced by its SHA-256 prefix.
+/// One PagerDuty incident per `(rule_id, metric_type)`, and per raw subject
+/// hash for subject alerts, so distinct metrics sharing a rule id (e.g.
+/// `anomaly_detection`) and distinct subjects that redact identically never
+/// collapse into the same incident. Always derived before redaction and hashed
+/// so raw subject text never leaks and the key stays well under 255 bytes.
 fn pagerduty_dedup_key(event: &AlertEvent) -> String {
     let Some(subject) = &event.subject else {
-        return format!("modelwarden:{}", event.rule_id);
+        return format!("modelwarden:{}:{:?}", event.rule_id, event.metric_type);
     };
-    let key = format!("modelwarden:{}:{subject}", event.rule_id);
-    if key.len() <= 255 {
-        return key;
-    }
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(subject.as_bytes());
     let hex: String = digest[..16]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    format!("modelwarden:{}:{hex}", event.rule_id)
+    format!(
+        "modelwarden:{}:{:?}:{hex}",
+        event.rule_id, event.metric_type
+    )
 }
 
 /// "[ModelWarden Alert] <rule>", or "[ModelWarden Resolved] <rule>" once an
@@ -665,6 +665,9 @@ impl NotificationSender for PagerDutySender {
 
     async fn send(&self, event: &AlertEvent) -> Result<(), NotificationError> {
         require_prepared(&self.config)?;
+        // O-4: compute dedup_key from the raw event (hashed subject) before
+        // redacting display fields so distinct subjects never collide.
+        let dedup_key = pagerduty_dedup_key(event);
         let event = redact_alert_event(event, &self.redact_keys);
         let routing_key = self.config.routing_key.as_deref().ok_or_else(|| {
             NotificationError::Config("routing_key required for PagerDuty".into())
@@ -675,7 +678,7 @@ impl NotificationSender for PagerDutySender {
                 mw_core::observability::AlertStatus::Firing => "trigger",
                 mw_core::observability::AlertStatus::Resolved => "resolve",
             },
-            "dedup_key": pagerduty_dedup_key(&event),
+            "dedup_key": dedup_key,
             "payload": {
                 "summary": format!("ModelWarden Alert: {}", event.rule_name),
                 "source": "modelwarden-proxy",
@@ -1222,34 +1225,43 @@ mod tests {
         assert!(results.is_empty());
     }
 
-    /// A subject alert's PagerDuty incident is its own: one job's Resolved
-    /// must not close another job's incident under the same rule.
+    /// A subject alert's PagerDuty incident is its own: distinct metrics
+    /// sharing a rule_id and distinct raw subjects (even when redacted forms
+    /// collide) never share a dedup key, and raw subjects never appear in the key.
     #[test]
     fn pagerduty_dedup_key_separates_subjects_and_stays_within_255() {
         let mut event = test_event();
-        assert_eq!(pagerduty_dedup_key(&event), "modelwarden:test-rule");
-        event.subject = Some("nightly-backup".to_string());
-        assert_eq!(
-            pagerduty_dedup_key(&event),
-            "modelwarden:test-rule:nightly-backup"
-        );
-        event.subject = Some("health-probe".to_string());
-        assert_eq!(
-            pagerduty_dedup_key(&event),
-            "modelwarden:test-rule:health-probe"
-        );
+        event.rule_id = "anomaly_detection".to_string();
+        event.metric_type = AlertMetricType::AnomalyLatency;
+        let latency_key = pagerduty_dedup_key(&event);
+        assert_eq!(latency_key, "modelwarden:anomaly_detection:AnomalyLatency");
+        event.metric_type = AlertMetricType::AnomalyBlockRate;
+        let block_key = pagerduty_dedup_key(&event);
+        assert_eq!(block_key, "modelwarden:anomaly_detection:AnomalyBlockRate");
+        assert_ne!(latency_key, block_key);
+
+        event.rule_id = "test-rule".to_string();
+        event.metric_type = AlertMetricType::UptimeEndpointDown;
+        event.subject = Some("api-sk-secret-alpha-1234567890".to_string());
+        let key_a = pagerduty_dedup_key(&event);
+        assert!(key_a.starts_with("modelwarden:test-rule:UptimeEndpointDown:"));
+        assert!(!key_a.contains("secret-alpha"));
+        assert!(key_a.len() <= 255);
+
+        event.subject = Some("api-sk-secret-bravo-1234567890".to_string());
+        let key_b = pagerduty_dedup_key(&event);
+        assert_ne!(key_a, key_b, "distinct raw subjects must never collide");
 
         let long = "endpoint ".repeat(40);
         event.subject = Some(long.clone());
-        let key = pagerduty_dedup_key(&event);
-        assert!(key.len() <= 255);
-        assert!(key.starts_with("modelwarden:test-rule:"));
-        assert!(!key.contains("endpoint"));
+        let key_long_a = pagerduty_dedup_key(&event);
+        assert!(key_long_a.len() <= 255);
+        assert!(!key_long_a.contains("endpoint"));
         event.subject = Some(long + "x");
         assert_ne!(
             pagerduty_dedup_key(&event),
-            key,
-            "distinct subjects stay distinct"
+            key_long_a,
+            "distinct long subjects stay distinct"
         );
     }
 

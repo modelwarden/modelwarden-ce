@@ -331,9 +331,6 @@ impl Encoder {
         }
         if !self.started {
             self.started = true;
-            if let Some(id) = value["id"].as_str() {
-                self.id = id.into();
-            }
             match self.target {
                 WireProtocol::Messages => self.push(&mut wire, json!({"type":"message_start","message":{
                     "id":self.id,"type":"message","role":"assistant","model":self.model,"content":[],

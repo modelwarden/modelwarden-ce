@@ -246,12 +246,27 @@ async fn forward_count_tokens(
         start_now,
     );
     if key_index >= pool.len() {
-        key_index = state.key_cooldowns.earliest_live_fallback_index(
-            &key_scope,
-            entry.account_ref.as_deref(),
-            &pool,
-            start_now,
+        state.component_logger.log_event(
+            "proxy.count_tokens",
+            &json!({
+                "binding": entry.name,
+                "route": route,
+                "status": 503,
+                "reason": "all_keys_cooling"
+            }),
         );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "application/json")],
+            crate::response::wire_error_body(
+                "all provider API keys are temporarily cooling down",
+                "rate_limit_error",
+                "provider_key_cooling",
+                "overloaded_error",
+                WireProtocol::Messages,
+            ),
+        )
+            .into_response();
     }
 
     loop {
@@ -450,25 +465,28 @@ async fn forward_count_tokens(
             ));
         }
 
-        // Rotate across untried pool keys on key-shaped rejections (401/403/429).
-        if matches!(status, 401 | 402 | 403 | 429) && pool.len() > 1 {
+        // Record cooldown on key-shaped rejections (401/402/403/429) even for
+        // single-key pools, and rotate across untried sibling keys when available.
+        if matches!(status, 401 | 402 | 403 | 429) {
             let now = std::time::Instant::now();
             let failure = crate::forward::UpstreamFailure {
                 status,
                 retry_after_secs: crate::forward::parse_retry_after_secs(&resp_headers),
                 ..crate::forward::UpstreamFailure::from(format!("upstream returned {status}"))
             };
-            let next_key = state.key_cooldowns.next_live_key_index(
-                &key_scope,
-                entry.account_ref.as_deref(),
-                &pool,
-                key_index + 1,
-                now,
-            );
             crate::handlers::cool_failed_key(state, timeouts, &retry_policy, &keyed, &failure, now);
-            if next_key < pool.len() {
-                key_index = next_key;
-                continue;
+            if pool.len() > 1 {
+                let next_key = state.key_cooldowns.next_live_key_index(
+                    &key_scope,
+                    entry.account_ref.as_deref(),
+                    &pool,
+                    key_index + 1,
+                    now,
+                );
+                if next_key < pool.len() {
+                    key_index = next_key;
+                    continue;
+                }
             }
         }
 
@@ -543,5 +561,38 @@ mod tests {
 
         let second = handle_count_tokens(State(state), headers, body).await;
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn forward_count_tokens_refuses_when_all_keys_are_cooling() {
+        let config = ModelWardenConfig::default_valid();
+        let state = crate::server::test_state(config.clone());
+        let mut entry = ProviderEntry {
+            name: "anthropic-cool".into(),
+            endpoint: "https://example.test".into(),
+            model: "claude-sonnet-4".into(),
+            api_key: "single-key".into(),
+            format: ProviderFormat::Anthropic,
+            ..Default::default()
+        };
+        entry.api_keys.clear();
+        let scope = crate::key_rotation::scope_key(&entry.endpoint, &entry.name);
+        state.key_cooldowns.record_key(
+            &scope,
+            entry.account_ref.as_deref(),
+            &entry.api_key,
+            std::time::Instant::now() + Duration::from_secs(60),
+        );
+
+        let response = forward_count_tokens(
+            &state,
+            &config,
+            &HeaderMap::new(),
+            &entry,
+            "claude-sonnet-4",
+            br#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

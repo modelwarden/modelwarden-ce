@@ -2498,7 +2498,10 @@ impl Walker {
             .iter()
             .map(|arg| {
                 (!literal(arg) && this_shells_variables(context))
-                    .then(|| self.resolved_operand(arg))
+                    .then(|| {
+                        self.resolved_operand(arg)
+                            .or_else(|| self.home_program(arg, context).then(|| arg.value.clone()))
+                    })
                     .flatten()
             })
             .collect();

@@ -829,6 +829,15 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
                 .into(),
         );
     }
+    if !(security::MIN_KILL_SWITCH_POLL_INTERVAL_MS..=security::MAX_KILL_SWITCH_POLL_INTERVAL_MS)
+        .contains(&config.kill_switch.poll_interval_ms)
+    {
+        errors.push(format!(
+            "kill_switch.poll_interval_ms must be between {} and {}",
+            security::MIN_KILL_SWITCH_POLL_INTERVAL_MS,
+            security::MAX_KILL_SWITCH_POLL_INTERVAL_MS
+        ));
+    }
     errors.extend(config.allocations.validate());
     errors.extend(config.tool_access.validate());
     errors.extend(config.extensions.validate());
@@ -875,6 +884,27 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
         if crate::credentials::validate_dashboard_auth(authentication).is_err() {
             errors.push("dashboard.authentication is invalid or unsupported".into());
         }
+    }
+    if !config.thresholds.deny_above.is_finite()
+        || !(0.0..=1.0).contains(&config.thresholds.deny_above)
+    {
+        errors.push(format!(
+            "thresholds.deny_above ({}) must be finite and between 0.0 and 1.0",
+            config.thresholds.deny_above
+        ));
+    }
+    if !config.thresholds.allow_below.is_finite()
+        || !(0.0..=1.0).contains(&config.thresholds.allow_below)
+    {
+        errors.push(format!(
+            "thresholds.allow_below ({}) must be finite and between 0.0 and 1.0",
+            config.thresholds.allow_below
+        ));
+    } else if config.thresholds.allow_below >= 0.5 {
+        errors.push(format!(
+            "thresholds.allow_below ({}) must be < 0.5 so judge Ask and low-confidence Deny verdicts cannot relax to Allow",
+            config.thresholds.allow_below
+        ));
     }
     if config.thresholds.deny_above <= config.thresholds.allow_below {
         errors.push(format!(
@@ -1184,6 +1214,24 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
             );
         }
     }
+    if !(security::MIN_LOOP_MAX_CONSECUTIVE..=security::MAX_LOOP_MAX_CONSECUTIVE)
+        .contains(&config.loop_prevention.max_consecutive)
+    {
+        errors.push(format!(
+            "loop_prevention.max_consecutive must be between {} and {}",
+            security::MIN_LOOP_MAX_CONSECUTIVE,
+            security::MAX_LOOP_MAX_CONSECUTIVE
+        ));
+    }
+    if !(security::MIN_TOOL_CHAIN_HISTORY_LEN..=security::MAX_TOOL_CHAIN_HISTORY_LEN)
+        .contains(&config.tool_chains.history_len)
+    {
+        errors.push(format!(
+            "tool_chains.history_len must be between {} and {}",
+            security::MIN_TOOL_CHAIN_HISTORY_LEN,
+            security::MAX_TOOL_CHAIN_HISTORY_LEN
+        ));
+    }
     if config.loop_prevention.drop_connection_on_denial_limit
         && config.loop_prevention.max_denials_per_session == 1
     {
@@ -1255,18 +1303,46 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
         errors.extend(config.file_leases.validate());
     }
     // Streaming bounds
-    if config.streaming.max_incomplete_event_bytes < 4096 {
-        errors.push("streaming.max_incomplete_event_bytes must be >= 4096".into());
+    if config.streaming.max_incomplete_event_bytes < 4096
+        || config.streaming.max_incomplete_event_bytes > streaming::MAX_INCOMPLETE_EVENT_BYTES_LIMIT
+    {
+        errors.push(format!(
+            "streaming.max_incomplete_event_bytes must be between 4096 and {}",
+            streaming::MAX_INCOMPLETE_EVENT_BYTES_LIMIT
+        ));
     }
-    if config.streaming.total_pending_budget == 0 {
-        errors.push("streaming.total_pending_budget must be > 0".into());
+    if config.streaming.max_pending_tool_bytes > streaming::MAX_PENDING_TOOL_BYTES_LIMIT {
+        errors.push(format!(
+            "streaming.max_pending_tool_bytes must be at most {}",
+            streaming::MAX_PENDING_TOOL_BYTES_LIMIT
+        ));
+    }
+    if config.streaming.max_pending_tool_calls > streaming::MAX_PENDING_TOOL_CALLS_LIMIT {
+        errors.push(format!(
+            "streaming.max_pending_tool_calls must be at most {}",
+            streaming::MAX_PENDING_TOOL_CALLS_LIMIT
+        ));
+    }
+    if config.streaming.total_pending_budget == 0
+        || config.streaming.total_pending_budget > streaming::MAX_TOTAL_PENDING_BUDGET_LIMIT
+    {
+        errors.push(format!(
+            "streaming.total_pending_budget must be between 1 and {}",
+            streaming::MAX_TOTAL_PENDING_BUDGET_LIMIT
+        ));
     }
     if config.streaming.max_pending_tool_bytes == 0 && config.streaming.max_pending_tool_calls == 0
     {
         errors.push("streaming: at least one of max_pending_tool_bytes or max_pending_tool_calls must be > 0".into());
     }
-    if config.streaming.max_suppressed_stream_events == 0 {
-        errors.push("streaming.max_suppressed_stream_events must be > 0".into());
+    if config.streaming.max_suppressed_stream_events == 0
+        || config.streaming.max_suppressed_stream_events
+            > streaming::MAX_SUPPRESSED_STREAM_EVENTS_LIMIT
+    {
+        errors.push(format!(
+            "streaming.max_suppressed_stream_events must be between 1 and {}",
+            streaming::MAX_SUPPRESSED_STREAM_EVENTS_LIMIT
+        ));
     }
     if let Some(ref egress_proxy) = config.proxy.egress_proxy
         && let Err(error) = crate::egress::validate_egress_proxy_url(egress_proxy)
@@ -5066,5 +5142,62 @@ mod config_roundtrip_property_tests {
                 "seed={seed:#x} case={case}: wrong-type JSON must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn wave2_threshold_and_bound_validators_reject_unsafe_values() {
+        for (deny_above, allow_below) in [
+            (f64::NAN, 0.4),
+            (0.8, f64::INFINITY),
+            (1.2, 0.4),
+            (0.8, -0.1),
+            (0.9, 0.5),
+            (0.9, 0.6),
+            (0.4, 0.4),
+        ] {
+            let mut cfg = ModelWardenConfig::default_valid();
+            cfg.thresholds.deny_above = deny_above;
+            cfg.thresholds.allow_below = allow_below;
+            assert!(
+                validate_config(&cfg).is_err(),
+                "thresholds ({deny_above}, {allow_below}) must be rejected"
+            );
+        }
+
+        let mut ok = ModelWardenConfig::default_valid();
+        ok.thresholds.deny_above = 0.5;
+        ok.thresholds.allow_below = 0.45;
+        assert!(validate_config(&ok).is_ok());
+
+        for bad_poll in [0, 99, security::MAX_KILL_SWITCH_POLL_INTERVAL_MS + 1] {
+            let mut cfg = ModelWardenConfig::default_valid();
+            cfg.kill_switch.poll_interval_ms = bad_poll;
+            assert!(validate_config(&cfg).is_err(), "poll={bad_poll}");
+        }
+        for bad_loop in [0, security::MAX_LOOP_MAX_CONSECUTIVE + 1] {
+            let mut cfg = ModelWardenConfig::default_valid();
+            cfg.loop_prevention.max_consecutive = bad_loop;
+            assert!(validate_config(&cfg).is_err(), "max_consecutive={bad_loop}");
+        }
+        for bad_hist in [0, security::MAX_TOOL_CHAIN_HISTORY_LEN + 1] {
+            let mut cfg = ModelWardenConfig::default_valid();
+            cfg.tool_chains.history_len = bad_hist;
+            assert!(validate_config(&cfg).is_err(), "history_len={bad_hist}");
+        }
+        let mut bad_stream = ModelWardenConfig::default_valid();
+        bad_stream.streaming.max_incomplete_event_bytes =
+            streaming::MAX_INCOMPLETE_EVENT_BYTES_LIMIT + 1;
+        bad_stream.streaming.max_pending_tool_bytes = streaming::MAX_PENDING_TOOL_BYTES_LIMIT + 1;
+        bad_stream.streaming.max_pending_tool_calls = streaming::MAX_PENDING_TOOL_CALLS_LIMIT + 1;
+        bad_stream.streaming.total_pending_budget = streaming::MAX_TOTAL_PENDING_BUDGET_LIMIT + 1;
+        bad_stream.streaming.max_suppressed_stream_events =
+            streaming::MAX_SUPPRESSED_STREAM_EVENTS_LIMIT + 1;
+        let Err(ConfigError::Validation(errs)) = validate_config(&bad_stream) else {
+            panic!("expected validation error for oversized streaming limits");
+        };
+        assert!(
+            errs.iter().filter(|e| e.starts_with("streaming.")).count() == 5,
+            "{errs:?}"
+        );
     }
 }

@@ -188,13 +188,21 @@ pub fn validate_alerting_config(channels: &[NotificationChannelConfig], errors: 
                     ));
                 }
                 let ep = ch.endpoint.trim();
-                if ch.credential_refs.endpoint.is_none()
-                    && !ep.is_empty()
-                    && let Err(err) = crate::egress_policy::validate_configured_http_url_syntax(ep)
-                {
-                    errors.push(format!(
-                        "{prefix}.endpoint must be a valid http:// or https:// URL for PagerDuty channels ({err})"
-                    ));
+                if ch.credential_refs.endpoint.is_none() && !ep.is_empty() {
+                    if let Err(err) = crate::egress_policy::validate_configured_http_url_syntax(ep)
+                    {
+                        errors.push(format!(
+                            "{prefix}.endpoint must be a valid http:// or https:// URL for PagerDuty channels ({err})"
+                        ));
+                    } else if let Err(err) = crate::egress::validate_http_url(
+                        ep,
+                        crate::egress::TrustZone::OperatorEndpoint,
+                        None,
+                    ) {
+                        errors.push(format!(
+                            "{prefix}.endpoint is disallowed for PagerDuty channels: {err}"
+                        ));
+                    }
                 }
             }
             AlertChannel::History | AlertChannel::Log => {
@@ -267,5 +275,39 @@ pub fn validate_alert_rules(rules: &[AlertRule], errors: &mut Vec<String>) {
                 "{prefix}.channels must contain at most seven channels"
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagerduty_endpoint_is_checked_against_egress_zone() {
+        let mut errors = Vec::new();
+        let ch = NotificationChannelConfig {
+            name: "pd".into(),
+            kind: AlertChannel::PagerDuty,
+            enabled: true,
+            endpoint: "http://169.254.169.254/latest/meta-data".into(),
+            headers: HashMap::new(),
+            timeout_ms: default_timeout_ms(),
+            smtp_port: None,
+            smtp_tls_mode: None,
+            smtp_username: None,
+            smtp_password: None,
+            smtp_from: None,
+            smtp_to: None,
+            routing_key: Some("rk".into()),
+            credential_refs: Default::default(),
+        };
+        validate_alerting_config(&[ch], &mut errors);
+        assert!(
+            errors.iter().any(|e| {
+                e.contains("disallowed for PagerDuty")
+                    || e.contains("blocked reserved, link-local, or metadata IP")
+            }),
+            "expected egress rejection for IMDS PagerDuty endpoint, got {errors:?}"
+        );
     }
 }

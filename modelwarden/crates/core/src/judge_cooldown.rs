@@ -300,6 +300,44 @@ impl JudgeCooldownStore {
         Self::default()
     }
 
+    /// Lock the slot registry, clearing any in-flight `half_open_lease` on
+    /// poison recovery so a panic while holding the lock cannot wedge slots.
+    fn lock_slots(&self) -> std::sync::MutexGuard<'_, BTreeMap<CooldownKey, SlotState>> {
+        match self.slots.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                for slot in guard.values_mut() {
+                    slot.half_open_lease = None;
+                }
+                guard
+            }
+        }
+    }
+
+    fn prune_stale_locked(slots: &mut BTreeMap<CooldownKey, SlotState>, now: i64) {
+        slots.retain(|_, slot| {
+            if slot.half_open_lease.is_some() {
+                return true;
+            }
+            let doom_active = slot.doom.is_some_and(|entry| {
+                entry.until > now || now.saturating_sub(entry.last_doom) <= DOOM_STREAK_WINDOW_SECS
+            });
+            let throttle_active = slot.throttle.is_some_and(|entry| {
+                entry.until > now
+                    || now.saturating_sub(entry.last) <= THROTTLE_MAX_SECS + THROTTLE_WINDOW_SECS
+            });
+            doom_active || throttle_active
+        });
+    }
+
+    /// Drop stale slots whose doom streak and rate-limit windows have expired
+    /// and which hold no active Half-Open lease.
+    pub fn prune_stale(&self, now: i64) {
+        let mut slots = self.lock_slots();
+        Self::prune_stale_locked(&mut slots, now);
+    }
+
     fn key(endpoint: &str, model: &str, account_scope: &str) -> CooldownKey {
         (
             endpoint.to_string(),
@@ -378,10 +416,7 @@ impl JudgeCooldownStore {
         account_scope: &str,
         now: i64,
     ) -> SlotCircuitState {
-        let slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slots = self.lock_slots();
         Self::slot_state_inner(slots.get(&Self::key(endpoint, model, account_scope)), now)
     }
 
@@ -409,10 +444,7 @@ impl JudgeCooldownStore {
         if ignore_cooling {
             return SlotAcquisition::Proceed;
         }
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slots = self.lock_slots();
         let key = Self::key(endpoint, model, account_scope);
         match Self::slot_state_inner(slots.get(&key), now) {
             SlotCircuitState::Closed => SlotAcquisition::Proceed,
@@ -431,17 +463,18 @@ impl JudgeCooldownStore {
                     .next_lease_id
                     .fetch_add(1, Ordering::Relaxed)
                     .wrapping_add(1);
-                if let Some(slot) = slots.get_mut(&key) {
-                    slot.half_open_lease = Some(lease_id);
-                }
-                SlotAcquisition::HalfOpenProbe(HalfOpenPermit {
+                let permit = HalfOpenPermit {
                     store: self,
                     endpoint: endpoint.to_string(),
                     model: model.to_string(),
                     account_scope: account_scope.to_string(),
                     lease_id,
                     released: false,
-                })
+                };
+                if let Some(slot) = slots.get_mut(&key) {
+                    slot.half_open_lease = Some(lease_id);
+                }
+                SlotAcquisition::HalfOpenProbe(permit)
             }
         }
     }
@@ -453,10 +486,7 @@ impl JudgeCooldownStore {
         account_scope: &str,
         lease_id: u64,
     ) {
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slots = self.lock_slots();
         if let Some(slot) = slots.get_mut(&Self::key(endpoint, model, account_scope))
             && slot.half_open_lease == Some(lease_id)
         {
@@ -480,10 +510,10 @@ impl JudgeCooldownStore {
         account_scope: &str,
         now: i64,
     ) -> Option<i64> {
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slots = self.lock_slots();
+        if slots.len() > 256 {
+            Self::prune_stale_locked(&mut slots, now);
+        }
         let slot = slots
             .entry(Self::key(endpoint, model, account_scope))
             .or_default();
@@ -494,9 +524,7 @@ impl JudgeCooldownStore {
             until: 0,
             last_doom: now,
         });
-        if entry.consecutive_dooms < DOOM_THRESHOLD
-            && now.saturating_sub(entry.last_doom) > DOOM_STREAK_WINDOW_SECS
-        {
+        if now.saturating_sub(entry.last_doom) > DOOM_STREAK_WINDOW_SECS {
             entry.consecutive_dooms = 0;
         }
         entry.last_doom = now;
@@ -534,18 +562,13 @@ impl JudgeCooldownStore {
     /// `(endpoint, model, account_scope)` slot.
     pub fn reset_slot_scoped(&self, endpoint: &str, model: &str, account_scope: &str) {
         let key = Self::key(endpoint, model, account_scope);
-        self.slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&key);
+        self.lock_slots().remove(&key);
     }
 
     /// Clear cooldown, throttle, and Half-Open lease state for every account
     /// scope sharing `(endpoint, model)` (used by dashboard per-model reset).
     pub fn clear_endpoint_model(&self, endpoint: &str, model: &str) {
-        self.slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.lock_slots()
             .retain(|(ep, m, _), _| ep != endpoint || m != model);
     }
 
@@ -571,10 +594,10 @@ impl JudgeCooldownStore {
         now: i64,
         retry_after_secs: Option<u64>,
     ) -> Option<i64> {
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slots = self.lock_slots();
+        if slots.len() > 256 {
+            Self::prune_stale_locked(&mut slots, now);
+        }
         let slot = slots
             .entry(Self::key(endpoint, model, account_scope))
             .or_default();
@@ -655,9 +678,7 @@ impl JudgeCooldownStore {
         account_scope: &str,
         now: i64,
     ) -> Option<i64> {
-        self.slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.lock_slots()
             .get(&Self::key(endpoint, model, account_scope))
             .and_then(|slot| slot.throttle)
             .map(|entry| entry.until)
@@ -693,10 +714,7 @@ impl JudgeCooldownStore {
         account_scope: &str,
         now: i64,
     ) -> Option<i64> {
-        let slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slots = self.lock_slots();
         let entry = slots
             .get(&Self::key(endpoint, model, account_scope))?
             .doom?;
@@ -1809,5 +1827,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn doom_streak_resets_after_window_even_after_breaker_tripped() {
+        let store = JudgeCooldownStore::new();
+        let now = 1_800_000_000;
+        assert_eq!(store.record_doom(ENDPOINT_A, MODEL_1, now), None);
+        assert!(store.record_doom(ENDPOINT_A, MODEL_1, now + 1).is_some());
+
+        // After the streak window elapses, an isolated failure starts a fresh streak.
+        let later = now + 1 + DOOM_STREAK_WINDOW_SECS + 1;
+        assert_eq!(store.record_doom(ENDPOINT_A, MODEL_1, later), None);
+        assert!(!store.is_cooled(ENDPOINT_A, MODEL_1, later));
+    }
+
+    #[test]
+    fn prune_stale_removes_expired_slots_and_poison_recovery_clears_lease() {
+        let store = JudgeCooldownStore::new();
+        let now = 1_800_000_000;
+        store.record_doom(ENDPOINT_A, MODEL_1, now);
+        store.prune_stale(now + DOOM_STREAK_WINDOW_SECS + 1);
+        assert!(store.lock_slots().is_empty());
+
+        store.record_doom(ENDPOINT_A, MODEL_1, now);
+        let until = store.record_doom(ENDPOINT_A, MODEL_1, now + 1).unwrap();
+        let _permit = match store.try_acquire_slot(ENDPOINT_A, MODEL_1, until + 1, false) {
+            SlotAcquisition::HalfOpenProbe(permit) => permit,
+            other => panic!("expected HalfOpenProbe, got {other:?}"),
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.slots.lock().unwrap();
+            panic!("simulated panic while holding slots mutex");
+        }));
+        // Poison recovery clears stale leases without losing the map.
+        assert_eq!(
+            store.circuit_state(ENDPOINT_A, MODEL_1, until + 1),
+            SlotCircuitState::HalfOpenReady { throttled: false }
+        );
     }
 }

@@ -7,7 +7,7 @@ use super::{
     AstError, CommandAst, ExpansionKind, GroupKind, ListOperator, MAX_AST_INPUT_BYTES,
     MAX_AST_RECURSION_DEPTH, MAX_AST_TOKENS, RedirectionKind, ShellWord, Span, Subcommand,
 };
-use crate::command_normalizer::CommandNormalizer;
+use crate::command_normalizer::{CommandNormalizer, normalize_program_head};
 
 /// Syntax-error fallback only. Parsed commands receive separate hazard analysis.
 /// Expanding this list requires rechecking the benign unparseable corpus.
@@ -121,7 +121,7 @@ pub fn triage_unparseable_syntax(
         )
         || deobfuscated_heads
             .iter()
-            .any(|head| DANGEROUS_HEADS.contains(&basename(head)))
+            .any(|head| DANGEROUS_HEADS.contains(&normalize_program_head(head).as_str()))
     {
         TriageOutcome::HardDeny
     } else if unparseable_action_deny {
@@ -131,19 +131,24 @@ pub fn triage_unparseable_syntax(
     }
 }
 
-fn basename(value: &str) -> &str {
-    value.rsplit('/').next().unwrap_or(value)
+pub(super) fn is_fd_dup_target(target: &str) -> bool {
+    target == "-" || (!target.is_empty() && target.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+pub(super) fn normalize_shell_head(value: &str) -> String {
+    let base = value.rsplit(['/', '\\']).next().unwrap_or(value);
+    let normalized = CommandNormalizer::new().normalize(base).normalized;
+    normalize_program_head(&normalized)
 }
 
 fn normalize_head(word: &ShellWord) -> NormalizedHead {
     // Never normalize/reparse argument text as shell syntax. This lexical
     // projection is for hazard matching only; it does not replace raw input,
     // its AST, or the separately versioned allocation canonicalization/identity.
-    let normalized = CommandNormalizer::new().normalize(&word.value).normalized;
     NormalizedHead {
         span: word.span,
         raw: word.raw.clone(),
-        normalized: basename(&normalized).to_owned(),
+        normalized: normalize_shell_head(&word.value),
         statically_resolved: word.literal,
     }
 }
@@ -460,11 +465,12 @@ impl Scanner {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let sensitive_name = name == ".env"
             || name.starts_with(".env.")
             || matches!(
-                name,
+                name.as_str(),
                 "id_rsa"
                     | "id_ed25519"
                     | "id_ecdsa"
@@ -474,10 +480,20 @@ impl Scanner {
                     | "credentials"
                     | "credentials.json"
             );
-        let sensitive_components = resolved.components().any(|component| matches!(component, Component::Normal(name) if name == ".ssh" || name == ".aws" || name == ".kube" || name == ".gnupg"));
+        let sensitive_components = resolved.components().any(|component| {
+            matches!(
+                component,
+                Component::Normal(name)
+                    if name.to_str().is_some_and(|s| matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        ".ssh" | ".aws" | ".kube" | ".gnupg"
+                    ))
+            )
+        });
+        let resolved_lower = resolved.to_string_lossy().to_ascii_lowercase();
         let sensitive_resolved = ["/etc/passwd", "/etc/shadow", "/etc/gshadow"]
             .iter()
-            .any(|p| resolved == Path::new(p));
+            .any(|p| resolved_lower == *p);
         (sensitive_name || sensitive_components || sensitive_resolved)
             .then(|| resolved.to_string_lossy().into_owned())
     }
@@ -541,10 +557,13 @@ impl Scanner {
             }
         }
         for redirection in &command.redirections {
-            if matches!(
+            let is_input_redir = matches!(
                 redirection.kind,
                 RedirectionKind::Input | RedirectionKind::ReadWrite
-            ) && let Some(path) = self.sensitive_path(&redirection.target, &command_scope)
+            ) || (redirection.kind == RedirectionKind::DuplicateInput
+                && !is_fd_dup_target(&redirection.target.value));
+            if is_input_redir
+                && let Some(path) = self.sensitive_path(&redirection.target, &command_scope)
             {
                 data = true;
                 self.reason(HazardReason::SensitivePathAccess {
@@ -624,17 +643,17 @@ impl Scanner {
             self.output_substitutions(word, &command_scope, data, depth)?;
         }
         for redirection in &command.redirections {
-            if data
-                && matches!(
-                    redirection.kind,
-                    RedirectionKind::Output
-                        | RedirectionKind::Append
-                        | RedirectionKind::CombinedOutput
-                        | RedirectionKind::CombinedAppend
-                        | RedirectionKind::Clobber
-                        | RedirectionKind::ReadWrite
-                )
-            {
+            let is_output_redir = matches!(
+                redirection.kind,
+                RedirectionKind::Output
+                    | RedirectionKind::Append
+                    | RedirectionKind::CombinedOutput
+                    | RedirectionKind::CombinedAppend
+                    | RedirectionKind::Clobber
+                    | RedirectionKind::ReadWrite
+            ) || (redirection.kind == RedirectionKind::DuplicateOutput
+                && !is_fd_dup_target(&redirection.target.value));
+            if data && is_output_redir {
                 self.reason(HazardReason::SensitivePathAccess {
                     path: "sensitive command output".into(),
                     sink: TaintSink::RedirectionFile(redirection.target.value.clone()),
@@ -687,7 +706,8 @@ impl Scanner {
     }
 
     fn env_hazard(&mut self, name: &str, value: &str) {
-        if ENV_HAZARDS.contains(&name) {
+        let upper = name.to_ascii_uppercase();
+        if ENV_HAZARDS.contains(&upper.as_str()) {
             self.reason(HazardReason::EnvInjection {
                 var: name.to_owned(),
                 value: value.to_owned(),
@@ -795,4 +815,61 @@ fn references_tainted_variable(text: &str, names: &BTreeSet<String>) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod a1_a3_a6_tests {
+    use super::*;
+    use crate::command_ast::parse_command;
+
+    #[test]
+    fn case_and_exe_heads_sensitive_paths_and_env_hazards_match() {
+        let mut ast = parse_command("CAT .ENV").unwrap();
+        let verdict = scan_hazards(&mut ast, Path::new("/work"));
+        assert!(
+            matches!(verdict, AstHazardVerdict::Flagged { ref reasons } if reasons.iter().any(|r| matches!(r, HazardReason::SensitivePathAccess { .. }))),
+            "expected sensitive path access for CAT .ENV, got {verdict:?}"
+        );
+
+        let mut exe_ast = parse_command(r"'C:\Tools\RM.EXE' file").unwrap();
+        let exe_verdict = scan_hazards(&mut exe_ast, Path::new("/work"));
+        assert!(
+            matches!(exe_verdict, AstHazardVerdict::Flagged { ref reasons } if reasons.iter().any(|r| matches!(r, HazardReason::DangerousProgram(p) if p == "rm"))),
+            "expected dangerous_program:rm for RM.EXE, got {exe_verdict:?}"
+        );
+
+        let mut env_ast = parse_command("Path=/tmp echo ok").unwrap();
+        let env_verdict = scan_hazards(&mut env_ast, Path::new("/work"));
+        assert!(
+            matches!(env_verdict, AstHazardVerdict::Flagged { ref reasons } if reasons.iter().any(|r| matches!(r, HazardReason::EnvInjection { var, .. } if var == "Path"))),
+            "expected env injection for Path=, got {env_verdict:?}"
+        );
+
+        assert_eq!(
+            triage_unparseable_syntax(
+                &["RM.EXE".to_string()],
+                "RM.EXE",
+                &AstError::UnexpectedEnd { offset: 0 },
+                false
+            ),
+            TriageOutcome::HardDeny
+        );
+    }
+
+    #[test]
+    fn duplicate_output_non_fd_target_is_checked_as_sink() {
+        let mut ast = parse_command("cat .env 2>&out.txt").unwrap();
+        let verdict = scan_hazards(&mut ast, Path::new("/work"));
+        assert!(
+            matches!(verdict, AstHazardVerdict::Flagged { ref reasons } if reasons.iter().any(|r| matches!(r, HazardReason::SensitivePathAccess { sink: TaintSink::RedirectionFile(t), .. } if t == "out.txt"))),
+            "expected RedirectionFile sink for 2>&out.txt, got {verdict:?}"
+        );
+
+        let mut fd_ast = parse_command("cat .env 2>&1").unwrap();
+        let fd_verdict = scan_hazards(&mut fd_ast, Path::new("/work"));
+        assert!(
+            !matches!(fd_verdict, AstHazardVerdict::Flagged { ref reasons } if reasons.iter().any(|r| matches!(r, HazardReason::SensitivePathAccess { sink: TaintSink::RedirectionFile(_), .. }))),
+            "2>&1 must not be treated as a RedirectionFile sink: {fd_verdict:?}"
+        );
+    }
 }

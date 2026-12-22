@@ -105,6 +105,10 @@ pub const MAX_EXTRA_PATTERNS: usize = 64;
 pub const MAX_EXTRA_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 /// Compiled DFA size ceiling for operator-supplied DLP extra patterns.
 pub const MAX_EXTRA_REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
+/// Upper bound on per-body DLP scan budget (16 MiB).
+pub const MAX_SCAN_BYTES_LIMIT: usize = 16 * 1024 * 1024;
+/// Upper bound on `redaction_placeholder` length in bytes.
+pub const MAX_REDACTION_PLACEHOLDER_BYTES: usize = 128;
 
 impl Default for DlpConfig {
     fn default() -> Self {
@@ -127,9 +131,15 @@ impl DlpConfig {
         let mut errors = Vec::new();
         if self.redaction_placeholder.trim().is_empty() {
             errors.push("dlp.redaction_placeholder must not be empty".to_string());
+        } else if self.redaction_placeholder.len() > MAX_REDACTION_PLACEHOLDER_BYTES {
+            errors.push(format!(
+                "dlp.redaction_placeholder must be at most {MAX_REDACTION_PLACEHOLDER_BYTES} bytes"
+            ));
         }
-        if self.max_scan_bytes == 0 {
-            errors.push("dlp.max_scan_bytes must be greater than 0".to_string());
+        if self.max_scan_bytes == 0 || self.max_scan_bytes > MAX_SCAN_BYTES_LIMIT {
+            errors.push(format!(
+                "dlp.max_scan_bytes must be between 1 and {MAX_SCAN_BYTES_LIMIT}"
+            ));
         }
         for (field, patterns) in [
             ("secret_patterns_extras", &self.secret_patterns_extras),
@@ -248,5 +258,18 @@ mod tests {
         };
         let errors = config.validate();
         assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    #[test]
+    fn validate_rejects_oversized_placeholder_and_scan_budget() {
+        let config = DlpConfig {
+            redaction_placeholder: "x".repeat(MAX_REDACTION_PLACEHOLDER_BYTES + 1),
+            max_scan_bytes: MAX_SCAN_BYTES_LIMIT + 1,
+            ..DlpConfig::default()
+        };
+        let errors = config.validate();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("redaction_placeholder")));
+        assert!(errors.iter().any(|e| e.contains("max_scan_bytes")));
     }
 }

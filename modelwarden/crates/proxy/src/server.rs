@@ -4796,18 +4796,23 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("codex_cli_rs")
         );
-        assert_eq!(
-            headers[0]
-                .get("conversation_id")
-                .and_then(|value| value.to_str().ok()),
-            Some("prompt-cache-1")
+        let conversation_id = headers[0]
+            .get("conversation_id")
+            .and_then(|value| value.to_str().ok())
+            .expect("conversation_id header should be present");
+        let session_id = headers[0]
+            .get("session_id")
+            .and_then(|value| value.to_str().ok())
+            .expect("session_id header should be present");
+        assert_ne!(conversation_id, "prompt-cache-1");
+        assert_eq!(conversation_id.len(), 64);
+        assert!(
+            conversation_id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "expected lowercase SHA-256 hex digest, got {conversation_id:?}"
         );
-        assert_eq!(
-            headers[0]
-                .get("session_id")
-                .and_then(|value| value.to_str().ok()),
-            Some("prompt-cache-1")
-        );
+        assert_eq!(session_id, conversation_id);
     }
 
     #[tokio::test]

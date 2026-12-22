@@ -23,6 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Maximum learned models kept; beyond this, least-recently-learned entries
 /// are evicted (learn events are rare).
 pub const MAX_LEARNED_MODELS: usize = 256;
+const MAX_MODEL_KEY_BYTES: usize = 256;
+const MAX_WIRE_LITERAL_BYTES: usize = 32;
 
 pub const FILE_NAME: &str = "learned-thinking-profiles.json";
 const MAX_LEARNED_FILE_BYTES: usize = 1024 * 1024;
@@ -40,6 +42,14 @@ struct LearnedFile {
     /// Older files lack it; their profiles take the file's modification time.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     learned_at: HashMap<String, i64>,
+    /// Provider-scoped profiles keyed by normalized `"{provider_scope}\0{model}"`
+    /// so untrusted upstreams cannot poison other providers or the judge (P-1 / R8-A2-05).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    scoped: HashMap<String, ThinkingProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scoped_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    scoped_learned_at: HashMap<String, i64>,
 }
 
 /// Whether a learned profile is young enough to outrank the curated seed.
@@ -112,6 +122,9 @@ struct LearningStateInner {
     /// Recency order (oldest first); last item = most recently learned.
     order: Vec<String>,
     learned_at: HashMap<String, i64>,
+    scoped_profiles: HashMap<String, ThinkingProfile>,
+    scoped_order: Vec<String>,
+    scoped_learned_at: HashMap<String, i64>,
     path: Option<PathBuf>,
 }
 
@@ -128,6 +141,9 @@ pub fn global_learned_thinking_store() -> &'static LearnedThinkingStore {
             profiles: HashMap::new(),
             order: Vec::new(),
             learned_at: HashMap::new(),
+            scoped_profiles: HashMap::new(),
+            scoped_order: Vec::new(),
+            scoped_learned_at: HashMap::new(),
             path: None,
         }),
     })
@@ -137,48 +153,118 @@ fn normalize_model(model: &str) -> String {
     model.trim().to_ascii_lowercase()
 }
 
-fn parse_file(content: &str) -> Result<(HashMap<String, ThinkingProfile>, Vec<String>), String> {
-    let file: LearnedFile =
-        serde_json::from_str(content).map_err(|error| format!("parse: {error}"))?;
-    let mut order = if file.order.is_empty() {
-        file.models.keys().cloned().collect()
-    } else {
-        file.order.clone()
+fn is_valid_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_MODEL_KEY_BYTES && !key.chars().any(char::is_control)
+}
+
+fn make_scoped_key(provider_scope: &str, model: &str) -> Option<String> {
+    let scope = normalize_model(provider_scope);
+    let model = normalize_model(model);
+    if !is_valid_key(&scope) || !is_valid_key(&model) {
+        return None;
+    }
+    Some(format!("{scope}\0{model}"))
+}
+
+fn is_valid_scoped_key(key: &str) -> bool {
+    let Some((scope, model)) = key.split_once('\0') else {
+        return false;
     };
-    // Append any keys discovered to be missing from the persisted order
-    // (defensive against hand-edits or bugs).
+    !model.contains('\0') && is_valid_key(scope) && is_valid_key(model)
+}
+
+fn sanitize_profile(profile: &ThinkingProfile) -> ThinkingProfile {
+    let supported = profile
+        .supported
+        .iter()
+        .filter(|(_, wire)| match wire {
+            crate::thinking::WireLevel::RemoveField => true,
+            crate::thinking::WireLevel::Str(value) => {
+                !value.is_empty()
+                    && value.len() <= MAX_WIRE_LITERAL_BYTES
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            }
+        })
+        .map(|(level, wire)| (*level, wire.clone()))
+        .collect();
+    ThinkingProfile::new(supported)
+}
+
+fn compact_map_and_order(
+    raw_models: HashMap<String, ThinkingProfile>,
+    raw_order: Vec<String>,
+    key_validator: fn(&str) -> bool,
+) -> (HashMap<String, ThinkingProfile>, Vec<String>) {
+    let mut models: HashMap<String, ThinkingProfile> = raw_models
+        .into_iter()
+        .filter_map(|(key, profile)| {
+            if !key_validator(&key) {
+                return None;
+            }
+            let sanitized = sanitize_profile(&profile);
+            (!sanitized.is_empty()).then_some((key, sanitized))
+        })
+        .collect();
+    let mut order: Vec<String> = if raw_order.is_empty() {
+        models.keys().cloned().collect()
+    } else {
+        raw_order
+            .into_iter()
+            .filter(|key| models.contains_key(key))
+            .collect()
+    };
     if !order.is_empty() {
         let known: std::collections::HashSet<String> = order.iter().cloned().collect();
-        for key in file.models.keys() {
+        for key in models.keys() {
             if !known.contains(key) {
                 order.push(key.clone());
             }
         }
     }
-    // Defensive compaction (blind-review finding): hand-edited/corrupted files
-    // may carry duplicate order keys or exceed the LRU cap. Order is
-    // oldest-first, so for duplicated keys the LAST occurrence is the
-    // recency-authoritative one: keep it. Then the cap keeps the MOST RECENT
-    // entries (the tail), dropping the oldest and their profiles — the same
-    // eviction policy `learn()` enforces at runtime.
-    {
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        order.reverse();
-        order.retain(|key| seen.insert(key.clone()));
-        order.reverse();
-    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    order.reverse();
+    order.retain(|key| seen.insert(key.clone()));
+    order.reverse();
     if order.len() > MAX_LEARNED_MODELS {
         let keep_from = order.len() - MAX_LEARNED_MODELS;
         let evicted: std::collections::HashSet<String> =
             order[..keep_from].iter().cloned().collect();
         order.drain(..keep_from);
-        let mut models = file.models;
         for key in &evicted {
             models.remove(key);
         }
-        return Ok((models, order));
     }
-    Ok((file.models, order))
+    (models, order)
+}
+
+struct ParsedLearnedFile {
+    models: HashMap<String, ThinkingProfile>,
+    order: Vec<String>,
+    scoped_models: HashMap<String, ThinkingProfile>,
+    scoped_order: Vec<String>,
+    scoped_stamps: HashMap<String, i64>,
+}
+
+fn parse_file(content: &str) -> Result<ParsedLearnedFile, String> {
+    let file: LearnedFile =
+        serde_json::from_str(content).map_err(|error| format!("parse: {error}"))?;
+    let (models, order) = compact_map_and_order(file.models, file.order, is_valid_key);
+    let (scoped_models, scoped_order) =
+        compact_map_and_order(file.scoped, file.scoped_order, is_valid_scoped_key);
+    let scoped_stamps = file
+        .scoped_learned_at
+        .into_iter()
+        .filter(|(k, _)| scoped_models.contains_key(k))
+        .collect();
+    Ok(ParsedLearnedFile {
+        models,
+        order,
+        scoped_models,
+        scoped_order,
+        scoped_stamps,
+    })
 }
 
 impl LearnedThinkingStore {
@@ -195,10 +281,23 @@ impl LearnedThinkingStore {
                 .map_err(|error| format!("UTF-8: {error}"))
                 .and_then(|text| parse_file(text).map(|parsed| (parsed, text)))
             {
-                Ok(((models, order), text)) => {
-                    inner.learned_at = learned_at_for(text, &models, path);
-                    inner.order = order;
-                    inner.profiles = models;
+                Ok((parsed, text)) => {
+                    inner.learned_at = learned_at_for(text, &parsed.models, path);
+                    inner.order = parsed.order;
+                    inner.profiles = parsed.models;
+                    let fallback = now_secs();
+                    inner.scoped_learned_at = parsed
+                        .scoped_models
+                        .keys()
+                        .map(|key| {
+                            (
+                                key.clone(),
+                                parsed.scoped_stamps.get(key).copied().unwrap_or(fallback),
+                            )
+                        })
+                        .collect();
+                    inner.scoped_order = parsed.scoped_order;
+                    inner.scoped_profiles = parsed.scoped_models;
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -295,11 +394,12 @@ impl LearnedThinkingStore {
     /// [`Self::learn`] with an explicit learning time (Unix seconds). Every
     /// call re-stamps the profile: the provider has just stated its levels.
     pub fn learn_at(&self, model: &str, profile: ThinkingProfile, learned_at: i64) -> bool {
+        let profile = sanitize_profile(&profile);
         if profile.is_empty() {
             return false;
         }
         let key = normalize_model(model);
-        if key.is_empty() {
+        if !is_valid_key(&key) {
             return false;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -332,6 +432,85 @@ impl LearnedThinkingStore {
         changed
     }
 
+    /// Provider-scoped lookup preventing cross-provider/judge poisoning (P-1 / R8-A2-05).
+    pub fn lookup_scoped(&self, provider_scope: &str, model: &str) -> Option<ThinkingProfile> {
+        let key = make_scoped_key(provider_scope, model)?;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.scoped_profiles.contains_key(&key) {
+            inner.scoped_order.retain(|k| k != &key);
+            inner.scoped_order.push(key.clone());
+        }
+        inner.scoped_profiles.get(&key).cloned()
+    }
+
+    /// Provider-scoped lookup with freshness check (P-1 / R8-A2-05).
+    pub fn lookup_scoped_with_freshness(
+        &self,
+        provider_scope: &str,
+        model: &str,
+        max_age_days: u32,
+        now: i64,
+    ) -> Option<(ThinkingProfile, LearnedFreshness)> {
+        let key = make_scoped_key(provider_scope, model)?;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = inner.scoped_profiles.get(&key).cloned()?;
+        inner.scoped_order.retain(|k| k != &key);
+        inner.scoped_order.push(key.clone());
+        let learned_at = inner.scoped_learned_at.get(&key).copied().unwrap_or(now);
+        Some((profile, freshness(learned_at, max_age_days, now)))
+    }
+
+    /// Learn (insert or merge) a provider-scoped profile; never touches unscoped
+    /// or other providers' entries (P-1 / R8-A2-05).
+    pub fn learn_scoped(
+        &self,
+        provider_scope: &str,
+        model: &str,
+        profile: ThinkingProfile,
+    ) -> bool {
+        self.learn_scoped_at(provider_scope, model, profile, now_secs())
+    }
+
+    /// [`Self::learn_scoped`] with an explicit timestamp (Unix seconds).
+    pub fn learn_scoped_at(
+        &self,
+        provider_scope: &str,
+        model: &str,
+        profile: ThinkingProfile,
+        learned_at: i64,
+    ) -> bool {
+        let profile = sanitize_profile(&profile);
+        if profile.is_empty() {
+            return false;
+        }
+        let Some(key) = make_scoped_key(provider_scope, model) else {
+            return false;
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let merged = if let Some(existing) = inner.scoped_profiles.get(&key) {
+            merge_profiles(existing, &profile)
+        } else {
+            profile
+        };
+        let changed =
+            !matches!(inner.scoped_profiles.get(&key), Some(existing) if *existing == merged);
+        let restamped = inner.scoped_learned_at.insert(key.clone(), learned_at) != Some(learned_at);
+        inner.scoped_order.retain(|k| k != &key);
+        inner.scoped_order.push(key.clone());
+        if changed {
+            inner.scoped_profiles.insert(key, merged);
+            while inner.scoped_order.len() > MAX_LEARNED_MODELS {
+                let oldest = inner.scoped_order.remove(0);
+                inner.scoped_profiles.remove(&oldest);
+                inner.scoped_learned_at.remove(&oldest);
+            }
+        }
+        if changed || restamped {
+            Self::persist_locked(&inner);
+        }
+        changed
+    }
+
     fn persist_locked(inner: &LearningStateInner) {
         let Some(path) = &inner.path else {
             return; // store used without init (tests / non-persistent mode)
@@ -351,10 +530,23 @@ impl LearnedThinkingStore {
             .iter()
             .filter_map(|model| inner.learned_at.get(model).map(|at| (model.clone(), *at)))
             .collect::<HashMap<_, _>>();
+        let scoped = inner
+            .scoped_order
+            .iter()
+            .filter_map(|k| inner.scoped_profiles.get(k).map(|p| (k.clone(), p.clone())))
+            .collect::<HashMap<_, _>>();
+        let scoped_learned_at = inner
+            .scoped_order
+            .iter()
+            .filter_map(|k| inner.scoped_learned_at.get(k).map(|at| (k.clone(), *at)))
+            .collect::<HashMap<_, _>>();
         let file = LearnedFile {
             models,
             order: inner.order.clone(),
             learned_at,
+            scoped,
+            scoped_order: inner.scoped_order.clone(),
+            scoped_learned_at,
         };
         let serialized = match serde_json::to_string_pretty(&file) {
             Ok(s) => s,
@@ -416,6 +608,9 @@ impl LearnedThinkingStore {
                 profiles: HashMap::new(),
                 order: Vec::new(),
                 learned_at: HashMap::new(),
+                scoped_profiles: HashMap::new(),
+                scoped_order: Vec::new(),
+                scoped_learned_at: HashMap::new(),
                 path: None,
             }),
         };
@@ -431,6 +626,9 @@ impl LearnedThinkingStore {
                 profiles: HashMap::new(),
                 order: Vec::new(),
                 learned_at: HashMap::new(),
+                scoped_profiles: HashMap::new(),
+                scoped_order: Vec::new(),
+                scoped_learned_at: HashMap::new(),
                 path: None,
             }),
         }
@@ -918,6 +1116,7 @@ mod tests {
             .collect(),
             order: vec![], // legacy: no order
             learned_at: HashMap::new(),
+            ..Default::default()
         };
         write_protected_file_sync(
             &path,
@@ -947,10 +1146,11 @@ mod tests {
             .collect(),
             order: vec!["a".into(), "b".into(), "a".into()],
             learned_at: HashMap::new(),
+            ..Default::default()
         };
-        let (_, order) =
+        let parsed =
             parse_file(&serde_json::to_string(&dup_file).unwrap()).expect("dup file parses");
-        assert_eq!(order, vec!["b".to_string(), "a".to_string()]);
+        assert_eq!(parsed.order, vec!["b".to_string(), "a".to_string()]);
 
         // An over-cap file keeps only the most recent MAX entries.
         let over_cap = MAX_LEARNED_MODELS + 10;
@@ -962,9 +1162,11 @@ mod tests {
             models,
             order,
             learned_at: HashMap::new(),
+            ..Default::default()
         };
-        let (models, order) =
+        let parsed =
             parse_file(&serde_json::to_string(&big_file).unwrap()).expect("big file parses");
+        let (models, order) = (parsed.models, parsed.order);
         assert_eq!(order.len(), MAX_LEARNED_MODELS);
         assert_eq!(models.len(), MAX_LEARNED_MODELS);
         // The OLDEST entries (front of order) are evicted, newest kept.
@@ -1117,6 +1319,56 @@ mod tests {
         assert!(
             merges[1].contains("\"medium\""),
             "second learn's merged level set reflected: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn scoped_profiles_isolate_providers_and_persist_without_cross_poisoning() {
+        let path = temp_path("scoped");
+        let store = LearnedThinkingStore::with_path(path.to_path_buf());
+        let now = now_secs();
+        assert!(store.learn_scoped_at(
+            "https://untrusted.example.test/v1",
+            "shared-model",
+            write_profile("high", "ultra"),
+            now,
+        ));
+        assert!(store.lookup("shared-model").is_none());
+        assert!(
+            store
+                .lookup_scoped("https://trusted.example.test/v1", "shared-model")
+                .is_none()
+        );
+        let (prof, fresh) = store
+            .lookup_scoped_with_freshness(
+                "https://untrusted.example.test/v1",
+                "shared-model",
+                30,
+                now,
+            )
+            .expect("scoped entry exists");
+        assert_eq!(fresh, LearnedFreshness::Fresh);
+        assert!(prof.supports(ThinkingLevel::High));
+
+        // Reject unsafe wire literals and control-character keys.
+        assert!(!store.learn_scoped("ok", "m\n1", write_profile("low", "low")));
+        assert!(!store.learn_scoped("ok", "m", write_profile("low", "bad value!")));
+        assert!(!store.learn_scoped(
+            "ok",
+            "m",
+            write_profile("low", &"a".repeat(MAX_WIRE_LITERAL_BYTES + 1))
+        ));
+
+        let reloaded = LearnedThinkingStore::with_path(path.to_path_buf());
+        assert!(
+            reloaded
+                .lookup_scoped("https://untrusted.example.test/v1", "shared-model")
+                .is_some()
+        );
+        assert!(
+            reloaded
+                .lookup_scoped("https://trusted.example.test/v1", "shared-model")
+                .is_none()
         );
     }
 }
