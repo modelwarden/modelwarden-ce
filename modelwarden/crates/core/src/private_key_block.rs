@@ -1056,7 +1056,7 @@ pub(crate) fn mask_private_key_blocks(text: &str, style: PemMaskStyle) -> String
 /// - The ENTIRE `BEGIN..last_valid_base64_line` span for open PEM blocks;
 /// - For bare `BEGIN` headers or mixed fake PEM blocks, the `BEGIN` header
 ///   span PLUS each valid PEM body run (never swallowing non-PEM commands).
-pub(crate) fn find_pem_spans(text: &str) -> Vec<(usize, usize)> {
+pub fn find_pem_spans(text: &str) -> Vec<(usize, usize)> {
     if !has_private_key_marker(text) {
         return Vec::new();
     }

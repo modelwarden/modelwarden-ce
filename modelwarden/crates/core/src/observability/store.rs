@@ -1245,6 +1245,39 @@ impl ObservabilityStore {
         self.set_usage_history_for(generation, coverage)
     }
 
+    /// Finalize a pending or in-flight usage-history replay that was
+    /// cancelled, dropped, or panicked before storing its final coverage.
+    /// Leaves already-finalized passes untouched.
+    pub fn abort_incomplete_usage_replay(&mut self, reason: &'static str) -> bool {
+        if !self.usage_replay_started {
+            if !self.usage_history.restoring {
+                return false;
+            }
+            self.fail_pending_usage_replay(reason)
+        } else {
+            if !self.usage_history.restoring && !self.usage_replay_running {
+                return false;
+            }
+            let generation = self.usage_replay_generation;
+            let mut coverage = UsageHistoryCoverage {
+                restoring: false,
+                collection_since: None,
+                oldest_record_at: None,
+                partial: true,
+                gaps: Vec::new(),
+            };
+            add_gap_within_cap(
+                &mut coverage.gaps,
+                UsageHistoryGap {
+                    reason,
+                    at: None,
+                    dropped_at_least: None,
+                },
+            );
+            self.set_usage_history_for(generation, coverage)
+        }
+    }
+
     /// Whether `generation` is still the usage replay's generation.
     pub fn usage_replay_generation_is(&self, generation: u64) -> bool {
         self.usage_replay_generation == generation
@@ -6486,6 +6519,64 @@ mod tests {
         assert!(!coverage.restoring);
         assert!(coverage.partial);
         assert_eq!(coverage.gaps[0].reason, "usage_snapshot_config_unavailable");
+    }
+
+    #[test]
+    fn abort_incomplete_usage_replay_handles_pending_running_and_finalized() {
+        // Clean store (nothing pending/running): no-op.
+        let mut clean = ObservabilityStore::new();
+        assert!(!clean.abort_incomplete_usage_replay("usage_replay_aborted"));
+        assert!(!clean.usage_history().restoring);
+        assert!(!clean.usage_history().partial);
+
+        // Pending (before begin_usage_replay): consumes pass and marks partial.
+        let mut pending = ObservabilityStore::new();
+        pending.mark_usage_replay_pending();
+        assert!(pending.abort_incomplete_usage_replay("usage_replay_aborted"));
+        assert!(!pending.usage_history().restoring);
+        assert!(pending.usage_history().partial);
+        assert_eq!(
+            pending.usage_history().gaps[0].reason,
+            "usage_replay_aborted"
+        );
+        assert!(pending.begin_usage_replay().is_none());
+
+        // In-flight (after begin_usage_replay): clears restoring + running and marks partial.
+        let mut running = ObservabilityStore::new();
+        let generation = running.begin_usage_replay().unwrap();
+        assert!(running.usage_replay_running);
+        assert!(running.abort_incomplete_usage_replay("usage_replay_aborted"));
+        assert!(!running.usage_replay_running);
+        assert!(!running.usage_history().restoring);
+        assert!(running.usage_history().partial);
+        assert_eq!(
+            running.usage_history().gaps[0].reason,
+            "usage_replay_aborted"
+        );
+        assert!(running.usage_replay_generation_is(generation));
+        // Second abort after finalization is a no-op.
+        assert!(!running.abort_incomplete_usage_replay("usage_snapshot_unreadable"));
+        assert_eq!(
+            running.usage_history().gaps[0].reason,
+            "usage_replay_aborted"
+        );
+
+        // Complete pass is never overwritten by abort.
+        let mut complete = ObservabilityStore::new();
+        let complete_gen = complete.begin_usage_replay().unwrap();
+        assert!(complete.set_usage_history_for(
+            complete_gen,
+            UsageHistoryCoverage {
+                restoring: false,
+                collection_since: Some(1_000),
+                oldest_record_at: Some(2_000),
+                partial: false,
+                gaps: Vec::new(),
+            }
+        ));
+        assert!(!complete.abort_incomplete_usage_replay("usage_replay_aborted"));
+        assert!(!complete.usage_history().partial);
+        assert_eq!(complete.usage_history().collection_since, Some(1_000));
     }
 
     #[test]

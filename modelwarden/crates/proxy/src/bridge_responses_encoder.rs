@@ -292,10 +292,12 @@ struct ToolFrame {
 
 impl ToolFrame {
     fn retained_len(&self) -> usize {
-        self.name
+        self.call_id
             .as_ref()
             .map_or(0, String::len)
+            .saturating_add(self.name.as_ref().map_or(0, String::len))
             .saturating_add(self.arguments.as_ref().map_or(0, String::len))
+            .saturating_add(self.thought_signature.as_ref().map_or(0, String::len))
     }
 }
 
@@ -392,6 +394,7 @@ struct Encoder {
     /// Native first-terminal rule: classification stops at `[DONE]` or at
     /// the first failure frame (`token_usage::observe_sse_event`).
     terminal_classified: bool,
+    terminal_emitted: bool,
     failed: bool,
     ignored_tool_shape_reported: bool,
     bytes_received: usize,
@@ -418,6 +421,7 @@ impl Encoder {
             finish_reason: None,
             saw_done: false,
             terminal_classified: false,
+            terminal_emitted: false,
             failed: false,
             ignored_tool_shape_reported: false,
             bytes_received: 0,
@@ -428,52 +432,101 @@ impl Encoder {
     /// single client write, or discards it whole on a trip.
     fn chunk(&mut self, chunk: &[u8]) -> Result<Vec<u8>, Trip> {
         self.bytes_received = self.bytes_received.saturating_add(chunk.len());
-        if self.failed {
+        if self.failed || self.terminal_emitted {
             // R3: keep draining so the native driver finalizes its Error
-            // outcome; nothing after a failure frame surfaces.
+            // outcome; nothing after a failure frame or terminal surfaces.
             return Ok(Vec::new());
         }
         let checkpoint = self.checkpoint();
-        let mut buffer = std::mem::take(&mut self.pending);
-        buffer.extend_from_slice(chunk);
         let mut staged = Vec::new();
-        let mut consumed = 0;
-        while let Some((start, end)) = next_complete_sse_event_bounds(&buffer, consumed) {
-            consumed = end;
-            match self.frame(&buffer[start..end], true, &mut staged) {
-                Ok(Flow::Continue) => {}
-                Ok(Flow::Stop) => {
-                    consumed = buffer.len();
-                    break;
-                }
-                Err(trip) => {
+        let limit = self.context.max_incomplete_event_bytes;
+        let mut offset = 0usize;
+
+        if !self.pending.is_empty() {
+            if self.pending.len() > limit {
+                self.pending.clear();
+                self.restore(checkpoint);
+                return Err(Trip::IncompleteEventTooLarge);
+            }
+            let prev_len = self.pending.len();
+            let room = limit.saturating_sub(prev_len);
+            let take = room.min(chunk.len());
+            let mut pending = std::mem::take(&mut self.pending);
+            pending.extend_from_slice(&chunk[..take]);
+            if let Some((start, end)) = next_complete_sse_event_bounds(&pending, 0) {
+                if end.saturating_sub(start) > limit {
                     self.restore(checkpoint);
-                    return Err(trip);
+                    return Err(Trip::IncompleteEventTooLarge);
                 }
+                offset = end.saturating_sub(prev_len);
+                match self.frame(&pending[start..end], true, &mut staged) {
+                    Ok(Flow::Continue) => {}
+                    Ok(Flow::Stop) => offset = chunk.len(),
+                    Err(trip) => {
+                        self.restore(checkpoint);
+                        return Err(trip);
+                    }
+                }
+            } else if take < chunk.len() {
+                self.restore(checkpoint);
+                return Err(Trip::IncompleteEventTooLarge);
+            } else {
+                self.pending = pending;
+                offset = chunk.len();
             }
         }
+
+        while offset < chunk.len() {
+            if let Some((start, end)) = next_complete_sse_event_bounds(chunk, offset) {
+                if end.saturating_sub(start) > limit {
+                    self.restore(checkpoint);
+                    return Err(Trip::IncompleteEventTooLarge);
+                }
+                offset = end;
+                match self.frame(&chunk[start..end], true, &mut staged) {
+                    Ok(Flow::Continue) => {}
+                    Ok(Flow::Stop) => break,
+                    Err(trip) => {
+                        self.restore(checkpoint);
+                        return Err(trip);
+                    }
+                }
+            } else {
+                let remainder = &chunk[offset..];
+                if remainder.len() > limit {
+                    self.restore(checkpoint);
+                    return Err(Trip::IncompleteEventTooLarge);
+                }
+                self.pending.extend_from_slice(remainder);
+                break;
+            }
+        }
+
         // A pipeline run never spans inner chunks.
-        if let Err(trip) = self.close_tool(&mut staged) {
+        if !self.failed
+            && let Err(trip) = self.close_tool(&mut staged)
+        {
             self.restore(checkpoint);
             return Err(trip);
         }
-        buffer.drain(..consumed);
-        if buffer.len() > self.context.max_incomplete_event_bytes {
-            self.restore(checkpoint);
-            return Err(Trip::IncompleteEventTooLarge);
-        }
-        self.pending = buffer;
         Ok(staged)
     }
 
     /// R1: the inner body ended. Emit exactly one terminal.
     fn finish(&mut self) -> Result<Vec<u8>, Trip> {
+        if self.terminal_emitted {
+            return Ok(Vec::new());
+        }
         let checkpoint = self.checkpoint();
         let mut out = Vec::new();
         let suffix = std::mem::take(&mut self.pending);
         let mut truncated_suffix = false;
         if !self.failed {
             if !suffix.is_empty() {
+                if suffix.len() > self.context.max_incomplete_event_bytes {
+                    self.restore(checkpoint);
+                    return Err(Trip::IncompleteEventTooLarge);
+                }
                 if crate::stream_sse::is_one_complete_sse_event(&suffix) {
                     if let Err(trip) = self.frame(&suffix, true, &mut out) {
                         self.restore(checkpoint);
@@ -519,6 +572,9 @@ impl Encoder {
     /// R6, after `chunk`/`finish` restored the chunk's checkpoint. Calls that
     /// were still being read are never emitted.
     fn fail(&mut self, trip: Trip) -> Vec<u8> {
+        if self.terminal_emitted {
+            return Vec::new();
+        }
         self.pending.clear();
         self.open_tool = None;
         self.bypass_runs.clear();
@@ -534,6 +590,9 @@ impl Encoder {
     }
 
     fn frame(&mut self, raw: &[u8], framed: bool, out: &mut Vec<u8>) -> Result<Flow, Trip> {
+        if self.terminal_emitted {
+            return Ok(Flow::Continue);
+        }
         let sse = match crate::stream_sse::parse_sse_strict(raw) {
             Ok(Some(sse)) => sse,
             Ok(None) => {
@@ -549,6 +608,27 @@ impl Encoder {
             Err(_) => return Err(Trip::InvalidUtf8),
         };
         let data = sse.data.trim();
+        if self.saw_done {
+            if data == "[DONE]" {
+                return Ok(Flow::Continue);
+            }
+            let Ok(value) = serde_json::from_str::<Value>(data) else {
+                return Ok(Flow::Continue);
+            };
+            if let Some(text) = value
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|choices| choices.first())
+                .and_then(|choice| choice.get("delta"))
+                .and_then(|delta| delta.get("content"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                && is_notice(&value, text, self.context.notice_marker.as_deref())
+            {
+                self.notice(text, out)?;
+            }
+            return Ok(Flow::Continue);
+        }
         let value = serde_json::from_str::<Value>(data).ok();
         // Mirror native classification (`token_usage::observe_sse_event`):
         // fully framed events within the event budget, until the first
@@ -610,6 +690,22 @@ impl Encoder {
             return Ok(Flow::Continue);
         };
         let delta = choice.get("delta");
+        let finish_failed = self
+            .finish_reason
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|reason| matches!(reason, "network_error" | "error"));
+        if finish_failed {
+            if let Some(text) = delta
+                .and_then(|delta| delta.get("content"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                && is_notice(&value, text, self.context.notice_marker.as_deref())
+            {
+                self.notice(text, out)?;
+            }
+            return Ok(Flow::Continue);
+        }
         // Native splits text ahead of tool fragments; keep that order.
         if let Some(text) = delta
             .and_then(|delta| delta.get("content"))
@@ -639,7 +735,9 @@ impl Encoder {
             .or_else(|| choice.get("finishReason"))
             .filter(|reason| !reason.is_null())
         {
-            self.finish_reason = Some(reason.clone());
+            if self.finish_reason.is_none() && !self.saw_done && !self.terminal_emitted {
+                self.finish_reason = Some(reason.clone());
+            }
             self.batch_boundary(out)?;
         }
         Ok(Flow::Continue)
@@ -681,6 +779,11 @@ impl Encoder {
         match self.bypass_runs.iter_mut().find(|run| run.key == frame.key) {
             Some(run) => run.merge(frame),
             None => {
+                if self.bypass_runs.len() >= self.max_items
+                    || self.items.len().saturating_add(self.bypass_runs.len()) >= self.max_items
+                {
+                    return Err(Trip::OutputItemLimit);
+                }
                 self.bypass_runs.push(ToolRun::start(frame));
                 Ok(())
             }
@@ -731,7 +834,7 @@ impl Encoder {
             } else {
                 match crate::providers::parse_json_strict_value(&run.arguments) {
                     Ok(val) if val.is_object() => {
-                        serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string())
+                        serde_json::to_string(&val).map_err(|_| Trip::MalformedToolArguments)?
                     }
                     _ => return Err(Trip::MalformedToolArguments),
                 }
@@ -907,6 +1010,10 @@ impl Encoder {
     /// The single terminal. Every item is closed first, so `output` equals
     /// the streamed items in order (invariant 5).
     fn terminal(&mut self, terminal: Terminal, out: &mut Vec<u8>) {
+        if self.terminal_emitted {
+            return;
+        }
+        self.terminal_emitted = true;
         self.ensure_created(out);
         self.close_message(out);
         let (event, status) = match terminal {
@@ -3284,5 +3391,135 @@ mod tests {
             !text.contains("response.completed"),
             "malformed non-heartbeat refusal frame must never emit response.completed: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn r30_enc_finish_reason_is_frozen_and_post_done_frames_ignored() {
+        let run = run_encoder(
+            Encoder::new(context()),
+            vec![Ok([
+                text_frame("first"),
+                finish_frame("content_filter"),
+                finish_frame("stop"),
+                DONE.into(),
+                text_frame("late-text"),
+                tool_frame(Some(0), Some("call_late"), Some("bash"), Some("{}")),
+            ]
+            .concat()
+            .into_bytes())],
+        )
+        .await;
+        assert_well_formed(&run);
+        assert_eq!(run.terminal()["type"], "response.incomplete");
+        assert_eq!(
+            run.terminal()["response"]["incomplete_details"],
+            json!({"reason": "content_filter"})
+        );
+        assert_eq!(output_texts(&run), ["first"]);
+        assert!(!run.text().contains("late-text"));
+        assert!(!run.text().contains("call_late"));
+
+        let err_run = run_encoder(
+            Encoder::new(context()),
+            vec![Ok([
+                text_frame("before"),
+                finish_frame("error"),
+                text_frame("after-error"),
+                tool_frame(Some(0), Some("call_after"), Some("bash"), Some("{}")),
+                finish_frame("stop"),
+                DONE.into(),
+            ]
+            .concat()
+            .into_bytes())],
+        )
+        .await;
+        assert_well_formed(&err_run);
+        assert_eq!(err_run.terminal()["type"], "response.failed");
+        assert_eq!(output_texts(&err_run), ["before"]);
+        assert!(!err_run.text().contains("after-error"));
+        assert!(!err_run.text().contains("call_after"));
+    }
+
+    #[tokio::test]
+    async fn r30_enc_oversized_complete_frame_rejected_before_parse() {
+        let mut ctx = context();
+        ctx.max_incomplete_event_bytes = 64;
+        // Invalid UTF-8 inside a complete frame larger than the cap must trip
+        // `incomplete_event_too_large` rather than `invalid_utf8`.
+        let mut frame = b"data: ".to_vec();
+        frame.push(0xff);
+        frame.extend(std::iter::repeat_n(b'x', 80));
+        frame.extend_from_slice(b"\n\n");
+        let run = run_encoder(Encoder::new(ctx), vec![Ok(frame)]).await;
+        assert_cap_trip(&run, "incomplete_event_too_large");
+    }
+
+    #[tokio::test]
+    async fn r30_enc_bypass_pending_tool_run_cap_and_retained_metadata_bytes() {
+        let mut enc = Encoder::new(bypass_context());
+        enc.max_items = 2;
+        let run = run_encoder(
+            enc,
+            vec![Ok([
+                tool_frame(Some(0), None, None, None),
+                tool_frame(Some(1), None, None, None),
+                tool_frame(Some(2), None, None, None),
+                finish_frame("tool_calls"),
+                DONE.into(),
+            ]
+            .concat()
+            .into_bytes())],
+        )
+        .await;
+        assert_cap_trip(&run, "output_item_limit");
+
+        let mut byte_enc = Encoder::new(bypass_context());
+        byte_enc.max_retained_bytes = 12;
+        let run = run_encoder(
+            byte_enc,
+            vec![Ok(tool_frame(
+                Some(0),
+                Some("call_oversized_id"),
+                Some("a"),
+                Some("{}"),
+            )
+            .into_bytes())],
+        )
+        .await;
+        assert_cap_trip(&run, "snapshot_too_large");
+    }
+
+    #[tokio::test]
+    async fn r30_enc_malformed_and_non_object_tool_args_fail_closed_while_empty_maps_to_object() {
+        for bad_args in ["null", "[1,2]", "42", "{not-json"] {
+            let run = run_encoder(
+                Encoder::new(context()),
+                vec![Ok([
+                    tool_frame(Some(0), Some("call_bad"), Some("bash"), Some(bad_args)),
+                    finish_frame("tool_calls"),
+                    DONE.into(),
+                ]
+                .concat()
+                .into_bytes())],
+            )
+            .await;
+            assert_cap_trip(&run, "malformed_tool_arguments");
+        }
+
+        let empty_run = run_encoder(
+            Encoder::new(context()),
+            vec![Ok([
+                tool_frame(Some(0), Some("call_empty"), Some("bash"), Some("")),
+                finish_frame("tool_calls"),
+                DONE.into(),
+            ]
+            .concat()
+            .into_bytes())],
+        )
+        .await;
+        assert_well_formed(&empty_run);
+        let emitted = calls(&empty_run);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0]["arguments"], "{}");
     }
 }

@@ -216,6 +216,72 @@ static FAST_REPLAY_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
     .expect("static fast replay precheck")
 });
 
+/// Returns `true` for invisible obfuscation characters stripped from scan
+/// views: zero-width/bidi/format/tag characters from
+/// [`crate::secret_corpus::is_zero_width`], Unicode combining diacritical marks,
+/// variation selectors, and bidi controls.
+#[inline]
+pub fn is_obfuscation_invisible(c: char) -> bool {
+    crate::secret_corpus::is_zero_width(c)
+        || matches!(
+            c,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{E0100}'..='\u{E01EF}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+        )
+}
+
+/// Fold fullwidth ASCII (`U+FF01..=U+FF5E`) and ideographic space (`U+3000`)
+/// to their ASCII equivalents for scan views.
+#[inline]
+pub fn fold_fullwidth_ascii(c: char) -> Option<char> {
+    match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0),
+        '\u{3000}' => Some(' '),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `c` is stripped or folded by obfuscation normalization.
+#[inline]
+pub fn is_obfuscation_or_fullwidth(c: char) -> bool {
+    is_obfuscation_invisible(c) || fold_fullwidth_ascii(c).is_some()
+}
+
+/// Whether a cross-element array/JSON slice continues a secret token rather
+/// than looking like a short trailing plain English word (`"safe"`, `"ok"`,
+/// `"done"`, `"Bearer"`).
+#[inline]
+pub fn is_cross_element_token_continuation(s: &str) -> bool {
+    if s.is_empty()
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'+' | b'=' | b'-'))
+    {
+        return false;
+    }
+    if s.len() <= 8 {
+        let bytes = s.as_bytes();
+        let all_lower = bytes.iter().all(u8::is_ascii_lowercase);
+        let title_word = bytes[0].is_ascii_uppercase()
+            && bytes.len() >= 2
+            && bytes[1..].iter().all(u8::is_ascii_lowercase);
+        if all_lower || title_word {
+            return false;
+        }
+    }
+    true
+}
+
 /// Fast O(n) precheck for `replay_mask::mask_stream`: returns `false` ONLY
 /// when `text` provably cannot be modified by `redact_json` / `redact_text_with_keys`
 /// under `keys`. Any unicode escape (`\u`), zero-width character, built-in
@@ -230,7 +296,7 @@ pub fn may_contain_sensitive_content(text: &str, keys: &[String]) -> bool {
         || (!text.is_ascii()
             && text
                 .chars()
-                .any(|c| crate::secret_corpus::is_zero_width(c) || fold_confusable_char(c) != c))
+                .any(|c| is_obfuscation_or_fullwidth(c) || fold_confusable_char(c) != c))
     {
         return true;
     }
@@ -363,11 +429,111 @@ impl<'a> ObfuscationCleanView<'a> {
     }
 }
 
+/// Reversed scan view built from cleaned lines/segments containing bidi RLO
+/// (`U+202E`), mapping matched byte spans back to exact original UTF-8 byte
+/// boundaries.
+pub struct ReversedRloView {
+    pub text: String,
+    byte_starts: Vec<usize>,
+    byte_ends: Vec<usize>,
+}
+
+impl ReversedRloView {
+    #[inline]
+    pub fn orig_span(&self, start: usize, end: usize) -> (usize, usize) {
+        if start >= end || end > self.byte_ends.len() {
+            return (0, 0);
+        }
+        let a = self.byte_starts[end - 1];
+        let b = self.byte_ends[start];
+        (a.min(b), a.max(b))
+    }
+}
+
+fn reverse_cleaned_slice(input: &str, base_offset: usize) -> Option<ReversedRloView> {
+    let view = build_obfuscation_view(input, false);
+    let clean = view.as_str();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut text = String::with_capacity(clean.len());
+    let mut byte_starts = Vec::with_capacity(clean.len());
+    let mut byte_ends = Vec::with_capacity(clean.len());
+    for (cs, ch) in clean.char_indices().rev() {
+        let ce = cs + ch.len_utf8();
+        let (os, oe) = view.orig_span(cs, ce);
+        let os = os + base_offset;
+        let oe = oe + base_offset;
+        text.push(ch);
+        for _ in 0..ch.len_utf8() {
+            byte_starts.push(os);
+            byte_ends.push(oe);
+        }
+    }
+    Some(ReversedRloView {
+        text,
+        byte_starts,
+        byte_ends,
+    })
+}
+
+/// Build reversed cleaned views for lines containing `U+202E` (RLO), plus
+/// disjoint `U+202E..U+202C` (or EOL) sub-segments so RLO-reversed tokens are
+/// caught cleanly without bleeding into adjacent prose.
+pub fn build_reversed_rlo_views(input: &str) -> Vec<ReversedRloView> {
+    if !input.contains('\u{202E}') {
+        return Vec::new();
+    }
+    const MAX_RLO_TOTAL_BYTES: usize = 262_144;
+    let mut views = Vec::new();
+    let mut budget = MAX_RLO_TOTAL_BYTES;
+    let mut line_start = 0usize;
+    let bytes = input.as_bytes();
+    while line_start < bytes.len() && budget > 0 {
+        let mut line_end = line_start;
+        while line_end < bytes.len() && !matches!(bytes[line_end], b'\r' | b'\n') {
+            line_end += 1;
+        }
+        let line = &input[line_start..line_end];
+        if line.contains('\u{202E}') {
+            if line.len() <= budget
+                && let Some(full) = reverse_cleaned_slice(line, line_start)
+            {
+                budget = budget.saturating_sub(line.len());
+                views.push(full);
+            }
+            let mut seg_cursor = 0usize;
+            while let Some(rel) = line[seg_cursor..].find('\u{202E}') {
+                let rlo_end = seg_cursor + rel + '\u{202E}'.len_utf8();
+                let tail = &line[rlo_end..];
+                let seg_len = tail.find(['\u{202C}', '\u{202E}']).unwrap_or(tail.len());
+                let seg_end = rlo_end + seg_len;
+                let seg = &line[rlo_end..seg_end];
+                if !seg.is_empty()
+                    && seg.len() <= budget
+                    && !(seg_cursor == 0 && rel == 0 && seg_end == line.len())
+                    && let Some(rev_seg) = reverse_cleaned_slice(seg, line_start + rlo_end)
+                {
+                    budget = budget.saturating_sub(seg.len());
+                    views.push(rev_seg);
+                }
+                seg_cursor = seg_end;
+            }
+        }
+        let mut next = line_end;
+        while next < bytes.len() && matches!(bytes[next], b'\r' | b'\n') {
+            next += 1;
+        }
+        line_start = next;
+    }
+    views
+}
+
 fn build_obfuscation_view<'a>(input: &'a str, apply_backspace: bool) -> ObfuscationCleanView<'a> {
     let bytes = input.as_bytes();
     let has_ctrl = bytes.contains(&0) || bytes.contains(&0x08) || bytes.contains(&0x1b);
-    let has_zw = !input.is_ascii() && input.chars().any(crate::secret_corpus::is_zero_width);
-    if !has_ctrl && !has_zw {
+    let has_obf = !input.is_ascii() && input.chars().any(is_obfuscation_or_fullwidth);
+    if !has_ctrl && !has_obf {
         return ObfuscationCleanView {
             text: Cow::Borrowed(input),
             byte_starts: None,
@@ -405,14 +571,20 @@ fn build_obfuscation_view<'a>(input: &'a str, apply_backspace: bool) -> Obfuscat
         }
         let ch = input[idx..].chars().next().expect("idx < input.len()");
         let len = ch.len_utf8();
-        if crate::secret_corpus::is_zero_width(ch) {
+        if is_obfuscation_invisible(ch) {
             stripped_any = true;
             idx += len;
             continue;
         }
         let end = idx + len;
-        cleaned.push(ch);
-        for _ in 0..len {
+        let out_ch = if let Some(folded) = fold_fullwidth_ascii(ch) {
+            stripped_any = true;
+            folded
+        } else {
+            ch
+        };
+        cleaned.push(out_ch);
+        for _ in 0..out_ch.len_utf8() {
             byte_starts.push(idx);
             byte_ends.push(end);
         }
@@ -464,6 +636,15 @@ fn mask_canonical_tokens_and_hashes(text: &str) -> String {
                 }
             }
         }
+        let rlo_views = build_reversed_rlo_views(text);
+        for rlo in &rlo_views {
+            for m in crate::secret_corpus::PASSWORD_HASH_RE.find_iter(&rlo.text) {
+                let (s, e) = rlo.orig_span(m.start(), m.end());
+                if s < e {
+                    hash_spans.push((s, e));
+                }
+            }
+        }
         if hash_spans.is_empty() {
             Cow::Borrowed(text)
         } else {
@@ -499,7 +680,7 @@ fn mask_canonical_tokens_and_hashes(text: &str) -> String {
 
     // Always scan raw text so zero-width characters acting as word separators
     // (`AKIA...\u{200b}note`) preserve word boundaries; when obfuscation chars
-    // exist, ALSO scan stripped and backspace-resolved views.
+    // exist, ALSO scan stripped, backspace-resolved, and RLO-reversed views.
     collect_token_spans(&text, &|s, e| (s, e), &mut spans);
     let view = strip_obfuscation_view(&text);
     if view.is_modified() {
@@ -514,6 +695,9 @@ fn mask_canonical_tokens_and_hashes(text: &str) -> String {
                 &mut spans,
             );
         }
+    }
+    for rlo in build_reversed_rlo_views(&text) {
+        collect_token_spans(&rlo.text, &|s, e| rlo.orig_span(s, e), &mut spans);
     }
 
     if spans.is_empty() {
@@ -979,14 +1163,15 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
     } else {
         Cow::Borrowed(input)
     };
-    // Fast path when no content rule can match and no zero-width/NUL/backspace/ANSI/confusable obfuscation exists.
-    let has_zw = text.contains('\0')
+    // Fast path when no content rule can match and no zero-width/combining/
+    // variation-selector/bidi/fullwidth/NUL/backspace/ANSI/confusable obfuscation exists.
+    let has_obf = text.contains('\0')
         || text.contains('\x08')
         || text.contains("\x1b[")
         || text.contains("\x1b]")
-        || (!text.is_ascii() && text.chars().any(crate::secret_corpus::is_zero_width));
+        || (!text.is_ascii() && text.chars().any(is_obfuscation_or_fullwidth));
     let has_confusable = !text.is_ascii() && text.chars().any(|c| fold_confusable_char(c) != c);
-    if !has_zw && !has_confusable && !FAST_CONTENT_PRECHECK.is_match(&text) {
+    if !has_obf && !has_confusable && !FAST_CONTENT_PRECHECK.is_match(&text) {
         return text.into_owned();
     }
 
@@ -995,15 +1180,15 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
         &text,
         crate::private_key_block::PemMaskStyle::ZeroLeak,
     );
-    // 2. Canonical secret tokens & password hashes (with zero-width normalization).
+    // 2. Canonical secret tokens & password hashes (with obfuscation normalization).
     let text = mask_canonical_tokens_and_hashes(&text);
     let built_in = RedactionContext::new(&[]);
     // 2b. Obfuscated headers/fields/PEM/cookies/URLs/queries with interleaved
-    // ANSI CSI/OSC, `\x08` backspace, `\0`, or zero-width characters (R13-02).
-    // Run BEFORE raw field rules so `;`/whitespace/quotes inside ANSI
-    // sequences (e.g. `\x1b[1;31m`, `\x1b[38;5;196m`) cannot split a secret
-    // value and leave the tail unmasked.
-    let text = if has_zw {
+    // ANSI CSI/OSC, `\x08` backspace, `\0`, zero-width/combining/VS/bidi, or
+    // fullwidth ASCII (R13-02, R14-03, R16-01, R17-05). Run BEFORE raw
+    // field rules so `;`/whitespace/quotes inside ANSI sequences cannot split a
+    // secret value and leave the tail unmasked.
+    let text = if has_obf {
         mask_obfuscated_spans(&text, &built_in, operators)
     } else {
         text
@@ -1312,189 +1497,278 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
     }
 }
 
+static OBFUSCATED_QUOTED_FIELD_RULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:\\?["'])([a-z0-9_.-]+)(?:\\?["'])((?:\s|\\+[tnr])*:(?:\s|\\+[tnr])*)(\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"',}\]]+)"#,
+    )
+    .expect("static obfuscated quoted field rule")
+});
+
 /// Detect credentials/headers/fields/PEM blocks after stripping ANSI CSI/OSC,
-/// `\x08` backspace (both drop and overwrite models), `\0`, and zero-width
-/// characters, then mask the exact original byte spans.
-fn mask_obfuscated_spans(text: &str, context: &RedactionContext, operators: Operators) -> String {
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let collect = |view: &ObfuscationCleanView<'_>, spans: &mut Vec<(usize, usize)>| {
-        if !view.is_modified() {
-            return;
+/// `\x08` backspace (both drop and overwrite models), `\0`, zero-width,
+/// combining marks, variation selectors, bidi controls (including RLO reversal),
+/// and fullwidth ASCII, then mask the exact original byte spans.
+fn collect_obfuscated_spans(
+    text: &str,
+    context: &RedactionContext,
+    operators: Operators,
+    clean: &str,
+    map_span: &dyn Fn(usize, usize) -> (usize, usize),
+    spans: &mut Vec<(usize, usize)>,
+) {
+    // On Judge surfaces (`Operators::Keep`), skip matches whose original
+    // slice holds no obfuscation characters so benign combining marks or
+    // fullwidth punctuation elsewhere in a file cannot alter shell-safe
+    // field rules for unrelated plain assignments.
+    let skip_unobfuscated_keep = |s: usize, e: usize| -> bool {
+        if operators != Operators::Keep {
+            return false;
         }
-        let clean = view.as_str();
-        for (s, e) in crate::private_key_block::find_pem_spans(clean) {
-            let (os, oe) = view.orig_span(s, e);
-            if os < oe {
-                spans.push((os, oe));
-            }
+        let (os, oe) = map_span(s, e);
+        text.get(os..oe) == Some(&clean[s..e])
+    };
+    for (s, e) in crate::private_key_block::find_pem_spans(clean) {
+        if skip_unobfuscated_keep(s, e) {
+            continue;
         }
-        for caps in AUTH_HEADER_RULE.captures_iter(clean) {
-            let Some(val_m) = caps.get(2) else { continue };
-            let (_, inner, _, _) = split_value_quotes(val_m.as_str());
-            if inner.trim().is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
-                continue;
-            }
-            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
-            if os < oe {
-                spans.push((os, oe));
-            }
+        let (os, oe) = map_span(s, e);
+        if os < oe {
+            spans.push((os, oe));
         }
-        for caps in SCHEME_RULE.captures_iter(clean) {
-            let (Some(scheme_m), Some(val_m)) = (caps.get(2), caps.get(3)) else {
-                continue;
-            };
-            if !crate::secret_corpus::is_credential_like_scheme_value_for(
-                scheme_m.as_str(),
-                val_m.as_str(),
-            ) || crate::secret_corpus::is_redaction_marker(val_m.as_str())
-            {
-                continue;
-            }
-            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
-            if os < oe {
-                spans.push((os, oe));
-            }
-        }
-        let secret_rule = match operators {
-            Operators::Mask => &*SECRET_FIELD_RULE,
-            Operators::Keep => &*SECRET_FIELD_RULE_KEEP,
+    }
+    for caps in AUTH_HEADER_RULE.captures_iter(clean) {
+        let (Some(whole), Some(val_m)) = (caps.get(0), caps.get(2)) else {
+            continue;
         };
-        for caps in secret_rule.captures_iter(clean) {
-            let (Some(key_m), Some(val_m)) = (caps.get(2), caps.get(3)) else {
+        if skip_unobfuscated_keep(whole.start(), whole.end()) {
+            continue;
+        }
+        let (_, inner, _, _) = split_value_quotes(val_m.as_str());
+        if inner.trim().is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
+            continue;
+        }
+        let (os, oe) = map_span(val_m.start(), val_m.end());
+        if os < oe {
+            spans.push((os, oe));
+        }
+    }
+    for caps in SCHEME_RULE.captures_iter(clean) {
+        let (Some(whole), Some(scheme_m), Some(val_m)) = (caps.get(0), caps.get(2), caps.get(3))
+        else {
+            continue;
+        };
+        if skip_unobfuscated_keep(whole.start(), whole.end()) {
+            continue;
+        }
+        if !crate::secret_corpus::is_credential_like_scheme_value_for(
+            scheme_m.as_str(),
+            val_m.as_str(),
+        ) || crate::secret_corpus::is_redaction_marker(val_m.as_str())
+        {
+            continue;
+        }
+        let (os, oe) = map_span(val_m.start(), val_m.end());
+        if os < oe {
+            spans.push((os, oe));
+        }
+    }
+    let secret_rule = match operators {
+        Operators::Mask => &*SECRET_FIELD_RULE,
+        Operators::Keep => &*SECRET_FIELD_RULE_KEEP,
+    };
+    for caps in secret_rule.captures_iter(clean) {
+        let (Some(whole), Some(key_m), Some(val_m)) = (caps.get(0), caps.get(2), caps.get(3))
+        else {
+            continue;
+        };
+        if skip_unobfuscated_keep(whole.start(), whole.end()) {
+            continue;
+        }
+        if should_skip_secret_field_key(key_m.as_str()) {
+            continue;
+        }
+        let (_, inner, _, single_quoted) = split_value_quotes(val_m.as_str());
+        if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
+            continue;
+        }
+        if operators == Operators::Keep
+            && (blank_quoted(val_m.as_str())
+                || crate::secret_corpus::is_excluded_judge_name(key_m.as_str())
+                || crate::secret_corpus::looks_like_path_or_url(inner)
+                || crate::judge_mask::contains_shell_expression(inner, single_quoted))
+        {
+            continue;
+        }
+        let (os, oe) = map_span(val_m.start(), val_m.end());
+        if os < oe {
+            spans.push((os, oe));
+        }
+    }
+    for caps in SECRET_FLAG_RULE.captures_iter(clean) {
+        let (Some(whole), Some(val_m)) = (caps.get(0), caps.get(2)) else {
+            continue;
+        };
+        if skip_unobfuscated_keep(whole.start(), whole.end()) {
+            continue;
+        }
+        let (_, inner, _, _) = split_value_quotes(val_m.as_str());
+        if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
+            continue;
+        }
+        let (os, oe) = map_span(val_m.start(), val_m.end());
+        if os < oe {
+            spans.push((os, oe));
+        }
+    }
+    for caps in URL_CREDENTIALS_RULE.captures_iter(clean) {
+        let (Some(whole), Some(val_m)) = (caps.get(0), caps.get(3)) else {
+            continue;
+        };
+        if skip_unobfuscated_keep(whole.start(), whole.end()) {
+            continue;
+        }
+        if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
+            continue;
+        }
+        let (os, oe) = map_span(val_m.start(), val_m.end());
+        if os < oe {
+            spans.push((os, oe));
+        }
+    }
+    for caps in BACKSLASH_URL_CREDENTIALS_RULE.captures_iter(clean) {
+        let (Some(whole), Some(val_m)) = (caps.get(0), caps.get(2)) else {
+            continue;
+        };
+        if skip_unobfuscated_keep(whole.start(), whole.end()) {
+            continue;
+        }
+        if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
+            continue;
+        }
+        let (os, oe) = map_span(val_m.start(), val_m.end());
+        if os < oe {
+            spans.push((os, oe));
+        }
+    }
+    for caps in PROTOCOL_RELATIVE_URL_CREDENTIALS_RULE.captures_iter(clean) {
+        let (Some(whole), Some(val_m)) = (caps.get(0), caps.get(3)) else {
+            continue;
+        };
+        if skip_unobfuscated_keep(whole.start(), whole.end()) {
+            continue;
+        }
+        if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
+            continue;
+        }
+        let (os, oe) = map_span(val_m.start(), val_m.end());
+        if os < oe {
+            spans.push((os, oe));
+        }
+    }
+    for caps in QUERY_SECRET_RULE.captures_iter(clean) {
+        let (Some(whole), Some(name_m), Some(val_m)) = (caps.get(0), caps.get(2), caps.get(3))
+        else {
+            continue;
+        };
+        if skip_unobfuscated_keep(whole.start(), whole.end()) {
+            continue;
+        }
+        if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
+            continue;
+        }
+        if name_m.as_str().eq_ignore_ascii_case("code")
+            && (val_m.as_str().len() < 4
+                || (val_m.as_str().len() <= 5
+                    && val_m.as_str().bytes().all(|b| b.is_ascii_digit())))
+        {
+            continue;
+        }
+        let (os, oe) = map_span(val_m.start(), val_m.end());
+        if os < oe {
+            spans.push((os, oe));
+        }
+    }
+    if operators == Operators::Mask {
+        for caps in COOKIE_LINE_RULE.captures_iter(clean) {
+            let (Some(whole), Some(prefix)) = (caps.get(0), caps.get(1)) else {
                 continue;
             };
-            if should_skip_secret_field_key(key_m.as_str()) {
-                continue;
-            }
-            let (_, inner, _, single_quoted) = split_value_quotes(val_m.as_str());
-            if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
-                continue;
-            }
-            if operators == Operators::Keep
-                && (blank_quoted(val_m.as_str())
-                    || crate::secret_corpus::is_excluded_judge_name(key_m.as_str())
-                    || crate::secret_corpus::looks_like_path_or_url(inner)
-                    || crate::judge_mask::contains_shell_expression(inner, single_quoted))
-            {
-                continue;
-            }
-            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
-            if os < oe {
-                spans.push((os, oe));
-            }
-        }
-        for caps in SECRET_FLAG_RULE.captures_iter(clean) {
-            let Some(val_m) = caps.get(2) else { continue };
-            let (_, inner, _, _) = split_value_quotes(val_m.as_str());
-            if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
-                continue;
-            }
-            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
-            if os < oe {
-                spans.push((os, oe));
-            }
-        }
-        for caps in URL_CREDENTIALS_RULE.captures_iter(clean) {
-            let Some(val_m) = caps.get(3) else { continue };
-            if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
-                continue;
-            }
-            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
-            if os < oe {
-                spans.push((os, oe));
-            }
-        }
-        for caps in BACKSLASH_URL_CREDENTIALS_RULE.captures_iter(clean) {
-            let Some(val_m) = caps.get(2) else { continue };
-            if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
-                continue;
-            }
-            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
-            if os < oe {
-                spans.push((os, oe));
-            }
-        }
-        for caps in PROTOCOL_RELATIVE_URL_CREDENTIALS_RULE.captures_iter(clean) {
-            let Some(val_m) = caps.get(3) else { continue };
-            if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
-                continue;
-            }
-            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
-            if os < oe {
-                spans.push((os, oe));
-            }
-        }
-        for caps in QUERY_SECRET_RULE.captures_iter(clean) {
-            let (Some(name_m), Some(val_m)) = (caps.get(2), caps.get(3)) else {
-                continue;
-            };
-            if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
-                continue;
-            }
-            if name_m.as_str().eq_ignore_ascii_case("code")
-                && (val_m.as_str().len() < 4
-                    || (val_m.as_str().len() <= 5
-                        && val_m.as_str().bytes().all(|b| b.is_ascii_digit())))
-            {
-                continue;
-            }
-            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
-            if os < oe {
-                spans.push((os, oe));
-            }
-        }
-        if operators == Operators::Mask {
-            for caps in COOKIE_LINE_RULE.captures_iter(clean) {
-                let (Some(whole), Some(prefix)) = (caps.get(0), caps.get(1)) else {
-                    continue;
-                };
-                if prefix.end() < whole.end() {
-                    let (os, oe) = view.orig_span(prefix.end(), whole.end());
-                    if os < oe {
-                        spans.push((os, oe));
-                    }
-                }
-            }
-        }
-        static OBFUSCATED_QUOTED_FIELD_RULE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-                r#"(?i)(?:\\?["'])([a-z0-9_.-]+)(?:\\?["'])((?:\s|\\+[tnr])*:(?:\s|\\+[tnr])*)(\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"',}\]]+)"#,
-            )
-            .expect("static obfuscated quoted field rule")
-        });
-        for caps in OBFUSCATED_QUOTED_FIELD_RULE.captures_iter(clean) {
-            let (Some(key_m), Some(val_m)) = (caps.get(1), caps.get(3)) else {
-                continue;
-            };
-            let raw_val = val_m.as_str();
-            let (_, inner, _, _) = split_value_quotes(raw_val);
-            if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
-                continue;
-            }
-            let kind = if raw_val.starts_with(['"', '\'', '\\']) {
-                quoted_fields::ValueKind::Text
-            } else if matches!(raw_val, "true" | "false" | "null")
-                || raw_val
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
-            {
-                quoted_fields::ValueKind::Literal
-            } else {
-                quoted_fields::ValueKind::Text
-            };
-            if quoted_fields::masks_field(key_m.as_str(), kind, context) {
-                let (os, oe) = view.orig_span(val_m.start(), val_m.end());
+            if prefix.end() < whole.end() {
+                let (os, oe) = map_span(prefix.end(), whole.end());
                 if os < oe {
                     spans.push((os, oe));
                 }
             }
         }
-    };
+    }
+    for caps in OBFUSCATED_QUOTED_FIELD_RULE.captures_iter(clean) {
+        let (Some(whole), Some(key_m), Some(val_m)) = (caps.get(0), caps.get(1), caps.get(3))
+        else {
+            continue;
+        };
+        if skip_unobfuscated_keep(whole.start(), whole.end()) {
+            continue;
+        }
+        let raw_val = val_m.as_str();
+        let (_, inner, _, _) = split_value_quotes(raw_val);
+        if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
+            continue;
+        }
+        let kind = if raw_val.starts_with(['"', '\'', '\\']) {
+            quoted_fields::ValueKind::Text
+        } else if matches!(raw_val, "true" | "false" | "null")
+            || raw_val
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+        {
+            quoted_fields::ValueKind::Literal
+        } else {
+            quoted_fields::ValueKind::Text
+        };
+        if quoted_fields::masks_field(key_m.as_str(), kind, context) {
+            let (os, oe) = map_span(val_m.start(), val_m.end());
+            if os < oe {
+                spans.push((os, oe));
+            }
+        }
+    }
+}
+
+fn mask_obfuscated_spans(text: &str, context: &RedactionContext, operators: Operators) -> String {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
     let strip_view = strip_obfuscation_view(text);
-    collect(&strip_view, &mut spans);
+    if strip_view.is_modified() {
+        collect_obfuscated_spans(
+            text,
+            context,
+            operators,
+            strip_view.as_str(),
+            &|s, e| strip_view.orig_span(s, e),
+            &mut spans,
+        );
+    }
     if text.contains('\x08') {
         let bs_view = backspace_resolved_view(text);
-        collect(&bs_view, &mut spans);
+        if bs_view.is_modified() {
+            collect_obfuscated_spans(
+                text,
+                context,
+                operators,
+                bs_view.as_str(),
+                &|s, e| bs_view.orig_span(s, e),
+                &mut spans,
+            );
+        }
+    }
+    for rlo in build_reversed_rlo_views(text) {
+        collect_obfuscated_spans(
+            text,
+            context,
+            operators,
+            &rlo.text,
+            &|s, e| rlo.orig_span(s, e),
+            &mut spans,
+        );
     }
     if spans.is_empty() {
         text.to_owned()
@@ -2005,6 +2279,877 @@ impl RedactionContext {
     }
 }
 
+const MAX_ENCODED_DEPTH: u8 = 2;
+const MAX_ENCODED_DECODED_BYTES: usize = 65_536;
+const MAX_ENCODED_CANDIDATES: usize = 128;
+const MAX_ENCODED_CANDIDATE_BYTES: usize = 131_072;
+const MAX_ENCODED_TOTAL_DECODED_BYTES: usize = 1_048_576;
+const MIN_BASE_DECODED_BYTES: usize = 8;
+const MIN_HEX_DECODED_BYTES: usize = 12;
+
+#[inline]
+fn is_b64_like_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')
+}
+
+#[inline]
+fn decode_base64_char(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_flex(input: &str, max_out: usize) -> Option<Vec<u8>> {
+    let mut clean = Vec::with_capacity(input.len().min(MAX_ENCODED_CANDIDATE_BYTES));
+    for b in input.bytes() {
+        if matches!(b, b'\r' | b'\n') {
+            continue;
+        }
+        if !is_b64_like_byte(b) || clean.len() >= MAX_ENCODED_CANDIDATE_BYTES {
+            return None;
+        }
+        clean.push(b);
+    }
+    let data_end = clean
+        .iter()
+        .rposition(|&b| b != b'=')
+        .map_or(0, |idx| idx + 1);
+    if data_end == 0 || clean[..data_end].contains(&b'=') {
+        return None;
+    }
+    let pad_len = clean.len() - data_end;
+    if pad_len > 2 || data_end % 4 == 1 {
+        return None;
+    }
+    let est_len = (data_end * 3) / 4;
+    if est_len < MIN_BASE_DECODED_BYTES || est_len > max_out {
+        return None;
+    }
+    let mut out = Vec::with_capacity(est_len);
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+    for &b in &clean[..data_end] {
+        let v = decode_base64_char(b)?;
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1u32 << bits) - 1;
+        }
+    }
+    (out.len() >= MIN_BASE_DECODED_BYTES && out.len() <= max_out).then_some(out)
+}
+
+#[inline]
+fn decode_base32_char(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a'),
+        b'2'..=b'7' => Some(b - b'2' + 26),
+        _ => None,
+    }
+}
+
+fn decode_base32_flex(input: &str, max_out: usize) -> Option<Vec<u8>> {
+    let mut clean = Vec::with_capacity(input.len().min(MAX_ENCODED_CANDIDATE_BYTES));
+    for b in input.bytes() {
+        if matches!(b, b'\r' | b'\n') {
+            continue;
+        }
+        if clean.len() >= MAX_ENCODED_CANDIDATE_BYTES {
+            return None;
+        }
+        if b != b'=' && decode_base32_char(b).is_none() {
+            return None;
+        }
+        clean.push(b);
+    }
+    let data_end = clean
+        .iter()
+        .rposition(|&b| b != b'=')
+        .map_or(0, |idx| idx + 1);
+    if data_end == 0 || clean[..data_end].contains(&b'=') {
+        return None;
+    }
+    let pad_len = clean.len() - data_end;
+    if pad_len > 6 || matches!(data_end % 8, 1 | 3 | 6) {
+        return None;
+    }
+    let est_len = (data_end * 5) / 8;
+    if est_len < MIN_BASE_DECODED_BYTES || est_len > max_out {
+        return None;
+    }
+    let mut out = Vec::with_capacity(est_len);
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+    for &b in &clean[..data_end] {
+        let v = decode_base32_char(b)?;
+        acc = (acc << 5) | u32::from(v);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1u32 << bits) - 1;
+        }
+    }
+    (out.len() >= MIN_BASE_DECODED_BYTES && out.len() <= max_out).then_some(out)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_flex(input: &str, max_out: usize) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_ENCODED_CANDIDATE_BYTES {
+        return None;
+    }
+    if bytes.starts_with(b"\\x") || bytes.starts_with(b"\\X") {
+        let mut out = Vec::with_capacity((bytes.len() / 4).min(max_out));
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b' ' {
+                i += 1;
+                continue;
+            }
+            if i + 4 > bytes.len() || bytes[i] != b'\\' || !matches!(bytes[i + 1], b'x' | b'X') {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 2])?;
+            let lo = hex_nibble(bytes[i + 3])?;
+            if out.len() >= max_out {
+                return None;
+            }
+            out.push((hi << 4) | lo);
+            i += 4;
+        }
+        return (out.len() >= MIN_HEX_DECODED_BYTES).then_some(out);
+    }
+    if bytes.contains(&b' ') {
+        let mut out = Vec::with_capacity((bytes.len() / 3 + 1).min(max_out));
+        for part in input.split(' ') {
+            if part.len() != 2 {
+                return None;
+            }
+            let pb = part.as_bytes();
+            let hi = hex_nibble(pb[0])?;
+            let lo = hex_nibble(pb[1])?;
+            if out.len() >= max_out {
+                return None;
+            }
+            out.push((hi << 4) | lo);
+        }
+        return (out.len() >= MIN_HEX_DECODED_BYTES).then_some(out);
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 2).min(max_out));
+    let mut pending_hi: Option<u8> = None;
+    for &b in bytes {
+        if matches!(b, b'\r' | b'\n') {
+            continue;
+        }
+        let nib = hex_nibble(b)?;
+        if let Some(hi) = pending_hi.take() {
+            if out.len() >= max_out {
+                return None;
+            }
+            out.push((hi << 4) | nib);
+        } else {
+            pending_hi = Some(nib);
+        }
+    }
+    if pending_hi.is_some() || out.len() < MIN_HEX_DECODED_BYTES {
+        return None;
+    }
+    Some(out)
+}
+
+#[inline]
+fn parse_octal_triple(b0: u8, b1: u8, b2: u8) -> Option<u8> {
+    if !(matches!(b0, b'0'..=b'3') && matches!(b1, b'0'..=b'7') && matches!(b2, b'0'..=b'7')) {
+        return None;
+    }
+    let val = u16::from(b0 - b'0') * 64 + u16::from(b1 - b'0') * 8 + u16::from(b2 - b'0');
+    u8::try_from(val).ok()
+}
+
+fn decode_octal_flex(input: &str, max_out: usize) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_ENCODED_CANDIDATE_BYTES {
+        return None;
+    }
+    if bytes[0] == b'\\' {
+        let mut out = Vec::with_capacity((bytes.len() / 4).min(max_out));
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b' ' {
+                i += 1;
+                continue;
+            }
+            if i + 4 > bytes.len() || bytes[i] != b'\\' {
+                return None;
+            }
+            let val = parse_octal_triple(bytes[i + 1], bytes[i + 2], bytes[i + 3])?;
+            if out.len() >= max_out {
+                return None;
+            }
+            out.push(val);
+            i += 4;
+        }
+        return (out.len() >= MIN_BASE_DECODED_BYTES).then_some(out);
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4 + 1).min(max_out));
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(' ').filter(|p| !p.is_empty()).peekable();
+        // Skip optional leading 6..=8-digit octal offset emitted by `od -b`.
+        if let Some(&first) = parts.peek()
+            && (6..=8).contains(&first.len())
+            && first.bytes().all(|b| matches!(b, b'0'..=b'7'))
+        {
+            parts.next();
+        }
+        for part in parts {
+            let pb = part.as_bytes();
+            if pb.len() != 3 {
+                return None;
+            }
+            let val = parse_octal_triple(pb[0], pb[1], pb[2])?;
+            if out.len() >= max_out {
+                return None;
+            }
+            out.push(val);
+        }
+    }
+    (out.len() >= MIN_HEX_DECODED_BYTES).then_some(out)
+}
+
+fn try_decompress_gzip_or_zlib(bytes: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let is_gzip = bytes.len() >= 18 && bytes[0] == 0x1f && bytes[1] == 0x8b && bytes[2] == 0x08;
+    let is_zlib = bytes.len() >= 6
+        && bytes[0] == 0x78
+        && matches!(bytes[1], 0x01 | 0x5e | 0x9c | 0xda)
+        && ((u16::from(bytes[0]) << 8) | u16::from(bytes[1])).is_multiple_of(31);
+    if !is_gzip && !is_zlib {
+        return None;
+    }
+    let mut out = Vec::new();
+    let limit = (max_out + 1) as u64;
+    let read_res = if is_gzip {
+        flate2::bufread::GzDecoder::new(bytes)
+            .take(limit)
+            .read_to_end(&mut out)
+    } else {
+        flate2::bufread::ZlibDecoder::new(bytes)
+            .take(limit)
+            .read_to_end(&mut out)
+    };
+    if read_res.is_err() || out.is_empty() || out.len() > max_out {
+        return None;
+    }
+    Some(out)
+}
+
+fn rot13_str(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c {
+            'a'..='m' | 'A'..='M' => char::from_u32(c as u32 + 13).unwrap_or(c),
+            'n'..='z' | 'N'..='Z' => char::from_u32(c as u32 - 13).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+fn reverse_chars(input: &str) -> String {
+    input.chars().rev().collect()
+}
+
+fn is_clean_decoded_utf8(text: &str) -> bool {
+    !text.chars().any(|c| {
+        c == '\u{FFFD}'
+            || (c.is_control() && !matches!(c, '\t' | '\r' | '\n' | '\0' | '\x08' | '\x1b'))
+    })
+}
+
+fn decoded_view_contains_secret(
+    s: &str,
+    context: &RedactionContext,
+    dlp: Option<(&crate::dlp::DlpEngine, bool)>,
+) -> bool {
+    if !crate::private_key_block::find_pem_spans(s).is_empty() {
+        return true;
+    }
+    if crate::secret_corpus::PASSWORD_HASH_RE.is_match(s) {
+        return true;
+    }
+    for &(name, ref regex) in CANONICAL_TOKEN_RULES_COMPILED.iter() {
+        for caps in regex.captures_iter(s) {
+            let Some(whole) = caps.get(0) else { continue };
+            let prefix_len = caps.get(1).map_or(0, |m| m.len());
+            let ts = whole.start() + prefix_len;
+            let te = whole.end();
+            if ts >= te {
+                continue;
+            }
+            if name == "openai_api_key" && !crate::secret_corpus::is_plausible_sk_token(&s[ts..te])
+            {
+                continue;
+            }
+            return true;
+        }
+    }
+    for caps in AUTH_HEADER_RULE.captures_iter(s) {
+        if let Some(val_m) = caps.get(2) {
+            let (_, inner, _, _) = split_value_quotes(val_m.as_str());
+            if !inner.trim().is_empty() && !crate::secret_corpus::is_redaction_marker(inner) {
+                return true;
+            }
+        }
+    }
+    for caps in SECRET_FIELD_RULE.captures_iter(s) {
+        let (Some(key_m), Some(val_m)) = (caps.get(2), caps.get(3)) else {
+            continue;
+        };
+        if should_skip_secret_field_key(key_m.as_str()) {
+            continue;
+        }
+        let (_, inner, _, _) = split_value_quotes(val_m.as_str());
+        if !inner.is_empty() && !crate::secret_corpus::is_redaction_marker(inner) {
+            return true;
+        }
+    }
+    for caps in OBFUSCATED_QUOTED_FIELD_RULE.captures_iter(s) {
+        let (Some(key_m), Some(val_m)) = (caps.get(1), caps.get(3)) else {
+            continue;
+        };
+        let raw_val = val_m.as_str();
+        let (_, inner, _, _) = split_value_quotes(raw_val);
+        if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
+            continue;
+        }
+        let kind = if raw_val.starts_with(['"', '\'', '\\']) {
+            quoted_fields::ValueKind::Text
+        } else if matches!(raw_val, "true" | "false" | "null")
+            || raw_val
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+        {
+            quoted_fields::ValueKind::Literal
+        } else {
+            quoted_fields::ValueKind::Text
+        };
+        if quoted_fields::masks_field(key_m.as_str(), kind, context) {
+            return true;
+        }
+    }
+    if context.configured_keys_active && has_field_syntax(s) {
+        for pattern in FIELDS.iter() {
+            for caps in pattern.captures_iter(s) {
+                let key = caps[1].trim_start_matches('-');
+                let value_at = caps[1].len() + caps[2].len();
+                let (_, inner, _, _) = split_value_quotes(&caps[0][value_at..]);
+                if !inner.is_empty()
+                    && !crate::secret_corpus::is_redaction_marker(inner)
+                    && is_sensitive_key(key, context)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some((engine, _)) = dlp
+        && engine
+            .scan(s)
+            .iter()
+            .any(|m| matches!(m.category, crate::dlp::DlpCategory::Secret))
+    {
+        return true;
+    }
+    false
+}
+
+fn decoded_contains_secret(
+    text: &str,
+    context: &RedactionContext,
+    dlp: Option<(&crate::dlp::DlpEngine, bool)>,
+) -> bool {
+    if text.len() < 6 || !is_clean_decoded_utf8(text) {
+        return false;
+    }
+    if decoded_view_contains_secret(text, context, dlp) {
+        return true;
+    }
+    let stripped = strip_obfuscation_view(text);
+    if stripped.is_modified() && decoded_view_contains_secret(stripped.as_str(), context, dlp) {
+        return true;
+    }
+    if text.contains('\u{202E}') {
+        for rlo in build_reversed_rlo_views(text) {
+            if decoded_view_contains_secret(&rlo.text, context, dlp) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_encoded_bytes(
+    bytes: Vec<u8>,
+    depth: u8,
+    budget: &mut usize,
+    context: &RedactionContext,
+    dlp: Option<(&crate::dlp::DlpEngine, bool)>,
+) -> bool {
+    if bytes.len() > *budget {
+        return false;
+    }
+    *budget -= bytes.len();
+    if depth < MAX_ENCODED_DEPTH
+        && let Some(decomp) = try_decompress_gzip_or_zlib(&bytes, MAX_ENCODED_DECODED_BYTES)
+        && check_encoded_bytes(decomp, depth + 1, budget, context, dlp)
+    {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    if decoded_contains_secret(text, context, dlp) {
+        return true;
+    }
+    if depth >= MAX_ENCODED_DEPTH {
+        return false;
+    }
+    let rot = rot13_str(text);
+    if rot != text && decoded_contains_secret(&rot, context, dlp) {
+        return true;
+    }
+    let rev = reverse_chars(text);
+    if rev != text && decoded_contains_secret(&rev, context, dlp) {
+        return true;
+    }
+    let trimmed = text.trim();
+    if trimmed.len() >= 12 && trimmed.len() <= MAX_ENCODED_CANDIDATE_BYTES {
+        for decoded in [
+            decode_base64_flex(trimmed, MAX_ENCODED_DECODED_BYTES),
+            decode_base32_flex(trimmed, MAX_ENCODED_DECODED_BYTES),
+            decode_hex_flex(trimmed, MAX_ENCODED_DECODED_BYTES),
+            decode_octal_flex(trimmed, MAX_ENCODED_DECODED_BYTES),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if decoded.len() > *budget {
+                continue;
+            }
+            *budget -= decoded.len();
+            if let Ok(inner) = std::str::from_utf8(&decoded)
+                && decoded_contains_secret(inner, context, dlp)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_rot13_hex_candidate(s: &str) -> bool {
+    s.len() >= MIN_HEX_DECODED_BYTES * 2
+        && s.len().is_multiple_of(2)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'n'..=b's' | b'N'..=b'S'))
+}
+
+fn encoded_candidate_matches(
+    cand: &str,
+    budget: &mut usize,
+    context: &RedactionContext,
+    dlp: Option<(&crate::dlp::DlpEngine, bool)>,
+) -> bool {
+    if cand.len() < 12 || cand.len() > MAX_ENCODED_CANDIDATE_BYTES {
+        return false;
+    }
+    if cand.len() > 256 && cand.bytes().all(|b| b == cand.as_bytes()[0]) {
+        return false;
+    }
+    let mut layer1: Vec<Vec<u8>> = Vec::new();
+    if let Some(b) = decode_hex_flex(cand, MAX_ENCODED_DECODED_BYTES) {
+        layer1.push(b);
+    }
+    if let Some(b) = decode_octal_flex(cand, MAX_ENCODED_DECODED_BYTES) {
+        layer1.push(b);
+    }
+    if let Some(b) = decode_base64_flex(cand, MAX_ENCODED_DECODED_BYTES) {
+        layer1.push(b);
+    }
+    if let Some(b) = decode_base32_flex(cand, MAX_ENCODED_DECODED_BYTES) {
+        layer1.push(b);
+    }
+    for bytes in layer1 {
+        if check_encoded_bytes(bytes, 1, budget, context, dlp) {
+            return true;
+        }
+    }
+    // Depth-2 reversed-encoding candidates (`base64|rev`, `base32|rev`) and
+    // `hex|rot13` (no further Layer 2 recursion beyond depth 2).
+    if cand
+        .bytes()
+        .all(|b| is_b64_like_byte(b) || matches!(b, b'\r' | b'\n'))
+    {
+        let rev = reverse_chars(cand);
+        if let Some(bytes) = decode_base64_flex(&rev, MAX_ENCODED_DECODED_BYTES)
+            && check_encoded_bytes(bytes, MAX_ENCODED_DEPTH, budget, context, dlp)
+        {
+            return true;
+        }
+        if let Some(bytes) = decode_base32_flex(&rev, MAX_ENCODED_DECODED_BYTES)
+            && check_encoded_bytes(bytes, MAX_ENCODED_DEPTH, budget, context, dlp)
+        {
+            return true;
+        }
+    }
+    if is_rot13_hex_candidate(cand)
+        && let Some(bytes) = decode_hex_flex(&rot13_str(cand), MAX_ENCODED_DECODED_BYTES)
+        && check_encoded_bytes(bytes, MAX_ENCODED_DEPTH, budget, context, dlp)
+    {
+        return true;
+    }
+    false
+}
+
+/// Push sub-slices of a contiguous `[A-Za-z0-9+/=_-]` run split on internal
+/// `=` separators (preserving trailing padding like `H4sI...==` and leading
+/// padding like `==...Is4H`).
+fn collect_eq_split_spans(text: &str, start: usize, end: usize, out: &mut Vec<(usize, usize)>) {
+    let bytes = text.as_bytes();
+    let mut sub_start = start;
+    let mut i = start;
+    // Preserve leading `=` padding (e.g. `base64|rev` starting with `==`).
+    while i < end && bytes[i] == b'=' {
+        i += 1;
+    }
+    while i < end {
+        if bytes[i] == b'=' && i > sub_start {
+            let mut eq_end = i;
+            while eq_end < end && bytes[eq_end] == b'=' {
+                eq_end += 1;
+            }
+            if eq_end < end {
+                if eq_end - sub_start >= 12 {
+                    out.push((sub_start, eq_end));
+                }
+                // For `key===...` (assignment `=` followed by reversed b64
+                // padding `==`), keep the extra `=` bytes with the RHS slice.
+                sub_start = if eq_end - i > 1 { i + 1 } else { eq_end };
+                i = eq_end;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    if end - sub_start >= 12 {
+        out.push((sub_start, end));
+        // If `sub_start` kept leading `=` from `key===...rev_b64`, also test
+        // stripping excessive leading `=` down to the token body.
+        let mut trim_eq = sub_start;
+        while trim_eq < end && bytes[trim_eq] == b'=' {
+            trim_eq += 1;
+        }
+        if trim_eq > sub_start && trim_eq - sub_start > 2 && end - trim_eq >= 12 {
+            out.push((trim_eq, end));
+        }
+    }
+}
+
+/// Bounded 2-layer encoded-secret scanner (`R16-01`, `R16-02`, `R17-04`).
+/// Masks original encoded spans only when decoded UTF-8 matches a canonical
+/// secret token, PEM block, password hash, auth header, sensitive `KEY=VALUE`
+/// assignment, or DLP `DlpCategory::Secret`.
+fn mask_encoded_secrets(
+    text: &str,
+    context: &RedactionContext,
+    dlp: Option<(&crate::dlp::DlpEngine, bool)>,
+) -> String {
+    if text.len() < 12 {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut tested = 0usize;
+    let mut budget = MAX_ENCODED_TOTAL_DECODED_BYTES;
+
+    let try_span = |s: usize,
+                    e: usize,
+                    tested: &mut usize,
+                    budget: &mut usize,
+                    spans: &mut Vec<(usize, usize)>|
+     -> bool {
+        if *tested >= MAX_ENCODED_CANDIDATES || *budget == 0 || s >= e || e > text.len() {
+            return false;
+        }
+        let cand = &text[s..e];
+        if cand.len() < 12 || cand.len() > MAX_ENCODED_CANDIDATE_BYTES {
+            return false;
+        }
+        if cand.len() > 256 && cand.bytes().all(|b| b == cand.as_bytes()[0]) {
+            return false;
+        }
+        *tested += 1;
+        if encoded_candidate_matches(cand, budget, context, dlp) {
+            spans.push((s, e));
+            return true;
+        }
+        false
+    };
+
+    // 1. Escape dumps (`\xHH`, `\OOO`), space-separated hex pairs, and `od -b` runs.
+    let maybe_sep_encoded = bytes.contains(&b'\\')
+        || bytes.iter().filter(|&&b| b == b' ').count() >= MIN_HEX_DECODED_BYTES - 1;
+    if maybe_sep_encoded {
+        let mut i = 0usize;
+        while i < bytes.len() && tested < MAX_ENCODED_CANDIDATES && budget > 0 {
+            if bytes[i] == b'\\' && i + 4 <= bytes.len() {
+                if matches!(bytes[i + 1], b'x' | b'X')
+                    && hex_nibble(bytes[i + 2]).is_some()
+                    && hex_nibble(bytes[i + 3]).is_some()
+                {
+                    let start = i;
+                    let mut end = i;
+                    let mut count = 0usize;
+                    while i + 4 <= bytes.len()
+                        && bytes[i] == b'\\'
+                        && matches!(bytes[i + 1], b'x' | b'X')
+                        && hex_nibble(bytes[i + 2]).is_some()
+                        && hex_nibble(bytes[i + 3]).is_some()
+                    {
+                        i += 4;
+                        end = i;
+                        count += 1;
+                        if i < bytes.len() && bytes[i] == b' ' {
+                            i += 1;
+                        }
+                    }
+                    if count >= MIN_HEX_DECODED_BYTES {
+                        try_span(start, end, &mut tested, &mut budget, &mut spans);
+                    }
+                    i = end.max(start + 1);
+                    continue;
+                }
+                if parse_octal_triple(bytes[i + 1], bytes[i + 2], bytes[i + 3]).is_some() {
+                    let start = i;
+                    let mut end = i;
+                    let mut count = 0usize;
+                    while i + 4 <= bytes.len()
+                        && bytes[i] == b'\\'
+                        && parse_octal_triple(bytes[i + 1], bytes[i + 2], bytes[i + 3]).is_some()
+                    {
+                        i += 4;
+                        end = i;
+                        count += 1;
+                        if i < bytes.len() && bytes[i] == b' ' {
+                            i += 1;
+                        }
+                    }
+                    if count >= MIN_BASE_DECODED_BYTES {
+                        try_span(start, end, &mut tested, &mut budget, &mut spans);
+                    }
+                    i = end.max(start + 1);
+                    continue;
+                }
+            }
+            if hex_nibble(bytes[i]).is_some() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+                // Space-separated hex bytes (`73 6b 2d ...`).
+                let start = i;
+                let mut end = i;
+                let mut count = 0usize;
+                let mut j = i;
+                while j + 2 <= bytes.len()
+                    && hex_nibble(bytes[j]).is_some()
+                    && hex_nibble(bytes[j + 1]).is_some()
+                    && (j + 2 == bytes.len() || !bytes[j + 2].is_ascii_alphanumeric())
+                {
+                    j += 2;
+                    end = j;
+                    count += 1;
+                    if j < bytes.len() && bytes[j] == b' ' {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if count >= MIN_HEX_DECODED_BYTES {
+                    try_span(start, end, &mut tested, &mut budget, &mut spans);
+                    i = end;
+                    continue;
+                }
+            }
+            if matches!(bytes[i], b'0'..=b'3') && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            {
+                // Single-line or multi-line `od -b` / `od -to1` 3-digit octal runs.
+                let start = i;
+                let mut end = i;
+                let mut count = 0usize;
+                let mut j = i;
+                loop {
+                    while j < bytes.len() && bytes[j] == b' ' {
+                        j += 1;
+                    }
+                    if j + 3 <= bytes.len()
+                        && parse_octal_triple(bytes[j], bytes[j + 1], bytes[j + 2]).is_some()
+                        && (j + 3 == bytes.len() || !bytes[j + 3].is_ascii_alphanumeric())
+                    {
+                        j += 3;
+                        end = j;
+                        count += 1;
+                        continue;
+                    }
+                    if j < bytes.len() && matches!(bytes[j], b'\r' | b'\n') {
+                        let mut k = j;
+                        while k < bytes.len() && matches!(bytes[k], b'\r' | b'\n' | b' ') {
+                            k += 1;
+                        }
+                        // Skip optional 6..=8-digit octal offset on continuation line.
+                        let off_start = k;
+                        while k < bytes.len() && matches!(bytes[k], b'0'..=b'7') {
+                            k += 1;
+                        }
+                        if (6..=8).contains(&(k - off_start)) && k < bytes.len() && bytes[k] == b' '
+                        {
+                            while k < bytes.len() && bytes[k] == b' ' {
+                                k += 1;
+                            }
+                            if k + 3 <= bytes.len()
+                                && parse_octal_triple(bytes[k], bytes[k + 1], bytes[k + 2])
+                                    .is_some()
+                                && (k + 3 == bytes.len() || !bytes[k + 3].is_ascii_alphanumeric())
+                            {
+                                j = k;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+                if count >= MIN_HEX_DECODED_BYTES {
+                    try_span(start, end, &mut tested, &mut budget, &mut spans);
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // 2. Contiguous base64/base32/hex runs (including line-wrapped blocks).
+    let mut i = 0usize;
+    while i < bytes.len() && tested < MAX_ENCODED_CANDIDATES && budget > 0 {
+        if !is_b64_like_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < bytes.len() && is_b64_like_byte(bytes[i]) {
+            i += 1;
+        }
+        let run_end = i;
+        if run_end - run_start > MAX_ENCODED_CANDIDATE_BYTES {
+            continue;
+        }
+        // Check for line-wrapped base64/base32/hex blocks (e.g. `base64 -w 76`).
+        let first_len = run_end - run_start;
+        if first_len >= 16
+            && run_end < bytes.len()
+            && matches!(bytes[run_end], b'\r' | b'\n')
+            && !bytes[run_start..run_end].ends_with(b"=")
+        {
+            let mut block_end = run_end;
+            let mut prev_end = run_end;
+            let mut lines = 1usize;
+            let mut last_short_alpha = false;
+            let mut scan = run_end;
+            while scan < bytes.len() && block_end - run_start < MAX_ENCODED_CANDIDATE_BYTES {
+                let mut nl_end = scan;
+                if bytes[nl_end] == b'\r' {
+                    nl_end += 1;
+                }
+                if nl_end < bytes.len() && bytes[nl_end] == b'\n' {
+                    nl_end += 1;
+                } else {
+                    break;
+                }
+                let next_start = nl_end;
+                let mut next_end = next_start;
+                while next_end < bytes.len() && is_b64_like_byte(bytes[next_end]) {
+                    next_end += 1;
+                }
+                let next_len = next_end - next_start;
+                if next_len == 0
+                    || next_len > first_len
+                    || block_end - run_start + next_len + 2 > MAX_ENCODED_CANDIDATE_BYTES
+                {
+                    break;
+                }
+                if next_end < bytes.len() && !matches!(bytes[next_end], b'\r' | b'\n') {
+                    break;
+                }
+                prev_end = block_end;
+                block_end = next_end;
+                lines += 1;
+                let next_slice = &bytes[next_start..next_end];
+                last_short_alpha =
+                    next_len < first_len && next_slice.iter().all(u8::is_ascii_alphabetic);
+                scan = next_end;
+                if next_len < first_len || next_slice.ends_with(b"=") {
+                    break;
+                }
+            }
+            if lines >= 2 {
+                if try_span(run_start, block_end, &mut tested, &mut budget, &mut spans) {
+                    i = block_end;
+                    continue;
+                }
+                if last_short_alpha
+                    && try_span(run_start, prev_end, &mut tested, &mut budget, &mut spans)
+                {
+                    i = prev_end;
+                    continue;
+                }
+            }
+        }
+        let mut sub_spans = Vec::new();
+        collect_eq_split_spans(text, run_start, run_end, &mut sub_spans);
+        for (ss, se) in sub_spans {
+            if tested >= MAX_ENCODED_CANDIDATES || budget == 0 {
+                break;
+            }
+            try_span(ss, se, &mut tested, &mut budget, &mut spans);
+        }
+    }
+
+    if spans.is_empty() {
+        text.to_owned()
+    } else {
+        spans.sort_unstable();
+        replace_sorted_spans(text, spans, MASK)
+    }
+}
+
 fn redact_text_with_context(
     input: &str,
     context: &RedactionContext,
@@ -2022,6 +3167,7 @@ fn redact_text_with_context(
         if count > 0 {
             text = scrubbed;
         }
+        text = mask_encoded_secrets(&text, context, Some((engine, include_pii)));
     }
     text
 }
@@ -2750,7 +3896,17 @@ impl JsonBatchRedactor {
     }
 
     pub fn redact(&self, value: &Value) -> Value {
-        redact_node(value, &self.context, 0, 0, true, None, Some(&self.fields))
+        let nested_spans = collect_nested_leaf_splits(value, None);
+        redact_node(
+            value,
+            &self.context,
+            0,
+            0,
+            true,
+            None,
+            Some(&self.fields),
+            &nested_spans,
+        )
     }
 }
 
@@ -3103,6 +4259,232 @@ fn embedded_json_step(
     }
 }
 
+const MAX_NESTED_SPLIT_DEPTH: usize = 64;
+const MAX_NESTED_SPLIT_LEAVES: usize = 512;
+
+fn is_plausible_cross_break_sk(name: &str, token: &str) -> bool {
+    if name != "openai_api_key" {
+        return true;
+    }
+    if !crate::secret_corpus::is_plausible_sk_token(token) {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("sk-proj-")
+        || lower.starts_with("sk-ant-")
+        || lower.starts_with("sk-svcacct-")
+        || lower.starts_with("sk-live-")
+        || lower.starts_with("sk-test-")
+    {
+        return true;
+    }
+    let body = &token[3..];
+    let has_digit = body.bytes().any(|b| b.is_ascii_digit());
+    let has_upper = body.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = body.bytes().any(|b| b.is_ascii_lowercase());
+    has_digit || (has_upper && has_lower)
+}
+
+fn collect_json_string_leaves<'a>(value: &'a Value, depth: usize, out: &mut Vec<(usize, &'a str)>) {
+    if depth > MAX_NESTED_SPLIT_DEPTH || out.len() >= MAX_NESTED_SPLIT_LEAVES {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            if !s.is_empty() {
+                out.push((std::ptr::from_ref(value).addr(), s.as_str()));
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if out.len() >= MAX_NESTED_SPLIT_LEAVES {
+                    break;
+                }
+                collect_json_string_leaves(item, depth + 1, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                if out.len() >= MAX_NESTED_SPLIT_LEAVES {
+                    break;
+                }
+                collect_json_string_leaves(v, depth + 1, out);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn mark_nested_match(
+    joined: &str,
+    ranges: &[(usize, usize, usize, &str)],
+    result: &mut std::collections::HashMap<usize, Vec<(usize, usize)>>,
+    ms: usize,
+    me: usize,
+    matches_sub: Option<&dyn Fn(&str) -> bool>,
+) {
+    if ms >= me {
+        return;
+    }
+    let overlapping: Vec<(usize, usize, usize, &str)> = ranges
+        .iter()
+        .copied()
+        .filter(|&(cs, ce, _, _)| cs < me && ce > ms)
+        .collect();
+    if overlapping.len() < 2 {
+        return;
+    }
+    let mut lo = 0usize;
+    let mut hi = overlapping.len();
+    if let Some(matches_sub) = matches_sub {
+        let sub_matches = |lo: usize, hi: usize| -> bool {
+            let s = ms.max(overlapping[lo].0);
+            let e = me.min(overlapping[hi - 1].1);
+            s < e
+                && joined.is_char_boundary(s)
+                && joined.is_char_boundary(e)
+                && matches_sub(&joined[s..e])
+        };
+        while hi - lo >= 2 && sub_matches(lo, hi - 1) {
+            let tail_slice = &joined[overlapping[hi - 1].0.max(ms)..overlapping[hi - 1].1.min(me)];
+            if is_cross_element_token_continuation(tail_slice) {
+                break;
+            }
+            hi -= 1;
+        }
+        while hi - lo >= 2 && sub_matches(lo + 1, hi) {
+            let head_slice = &joined[overlapping[lo].0.max(ms)..overlapping[lo].1.min(me)];
+            if is_cross_element_token_continuation(head_slice) {
+                break;
+            }
+            lo += 1;
+        }
+    }
+    if hi - lo < 2 {
+        return;
+    }
+    for &(cs, ce, addr, raw) in &overlapping[lo..hi] {
+        let sub_s = ms.max(cs) - cs;
+        let sub_e = me.min(ce) - cs;
+        let view = strip_obfuscation_view(raw);
+        let (orig_s, orig_e) = view.orig_span(sub_s, sub_e);
+        if orig_s < orig_e {
+            result.entry(addr).or_default().push((orig_s, orig_e));
+        }
+    }
+}
+
+/// Collect exact byte spans of canonical tokens, password hashes, PEM blocks,
+/// and DLP matches spanning >= 2 string leaves anywhere in a nested JSON tree
+/// (`depth <= 64`, `leaves <= 512`), without dropping token-continuation halves
+/// or masking short trailing lowercase words (`"safe"`, `"ok"`).
+fn collect_nested_leaf_splits(
+    root: &Value,
+    dlp: Option<(&crate::dlp::DlpEngine, bool)>,
+) -> std::collections::HashMap<usize, Vec<(usize, usize)>> {
+    let mut result: std::collections::HashMap<usize, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    let mut leaves = Vec::new();
+    collect_json_string_leaves(root, 0, &mut leaves);
+    if leaves.len() < 2 {
+        return result;
+    }
+    let mut joined = String::new();
+    let mut ranges: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(leaves.len());
+    for (addr, raw) in leaves {
+        let view = strip_obfuscation_view(raw);
+        let cs = joined.len();
+        joined.push_str(view.as_str());
+        let ce = joined.len();
+        if cs < ce {
+            ranges.push((cs, ce, addr, raw));
+        }
+    }
+    if ranges.len() < 2 || joined.is_empty() {
+        return result;
+    }
+    let leaf_starts: std::collections::HashSet<usize> =
+        ranges.iter().map(|&(cs, _, _, _)| cs).collect();
+    let joined_bytes = joined.as_bytes();
+    let boundary_ok = |start: usize| {
+        start == 0
+            || !joined_bytes[start - 1].is_ascii_alphanumeric() && joined_bytes[start - 1] != b'_'
+            || leaf_starts.contains(&start)
+    };
+
+    for (s, e) in crate::private_key_block::find_pem_spans(&joined) {
+        mark_nested_match(&joined, &ranges, &mut result, s, e, None);
+    }
+    for m in crate::secret_corpus::PASSWORD_HASH_RE.find_iter(&joined) {
+        if boundary_ok(m.start()) {
+            mark_nested_match(
+                &joined,
+                &ranges,
+                &mut result,
+                m.start(),
+                m.end(),
+                Some(&|sub| crate::secret_corpus::PASSWORD_HASH_RE.is_match(sub)),
+            );
+        }
+    }
+    for &(name, ref regex) in CANONICAL_TOKEN_RULES_COMPILED.iter() {
+        for caps in regex.captures_iter(&joined) {
+            let Some(whole) = caps.get(0) else { continue };
+            let prefix_len = caps.get(1).map_or(0, |m| m.len());
+            let ts = whole.start() + prefix_len;
+            let te = whole.end();
+            if ts >= te || !boundary_ok(ts) {
+                continue;
+            }
+            let tok = &joined[ts..te];
+            if !is_plausible_cross_break_sk(name, tok) {
+                continue;
+            }
+            mark_nested_match(
+                &joined,
+                &ranges,
+                &mut result,
+                ts,
+                te,
+                Some(&|sub| {
+                    regex.captures(sub).is_some_and(|c| {
+                        let Some(w) = c.get(0) else { return false };
+                        let pl = c.get(1).map_or(0, |m| m.len());
+                        let s = w.start() + pl;
+                        let e = w.end();
+                        s < e
+                            && (name != "openai_api_key"
+                                || crate::secret_corpus::is_plausible_sk_token(&sub[s..e]))
+                    })
+                }),
+            );
+        }
+    }
+    if let Some((engine, include_pii)) = dlp {
+        for m in engine.scan(&joined) {
+            if matches!(m.category, crate::dlp::DlpCategory::Secret)
+                || (include_pii && matches!(m.category, crate::dlp::DlpCategory::Pii))
+            {
+                mark_nested_match(
+                    &joined,
+                    &ranges,
+                    &mut result,
+                    m.start,
+                    m.end,
+                    Some(&|sub| {
+                        engine.scan(sub).iter().any(|sm| {
+                            matches!(sm.category, crate::dlp::DlpCategory::Secret)
+                                || (include_pii
+                                    && matches!(sm.category, crate::dlp::DlpCategory::Pii))
+                        })
+                    }),
+                );
+            }
+        }
+    }
+    result
+}
+
 /// Single bottom-up JSON AST pass for embedded JSON strings (BUG-014-14:
 /// eliminates the quadratic 3-pass re-parsing cliff while keeping fixed-point
 /// idempotence and `\u00xx` decoding).
@@ -3114,7 +4496,17 @@ fn redact_value_with(
     overlay: bool,
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
 ) -> Value {
-    redact_node(value, context, depth, embedded_depth, overlay, dlp, None)
+    let nested_spans = collect_nested_leaf_splits(value, dlp);
+    redact_node(
+        value,
+        context,
+        depth,
+        embedded_depth,
+        overlay,
+        dlp,
+        None,
+        &nested_spans,
+    )
 }
 
 /// Value-kind-aware redaction for an exact `tokens` key (R12-B-2): preserve
@@ -3159,6 +4551,7 @@ fn redact_tokens_value(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn redact_node(
     value: &Value,
     context: &RedactionContext,
@@ -3167,6 +4560,7 @@ fn redact_node(
     overlay: bool,
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
     fields: Option<&FieldDecisions>,
+    nested_spans: &std::collections::HashMap<usize, Vec<(usize, usize)>>,
 ) -> Value {
     if depth > 64 || embedded_depth > 16 {
         return Value::String(MASK.into());
@@ -3220,6 +4614,7 @@ fn redact_node(
                             overlay,
                             dlp,
                             fields,
+                            nested_spans,
                         )
                     };
                     (rewritten, value)
@@ -3234,14 +4629,24 @@ fn redact_node(
             overlay,
             dlp,
             fields,
+            nested_spans,
         )),
         Value::String(text) => {
-            let trimmed = text.trim();
+            let pre_masked: Cow<'_, str> =
+                if let Some(spans) = nested_spans.get(&std::ptr::from_ref(value).addr()) {
+                    let mut sorted = spans.clone();
+                    sorted.sort_unstable();
+                    Cow::Owned(replace_sorted_spans(text, sorted, MASK))
+                } else {
+                    Cow::Borrowed(text.as_str())
+                };
+            let trimmed = pre_masked.trim();
             if (trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
                 && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
             {
                 #[cfg(test)]
                 EMBEDDED_JSON_STEPS.with(|count| count.set(count.get() + 1));
+                let inner_nested = collect_nested_leaf_splits(&parsed, dlp);
                 let projected = redact_node(
                     &parsed,
                     context,
@@ -3250,11 +4655,12 @@ fn redact_node(
                     overlay,
                     dlp,
                     fields,
+                    &inner_nested,
                 );
                 let candidate = if projected != parsed {
                     serde_json::to_string(&projected).unwrap_or_else(|_| MASK.into())
                 } else {
-                    text.to_owned()
+                    pre_masked.into_owned()
                 };
                 // Single linear check (no re-parsing!) so raw escape artifacts
                 // (`\tenant=acme`) and line-wide rules (`Cookie:`) reach a
@@ -3266,7 +4672,7 @@ fn redact_node(
                 }
                 return Value::String(raw);
             }
-            let out = redact_text_with_context(text, context, dlp);
+            let out = redact_text_with_context(&pre_masked, context, dlp);
             if overlay {
                 return Value::String(overlay_with_context(&out, context, out.len(), false));
             }
@@ -3282,6 +4688,7 @@ fn redact_node(
 /// 2. Split canonical tokens, password hashes, structural PEM blocks, and DLP
 ///    matches spanning multiple string elements across interposed non-string
 ///    scalars (`number`/`null`/`bool`).
+#[allow(clippy::too_many_arguments)]
 fn redact_array_elements(
     values: &[Value],
     context: &RedactionContext,
@@ -3290,6 +4697,7 @@ fn redact_array_elements(
     overlay: bool,
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
     fields: Option<&FieldDecisions>,
+    nested_spans: &std::collections::HashMap<usize, Vec<(usize, usize)>>,
 ) -> Vec<Value> {
     let mut force_mask = vec![false; values.len()];
     if values.len() >= 2 {
@@ -3349,9 +4757,9 @@ fn redact_array_elements(
                 type CrossMarkFn<'a> = dyn FnMut(usize, usize, Option<&SubMatchFn<'_>>) + 'a;
                 // `matches_sub == None` marks every overlapping element (used
                 // for split PEM). `Some(...)` trims leading/trailing elements
-                // that merely touch a greedy regex/DLP match already complete
-                // inside fewer elements, so `["sk-", 1, null, "proj-...", "safe"]`
-                // does not mask `"safe"`.
+                // only when they do not continue a token (e.g. `"safe"`), so
+                // `["first17", 123, null, "last18"]` never drops `"last18"`
+                // while `["sk-", 1, null, "proj-...", "safe"]` keeps `"safe"`.
                 let mut mark_cross_element =
                     |ms: usize, me: usize, matches_sub: Option<&SubMatchFn<'_>>| {
                         if ms >= me {
@@ -3394,9 +4802,19 @@ fn redact_array_elements(
                                 false
                             };
                             while hi - lo >= 2 && sub_matches(lo, hi - 1) {
+                                let tail_slice = &joined
+                                    [overlapping[hi - 1].0.max(ms)..overlapping[hi - 1].1.min(me)];
+                                if is_cross_element_token_continuation(tail_slice) {
+                                    break;
+                                }
                                 hi -= 1;
                             }
                             while hi - lo >= 2 && sub_matches(lo + 1, hi) {
+                                let head_slice =
+                                    &joined[overlapping[lo].0.max(ms)..overlapping[lo].1.min(me)];
+                                if is_cross_element_token_continuation(head_slice) {
+                                    break;
+                                }
                                 lo += 1;
                             }
                         }
@@ -3531,6 +4949,7 @@ fn redact_array_elements(
                     overlay,
                     dlp,
                     fields,
+                    nested_spans,
                 )
             }
         })
@@ -5556,5 +6975,302 @@ mod tests {
             redact_text("\x1b[32mstatus=ok\x1b[0m"),
             "\x1b[32mstatus=ok\x1b[0m"
         );
+    }
+
+    fn test_encode_base64(input: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i];
+            let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+            let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+            out.push(TBL[(b0 >> 2) as usize] as char);
+            out.push(TBL[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if i + 1 < input.len() {
+                out.push(TBL[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if i + 2 < input.len() {
+                out.push(TBL[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            i += 3;
+        }
+        out
+    }
+
+    fn test_encode_base32(input: &[u8]) -> String {
+        const TBL: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let mut out = String::new();
+        let mut acc = 0u32;
+        let mut bits = 0u8;
+        for &b in input {
+            acc = (acc << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                out.push(TBL[((acc >> bits) & 0x1f) as usize] as char);
+            }
+            acc &= (1u32 << bits) - 1;
+        }
+        if bits > 0 {
+            out.push(TBL[((acc << (5 - bits)) & 0x1f) as usize] as char);
+        }
+        while !out.len().is_multiple_of(8) {
+            out.push('=');
+        }
+        out
+    }
+
+    fn test_gzip(input: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(input).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn test_zlib(input: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(input).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn wave11a_unicode_combining_vs_fullwidth_and_rlo() {
+        let tok = format!("sk-proj-{}", "AbCdEfGhIjKlMnOpQrStUvWx01");
+        let tok_rev: String = tok.chars().rev().collect();
+        let fullwidth: String = tok
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 0xFEE0).unwrap())
+            .collect();
+        let cases = [
+            "s\u{0300}k\u{0301}-proj-AbCdEfGhIjKlMnOpQrStUvWx01".to_owned(),
+            "s\u{1AB0}k\u{1DC0}-proj\u{20D0}-AbCdEfGhIjKl\u{FE20}MnOpQrStUvWx01".to_owned(),
+            "s\u{FE00}k\u{E0100}-proj\u{FE0F}-AbCdEfGhIjKlMnOpQrStUvWx01".to_owned(),
+            "s\u{2066}k\u{2069}-proj\u{200E}-\u{200F}\u{061C}AbCdEfGhIjKlMnOpQrStUvWx01".to_owned(),
+            "s\u{2060}k\u{FEFF}-proj\u{E0041}-AbCdEfGhIjKlMnOpQrStUvWx01".to_owned(),
+            fullwidth.clone(),
+            format!("prefix {fullwidth}\u{3000}suffix"),
+            format!("\u{202E}{tok_rev}"),
+            format!("note \u{202E}{tok_rev}\u{202C} end"),
+            format!("x\u{202E}{tok_rev}\u{202C}y"),
+        ];
+        for case in &cases {
+            let out = redact_text(case);
+            assert!(
+                !out.contains("AbCdEfGhIjKlMnOpQrStUvWx01")
+                    && !out.contains("10xWvUtSrQpOnMlKjIhGfEdCbA")
+                    && !out.contains(&fullwidth),
+                "leaked in {case:?} -> {out:?}"
+            );
+            assert!(out.contains("<redacted>"), "missing mask in {out:?}");
+            assert_eq!(redact_text(&out), out, "not idempotent: {out:?}");
+        }
+        // Fullwidth secret field assignment.
+        let fw_field = "ＡＰＩ＿ＴＯＫＥＮ＝SynthSecret99z";
+        let fw_out = redact_text(fw_field);
+        assert!(!fw_out.contains("SynthSecret99z"), "{fw_out:?}");
+        assert!(fw_out.contains("<redacted>"), "{fw_out:?}");
+
+        // Benign non-ASCII words and fullwidth punctuation stay intact.
+        for benign in [
+            "café naïve résumé",
+            "cafe\u{0301} nai\u{0308}ve",
+            "日本語テスト漢字！",
+            "hello\u{3000}world",
+        ] {
+            assert_eq!(redact_text(benign), benign, "corrupted {benign:?}");
+        }
+        // Operators::Keep preserves shell operators alongside unrelated combining marks.
+        let keep_in = "cafe\u{0301} password=abc; echo ok";
+        let keep_out = redact_text_inner(keep_in, Operators::Keep);
+        assert!(!keep_out.contains("abc"), "{keep_out:?}");
+        assert!(keep_out.contains("; echo ok"), "{keep_out:?}");
+    }
+
+    #[test]
+    fn wave11a_encoded_secret_scanner_two_layers_and_zero_fp() {
+        let dlp = crate::dlp::DlpEngine::from_config(&crate::config::DlpConfig::default());
+        let tok = format!("sk-proj-{}", "AbCdEfGhIjKlMnOpQrStUvWx01");
+        let env_body = format!("API_TOKEN={tok}\nDB_PASS=SynthPass_99zQ\n");
+        let b32_tok = test_encode_base32(tok.as_bytes());
+        let b32_env = test_encode_base32(env_body.as_bytes());
+        let gz_b64_tok = test_encode_base64(&test_gzip(tok.as_bytes()));
+        let gz_b64_env = test_encode_base64(&test_gzip(env_body.as_bytes()));
+        let zlib_b64_tok = test_encode_base64(&test_zlib(tok.as_bytes()));
+        let hex_upper: String = tok.bytes().map(|b| format!("{b:02X}")).collect();
+        let hex_lower: String = tok.bytes().map(|b| format!("{b:02x}")).collect();
+        let hex_x: String = tok.bytes().map(|b| format!("\\x{b:02x}")).collect();
+        let hex_space: String = tok
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let oct_esc: String = tok.bytes().map(|b| format!("\\{b:03o}")).collect();
+        let od_lines = {
+            let mut s = String::new();
+            for (idx, chunk) in tok.as_bytes().chunks(16).enumerate() {
+                s.push_str(&format!("{:07o}", idx * 16));
+                for b in chunk {
+                    s.push_str(&format!(" {b:03o}"));
+                }
+                s.push('\n');
+            }
+            s
+        };
+        let tok_rev: String = tok.chars().rev().collect();
+        let rev_b64 = test_encode_base64(tok_rev.as_bytes());
+        let b64_rev: String = test_encode_base64(tok.as_bytes()).chars().rev().collect();
+        let rot13_hex: String = rot13_str(&tok)
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let double_b64 = test_encode_base64(test_encode_base64(tok.as_bytes()).as_bytes());
+        let db_pass_b64 = test_encode_base64(b"DB_PASS=SynthDbPass_77xK");
+
+        // Wrapped 76-char gzip|base64 env block.
+        let wrapped_gz_env = gz_b64_env
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        for (label, payload) in [
+            ("b32_tok", b32_tok.clone()),
+            ("b32_env", b32_env.clone()),
+            ("gz_b64_tok", gz_b64_tok.clone()),
+            ("gz_b64_env", gz_b64_env.clone()),
+            ("wrapped_gz_env", wrapped_gz_env),
+            ("zlib_b64_tok", zlib_b64_tok),
+            ("hex_upper", hex_upper),
+            ("hex_lower", hex_lower),
+            ("hex_x", hex_x),
+            ("hex_space", hex_space),
+            ("oct_esc", oct_esc),
+            ("od_lines", od_lines),
+            ("rev_b64", rev_b64),
+            ("b64_rev", b64_rev.clone()),
+            ("rot13_hex", rot13_hex),
+            ("double_b64", double_b64),
+            ("db_pass_b64", db_pass_b64),
+            ("kv_prefix_b64", format!("payload={gz_b64_tok}")),
+            ("kv_prefix_rev_b64", format!("payload={b64_rev}")),
+        ] {
+            let out = redact_text_with_keys_and_dlp(&payload, &[], &dlp, false);
+            assert!(
+                out.contains("<redacted>"),
+                "{label}: expected redaction, got {out:?}"
+            );
+            assert!(
+                !out.contains(&b32_tok) || label != "b32_tok",
+                "{label}: raw encoded blob survived: {out:?}"
+            );
+            assert_eq!(
+                redact_text_with_keys_and_dlp(&out, &[], &dlp, false),
+                out,
+                "{label}: not idempotent: {out:?}"
+            );
+        }
+
+        // Strict zero-FP negative controls.
+        for benign in [
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709".to_owned(),
+            "550e8400-e29b-41d4-a716-446655440000".to_owned(),
+            "ordinary English sentence with identifiers configuration_service".to_owned(),
+            test_encode_base64(b"hello world"),
+            test_encode_base64(b"bypass=true max_tokens=100"),
+            test_encode_base64(b"sk-learn-classifier-model"),
+            test_encode_base64(b"API_TOKEN=<redacted>"),
+            "<redacted>".to_owned(),
+        ] {
+            assert_eq!(
+                redact_text_with_keys_and_dlp(&benign, &[], &dlp, false),
+                benign,
+                "false positive on {benign:?}"
+            );
+        }
+
+        // Gzip bomb cap must safely bail without panicking or masking.
+        let bomb_gz = test_gzip(&vec![b'A'; 70_000]);
+        let bomb_b64 = test_encode_base64(&bomb_gz);
+        assert_eq!(
+            redact_text_with_keys_and_dlp(&bomb_b64, &[], &dlp, false),
+            bomb_b64
+        );
+    }
+
+    #[test]
+    fn wave11a_mixed_array_and_nested_json_splits() {
+        // R14-02: first element already matches loosely, trailing token continuation must NOT drop.
+        let first17 = "ghp_1234567890123";
+        let last18 = "456789012345678901";
+        let mixed = serde_json::json!([first17, 123, null, last18]);
+        let mixed_out = redact_json(&mixed, &[]);
+        assert_eq!(mixed_out[0], "<redacted>");
+        assert_eq!(mixed_out[1], 123);
+        assert_eq!(mixed_out[2], serde_json::Value::Null);
+        assert_eq!(mixed_out[3], "<redacted>", "{mixed_out}");
+
+        // Benign trailing word stays unmasked.
+        let with_safe = serde_json::json!([first17, 123, null, last18, "safe"]);
+        let safe_out = redact_json(&with_safe, &[]);
+        assert_eq!(safe_out[0], "<redacted>");
+        assert_eq!(safe_out[3], "<redacted>");
+        assert_eq!(safe_out[4], "safe", "{safe_out}");
+
+        // R16-03 / R17-06: nested JSON string-leaf cross-element split.
+        let nested = serde_json::json!({
+            "a": "sk-proj-",
+            "b": {"c": "AbCdEfGhIj"},
+            "d": ["KlMnOpQrStUv"],
+            "n": 42,
+            "ok": "safe",
+            "flag": true,
+        });
+        let nested_out = redact_json(&nested, &[]);
+        assert_eq!(nested_out["a"], "<redacted>", "{nested_out}");
+        assert_eq!(nested_out["b"]["c"], "<redacted>", "{nested_out}");
+        assert_eq!(nested_out["d"][0], "<redacted>", "{nested_out}");
+        assert_eq!(nested_out["n"], 42);
+        assert_eq!(nested_out["ok"], "safe", "{nested_out}");
+        assert_eq!(nested_out["flag"], true);
+
+        // Embedded JSON string carrying nested split.
+        let embedded = serde_json::json!({
+            "stdout": serde_json::to_string(&nested).unwrap()
+        });
+        let emb_out = redact_json(&embedded, &[]);
+        let emb_str = emb_out["stdout"].as_str().unwrap();
+        assert!(!emb_str.contains("AbCdEfGhIj"), "{emb_str}");
+        assert!(!emb_str.contains("KlMnOpQrStUv"), "{emb_str}");
+        assert!(emb_str.contains("\"safe\""), "{emb_str}");
+    }
+
+    #[test]
+    fn wave11a_r17_07_65k_padding_linear_latency() {
+        let dlp = crate::dlp::DlpEngine::from_config(&crate::config::DlpConfig::default());
+        let tok = format!("sk-proj-{}", "AbCdEfGhIjKlMnOpQrStUvWx01");
+        let pad = "P".repeat(65_536);
+        for (input, expect_prefix) in [
+            (format!("X_OTHER={tok}{pad}"), "X_OTHER=<redacted>"),
+            (format!("API_TOKEN={tok}{pad}"), "API_TOKEN=<redacted>"),
+            (format!("API_TOKEN=<redacted>{pad}"), "API_TOKEN=<redacted>"),
+        ] {
+            let start = std::time::Instant::now();
+            let out = redact_text_with_keys_and_dlp(&input, &[], &dlp, false);
+            let elapsed = start.elapsed();
+            assert!(!out.contains("AbCdEfGhIjKlMnOpQrStUvWx01"), "{out}");
+            assert!(out.starts_with(expect_prefix), "{out}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "unexpectedly slow ({elapsed:?}) on {} bytes",
+                input.len()
+            );
+        }
     }
 }

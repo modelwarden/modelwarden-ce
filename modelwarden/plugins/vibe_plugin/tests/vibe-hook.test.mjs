@@ -485,6 +485,45 @@ describe("post_tool", () => {
     assert.ok(Date.now() - started < hook.OUTCOME_HTTP_TIMEOUT_MS + 3_000);
     proxy.server.closeAllConnections?.();
   });
+
+  test("output redaction timeout stays within hooks.toml 15s budget and reports truthful post-tool fail-closed reasons", async () => {
+    assert.equal(hook.OUTPUT_REDACTION_TIMEOUT_MS, 10_000);
+    assert.ok(hook.OUTPUT_REDACTION_TIMEOUT_MS + 1_000 < 15_000);
+
+    assert.equal(hook.postToolRedactionFailureReason(new Error("no answer within 10 s")), "local proxy timed out");
+    assert.equal(hook.postToolRedactionFailureReason(Object.assign(new Error("connection timed out after 1000 ms"), { code: "ETIMEDOUT" })), "local proxy timed out");
+    assert.equal(hook.postToolRedactionFailureReason(new Error("response too large")), "proxy response exceeded the size limit");
+    assert.equal(hook.postToolRedactionFailureReason(new Error("connect ECONNREFUSED")), "local proxy could not be reached");
+
+    const dataDir = path.join(tmp, "post-tool-redaction-data");
+    const sessionId = "sess-redaction-err";
+    const redactionDir = path.join(dataDir, hook.OUTPUT_REDACTION_DIR);
+    const cacheName = path.basename(hook.outputRedactionFile(dataDir, sessionId), ".json");
+    assert.equal(hook.writeOutputRedactionFile(redactionDir, cacheName, { mode: "redact", fail_policy: "fail_closed" }), true);
+
+    const unreachable = await runHook("post_tool", postEvent({ session_id: sessionId }), {
+      PLUGIN_DATA: dataDir,
+      MODELWARDEN_BASE_URL: closedUrl,
+    });
+    assert.equal(unreachable.code, 0);
+    assert.deepEqual(JSON.parse(unreachable.stdout), {
+      decision: "deny",
+      reason: "ModelWarden post-tool output redaction failed closed (tool already executed): local proxy could not be reached.",
+    });
+
+    proxy.respondWith(() => ({
+      status: 200,
+      body: JSON.stringify({ extension_action: "redact", redacted_content: "x".repeat(hook.MAX_OUTCOME_RESPONSE_BYTES + 1024) }),
+    }));
+    const oversized = await runHook("post_tool", postEvent({ session_id: sessionId }), {
+      PLUGIN_DATA: dataDir,
+    });
+    assert.equal(oversized.code, 0);
+    assert.deepEqual(JSON.parse(oversized.stdout), {
+      decision: "deny",
+      reason: "ModelWarden post-tool output redaction failed closed (tool already executed): proxy response exceeded the size limit.",
+    });
+  });
 });
 
 describe("proxy discovery", () => {

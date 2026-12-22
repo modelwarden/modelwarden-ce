@@ -713,7 +713,7 @@ export function keepHookBudgetLater(file, budget) {
 
 export const OUTPUT_REDACTION_DIR = "output-redaction";
 export const OUTPUT_REDACTION_MAX_BYTES = 512 * 1024;
-export const OUTPUT_REDACTION_TIMEOUT_MS = 5_000;
+export const OUTPUT_REDACTION_TIMEOUT_MS = 10_000;
 const OUTPUT_REDACTION_FILE_MAX_BYTES = 1024;
 
 function canonicalRedactionOrigin(value) {
@@ -2609,6 +2609,17 @@ async function preTool(env) {
 /** Vibe's tool_status (_foreign_hooks.py:_post_tool_payload) -> MW outcome. */
 const OUTCOME_BY_STATUS = Object.freeze({ success: "ran", failure: "failed" });
 
+export function postToolRedactionFailureReason(error) {
+  const msg = String(error?.message ?? "");
+  if (error?.code === "ETIMEDOUT" || /no answer within|timed out/i.test(msg)) {
+    return "local proxy timed out";
+  }
+  if (/response too large/i.test(msg)) {
+    return "proxy response exceeded the size limit";
+  }
+  return "local proxy could not be reached";
+}
+
 async function postTool(env) {
   // Informational only when output redaction is off or fail_open: nothing on
   // stdout/stderr, exit 0. When cached fail_policy is fail_closed, errors emit
@@ -2726,7 +2737,7 @@ async function postTool(env) {
 
     clearHardTimer();
     hardTimer = setTimeout(() => {
-      if (failClosed) emitAndExit("ModelWarden output redaction failed closed: local proxy timed out.");
+      if (failClosed) emitAndExit("ModelWarden post-tool output redaction failed closed (tool already executed): local proxy timed out.");
       else emitAndExit();
     }, OUTPUT_REDACTION_TIMEOUT_MS + 1000).unref();
 
@@ -2744,8 +2755,11 @@ async function postTool(env) {
           : {}),
         env,
       });
-    } catch {
-      if (failClosed) emitAndExit("ModelWarden output redaction failed closed: local proxy could not be reached.");
+    } catch (error) {
+      if (failClosed) {
+        const reason = postToolRedactionFailureReason(error);
+        emitAndExit(`ModelWarden post-tool output redaction failed closed (tool already executed): ${reason}.`);
+      }
       return;
     }
     const response = res?.response;

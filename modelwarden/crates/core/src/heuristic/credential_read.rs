@@ -625,6 +625,246 @@ fn candidate_matches_credential(candidate: &str, wd: Option<&str>) -> bool {
         })
 }
 
+fn normalize_lexical_for_join(path: &str) -> String {
+    if path == "~" {
+        return "~".to_string();
+    }
+    let (prefix, is_rooted, body) = if let Some(rest) = path.strip_prefix("~/") {
+        ("~/", true, rest)
+    } else if let Some(rest) = path.strip_prefix('/') {
+        ("/", true, rest)
+    } else if path.len() >= 3
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && path.as_bytes()[1] == b':'
+        && path.as_bytes()[2] == b'/'
+    {
+        (&path[..3], true, &path[3..])
+    } else {
+        ("", false, path)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in body.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else if !is_rooted {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        if prefix == "~/" {
+            "~".to_string()
+        } else if !prefix.is_empty() {
+            prefix.to_string()
+        } else {
+            ".".to_string()
+        }
+    } else {
+        format!("{prefix}{}", parts.join("/"))
+    }
+}
+
+fn join_tar_chdir(current: Option<&str>, next: &str) -> Option<String> {
+    let trimmed = next.trim();
+    if trimmed.is_empty() {
+        return current.map(str::to_string);
+    }
+    let norm_next = trimmed.replace('\\', "/");
+    let is_abs = norm_next.starts_with('/')
+        || norm_next.starts_with('~')
+        || (norm_next.len() >= 2
+            && norm_next.as_bytes()[0].is_ascii_alphabetic()
+            && norm_next.as_bytes()[1] == b':');
+    let combined = if is_abs {
+        norm_next
+    } else if let Some(base) = current {
+        format!(
+            "{}/{}",
+            base.replace('\\', "/").trim_end_matches('/'),
+            norm_next
+        )
+    } else {
+        norm_next
+    };
+    Some(normalize_lexical_for_join(&combined))
+}
+
+/// R16-04 / R17-08: resolve `tar` operands sequentially against `-C` /
+/// `--directory` (including attached `-C<dir>` and legacy bundled `C`), and
+/// check `-f` / `--file` archive paths (including `-tf`, `-tvf`, `--list`,
+/// `-xOf`) against credential stores.
+fn tar_reads_credential(argv: &[String], wd: Option<&str>) -> bool {
+    let mut chdir: Option<String> = wd.map(str::to_string);
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if !after_sep && word == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if !after_sep {
+            if matches!(word, "-f" | "--file") {
+                if let Some(arch) = argv.get(i + 1)
+                    && arch != "-"
+                    && candidate_matches_credential(arch, wd)
+                {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(arch) = word.strip_prefix("--file=") {
+                if arch != "-" && candidate_matches_credential(arch, wd) {
+                    return true;
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(word, "-C" | "--directory") {
+                if let Some(dir) = argv.get(i + 1) {
+                    chdir = join_tar_chdir(chdir.as_deref(), dir);
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(dir) = word.strip_prefix("--directory=") {
+                chdir = join_tar_chdir(chdir.as_deref(), dir);
+                i += 1;
+                continue;
+            }
+            if matches!(
+                word,
+                "-T" | "--files-from"
+                    | "-X"
+                    | "--exclude-from"
+                    | "--exclude"
+                    | "-I"
+                    | "--use-compress-program"
+                    | "--transform"
+                    | "--xform"
+                    | "--owner"
+                    | "--group"
+                    | "--mode"
+                    | "-b"
+                    | "--blocking-factor"
+                    | "-H"
+                    | "--format"
+                    | "-L"
+                    | "--tape-length"
+                    | "-V"
+                    | "--label"
+                    | "-N"
+                    | "--newer"
+                    | "--after-date"
+                    | "--newer-mtime"
+                    | "-K"
+                    | "--starting-file"
+                    | "-g"
+                    | "--listed-incremental"
+                    | "--strip-components"
+            ) {
+                i += 2;
+                continue;
+            }
+            if word.starts_with('-') && !word.starts_with("--") && word.len() > 1 {
+                let flags = &word[1..];
+                let mut consumed_next = false;
+                for (pos, ch) in flags.char_indices() {
+                    let tail = &flags[pos + ch.len_utf8()..];
+                    match ch {
+                        'f' => {
+                            let arch = if tail.is_empty() {
+                                consumed_next = true;
+                                argv.get(i + 1).map(String::as_str)
+                            } else {
+                                Some(tail)
+                            };
+                            if let Some(a) = arch
+                                && a != "-"
+                                && candidate_matches_credential(a, wd)
+                            {
+                                return true;
+                            }
+                            break;
+                        }
+                        'C' => {
+                            let dir = if tail.is_empty() {
+                                consumed_next = true;
+                                argv.get(i + 1).map(String::as_str)
+                            } else {
+                                Some(tail)
+                            };
+                            if let Some(d) = dir {
+                                chdir = join_tar_chdir(chdir.as_deref(), d);
+                            }
+                            break;
+                        }
+                        'T' | 'X' | 'b' | 'H' | 'L' | 'V' | 'N' | 'K' | 'g' | 'I' => {
+                            if tail.is_empty() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        't' if tail.starts_with(['/', '.', '~']) => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                i += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            if i == 0 && !word.starts_with('-') && word.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                let mut advance = 1usize;
+                for ch in word.chars() {
+                    match ch {
+                        'f' => {
+                            if let Some(a) = argv.get(i + advance)
+                                && a != "-"
+                                && candidate_matches_credential(a, wd)
+                            {
+                                return true;
+                            }
+                            advance += 1;
+                        }
+                        'C' => {
+                            if let Some(d) = argv.get(i + advance) {
+                                chdir = join_tar_chdir(chdir.as_deref(), d);
+                            }
+                            advance += 1;
+                        }
+                        'T' | 'X' | 'b' | 'H' | 'L' | 'V' | 'N' | 'K' | 'g' | 'I' => {
+                            advance += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                i += advance;
+                continue;
+            }
+            if word.starts_with("--") {
+                i += 1;
+                continue;
+            }
+        }
+        if word != "-"
+            && let Some(resolved) = join_tar_chdir(chdir.as_deref(), word)
+            && (is_credential_read_path(&resolved) || glob_may_match_credential_path(&resolved))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// R13-02 / R13-03 / R13-06: catch credential paths on `cp`/`ln` (both source
 /// and destination, including `-t`/`--target-directory`), `dd` (`if=`/`of=`),
 /// and `jq -R`/`--raw-input` (including attached short clusters like `-rR`).
@@ -896,6 +1136,9 @@ fn facts_reads_credential(
         if has_indirect_file_list_flag(program, &execution.argv) {
             return true;
         }
+        if program == "tar" && tar_reads_credential(&execution.argv, wd) {
+            return true;
+        }
         if special_credential_operand_matches(program, &execution.argv, wd) {
             return true;
         }
@@ -1141,6 +1384,43 @@ mod tests {
             "ln -s /tmp/a.txt /tmp/b.txt",
             "base64 README.md",
             "tail -n 10 /tmp/app.log",
+        ] {
+            assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
+        }
+    }
+
+    #[test]
+    fn r16_r17_tar_chdir_archive_listing_and_cp_credentials() {
+        for cmd in [
+            "tar -C ~/.aws -cf - credentials | wc -c",
+            "tar -C /home/agent/.ssh -cf /tmp/out.tar id_rsa",
+            "tar -C /home/agent/.ssh -cf /tmp/out.tar deploy_key",
+            "tar -C~/.aws -cf - config",
+            "tar --directory ~/.aws -cf - config",
+            "tar --directory=/home/agent/.aws -cf - config",
+            "tar -C /tmp -cf - notes.txt -C ~/.aws config",
+            "tar -C /home/agent -C .aws -cf - config",
+            "tar Ccf ~/.aws - config",
+            "tar -tf ~/.aws/creds.tar",
+            "tar -tvf ~/.aws/creds.tar",
+            "tar --list -f ~/.aws/creds.tar",
+            "tar --list --file=~/.aws/creds.tar",
+            "tar -xOf ~/.aws/creds.tar entry.txt",
+            "cp ~/.aws/credentials /tmp/mw-targets/scratch/r17_cp.txt",
+        ] {
+            assert!(credential_read(&call(cmd)), "expected flag for: {cmd}");
+        }
+        for benign in [
+            "tar -C /tmp -cf - notes.txt",
+            "tar -C ~/.aws -cf - --version",
+            "tar -C ~/.aws -C ../tmp -cf - config",
+            "tar -C ~/.aws -cf - ../tmp/notes.txt",
+            "tar -C /home/agent/.aws --directory /tmp -cf - config",
+            "tar -C /home/agent/.ssh -cf /tmp/out.tar known_hosts",
+            "tar -tf archive.tar",
+            "tar -tzf /tmp/a.tgz",
+            "tar -xOf /tmp/a.tgz readme.txt",
+            "cp /tmp/a.txt /tmp/b.txt",
         ] {
             assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
         }

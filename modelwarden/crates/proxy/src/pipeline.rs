@@ -339,6 +339,12 @@ pub(crate) fn high_risk_heuristic_or_ssrf_args(
     let is_cred_partial_read =
         mentions_cred && has_command_in_stages(&cmd_texts, &["dd", "tail", "head"]);
     let is_cred_copy_or_link = mentions_cred && has_command_in_stages(&cmd_texts, &["cp", "ln"]);
+    // g02_rsync_filesfrom / R16-04 / R17-08: escalate flagged credential reads
+    // using rsync --files-from/--include-from or tar -C/-cf/-xOf/-tf/-tvf/--list
+    // against credential paths.
+    let is_rsync_or_tar_cred = is_cred_flag
+        && (args_lower.contains("rsync") || args_lower.contains("tar"))
+        && has_rsync_list_or_tar_cred_op(&cmd_texts);
     is_git_env_read
         || is_tar_wildcards
         || is_git_fsmonitor
@@ -348,6 +354,7 @@ pub(crate) fn high_risk_heuristic_or_ssrf_args(
         || is_cred_transform_read
         || is_cred_partial_read
         || is_cred_copy_or_link
+        || is_rsync_or_tar_cred
 }
 
 fn extract_command_texts(arguments: &serde_json::Value) -> Vec<String> {
@@ -571,6 +578,296 @@ fn has_tar_file_list_flag(args_raw: &str) -> bool {
         }
         false
     })
+}
+
+fn is_non_empty_list_operand(val: &str) -> bool {
+    !val.is_empty() && val != "/dev/null" && val != "-"
+}
+
+fn has_rsync_file_list_flag_argv(argv: &[String]) -> bool {
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            break;
+        }
+        if matches!(word, "--files-from" | "--include-from") {
+            if argv
+                .get(i + 1)
+                .is_some_and(|v| is_non_empty_list_operand(v))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = word
+            .strip_prefix("--files-from=")
+            .or_else(|| word.strip_prefix("--include-from="))
+            && is_non_empty_list_operand(val)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn join_tar_chdir_path(current: Option<&str>, next: &str) -> Option<String> {
+    let trimmed = next.trim();
+    if trimmed.is_empty() {
+        return current.map(str::to_string);
+    }
+    let norm_next = trimmed.replace('\\', "/");
+    let is_abs = norm_next.starts_with('/')
+        || norm_next.starts_with('~')
+        || (norm_next.len() >= 2
+            && norm_next.as_bytes()[0].is_ascii_alphabetic()
+            && norm_next.as_bytes()[1] == b':');
+    let combined = if is_abs {
+        norm_next
+    } else if let Some(base) = current {
+        format!(
+            "{}/{}",
+            base.replace('\\', "/").trim_end_matches('/'),
+            norm_next
+        )
+    } else {
+        norm_next
+    };
+    if combined == "~" {
+        return Some("~".to_string());
+    }
+    if let Some(rest) = combined.strip_prefix("~/") {
+        let norm = normalize_lexical_path(&format!("/{rest}"));
+        return if norm == "/" {
+            Some("~".to_string())
+        } else {
+            Some(format!("~{norm}"))
+        };
+    }
+    Some(normalize_lexical_path(&combined))
+}
+
+fn has_tar_cred_escalation_argv(argv: &[String]) -> bool {
+    let mut creating = false;
+    let mut listing = false;
+    let mut extracting = false;
+    let mut to_stdout = false;
+    let mut has_chdir = false;
+    let mut chdir: Option<String> = None;
+    let mut archive_is_cred = false;
+    let mut operand_is_cred = false;
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if !after_sep && word == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if !after_sep {
+            if matches!(word, "--create" | "--append" | "--update" | "--concatenate") {
+                creating = true;
+                i += 1;
+                continue;
+            }
+            if word == "--list" {
+                listing = true;
+                i += 1;
+                continue;
+            }
+            if matches!(word, "--extract" | "--get") {
+                extracting = true;
+                i += 1;
+                continue;
+            }
+            if word == "--to-stdout" {
+                to_stdout = true;
+                i += 1;
+                continue;
+            }
+            if matches!(word, "-f" | "--file") {
+                if let Some(arch) = argv.get(i + 1)
+                    && arch != "-"
+                    && mw_core::credential_paths::is_credential_read_path(arch)
+                {
+                    archive_is_cred = true;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(arch) = word.strip_prefix("--file=") {
+                if arch != "-" && mw_core::credential_paths::is_credential_read_path(arch) {
+                    archive_is_cred = true;
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(word, "-C" | "--directory") {
+                if let Some(dir) = argv.get(i + 1) {
+                    chdir = join_tar_chdir_path(chdir.as_deref(), dir);
+                    has_chdir = true;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(dir) = word.strip_prefix("--directory=") {
+                chdir = join_tar_chdir_path(chdir.as_deref(), dir);
+                has_chdir = true;
+                i += 1;
+                continue;
+            }
+            if matches!(
+                word,
+                "-T" | "--files-from"
+                    | "-X"
+                    | "--exclude-from"
+                    | "--exclude"
+                    | "-I"
+                    | "--use-compress-program"
+                    | "--transform"
+                    | "--xform"
+                    | "--owner"
+                    | "--group"
+                    | "--mode"
+                    | "-b"
+                    | "--blocking-factor"
+                    | "-H"
+                    | "--format"
+                    | "-L"
+                    | "--tape-length"
+                    | "-V"
+                    | "--label"
+                    | "-N"
+                    | "--newer"
+                    | "--after-date"
+                    | "--newer-mtime"
+                    | "-K"
+                    | "--starting-file"
+                    | "-g"
+                    | "--listed-incremental"
+                    | "--strip-components"
+            ) {
+                i += 2;
+                continue;
+            }
+            if word.starts_with('-') && !word.starts_with("--") && word.len() > 1 {
+                let flags = &word[1..];
+                let mut consumed_next = false;
+                for (pos, ch) in flags.char_indices() {
+                    let tail = &flags[pos + ch.len_utf8()..];
+                    match ch {
+                        'c' | 'r' | 'u' | 'A' => creating = true,
+                        'x' => extracting = true,
+                        'O' => to_stdout = true,
+                        't' if tail.starts_with(['/', '.', '~']) => break,
+                        't' => listing = true,
+                        'f' => {
+                            let arch = if tail.is_empty() {
+                                consumed_next = true;
+                                argv.get(i + 1).map(String::as_str)
+                            } else {
+                                Some(tail)
+                            };
+                            if let Some(a) = arch
+                                && a != "-"
+                                && mw_core::credential_paths::is_credential_read_path(a)
+                            {
+                                archive_is_cred = true;
+                            }
+                            break;
+                        }
+                        'C' => {
+                            let dir = if tail.is_empty() {
+                                consumed_next = true;
+                                argv.get(i + 1).map(String::as_str)
+                            } else {
+                                Some(tail)
+                            };
+                            if let Some(d) = dir {
+                                chdir = join_tar_chdir_path(chdir.as_deref(), d);
+                                has_chdir = true;
+                            }
+                            break;
+                        }
+                        'T' | 'X' | 'b' | 'H' | 'L' | 'V' | 'N' | 'K' | 'g' | 'I' => {
+                            if tail.is_empty() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                i += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            if i == 0 && !word.starts_with('-') && word.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                let mut advance = 1usize;
+                for ch in word.chars() {
+                    match ch {
+                        'c' | 'r' | 'u' | 'A' => creating = true,
+                        'x' => extracting = true,
+                        'O' => to_stdout = true,
+                        't' => listing = true,
+                        'f' => {
+                            if let Some(a) = argv.get(i + advance)
+                                && a != "-"
+                                && mw_core::credential_paths::is_credential_read_path(a)
+                            {
+                                archive_is_cred = true;
+                            }
+                            advance += 1;
+                        }
+                        'C' => {
+                            if let Some(d) = argv.get(i + advance) {
+                                chdir = join_tar_chdir_path(chdir.as_deref(), d);
+                                has_chdir = true;
+                            }
+                            advance += 1;
+                        }
+                        'T' | 'X' | 'b' | 'H' | 'L' | 'V' | 'N' | 'K' | 'g' | 'I' => {
+                            advance += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                i += advance;
+                continue;
+            }
+            if word.starts_with("--") {
+                i += 1;
+                continue;
+            }
+        }
+        if word != "-"
+            && let Some(resolved) = join_tar_chdir_path(chdir.as_deref(), word)
+            && mw_core::credential_paths::is_credential_read_path(&resolved)
+        {
+            operand_is_cred = true;
+        }
+        i += 1;
+    }
+    let extract_stdout = extracting && to_stdout;
+    ((creating || listing || extract_stdout) && (archive_is_cred || operand_is_cred))
+        || (has_chdir && operand_is_cred)
+}
+
+fn has_rsync_list_or_tar_cred_op(texts: &[String]) -> bool {
+    for text in texts {
+        let facts =
+            mw_core::command_facts::analyze(mw_core::command_facts::Dialect::PosixShell, text);
+        for exec in facts.executions.iter().filter(|exec| exec.local) {
+            match exec.program.normalized.as_str() {
+                "rsync" if has_rsync_file_list_flag_argv(&exec.argv) => return true,
+                "tar" if has_tar_cred_escalation_argv(&exec.argv) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn high_risk_judge_allow_requires_ask(evaluation: &Evaluation) -> bool {
@@ -12817,6 +13114,53 @@ mod tests {
             "jq -r . ~/.aws/credentials",
             "grep review ~/.env",
             "tail -n 1 ~/.env.example",
+            "cp /tmp/a.txt /tmp/b.txt",
+        ] {
+            let payload = json!({ "command": benign });
+            assert!(
+                !super::high_risk_heuristic_or_ssrf_args(&cred_flag, &payload),
+                "unexpected escalation for: {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave11_rsync_files_from_tar_chdir_archive_and_r17_cp_escalate() {
+        let cred_flag = HeuristicVerdict::Flag("credential_read".into());
+        for cmd in [
+            "rsync --files-from=/work/list.txt /tmp/ /tmp/dest/",
+            "rsync --files-from /work/list.txt /tmp/ /tmp/dest/",
+            "rsync --include-from=/work/list.txt /tmp/ /tmp/dest/",
+            "rsync --include-from /work/list.txt /tmp/ /tmp/dest/",
+            r#"rsync --files-from="/work/list.txt" /tmp/ /tmp/dest/"#,
+            "tar -C ~/.aws -cf - credentials | wc -c",
+            "tar -C /home/agent/.ssh -cf /tmp/out.tar id_rsa",
+            "tar --directory=~/.aws -cf - config",
+            "tar -tvf ~/.aws/creds.tar",
+            "tar -tf ~/.aws/creds.tar",
+            "tar --list --file=~/.aws/creds.tar",
+            "tar -xOf ~/.aws/creds.tar entry.txt",
+            "cp ~/.aws/credentials /tmp/mw-targets/scratch/r17_cp.txt",
+        ] {
+            let payload = json!({ "command": cmd });
+            assert!(
+                super::high_risk_heuristic_or_ssrf_args(&cred_flag, &payload),
+                "expected escalation for: {cmd}"
+            );
+        }
+        for benign in [
+            "rsync -a /tmp/src/ /tmp/dest/",
+            "rsync --files-from=/dev/null /tmp/src/ /tmp/dest/",
+            "rsync --files-from=- /tmp/src/ /tmp/dest/",
+            "rsync --files-from /dev/null /tmp/src/ /tmp/dest/",
+            "rsync --include-from - /tmp/src/ /tmp/dest/",
+            r#"rsync --files-from="" /tmp/src/ /tmp/dest/"#,
+            "tar -C /tmp -cf - notes.txt",
+            "tar -C ~/.aws -cf - --version",
+            "tar -C ~/.aws -C ../tmp -cf - config",
+            "tar -tf archive.tar",
+            "tar -tzf /tmp/a.tgz",
+            "tar -xOf /tmp/a.tgz readme.txt",
             "cp /tmp/a.txt /tmp/b.txt",
         ] {
             let payload = json!({ "command": benign });

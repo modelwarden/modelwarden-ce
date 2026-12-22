@@ -973,8 +973,8 @@ const GIT_MOVED_BY: &[&str] = &[
     "GIT_PROXY_COMMAND",
 ];
 
-/// Whether a `git -c <key=val>` override is safe (never moves hooks/config or
-/// executes a program, Bug 14).
+/// Whether a `git -c <key=val>` override is safe (never moves hooks/config,
+/// flips worktree config extensions, or executes a program, Bug 14 / r33-config-2/5).
 fn safe_git_c_override(spec: &str) -> bool {
     let key = spec
         .split_once('=')
@@ -1017,9 +1017,24 @@ fn safe_git_c_override(spec: &str) -> bool {
         "pager.",
         "fsmonitor.",
         "http.",
+        "extensions.",
+    ];
+    const DANGEROUS_SUFFIXES: &[&str] = &[
+        ".command",
+        ".textconv",
+        ".driver",
+        ".helper",
+        ".program",
+        ".cmd",
+        ".editor",
+        ".pager",
+        ".browser",
+        ".askpass",
+        ".proxy",
     ];
     !DANGEROUS_EXACT.contains(&key.as_str())
         && !DANGEROUS_PREFIXES.iter().any(|p| key.starts_with(p))
+        && !DANGEROUS_SUFFIXES.iter().any(|s| key.ends_with(s))
 }
 
 /// git: global options before the subcommand must be known (`-C <dir>` moves
@@ -1402,31 +1417,73 @@ fn list_moves(list: &FactsList, names: &[&str], setters: &[&str]) -> bool {
     false
 }
 
-fn moves_raw_fallback(text: &str, names: &[&str], setters: &[&str]) -> bool {
-    names.iter().any(|name| {
-        text.match_indices(name).any(|(at, _)| {
-            let before = text[..at].chars().next_back();
-            let after = &text[at + name.len()..];
-            let bounded = !before.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-            let rest = if name.ends_with('_') {
-                after.trim_start_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
-            } else {
-                after
-            };
-            let assigned = rest.starts_with('=')
-                || rest.starts_with("+=")
-                || (text[..at].ends_with("${") && rest.starts_with(":="));
-            let unset =
-                text[..at].trim_end().ends_with("unset") || text[..at].trim_end().ends_with("-u");
-            let part = text[..at]
-                .rfind(['\n', ';', '&', '|', '(', '`'])
-                .map_or(0, |end| end + 1);
-            let setter = text[part..at]
-                .split_whitespace()
-                .any(|word| setters.contains(&word));
-            bounded && (assigned || unset || setter)
-        })
+fn raw_token_unquoted(token: &str) -> String {
+    token
+        .chars()
+        .filter(|ch| !matches!(ch, '\'' | '"' | '\\'))
+        .collect()
+}
+
+fn raw_segment_unsets(segment: &str) -> bool {
+    let prefix =
+        segment.trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\'));
+    if let Some(last_word) = prefix.split_whitespace().next_back() {
+        let last = raw_token_unquoted(last_word);
+        if last == "unset"
+            || last.ends_with("/unset")
+            || last == "-u"
+            || last == "--unset"
+            || last.starts_with("--unset=")
+            || (last.starts_with('-')
+                && !last.starts_with("--")
+                && last.len() > 1
+                && last[1..].contains('u'))
+        {
+            return true;
+        }
+    }
+    segment.split_whitespace().any(|word| {
+        let w = raw_token_unquoted(word);
+        w == "unset" || w.ends_with("/unset")
     })
+}
+
+fn moves_raw_fallback(text: &str, names: &[&str], setters: &[&str]) -> bool {
+    fn check(text: &str, names: &[&str], setters: &[&str]) -> bool {
+        names.iter().any(|name| {
+            text.match_indices(name).any(|(at, _)| {
+                let before = text[..at].chars().next_back();
+                let after = &text[at + name.len()..];
+                let bounded = !before.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+                let rest = if name.ends_with('_') {
+                    after.trim_start_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+                } else {
+                    after
+                };
+                let assigned = rest.starts_with('=')
+                    || rest.starts_with("+=")
+                    || (text[..at].ends_with("${") && rest.starts_with(":="));
+                let part = text[..at]
+                    .rfind(['\n', ';', '&', '|', '(', '`'])
+                    .map_or(0, |end| end + 1);
+                let segment = &text[part..at];
+                let unset = raw_segment_unsets(segment);
+                let setter = segment
+                    .split_whitespace()
+                    .any(|word| setters.contains(&raw_token_unquoted(word).as_str()));
+                bounded && (assigned || unset || setter)
+            })
+        })
+    }
+
+    if check(text, names, setters) {
+        return true;
+    }
+    if text.contains(['\'', '"', '\\']) {
+        let stripped = raw_token_unquoted(text);
+        return check(&stripped, names, setters);
+    }
+    false
 }
 
 fn extract_make_location_flags(
@@ -2214,4 +2271,62 @@ thread_local! {
 pub(super) fn set_for_test(home: Option<PathBuf>, system: Option<PathBuf>) {
     HOME_FOR_TEST.with(|cell| *cell.borrow_mut() = home);
     SYSTEM_FOR_TEST.with(|cell| *cell.borrow_mut() = system);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r33_config_2_and_5_safe_git_c_override_blocks_exec_and_extensions() {
+        for blocked in [
+            "diff.custom.command=/bin/sh",
+            "DIFF.CUSTOM.TEXTCONV=/usr/bin/env",
+            "merge.custom.driver=sh",
+            "credential.https://example.test.helper=!sh",
+            "custom.program=/bin/sh",
+            "man.custom.cmd=sh",
+            "custom.editor=vim",
+            "custom.pager=less",
+            "custom.browser=lynx",
+            "custom.askpass=/bin/false",
+            "custom.proxy=http://example.test",
+            "extensions.worktreeConfig=true",
+            "extensions.objectFormat=sha256",
+        ] {
+            assert!(
+                !safe_git_c_override(blocked),
+                "expected git -c override to be rejected: {blocked}"
+            );
+        }
+        assert!(safe_git_c_override("color.ui=false"));
+        assert!(safe_git_c_override("diff.algorithm=histogram"));
+    }
+
+    #[test]
+    fn r33_config_1b_moves_raw_fallback_handles_unset_options_and_quoting() {
+        let names = &["GIT_DIR"];
+        for cmd in [
+            "unset -v GIT_DIR",
+            "unset -v -- 'GIT_DIR'",
+            "unset \"GIT_DIR\"",
+            "unset -v \"GI\"\"T_DIR\"",
+            "u'n'set -v GIT_DIR",
+            "unset FOO GIT_DIR",
+            "env -vu 'GIT_DIR' git commit",
+            "env --unset=\"GIT_DIR\" git commit",
+        ] {
+            assert!(
+                moves_raw_fallback(cmd, names, &[]),
+                "expected fallback to catch unset: {cmd}"
+            );
+        }
+        assert!(!moves_raw_fallback("echo $GIT_DIR", names, &[]));
+        assert!(!moves_raw_fallback("MYGIT_DIR=/other", names, &[]));
+        assert!(!moves_raw_fallback(
+            "unset -v FOO && echo $GIT_DIR",
+            names,
+            &[]
+        ));
+    }
 }

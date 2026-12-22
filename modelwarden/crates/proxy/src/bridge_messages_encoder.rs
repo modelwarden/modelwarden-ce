@@ -175,14 +175,33 @@ fn canonicalize_json_object_args(
     }
     if enforce_canonical_json {
         match crate::providers::parse_json_strict_value(raw) {
-            Ok(val) if val.is_object() => {
-                Ok(serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string()))
-            }
+            Ok(val) if val.is_object() => serde_json::to_string(&val)
+                .map_err(|err| format!("failed to serialize tool call arguments: {err}")),
             Ok(_) => Err("tool call arguments must be a JSON object".into()),
             Err(err) => Err(format!("malformed tool call arguments: {err}")),
         }
     } else {
         Ok(raw.to_string())
+    }
+}
+
+fn chat_tool_args_fragment(
+    value: Option<&Value>,
+    enforce_canonical_json: bool,
+) -> Result<String, String> {
+    match value {
+        None => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Object(map)) => serde_json::to_string(map)
+            .map_err(|err| format!("failed to serialize chat tool call arguments: {err}")),
+        Some(Value::Null) if !enforce_canonical_json => Ok(String::new()),
+        Some(Value::Null) => {
+            Err("chat tool call arguments must be a JSON object string".to_string())
+        }
+        Some(_) if enforce_canonical_json => {
+            Err("chat tool call arguments must be a JSON object string".to_string())
+        }
+        Some(other) => Ok(other.to_string()),
     }
 }
 
@@ -263,6 +282,7 @@ struct PendingResponsesTool {
     is_custom: bool,
     is_builtin: bool,
     builtin_item: Option<Value>,
+    builtin_item_bytes: usize,
 }
 
 enum ResponsesOutputItem {
@@ -288,6 +308,7 @@ struct IncrementalBridgeEncoder {
     bytes_received: usize,
     buffered_bytes: usize,
     finished: bool,
+    failed: bool,
 
     // Target = Messages state
     msg_id: String,
@@ -344,6 +365,7 @@ impl IncrementalBridgeEncoder {
             bytes_received: 0,
             buffered_bytes: 0,
             finished: false,
+            failed: false,
             msg_id: format!("msg_{uid}"),
             msg_started: false,
             next_block_index: 0,
@@ -424,6 +446,33 @@ impl IncrementalBridgeEncoder {
             .map_or(0, String::len)
             .saturating_add(tool.name.as_ref().map_or(0, String::len))
             .saturating_add(tool.args.len())
+            .saturating_add(tool.builtin_item_bytes)
+    }
+
+    fn abort_pending(&mut self) {
+        let released: usize = self
+            .chat_pending_tools
+            .values()
+            .map(Self::pending_chat_tool_bytes)
+            .sum::<usize>()
+            .saturating_add(
+                self.anthropic_blocks
+                    .values()
+                    .map(Self::pending_anthropic_block_bytes)
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                self.responses_pending_tools
+                    .values()
+                    .map(Self::pending_responses_tool_bytes)
+                    .sum::<usize>(),
+            );
+        self.release_buffer_bytes(released);
+        self.chat_pending_tools.clear();
+        self.anthropic_blocks.clear();
+        self.responses_pending_tools.clear();
+        self.pending_bytes.clear();
+        self.failed = true;
     }
 
     fn is_finished(&self) -> bool {
@@ -459,34 +508,112 @@ impl IncrementalBridgeEncoder {
 
     fn push_chunk(&mut self, bytes: &[u8]) -> Result<Vec<u8>, String> {
         self.bytes_received = self.bytes_received.saturating_add(bytes.len());
-        self.pending_bytes.extend_from_slice(bytes);
+        if self.finished {
+            return Ok(Vec::new());
+        }
+        if self.failed {
+            return Err("incremental bridge encoder already failed".to_string());
+        }
         let mut out = Vec::new();
-        let mut consumed = 0;
-        while let Some((start, end)) = next_complete_sse_event_bounds(&self.pending_bytes, consumed)
-        {
-            consumed = end;
-            let frame = self.pending_bytes[start..end].to_vec();
-            self.process_frame(&frame, &mut out)?;
-            if self.finished {
-                consumed = self.pending_bytes.len();
-                break;
+        let limit = self.context.max_incomplete_event_bytes;
+        let mut offset = 0usize;
+
+        if !self.pending_bytes.is_empty() {
+            if self.pending_bytes.len() > limit {
+                let msg =
+                    "incomplete upstream SSE event exceeded max_incomplete_event_bytes".to_string();
+                self.report_error("incomplete_event_too_large", &msg);
+                self.abort_pending();
+                return Err(msg);
+            }
+            let prev_len = self.pending_bytes.len();
+            let room = limit.saturating_sub(prev_len);
+            let take = room.min(bytes.len());
+            let mut pending = std::mem::take(&mut self.pending_bytes);
+            pending.extend_from_slice(&bytes[..take]);
+            if let Some((start, end)) = next_complete_sse_event_bounds(&pending, 0) {
+                if end.saturating_sub(start) > limit {
+                    let msg = "incomplete upstream SSE event exceeded max_incomplete_event_bytes"
+                        .to_string();
+                    self.report_error("incomplete_event_too_large", &msg);
+                    self.abort_pending();
+                    return Err(msg);
+                }
+                offset = end.saturating_sub(prev_len);
+                if let Err(err) = self.process_frame(&pending[start..end], &mut out) {
+                    self.abort_pending();
+                    return Err(err);
+                }
+                if self.finished {
+                    return Ok(out);
+                }
+            } else if take < bytes.len() {
+                let msg =
+                    "incomplete upstream SSE event exceeded max_incomplete_event_bytes".to_string();
+                self.report_error("incomplete_event_too_large", &msg);
+                self.abort_pending();
+                return Err(msg);
+            } else {
+                self.pending_bytes = pending;
+                return Ok(out);
             }
         }
-        self.pending_bytes.drain(..consumed);
-        if self.pending_bytes.len() > self.context.max_incomplete_event_bytes {
-            let msg =
-                "incomplete upstream SSE event exceeded max_incomplete_event_bytes".to_string();
-            self.report_error("incomplete_event_too_large", &msg);
-            return Err(msg);
+
+        while offset < bytes.len() {
+            if let Some((start, end)) = next_complete_sse_event_bounds(bytes, offset) {
+                if end.saturating_sub(start) > limit {
+                    let msg = "incomplete upstream SSE event exceeded max_incomplete_event_bytes"
+                        .to_string();
+                    self.report_error("incomplete_event_too_large", &msg);
+                    self.abort_pending();
+                    return Err(msg);
+                }
+                offset = end;
+                if let Err(err) = self.process_frame(&bytes[start..end], &mut out) {
+                    self.abort_pending();
+                    return Err(err);
+                }
+                if self.finished {
+                    break;
+                }
+            } else {
+                let remainder = &bytes[offset..];
+                if remainder.len() > limit {
+                    let msg = "incomplete upstream SSE event exceeded max_incomplete_event_bytes"
+                        .to_string();
+                    self.report_error("incomplete_event_too_large", &msg);
+                    self.abort_pending();
+                    return Err(msg);
+                }
+                self.pending_bytes.extend_from_slice(remainder);
+                break;
+            }
         }
         Ok(out)
     }
 
     fn finish(&mut self) -> Result<Vec<u8>, (Vec<u8>, String)> {
         let mut out = Vec::new();
+        if self.finished {
+            return Ok(out);
+        }
+        if self.failed {
+            let msg = "incremental bridge encoder already failed".to_string();
+            let tail = self.emit_error_terminal(&msg);
+            out.extend_from_slice(&tail);
+            return Err((out, msg));
+        }
         let suffix = std::mem::take(&mut self.pending_bytes);
         let mut truncated_suffix = false;
         if !suffix.is_empty() {
+            if suffix.len() > self.context.max_incomplete_event_bytes {
+                let msg =
+                    "incomplete upstream SSE event exceeded max_incomplete_event_bytes".to_string();
+                self.report_error("incomplete_event_too_large", &msg);
+                let tail = self.emit_error_terminal(&msg);
+                out.extend_from_slice(&tail);
+                return Err((out, msg));
+            }
             if is_one_complete_sse_event(&suffix) {
                 if let Err(err) = self.process_frame(&suffix, &mut out) {
                     let tail = self.emit_error_terminal(&err);
@@ -506,34 +633,19 @@ impl IncrementalBridgeEncoder {
                 WireProtocol::ChatCompletions => {
                     self.chat_saw_done || self.chat_finish_reason.is_some()
                 }
-                WireProtocol::Messages => self.anthropic_saw_stop,
-                WireProtocol::Responses => self.responses_saw_terminal,
+                WireProtocol::Messages => {
+                    self.anthropic_saw_stop && self.anthropic_blocks.is_empty()
+                }
+                WireProtocol::Responses => {
+                    self.responses_saw_terminal && self.responses_pending_tools.is_empty()
+                }
             };
 
         if !source_completed {
-            // Fail closed on abrupt EOF without an authoritative terminal marker:
-            // discard all pending/unclosed tool calls and emit an explicit truncation error.
-            let released: usize = self
-                .chat_pending_tools
-                .values()
-                .map(Self::pending_chat_tool_bytes)
-                .sum::<usize>()
-                .saturating_add(
-                    self.anthropic_blocks
-                        .values()
-                        .map(Self::pending_anthropic_block_bytes)
-                        .sum::<usize>(),
-                )
-                .saturating_add(
-                    self.responses_pending_tools
-                        .values()
-                        .map(Self::pending_responses_tool_bytes)
-                        .sum::<usize>(),
-                );
-            self.release_buffer_bytes(released);
-            self.chat_pending_tools.clear();
-            self.anthropic_blocks.clear();
-            self.responses_pending_tools.clear();
+            // Fail closed on abrupt EOF or unclosed pending blocks without an
+            // authoritative clean terminal: discard all pending/unclosed tool
+            // calls and emit an explicit truncation error.
+            self.abort_pending();
             let msg = "upstream SSE stream ended prematurely without a terminal event".to_string();
             self.report_error("premature_eof", &msg);
             match self.context.target_protocol {
@@ -612,7 +724,7 @@ impl IncrementalBridgeEncoder {
         if self.finished {
             return Vec::new();
         }
-        self.finished = true;
+        self.abort_pending();
         let mut out = Vec::new();
         match self.context.target_protocol {
             WireProtocol::Messages => {
@@ -638,10 +750,14 @@ impl IncrementalBridgeEncoder {
                 out.extend_from_slice(format!("data: {payload}\n\n").as_bytes());
             }
         }
+        self.finished = true;
         out
     }
 
     fn process_frame(&mut self, raw: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+        if self.finished {
+            return Ok(());
+        }
         let sse = match parse_sse_strict(raw) {
             Ok(Some(sse)) => sse,
             Ok(None) => {
@@ -688,7 +804,7 @@ impl IncrementalBridgeEncoder {
     // ─────────────────────────────────────────────────────────────────────────
 
     fn process_chat_frame(&mut self, data: &str, out: &mut Vec<u8>) -> Result<(), String> {
-        if self.chat_saw_done {
+        if self.finished || self.chat_saw_done {
             return Ok(());
         }
         if data == "[DONE]" {
@@ -707,7 +823,9 @@ impl IncrementalBridgeEncoder {
                 return Ok(());
             }
         };
-        if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+        if self.chat_finish_reason.is_none()
+            && let Some(error) = value.get("error").filter(|e| !e.is_null())
+        {
             let msg = error
                 .get("message")
                 .and_then(Value::as_str)
@@ -732,6 +850,9 @@ impl IncrementalBridgeEncoder {
             if let Some(completion) = usage.get("completion_tokens").and_then(Value::as_u64) {
                 self.anthropic_output_tokens = completion;
             }
+        }
+        if self.chat_finish_reason.is_some() {
+            return Ok(());
         }
         let Some(choice) = value
             .get("choices")
@@ -770,10 +891,10 @@ impl IncrementalBridgeEncoder {
                         .pointer("/function/name")
                         .and_then(Value::as_str)
                         .map(String::from);
-                    let incoming_args = tc
-                        .pointer("/function/arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                    let incoming_args = chat_tool_args_fragment(
+                        tc.pointer("/function/arguments"),
+                        self.context.enforce_canonical_json,
+                    )?;
                     // If this slot already has a different call_id or name, flush the prior call first.
                     let should_flush = self.chat_pending_tools.get(&key).is_some_and(|existing| {
                         (incoming_id.is_some()
@@ -829,7 +950,7 @@ impl IncrementalBridgeEncoder {
                     if entry.name.is_none() {
                         entry.name = incoming_name;
                     }
-                    entry.args.push_str(incoming_args);
+                    entry.args.push_str(&incoming_args);
                 }
             }
             if let Some(fc) = delta.get("function_call").filter(|v| v.is_object()) {
@@ -846,11 +967,11 @@ impl IncrementalBridgeEncoder {
                 } else {
                     0
                 };
-                let args_len = fc
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .map_or(0, str::len);
-                self.reserve_buffer_bytes(reserve_name.saturating_add(args_len))?;
+                let fc_args = chat_tool_args_fragment(
+                    fc.get("arguments"),
+                    self.context.enforce_canonical_json,
+                )?;
+                self.reserve_buffer_bytes(reserve_name.saturating_add(fc_args.len()))?;
                 let entry = self
                     .chat_pending_tools
                     .entry(0)
@@ -863,8 +984,8 @@ impl IncrementalBridgeEncoder {
                 if entry.name.is_none() {
                     entry.name = fc.get("name").and_then(Value::as_str).map(String::from);
                 }
-                if let Some(args) = fc.get("arguments").and_then(Value::as_str) {
-                    entry.args.push_str(args);
+                if !fc_args.is_empty() {
+                    entry.args.push_str(&fc_args);
                 }
             }
         }
@@ -876,7 +997,9 @@ impl IncrementalBridgeEncoder {
             if matches!(reason, "network_error" | "error") {
                 return Err(format!("upstream ended with finish_reason={reason}"));
             }
-            self.chat_finish_reason = Some(reason.to_string());
+            if self.chat_finish_reason.is_none() {
+                self.chat_finish_reason = Some(reason.to_string());
+            }
             self.flush_chat_tools_to_messages(out)?;
         }
         Ok(())
@@ -911,6 +1034,9 @@ impl IncrementalBridgeEncoder {
         data: &str,
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
+        if self.finished || self.anthropic_saw_stop {
+            return Ok(());
+        }
         let value = match serde_json::from_str::<Value>(data) {
             Ok(value) => value,
             Err(err) => {
@@ -928,6 +1054,14 @@ impl IncrementalBridgeEncoder {
             .and_then(Value::as_str)
             .or(sse_event)
             .unwrap_or("");
+        if self.anthropic_stop_reason.is_some()
+            && !matches!(
+                event_type,
+                "ping" | "error" | "message_delta" | "message_stop"
+            )
+        {
+            return Ok(());
+        }
         match event_type {
             "ping" => {
                 self.emit_keepalive(out);
@@ -1045,10 +1179,21 @@ impl IncrementalBridgeEncoder {
                         let call_id = block.get("id").and_then(Value::as_str).map(String::from);
                         let name = block.get("name").and_then(Value::as_str).map(String::from);
                         let initial_args = match block.get("input") {
-                            Some(Value::Object(map)) if !map.is_empty() => {
-                                serde_json::to_string(map).unwrap_or_default()
+                            None => String::new(),
+                            Some(Value::Object(map)) if map.is_empty() => String::new(),
+                            Some(Value::Object(map)) => {
+                                serde_json::to_string(map).map_err(|err| {
+                                    format!("failed to serialize anthropic tool_use input: {err}")
+                                })?
                             }
-                            _ => String::new(),
+                            Some(_) if self.context.enforce_canonical_json => {
+                                return Err(
+                                    "anthropic tool_use content_block_start input must be a JSON object"
+                                        .to_string(),
+                                );
+                            }
+                            Some(Value::Null) => String::new(),
+                            Some(other) => serde_json::to_string(other).unwrap_or_default(),
                         };
                         let has_initial_input = !initial_args.is_empty();
                         let new_bytes = call_id
@@ -1106,6 +1251,14 @@ impl IncrementalBridgeEncoder {
                 let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
                 match delta_type {
                     "text_delta" => {
+                        if let Some(block) = self.anthropic_blocks.get(&index)
+                            && block.kind != AnthropicBlockKind::Text
+                        {
+                            return Err(
+                                "anthropic text_delta does not match open content block kind"
+                                    .to_string(),
+                            );
+                        }
                         if let Some(text) = delta
                             .get("text")
                             .and_then(Value::as_str)
@@ -1115,24 +1268,50 @@ impl IncrementalBridgeEncoder {
                         }
                     }
                     "thinking_delta" => {
+                        match self.anthropic_blocks.get(&index) {
+                            Some(block) if block.kind == AnthropicBlockKind::Thinking => {}
+                            Some(_) => {
+                                return Err(
+                                    "anthropic thinking_delta does not match open content block kind"
+                                        .to_string(),
+                                );
+                            }
+                            None => {
+                                return Err(
+                                    "anthropic thinking_delta received for unopened content block"
+                                        .to_string(),
+                                );
+                            }
+                        }
                         if let Some(thinking) = delta
                             .get("thinking")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                         {
-                            if self.anthropic_blocks.contains_key(&index) {
-                                self.reserve_buffer_bytes(thinking.len())?;
-                                if let Some(block) = self.anthropic_blocks.get_mut(&index) {
-                                    block.thinking.push_str(thinking);
-                                }
+                            self.reserve_buffer_bytes(thinking.len())?;
+                            if let Some(block) = self.anthropic_blocks.get_mut(&index) {
+                                block.thinking.push_str(thinking);
                             }
                             self.forward_thinking_from_messages(thinking, out)?;
                         }
                     }
                     "signature_delta" => {
-                        if let Some(sig) = delta.get("signature").and_then(Value::as_str)
-                            && self.anthropic_blocks.contains_key(&index)
-                        {
+                        match self.anthropic_blocks.get(&index) {
+                            Some(block) if block.kind == AnthropicBlockKind::Thinking => {}
+                            Some(_) => {
+                                return Err(
+                                    "anthropic signature_delta does not match open content block kind"
+                                        .to_string(),
+                                );
+                            }
+                            None => {
+                                return Err(
+                                    "anthropic signature_delta received for unopened content block"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        if let Some(sig) = delta.get("signature").and_then(Value::as_str) {
                             self.reserve_buffer_bytes(sig.len())?;
                             if let Some(block) = self.anthropic_blocks.get_mut(&index) {
                                 block
@@ -1143,14 +1322,26 @@ impl IncrementalBridgeEncoder {
                         }
                     }
                     "input_json_delta" => {
-                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
-                            && self.anthropic_blocks.contains_key(&index)
-                        {
+                        let has_initial_input = match self.anthropic_blocks.get(&index) {
+                            Some(block) if block.kind == AnthropicBlockKind::ToolUse => {
+                                block.has_initial_input
+                            }
+                            Some(_) => {
+                                return Err(
+                                    "anthropic input_json_delta does not match open content block kind"
+                                        .to_string(),
+                                );
+                            }
+                            None => {
+                                return Err(
+                                    "anthropic input_json_delta received for unopened content block"
+                                        .to_string(),
+                                );
+                            }
+                        };
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
                             if self.context.enforce_canonical_json
-                                && self
-                                    .anthropic_blocks
-                                    .get(&index)
-                                    .is_some_and(|block| block.has_initial_input)
+                                && has_initial_input
                                 && !partial.trim().is_empty()
                             {
                                 return Err(
@@ -1220,7 +1411,9 @@ impl IncrementalBridgeEncoder {
                 }
             }
             "message_delta" => {
-                if let Some(stop) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                if self.anthropic_stop_reason.is_none()
+                    && let Some(stop) = value.pointer("/delta/stop_reason").and_then(Value::as_str)
+                {
                     self.anthropic_stop_reason = Some(stop.to_string());
                 }
                 if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
@@ -1228,7 +1421,9 @@ impl IncrementalBridgeEncoder {
                         Some(Value::Object(existing)) => {
                             if let Some(obj) = usage.as_object() {
                                 for (k, v) in obj {
-                                    existing.insert(k.clone(), v.clone());
+                                    if existing.contains_key(k) || existing.len() < 64 {
+                                        existing.insert(k.clone(), v.clone());
+                                    }
                                 }
                             }
                         }
@@ -1300,7 +1495,7 @@ impl IncrementalBridgeEncoder {
         data: &str,
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
-        if self.responses_saw_terminal {
+        if self.finished || self.responses_saw_terminal {
             return Ok(());
         }
         if data == "[DONE]" {
@@ -1405,16 +1600,20 @@ impl IncrementalBridgeEncoder {
                                 is_custom,
                                 is_builtin: false,
                                 builtin_item: None,
+                                builtin_item_bytes: 0,
                             },
                         );
                     }
                     crate::builtin_items::Classification::Builtin(_) => {
                         let call_id = Some(crate::builtin_items::item_call_id(index, item));
                         let name = Some(crate::builtin_items::item_type(item).to_string());
+                        let builtin_item_bytes =
+                            serde_json::to_string(item).map_or(0, |serialized| serialized.len());
                         let new_bytes = call_id
                             .as_ref()
                             .map_or(0, String::len)
-                            .saturating_add(name.as_ref().map_or(0, String::len));
+                            .saturating_add(name.as_ref().map_or(0, String::len))
+                            .saturating_add(builtin_item_bytes);
                         let old_bytes = self
                             .responses_pending_tools
                             .get(&index)
@@ -1434,6 +1633,7 @@ impl IncrementalBridgeEncoder {
                                 is_custom: false,
                                 is_builtin: true,
                                 builtin_item: Some(item.clone()),
+                                builtin_item_bytes,
                             },
                         );
                     }
@@ -1613,9 +1813,13 @@ impl IncrementalBridgeEncoder {
         if !crate::builtin_items::is_client_executed_item(item) {
             return Ok(());
         }
-        if !self.responses_completed_indices.insert(index) {
+        if self.responses_completed_indices.contains(&index) {
             return Ok(());
         }
+        if self.responses_completed_indices.len() >= MAX_OUTPUT_ITEMS {
+            return Err("responses output item limit exceeded".to_string());
+        }
+        self.responses_completed_indices.insert(index);
         let item_type = item.get("type").and_then(Value::as_str);
         if item_type == Some("function_call") {
             let call_id = item
@@ -1633,7 +1837,19 @@ impl IncrementalBridgeEncoder {
                 .unwrap_or_else(|| "tool".to_string());
             let raw_args = match item.get("arguments") {
                 Some(Value::String(s)) if !s.is_empty() => s.clone(),
-                Some(other) if !other.is_null() => serde_json::to_string(other).unwrap_or_default(),
+                Some(Value::String(_)) => pending.map(|p| p.args).unwrap_or_default(),
+                Some(Value::Object(map)) => serde_json::to_string(map).map_err(|err| {
+                    format!("failed to serialize responses function_call arguments: {err}")
+                })?,
+                Some(Value::Null) if self.context.enforce_canonical_json => {
+                    return Err(
+                        "responses function_call arguments must be a JSON object string"
+                            .to_string(),
+                    );
+                }
+                Some(other) if !other.is_null() => serde_json::to_string(other).map_err(|err| {
+                    format!("failed to serialize responses function_call arguments: {err}")
+                })?,
                 _ => pending.map(|p| p.args).unwrap_or_default(),
             };
             let canonical_args =
@@ -2611,6 +2827,266 @@ mod tests {
         assert_eq!(
             map_anthropic_stop_to_chat_finish(Some("mystery_stop"), false),
             "incomplete"
+        );
+    }
+
+    #[test]
+    fn r31_msg_1_post_terminal_guards_freeze_reason_and_drop_late_frames() {
+        let mut msg_enc = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+        ));
+        let out = msg_enc
+            .push_chunk(
+                concat!(
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"late\"}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"after-stop\"}}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let fin = msg_enc.finish().unwrap();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(fin).unwrap()
+        );
+        assert!(!combined.contains("late"));
+        assert!(!combined.contains("after-stop"));
+        assert!(combined.contains("\"finish_reason\":\"content_filter\""));
+
+        let mut chat_enc = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::ChatCompletions,
+            WireProtocol::Messages,
+        ));
+        let chat_out = chat_enc
+            .push_chunk(
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"content_filter\"}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let chat_fin = chat_enc.finish().unwrap();
+        let chat_combined = format!(
+            "{}{}",
+            String::from_utf8(chat_out).unwrap(),
+            String::from_utf8(chat_fin).unwrap()
+        );
+        assert!(!chat_combined.contains("late"));
+        assert!(chat_combined.contains("\"stop_reason\":\"refusal\""));
+    }
+
+    #[test]
+    fn r31_msg_2_pending_builtin_bytes_and_completed_indices_are_bounded() {
+        let mut enc = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Responses,
+            WireProtocol::Messages,
+        ));
+        let big = "x".repeat(128);
+        enc.push_chunk(
+            format!(
+                "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"type\":\"local_shell_call\",\"call_id\":\"c1\",\"action\":{{\"type\":\"exec\",\"command\":[\"{big}\"]}}}}}}\n\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(enc.buffered_bytes >= big.len());
+
+        let mut cap_enc = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Responses,
+            WireProtocol::Messages,
+        ));
+        for idx in 0..MAX_OUTPUT_ITEMS {
+            cap_enc.responses_completed_indices.insert(idx);
+        }
+        let err = cap_enc
+            .push_chunk(
+                b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":999,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"t\",\"arguments\":\"{}\"}}\n\n",
+            )
+            .unwrap_err();
+        assert!(err.contains("output item limit"));
+    }
+
+    #[test]
+    fn r31_msg_3_unclosed_blocks_fail_closed_on_clean_terminal_markers() {
+        let mut msg_enc = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+        ));
+        msg_enc
+            .push_chunk(
+                concat!(
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{}}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        assert!(msg_enc.finish().is_err());
+
+        let mut resp_enc = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Responses,
+            WireProtocol::Messages,
+        ));
+        resp_enc
+            .push_chunk(
+                concat!(
+                    "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"\"}}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        assert!(resp_enc.finish().is_err());
+    }
+
+    #[test]
+    fn r31_msg_4_and_5_oversized_frame_rejected_before_parse_and_clears_state() {
+        let mut ctx = test_ctx(WireProtocol::ChatCompletions, WireProtocol::Messages);
+        ctx.max_incomplete_event_bytes = 64;
+        let mut enc = IncrementalBridgeEncoder::new(ctx);
+        let mut frame = b"data: ".to_vec();
+        frame.push(0xff);
+        frame.extend(std::iter::repeat_n(b'x', 80));
+        frame.extend_from_slice(b"\n\n");
+        let err = enc.push_chunk(&frame).unwrap_err();
+        assert!(err.contains("max_incomplete_event_bytes"), "got: {err}");
+        assert!(enc.failed);
+        assert!(enc.pending_bytes.is_empty());
+        assert_eq!(enc.buffered_bytes, 0);
+        assert!(enc.push_chunk(b"data: [DONE]\n\n").is_err());
+        assert!(enc.finish().is_err());
+    }
+
+    #[test]
+    fn r31_msg_6_rejects_null_and_scalar_tool_inputs_while_preserving_empty_string() {
+        let mut chat_null = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::ChatCompletions,
+            WireProtocol::Messages,
+        ));
+        assert!(
+            chat_null
+                .push_chunk(
+                    b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"t\",\"arguments\":null}}]}}]}\n\n"
+                )
+                .is_err()
+        );
+
+        let mut msg_scalar = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+        ));
+        assert!(
+            msg_scalar
+                .push_chunk(
+                    b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"t\",\"input\":123}}\n\n"
+                )
+                .is_err()
+        );
+
+        let mut resp_null = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Responses,
+            WireProtocol::Messages,
+        ));
+        assert!(
+            resp_null
+                .push_chunk(
+                    b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"t\",\"arguments\":null}}\n\n"
+                )
+                .is_err()
+        );
+
+        let mut resp_empty = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Responses,
+            WireProtocol::Messages,
+        ));
+        let r = resp_empty
+            .push_chunk(
+                concat!(
+                    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"t\",\"arguments\":\"\"}}\n\n",
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let r_fin = resp_empty.finish().unwrap();
+        let r_combined = format!(
+            "{}{}",
+            String::from_utf8(r).unwrap(),
+            String::from_utf8(r_fin).unwrap()
+        );
+        assert!(r_combined.contains("\"partial_json\":\"{}\""));
+
+        let mut chat_empty = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::ChatCompletions,
+            WireProtocol::Messages,
+        ));
+        let c = chat_empty
+            .push_chunk(
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"t\",\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .unwrap();
+        let fin = chat_empty.finish().unwrap();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8(c).unwrap(),
+            String::from_utf8(fin).unwrap()
+        );
+        assert!(combined.contains("\"partial_json\":\"{}\""));
+    }
+
+    #[test]
+    fn r31_msg_7_content_block_delta_validates_existence_and_kind() {
+        let mut orphan_tool = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+        ));
+        assert!(
+            orphan_tool
+                .push_chunk(
+                    b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n"
+                )
+                .is_err()
+        );
+
+        let mut wrong_kind = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+        ));
+        assert!(
+            wrong_kind
+                .push_chunk(
+                    concat!(
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+                    )
+                    .as_bytes()
+                )
+                .is_err()
+        );
+
+        let mut wrong_text = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+        ));
+        assert!(
+            wrong_text
+                .push_chunk(
+                    concat!(
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"t\",\"input\":{}}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+                    )
+                    .as_bytes()
+                )
+                .is_err()
         );
     }
 }

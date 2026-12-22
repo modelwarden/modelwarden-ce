@@ -1291,10 +1291,11 @@ static CANONICAL_TOKEN_MATCHERS: std::sync::LazyLock<Vec<(&'static str, regex::R
             .collect()
     });
 
-/// Stripped view over `input` removing zero-width invisibles, NUL bytes,
+/// Stripped view over `input` removing zero-width invisibles, combining
+/// diacritical marks, variation selectors, bidi controls, NUL bytes,
 /// backspaces (`\x08`), ANSI CSI/OSC escape sequences, and optionally CR/LF
-/// line breaks plus immediately following indentation, keeping exact per-byte
-/// original UTF-8 spans.
+/// line breaks plus immediately following indentation, while folding fullwidth
+/// ASCII to ASCII and keeping exact per-byte original UTF-8 spans.
 struct StrippedScanView {
     text: String,
     starts: Vec<usize>,
@@ -1308,8 +1309,11 @@ impl StrippedScanView {
         let has_bs = bytes.contains(&0x08);
         let has_esc = bytes.contains(&0x1b);
         let has_nl = strip_newlines && (bytes.contains(&b'\r') || bytes.contains(&b'\n'));
-        let has_zw = !input.is_ascii() && input.chars().any(mw_core::secret_corpus::is_zero_width);
-        if !has_nul && !has_bs && !has_esc && !has_nl && !has_zw {
+        let has_obf = !input.is_ascii()
+            && input
+                .chars()
+                .any(mw_core::redaction::is_obfuscation_or_fullwidth);
+        if !has_nul && !has_bs && !has_esc && !has_nl && !has_obf {
             return None;
         }
         let mut text = String::with_capacity(input.len());
@@ -1345,15 +1349,21 @@ impl StrippedScanView {
             }
             let ch = input[idx..].chars().next().expect("idx < input.len()");
             let len = ch.len_utf8();
-            if mw_core::secret_corpus::is_zero_width(ch) {
+            if mw_core::redaction::is_obfuscation_invisible(ch) {
                 stripped_any = true;
                 idx += len;
                 continue;
             }
             after_nl = false;
             let end = idx + len;
-            text.push(ch);
-            for _ in 0..len {
+            let out_ch = if let Some(folded) = mw_core::redaction::fold_fullwidth_ascii(ch) {
+                stripped_any = true;
+                folded
+            } else {
+                ch
+            };
+            text.push(out_ch);
+            for _ in 0..out_ch.len_utf8() {
                 starts.push(idx);
                 ends.push(end);
             }
@@ -1453,9 +1463,9 @@ fn replace_byte_spans(text: &str, mut spans: Vec<(usize, usize)>, replacement: &
 
 fn redact_invisible_and_wrapped_tokens(input: &str) -> String {
     let mut out = input.to_owned();
-    // Pass A (R1-F3 + R6 1c): strip zero-width invisibles, NUL bytes,
-    // backspaces, and ANSI CSI/OSC escape sequences (even when the ASCII
-    // fast-path precheck in `mw_core::redaction::redact_text_inner` skipped).
+    // Pass A (R1-F3 + R6 1c + R14-03 + R16-01 + R17-05): strip zero-width,
+    // combining marks, variation selectors, bidi controls, NUL, backspaces, and
+    // ANSI CSI/OSC sequences, and fold fullwidth ASCII.
     if let Some(view) = StrippedScanView::build(&out, false) {
         let bytes = view.text.as_bytes();
         let spans: Vec<(usize, usize)> = find_canonical_spans(&view.text, false, &|start| {
@@ -1469,8 +1479,27 @@ fn redact_invisible_and_wrapped_tokens(input: &str) -> String {
             out = replace_byte_spans(&out, spans, mw_core::secret_corpus::MASK);
         }
     }
+    // Pass A2: when bidi RLO (`U+202E`) is present, scan reversed cleaned
+    // lines/segments and map spans back to exact original UTF-8 offsets.
+    if out.contains('\u{202E}') {
+        let mut rlo_spans = Vec::new();
+        for rlo in mw_core::redaction::build_reversed_rlo_views(&out) {
+            let bytes = rlo.text.as_bytes();
+            for (s, e) in find_canonical_spans(&rlo.text, false, &|start| {
+                start == 0 || !is_ident_byte(bytes[start - 1])
+            }) {
+                let (os, oe) = rlo.orig_span(s, e);
+                if os < oe {
+                    rlo_spans.push((os, oe));
+                }
+            }
+        }
+        if !rlo_spans.is_empty() {
+            out = replace_byte_spans(&out, rlo_spans, mw_core::secret_corpus::MASK);
+        }
+    }
     // Pass B (R1-F2 + R6 1b): catch canonical tokens broken across CR/LF line
-    // breaks and following indentation (including with NUL/BS/ANSI/zero-width).
+    // breaks and following indentation (including with NUL/BS/ANSI/obfuscation).
     if let Some(nl_view) = StrippedScanView::build(&out, true) {
         let bytes = nl_view.text.as_bytes();
         let spans: Vec<(usize, usize)> = find_canonical_spans(&nl_view.text, true, &|start| {
@@ -1488,6 +1517,40 @@ fn redact_invisible_and_wrapped_tokens(input: &str) -> String {
         }
     }
     out
+}
+
+fn trim_cross_element_bounds(
+    joined: &str,
+    ms: usize,
+    me: usize,
+    touched: &[(usize, usize, usize)],
+    sub_matches: &dyn Fn(&str) -> bool,
+) -> (usize, usize) {
+    let mut lo = 0usize;
+    let mut hi = touched.len();
+    let range_matches = |lo: usize, hi: usize| -> bool {
+        let s = ms.max(touched[lo].1);
+        let e = me.min(touched[hi - 1].2);
+        s < e
+            && joined.is_char_boundary(s)
+            && joined.is_char_boundary(e)
+            && sub_matches(&joined[s..e])
+    };
+    while hi - lo >= 2 && range_matches(lo, hi - 1) {
+        let tail_slice = &joined[touched[hi - 1].1.max(ms)..touched[hi - 1].2.min(me)];
+        if mw_core::redaction::is_cross_element_token_continuation(tail_slice) {
+            break;
+        }
+        hi -= 1;
+    }
+    while hi - lo >= 2 && range_matches(lo + 1, hi) {
+        let head_slice = &joined[touched[lo].1.max(ms)..touched[lo].2.min(me)];
+        if mw_core::redaction::is_cross_element_token_continuation(head_slice) {
+            break;
+        }
+        lo += 1;
+    }
+    (lo, hi)
 }
 
 /// R1-F2 + R6 1b: collect byte spans of canonical secrets split across
@@ -1546,7 +1609,14 @@ fn collect_split_array_token_spans(
                 if touched.len() < 2 {
                     continue;
                 }
-                for (item_idx, cs, ce) in touched {
+                let (lo, hi) =
+                    trim_cross_element_bounds(&joined, m_start, m_end, &touched, &|sub| {
+                        !find_canonical_spans(sub, true, &|start| start == 0).is_empty()
+                    });
+                if hi - lo < 2 {
+                    continue;
+                }
+                for &(item_idx, cs, ce) in &touched[lo..hi] {
                     let sub_s = m_start.max(cs) - cs;
                     let sub_e = m_end.min(ce) - cs;
                     let raw = items[item_idx].as_str().expect("string index in ranges");
@@ -1581,14 +1651,342 @@ fn redact_split_array_strings(items: &mut [Value]) -> bool {
     modified
 }
 
-fn redact_leaf_string(
+const MAX_NESTED_SPLIT_LEAVES: usize = 512;
+const MAX_EMBEDDED_JSON_DEPTH: usize = 8;
+const MAX_EMBEDDED_JSON_ATTEMPTS: usize = 32;
+
+fn collect_nested_json_leaves<'a>(value: &'a Value, depth: usize, out: &mut Vec<(usize, &'a str)>) {
+    if depth > MAX_REDACT_JSON_DEPTH || out.len() >= MAX_NESTED_SPLIT_LEAVES {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            if !s.is_empty() {
+                out.push((std::ptr::from_ref(value).addr(), s.as_str()));
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if out.len() >= MAX_NESTED_SPLIT_LEAVES {
+                    break;
+                }
+                collect_nested_json_leaves(item, depth + 1, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                if out.len() >= MAX_NESTED_SPLIT_LEAVES {
+                    break;
+                }
+                collect_nested_json_leaves(v, depth + 1, out);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn record_nested_leaf_match(
+    joined: &str,
+    ranges: &[(usize, usize, usize)],
+    leaves: &[(usize, &str)],
+    per_node: &mut std::collections::HashMap<usize, Vec<(usize, usize)>>,
+    m_start: usize,
+    m_end: usize,
+    sub_matches: Option<&dyn Fn(&str) -> bool>,
+) {
+    let touched: Vec<(usize, usize, usize)> = ranges
+        .iter()
+        .copied()
+        .filter(|&(_, cs, ce)| cs < m_end && ce > m_start)
+        .collect();
+    if touched.len() < 2 {
+        return;
+    }
+    let (lo, hi) = if let Some(pred) = sub_matches {
+        trim_cross_element_bounds(joined, m_start, m_end, &touched, pred)
+    } else {
+        (0, touched.len())
+    };
+    if hi - lo < 2 {
+        return;
+    }
+    for &(leaf_idx, cs, ce) in &touched[lo..hi] {
+        let (addr, raw) = leaves[leaf_idx];
+        let sub_s = m_start.max(cs) - cs;
+        let sub_e = m_end.min(ce) - cs;
+        let (orig_s, orig_e) = if let Some(stripped) = StrippedScanView::build(raw, true) {
+            stripped.orig_span(sub_s, sub_e)
+        } else {
+            (sub_s, sub_e)
+        };
+        if orig_s < orig_e {
+            per_node.entry(addr).or_default().push((orig_s, orig_e));
+        }
+    }
+}
+
+/// R16-03 / R17-06: collect exact byte spans of canonical secrets, password
+/// hashes, PEM blocks, and DLP matches spanning >= 2 string leaves anywhere in
+/// a nested JSON tree (`depth <= 64`, `leaves <= 512`), keyed by safe node
+/// address (`std::ptr::from_ref(v).addr()`).
+fn collect_nested_json_leaf_spans(
+    root: &Value,
+    dlp: &mw_core::dlp::DlpEngine,
+    include_pii: bool,
+) -> std::collections::HashMap<usize, Vec<(usize, usize)>> {
+    let mut per_node: std::collections::HashMap<usize, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    let mut leaves = Vec::new();
+    collect_nested_json_leaves(root, 0, &mut leaves);
+    if leaves.len() < 2 {
+        return per_node;
+    }
+    let mut joined = String::new();
+    let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(leaves.len());
+    for (idx, &(_, raw)) in leaves.iter().enumerate() {
+        let cs = joined.len();
+        if let Some(stripped) = StrippedScanView::build(raw, true) {
+            joined.push_str(&stripped.text);
+        } else {
+            joined.push_str(raw);
+        }
+        let ce = joined.len();
+        if cs < ce {
+            ranges.push((idx, cs, ce));
+        }
+    }
+    if ranges.len() < 2 || joined.is_empty() {
+        return per_node;
+    }
+    let leaf_starts: std::collections::HashSet<usize> =
+        ranges.iter().map(|&(_, cs, _)| cs).collect();
+    let joined_bytes = joined.as_bytes();
+    let boundary_ok = |start: usize| {
+        start == 0 || !is_ident_byte(joined_bytes[start - 1]) || leaf_starts.contains(&start)
+    };
+
+    for (s, e) in mw_core::private_key_block::find_pem_spans(&joined) {
+        record_nested_leaf_match(&joined, &ranges, &leaves, &mut per_node, s, e, None);
+    }
+    for (s, e) in find_canonical_spans(&joined, true, &boundary_ok) {
+        record_nested_leaf_match(
+            &joined,
+            &ranges,
+            &leaves,
+            &mut per_node,
+            s,
+            e,
+            Some(&|sub| !find_canonical_spans(sub, true, &|start| start == 0).is_empty()),
+        );
+    }
+    for m in dlp.scan(&joined) {
+        if matches!(m.category, mw_core::dlp::DlpCategory::Secret)
+            || (include_pii && matches!(m.category, mw_core::dlp::DlpCategory::Pii))
+        {
+            record_nested_leaf_match(
+                &joined,
+                &ranges,
+                &leaves,
+                &mut per_node,
+                m.start,
+                m.end,
+                Some(&|sub| {
+                    dlp.scan(sub).iter().any(|sm| {
+                        matches!(sm.category, mw_core::dlp::DlpCategory::Secret)
+                            || (include_pii
+                                && matches!(sm.category, mw_core::dlp::DlpCategory::Pii))
+                    })
+                }),
+            );
+        }
+    }
+    per_node
+}
+
+/// Linear single-pass stack scan collecting balanced `{...}` / `[...]` spans
+/// that contain at least one `"` byte (possible JSON objects/arrays with string
+/// leaves). Runs strictly O(N) with zero backtracking.
+fn collect_candidate_json_spans(input: &str) -> Vec<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let mut stack: Vec<(u8, usize, bool)> = Vec::new();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if !stack.is_empty() && in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' if !stack.is_empty() => {
+                in_str = true;
+                if let Some(top) = stack.last_mut() {
+                    top.2 = true;
+                }
+            }
+            b'{' | b'[' => {
+                stack.push((b, i, false));
+            }
+            b'}' | b']' => {
+                let want = if b == b'}' { b'{' } else { b'[' };
+                if let Some(&(open, start, has_quote)) = stack.last()
+                    && open == want
+                {
+                    stack.pop();
+                    if has_quote {
+                        if let Some(parent) = stack.last_mut() {
+                            parent.2 = true;
+                        }
+                        if i + 1 - start >= 4 {
+                            out.push((start, i + 1));
+                        }
+                    }
+                } else if let Some(pos) = stack.iter().rposition(|&(open, _, _)| open == want) {
+                    let any_quote = stack[pos..].iter().any(|&(_, _, q)| q);
+                    let (_, start, _) = stack[pos];
+                    stack.truncate(pos);
+                    if any_quote {
+                        if let Some(parent) = stack.last_mut() {
+                            parent.2 = true;
+                        }
+                        if i + 1 - start >= 4 {
+                            out.push((start, i + 1));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.sort_unstable_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
+    out
+}
+
+fn find_and_redact_embedded_json<'a>(
+    input: &'a str,
+    file_read: bool,
+    keys: &[String],
+    dlp: &mw_core::dlp::DlpEngine,
+    include_pii: bool,
+    embedded_depth: usize,
+    depth_exceeded: &mut bool,
+) -> std::borrow::Cow<'a, str> {
+    if embedded_depth >= MAX_EMBEDDED_JSON_DEPTH
+        || !(input.contains('{') || input.contains('['))
+        || !(input.contains('}') || input.contains(']'))
+        || !input.contains('"')
+    {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let trimmed = input.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+    {
+        let res = redact_value_preserving_shape_root(
+            &parsed,
+            file_read,
+            keys,
+            dlp,
+            include_pii,
+            embedded_depth + 1,
+        );
+        if res.depth_exceeded {
+            *depth_exceeded = true;
+            return std::borrow::Cow::Owned(mw_core::secret_corpus::MASK.to_owned());
+        }
+        if res.modified {
+            let lead = input.len() - input.trim_start().len();
+            let trail = input.len() - input.trim_end().len();
+            let serialized = serde_json::to_string(&res.value)
+                .unwrap_or_else(|_| mw_core::secret_corpus::MASK.to_owned());
+            if lead == 0 && trail == 0 {
+                return std::borrow::Cow::Owned(serialized);
+            }
+            return std::borrow::Cow::Owned(format!(
+                "{}{serialized}{}",
+                &input[..lead],
+                &input[input.len() - trail..]
+            ));
+        }
+        return std::borrow::Cow::Borrowed(input);
+    }
+
+    let candidates = collect_candidate_json_spans(input);
+    if candidates.is_empty() {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut covered_until = 0usize;
+    let mut attempts = 0usize;
+    for (s, e) in candidates {
+        if s < covered_until || attempts >= MAX_EMBEDDED_JSON_ATTEMPTS {
+            continue;
+        }
+        attempts += 1;
+        let Ok(parsed) = serde_json::from_str::<Value>(&input[s..e]) else {
+            continue;
+        };
+        if !matches!(parsed, Value::Object(_) | Value::Array(_)) {
+            continue;
+        }
+        covered_until = e;
+        let res = redact_value_preserving_shape_root(
+            &parsed,
+            file_read,
+            keys,
+            dlp,
+            include_pii,
+            embedded_depth + 1,
+        );
+        if res.depth_exceeded {
+            *depth_exceeded = true;
+            replacements.push((s, e, mw_core::secret_corpus::MASK.to_owned()));
+        } else if res.modified {
+            let serialized = serde_json::to_string(&res.value)
+                .unwrap_or_else(|_| mw_core::secret_corpus::MASK.to_owned());
+            replacements.push((s, e, serialized));
+        }
+    }
+    if replacements.is_empty() {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    for (s, e, rep) in replacements {
+        out.push_str(&input[cursor..s]);
+        out.push_str(&rep);
+        cursor = e;
+    }
+    out.push_str(&input[cursor..]);
+    std::borrow::Cow::Owned(out)
+}
+
+fn redact_leaf_string_inner(
     input: &str,
     file_read: bool,
     keys: &[String],
     dlp: &mw_core::dlp::DlpEngine,
     include_pii: bool,
+    embedded_depth: usize,
+    depth_exceeded: &mut bool,
 ) -> String {
-    let mut out = mw_core::redaction::redact_text_with_keys_and_dlp(input, keys, dlp, include_pii);
+    let preprocessed = find_and_redact_embedded_json(
+        input,
+        file_read,
+        keys,
+        dlp,
+        include_pii,
+        embedded_depth,
+        depth_exceeded,
+    );
+    let mut out =
+        mw_core::redaction::redact_text_with_keys_and_dlp(&preprocessed, keys, dlp, include_pii);
     out = mw_core::redaction::redact_egress_text(&out, keys);
     if file_read {
         out = mw_core::redaction::redact_file_text_with_keys(&out, keys);
@@ -1623,6 +2021,28 @@ fn insert_redacted_key(
     }
 }
 
+fn redact_value_preserving_shape_root(
+    value: &Value,
+    file_read: bool,
+    keys: &[String],
+    dlp: &mw_core::dlp::DlpEngine,
+    include_pii: bool,
+    embedded_depth: usize,
+) -> RedactionScanResult {
+    let nested_spans = collect_nested_json_leaf_spans(value, dlp, include_pii);
+    redact_value_preserving_shape(
+        value,
+        file_read,
+        keys,
+        dlp,
+        include_pii,
+        0,
+        embedded_depth,
+        &nested_spans,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn redact_value_preserving_shape(
     value: &Value,
     file_read: bool,
@@ -1630,6 +2050,8 @@ fn redact_value_preserving_shape(
     dlp: &mw_core::dlp::DlpEngine,
     include_pii: bool,
     depth: usize,
+    embedded_depth: usize,
+    nested_spans: &std::collections::HashMap<usize, Vec<(usize, usize)>>,
 ) -> RedactionScanResult {
     if depth > MAX_REDACT_JSON_DEPTH {
         return RedactionScanResult {
@@ -1640,12 +2062,31 @@ fn redact_value_preserving_shape(
     }
     match value {
         Value::String(s) => {
-            let redacted = redact_leaf_string(s, file_read, keys, dlp, include_pii);
+            let mut depth_exceeded = false;
+            let pre: std::borrow::Cow<'_, str> =
+                if let Some(spans) = nested_spans.get(&std::ptr::from_ref(value).addr()) {
+                    std::borrow::Cow::Owned(replace_byte_spans(
+                        s,
+                        spans.clone(),
+                        mw_core::secret_corpus::MASK,
+                    ))
+                } else {
+                    std::borrow::Cow::Borrowed(s.as_str())
+                };
+            let redacted = redact_leaf_string_inner(
+                &pre,
+                file_read,
+                keys,
+                dlp,
+                include_pii,
+                embedded_depth,
+                &mut depth_exceeded,
+            );
             let modified = redacted != *s;
             RedactionScanResult {
                 value: Value::String(redacted),
                 modified,
-                depth_exceeded: false,
+                depth_exceeded,
             }
         }
         Value::Array(items) => {
@@ -1700,14 +2141,29 @@ fn redact_value_preserving_shape(
                         continue;
                     }
                 }
-                if let Some(spans) = split_spans.get(&idx)
-                    && let Value::String(s) = item
-                {
-                    let pre = replace_byte_spans(s, spans.clone(), mw_core::secret_corpus::MASK);
-                    let redacted = redact_leaf_string(&pre, file_read, keys, dlp, include_pii);
-                    modified |= redacted != *s;
-                    out.push(Value::String(redacted));
-                    continue;
+                if let Value::String(s) = item {
+                    let mut merged_spans: Vec<(usize, usize)> = Vec::new();
+                    if let Some(spans) = split_spans.get(&idx) {
+                        merged_spans.extend_from_slice(spans);
+                    }
+                    if let Some(spans) = nested_spans.get(&std::ptr::from_ref(item).addr()) {
+                        merged_spans.extend_from_slice(spans);
+                    }
+                    if !merged_spans.is_empty() {
+                        let pre = replace_byte_spans(s, merged_spans, mw_core::secret_corpus::MASK);
+                        let redacted = redact_leaf_string_inner(
+                            &pre,
+                            file_read,
+                            keys,
+                            dlp,
+                            include_pii,
+                            embedded_depth,
+                            &mut depth_exceeded,
+                        );
+                        modified |= redacted != *s;
+                        out.push(Value::String(redacted));
+                        continue;
+                    }
                 }
                 let next = redact_value_preserving_shape(
                     item,
@@ -1716,6 +2172,8 @@ fn redact_value_preserving_shape(
                     dlp,
                     include_pii,
                     depth + 1,
+                    embedded_depth,
+                    nested_spans,
                 );
                 modified |= next.modified;
                 depth_exceeded |= next.depth_exceeded;
@@ -1733,10 +2191,26 @@ fn redact_value_preserving_shape(
             let mut depth_exceeded = false;
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                let redacted_key = redact_leaf_string(k, file_read, keys, dlp, include_pii);
+                let redacted_key = redact_leaf_string_inner(
+                    k,
+                    file_read,
+                    keys,
+                    dlp,
+                    include_pii,
+                    embedded_depth,
+                    &mut depth_exceeded,
+                );
                 let key_changed = redacted_key != *k;
-                let next =
-                    redact_value_preserving_shape(v, file_read, keys, dlp, include_pii, depth + 1);
+                let next = redact_value_preserving_shape(
+                    v,
+                    file_read,
+                    keys,
+                    dlp,
+                    include_pii,
+                    depth + 1,
+                    embedded_depth,
+                    nested_spans,
+                );
                 modified |= key_changed | next.modified;
                 depth_exceeded |= next.depth_exceeded;
                 insert_redacted_key(map, &mut out, redacted_key, next.value);
@@ -1767,7 +2241,7 @@ pub(crate) fn redact_hook_tool_result(
     dlp: &mw_core::dlp::DlpEngine,
     include_pii: bool,
 ) -> RedactionScanResult {
-    redact_value_preserving_shape(
+    redact_value_preserving_shape_root(
         value,
         is_file_read_tool(tool_name),
         keys,
@@ -2333,6 +2807,121 @@ mod redaction_tests {
             assert_eq!(scan.value[0]["text"], "<redacted>", "{}", scan.value);
             assert_eq!(scan.value[1]["type"], "text");
             assert_eq!(scan.value[1]["text"], "<redacted>", "{}", scan.value);
+        }
+    }
+
+    #[test]
+    fn wave11a_unicode_nested_json_splits_and_65k_latency() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+        let tok = format!("sk-proj-{}", "AbCdEfGhIjKlMnOpQrStUvWx01");
+        let tok_rev: String = tok.chars().rev().collect();
+        let fullwidth: String = tok
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 0xFEE0).unwrap())
+            .collect();
+
+        // Unicode normalization: combining marks, variation selectors, bidi, fullwidth, RLO+reverse.
+        for payload in [
+            "s\u{0300}k\u{0301}-proj-AbCdEfGhIjKlMnOpQrStUvWx01".to_owned(),
+            "s\u{FE00}k\u{E0100}-proj-AbCdEfGhIjKlMnOpQrStUvWx01".to_owned(),
+            "s\u{2066}k\u{2069}-proj\u{200E}-AbCdEfGhIjKlMnOpQrStUvWx01".to_owned(),
+            "s\u{2060}k\u{FEFF}-proj\u{E0041}-AbCdEfGhIjKlMnOpQrStUvWx01".to_owned(),
+            fullwidth.clone(),
+            format!("\u{202E}{tok_rev}"),
+            format!("note \u{202E}{tok_rev}\u{202C} end"),
+            "s\u{0301}k-proj-\r\n  AbCdEfGhIjKlMnOpQrStUvWx01".to_owned(),
+        ] {
+            let scan = redact_hook_tool_result(&json!(payload), Some("Bash"), keys, &dlp, false);
+            assert!(scan.modified, "{payload:?}");
+            let out = scan.value.as_str().unwrap();
+            assert!(
+                !out.contains("AbCdEfGhIjKlMnOpQrStUvWx01")
+                    && !out.contains("10xWvUtSrQpOnMlKjIhGfEdCbA")
+                    && !out.contains(&fullwidth),
+                "{payload:?} -> {out:?}"
+            );
+            assert!(out.contains("<redacted>"), "{out:?}");
+            assert!(
+                !redact_hook_tool_result(&scan.value, Some("Bash"), keys, &dlp, false).modified,
+                "not idempotent: {out:?}"
+            );
+        }
+        // Benign non-ASCII stays untouched.
+        for benign in ["café naïve résumé", "日本語テスト漢字！"] {
+            assert!(
+                !redact_hook_tool_result(&json!(benign), Some("Bash"), keys, &dlp, false).modified,
+                "corrupted {benign:?}"
+            );
+        }
+
+        // Mixed-type array split where first element already loosely matches.
+        let first17 = "ghp_1234567890123";
+        let last18 = "456789012345678901";
+        let mixed = json!([first17, 123, null, last18, "safe"]);
+        let mixed_scan = redact_hook_tool_result(&mixed, Some("Bash"), keys, &dlp, false);
+        assert!(mixed_scan.modified);
+        assert_eq!(
+            mixed_scan.value,
+            json!(["<redacted>", 123, null, "<redacted>", "safe"])
+        );
+
+        // Nested JSON object/array split as structured Value.
+        let nested = json!({
+            "a": "sk-proj-",
+            "b": {"c": "AbCdEfGhIj"},
+            "d": ["KlMnOpQrStUv"],
+            "n": 42,
+            "ok": "safe",
+        });
+        let nested_scan = redact_hook_tool_result(&nested, Some("Bash"), keys, &dlp, false);
+        assert!(nested_scan.modified);
+        assert!(json_same_shape(&nested, &nested_scan.value));
+        assert_eq!(nested_scan.value["a"], "<redacted>");
+        assert_eq!(nested_scan.value["b"]["c"], "<redacted>");
+        assert_eq!(nested_scan.value["d"][0], "<redacted>");
+        assert_eq!(nested_scan.value["n"], 42);
+        assert_eq!(nested_scan.value["ok"], "safe");
+
+        // Embedded compact, pretty, and prose-wrapped JSON stdout strings.
+        for stdout in [
+            serde_json::to_string(&nested).unwrap(),
+            serde_json::to_string_pretty(&nested).unwrap(),
+            format!("result: {}\ndone", serde_json::to_string(&nested).unwrap()),
+            serde_json::to_string(&mixed).unwrap(),
+            serde_json::to_string_pretty(&mixed).unwrap(),
+        ] {
+            let scan = redact_hook_tool_result(&json!(stdout), Some("Bash"), keys, &dlp, false);
+            assert!(scan.modified, "{stdout:?}");
+            let out = scan.value.as_str().unwrap();
+            assert!(!out.contains("AbCdEfGhIj"), "{out:?}");
+            assert!(!out.contains("KlMnOpQrStUv"), "{out:?}");
+            assert!(!out.contains(last18), "{out:?}");
+            assert!(out.contains("\"safe\""), "{out:?}");
+            assert!(
+                !redact_hook_tool_result(&scan.value, Some("Bash"), keys, &dlp, false).modified,
+                "not idempotent: {out:?}"
+            );
+        }
+
+        // R17-07: 65 KiB padding latency check.
+        let pad = "P".repeat(65_536);
+        for (input, expect_prefix) in [
+            (format!("X_OTHER={tok}{pad}"), "X_OTHER=<redacted>"),
+            (format!("API_TOKEN={tok}{pad}"), "API_TOKEN=<redacted>"),
+            (format!("API_TOKEN=<redacted>{pad}"), "API_TOKEN=<redacted>"),
+        ] {
+            let start = Instant::now();
+            let scan = redact_hook_tool_result(&json!(input), Some("Bash"), keys, &dlp, false);
+            let elapsed = start.elapsed();
+            let out = scan.value.as_str().unwrap();
+            assert!(!out.contains("AbCdEfGhIjKlMnOpQrStUvWx01"), "{out}");
+            assert!(out.starts_with(expect_prefix), "{out}");
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "unexpectedly slow ({elapsed:?}) on {} bytes",
+                input.len()
+            );
         }
     }
 }

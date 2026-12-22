@@ -202,8 +202,58 @@ fn remap_dow_number(token: &str) -> String {
     }
 }
 
+fn remap_dow_range(lo: u8, hi: u8, step: Option<&str>) -> String {
+    if lo > hi {
+        return match step {
+            Some(step) => format!("{lo}-{hi}/{step}"),
+            None => format!("{lo}-{hi}"),
+        };
+    }
+    if hi == 7 {
+        if lo == 0 {
+            return match step {
+                Some(step) => format!("1-7/{step}"),
+                None => "1-7".to_string(),
+            };
+        }
+        if lo == 7 {
+            return match step {
+                Some(step) => format!("1/{step}"),
+                None => "1".to_string(),
+            };
+        }
+        let range_part = if lo == 6 {
+            "7".to_string()
+        } else {
+            format!("{}-7", lo + 1)
+        };
+        return match step {
+            None => format!("{range_part},1"),
+            Some(step) => match step.parse::<u32>() {
+                Ok(step_num) if step_num > 0 => {
+                    let hits_sunday = u32::from(7 - lo).is_multiple_of(step_num);
+                    let stepped = format!("{}-7/{step}", lo + 1);
+                    if hits_sunday {
+                        format!("{stepped},1")
+                    } else {
+                        stepped
+                    }
+                }
+                _ => format!("{range_part}/{step}"),
+            },
+        };
+    }
+    let remapped = format!("{}-{}", lo + 1, hi + 1);
+    match step {
+        Some(step) => format!("{remapped}/{step}"),
+        None => remapped,
+    }
+}
+
 /// Rewrites every numeric token in the range/list portion of a day-of-week
-/// field to crate numbering (`0`/`7` -> `1`, `1..=6` -> `2..=7`), while
+/// field to crate numbering (`0`/`7` -> `1`, `1..=6` -> `2..=7`), remapping
+/// ranges ending in `7` (`0-7` -> `1-7`, `1-7` -> `2-7,1`, `5-7` -> `6-7,1`,
+/// `7-7` -> `1`) instead of collapsing `7` inside a range to `1`, while
 /// preserving step denominators after `/` verbatim (so `*/2` stays `*/2` and
 /// `*/0` stays `*/0` and is rejected).
 fn remap_dow_field_to_crate(field: &str) -> String {
@@ -214,6 +264,14 @@ fn remap_dow_field_to_crate(field: &str) -> String {
                 Some((base, step)) => (base, Some(step)),
                 None => (item, None),
             };
+            if let Some((lo_tok, hi_tok)) = base.split_once('-')
+                && !hi_tok.contains('-')
+                && let (Ok(lo), Ok(hi)) = (lo_tok.parse::<u8>(), hi_tok.parse::<u8>())
+                && lo <= 7
+                && hi <= 7
+            {
+                return remap_dow_range(lo, hi, step);
+            }
             let mut out = String::with_capacity(item.len());
             let mut token = String::new();
             for character in base.chars() {
@@ -581,46 +639,63 @@ pub struct CompiledRule {
     /// window dedup across entries/rules sharing the same window.
     pub cron_start: String,
     pub cron_end: String,
-    start: cron::Schedule,
-    end: cron::Schedule,
+    /// `None` indicates compilation failed on a gating rule (`Deny` /
+    /// `AllowOnly`); evaluation fails closed instead of dropping the rule and
+    /// widening access (`r33-sched-2`).
+    start: Option<cron::Schedule>,
+    end: Option<cron::Schedule>,
 }
 
 impl CompiledRule {
-    /// Parses both crons. Returns `None` when either expression is invalid —
-    /// unreachable for rules that passed `validate_config`, so callers treat
-    /// `None` defensively as "rule inactive" instead of panicking.
+    /// Parses both crons. Returns `None` for invalid `Pin` rules (reordering
+    /// cannot widen access), and retains invalid `Deny` / `AllowOnly` rules
+    /// with `start`/`end = None` so evaluation fails closed instead of
+    /// widening access.
     fn compile(rule: &ScheduleRule) -> Option<CompiledRule> {
-        let start = compile_standard_cron(&rule.cron_start).ok()?;
-        let end = compile_standard_cron(&rule.cron_end).ok()?;
-        Some(CompiledRule {
-            kind: rule.kind,
-            cron_start: rule.cron_start.clone(),
-            cron_end: rule.cron_end.clone(),
-            start,
-            end,
-        })
+        let start = compile_standard_cron(&rule.cron_start).ok();
+        let end = compile_standard_cron(&rule.cron_end).ok();
+        match (start, end) {
+            (Some(start), Some(end)) => Some(CompiledRule {
+                kind: rule.kind,
+                cron_start: rule.cron_start.clone(),
+                cron_end: rule.cron_end.clone(),
+                start: Some(start),
+                end: Some(end),
+            }),
+            _ => match rule.kind {
+                ScheduleRuleKind::Deny | ScheduleRuleKind::AllowOnly => {
+                    tracing::error!(
+                        kind = ?rule.kind,
+                        cron_start = %rule.cron_start,
+                        cron_end = %rule.cron_end,
+                        "retaining invalid provider schedule gating rule in fail-closed state"
+                    );
+                    Some(CompiledRule {
+                        kind: rule.kind,
+                        cron_start: rule.cron_start.clone(),
+                        cron_end: rule.cron_end.clone(),
+                        start: None,
+                        end: None,
+                    })
+                }
+                ScheduleRuleKind::Pin => {
+                    tracing::warn!(
+                        kind = ?rule.kind,
+                        cron_start = %rule.cron_start,
+                        cron_end = %rule.cron_end,
+                        "dropping invalid provider schedule pin rule during compilation"
+                    );
+                    None
+                }
+            },
+        }
     }
 
     fn compile_all(rules: &[ScheduleRule]) -> Vec<CompiledRule> {
         let mut compiled = Vec::with_capacity(rules.len());
         for rule in rules {
-            match CompiledRule::compile(rule) {
-                Some(entry) => compiled.push(entry),
-                None if rule.kind == ScheduleRuleKind::Deny => {
-                    tracing::error!(
-                        cron_start = %rule.cron_start,
-                        cron_end = %rule.cron_end,
-                        "dropping invalid provider schedule deny rule during compilation"
-                    );
-                }
-                None => {
-                    tracing::warn!(
-                        kind = ?rule.kind,
-                        cron_start = %rule.cron_start,
-                        cron_end = %rule.cron_end,
-                        "dropping invalid provider schedule rule during compilation"
-                    );
-                }
+            if let Some(entry) = CompiledRule::compile(rule) {
+                compiled.push(entry);
             }
         }
         compiled
@@ -654,6 +729,10 @@ impl CompiledBinding {
 pub struct CompiledSchedules {
     /// Resolved IANA timezone: config value, else [`local_timezone`].
     pub timezone: chrono_tz::Tz,
+    /// True when `config.timezone` was configured to an unparseable value;
+    /// gating rules (`Deny` / `AllowOnly`) fail closed without dropping
+    /// unscheduled providers (`r33-sched-2`).
+    invalid_timezone: bool,
     /// Global layer: account_ref → model → compiled rules.
     global: BTreeMap<String, BTreeMap<String, Vec<CompiledRule>>>,
     /// Binding layer keyed by the exact value carried on a resolved route
@@ -664,6 +743,10 @@ pub struct CompiledSchedules {
 
 impl CompiledSchedules {
     pub fn from_config(config: &ModelWardenConfig) -> Self {
+        let invalid_timezone = config
+            .timezone
+            .as_deref()
+            .is_some_and(|raw| chrono_tz::Tz::from_str(raw.trim()).is_err());
         let timezone = effective_timezone(config);
 
         let mut global = BTreeMap::new();
@@ -697,6 +780,7 @@ impl CompiledSchedules {
 
         CompiledSchedules {
             timezone,
+            invalid_timezone,
             global,
             bindings,
         }
@@ -736,7 +820,19 @@ impl RuleWindow {
 /// instants; 600,000 keeps every valid schedule exact while bounding CPU.
 const MAX_WINDOW_ITERATIONS: usize = 600_000;
 
-fn compute_window(rule: &CompiledRule, now_local: DateTime<chrono_tz::Tz>) -> Option<RuleWindow> {
+#[derive(Debug, Clone, Copy)]
+enum WindowLookup {
+    Found(RuleWindow),
+    Inactive,
+    Exhausted,
+}
+
+fn compute_window(
+    rule: &CompiledRule,
+    start_sched: &cron::Schedule,
+    end_sched: &cron::Schedule,
+    now_local: DateTime<chrono_tz::Tz>,
+) -> WindowLookup {
     // The cron iterator walks local wall time. Inside a repeated (fall-back)
     // hour it yields both offsets of each wall time before the next one
     // (02:00 CEST, 02:00 CET, 02:01 CEST, …), so its candidates are out of
@@ -746,13 +842,13 @@ fn compute_window(rule: &CompiledRule, now_local: DateTime<chrono_tz::Tz>) -> Op
     let shift = max_wall_clock_shift();
     let lower = now_local - Duration::days(SEARCH_BOUND_DAYS);
     let mut latest_start: Option<DateTime<chrono_tz::Tz>> = None;
-    for (iterations, candidate) in rule.start.after(&lower).enumerate() {
+    for (iterations, candidate) in start_sched.after(&lower).enumerate() {
         if iterations >= MAX_WINDOW_ITERATIONS {
             tracing::warn!(
                 cron_start = %rule.cron_start,
-                "provider schedule start search reached iteration cap"
+                "provider schedule start search reached iteration cap; failing closed"
             );
-            break;
+            return WindowLookup::Exhausted;
         }
         if candidate > now_local + shift {
             break;
@@ -761,19 +857,21 @@ fn compute_window(rule: &CompiledRule, now_local: DateTime<chrono_tz::Tz>) -> Op
             latest_start = Some(candidate);
         }
     }
-    let start = latest_start?;
+    let Some(start) = latest_start else {
+        return WindowLookup::Inactive;
+    };
     let upper = start + Duration::days(SEARCH_BOUND_DAYS);
     // `after(start)` skips wall times before the start's own, which for a
     // start in the first offset can still lie after it in the second offset;
     // begin one clock change earlier and keep only later instants.
     let mut end: Option<DateTime<chrono_tz::Tz>> = None;
-    for (iterations, candidate) in rule.end.after(&(start - shift)).enumerate() {
+    for (iterations, candidate) in end_sched.after(&(start - shift)).enumerate() {
         if iterations >= MAX_WINDOW_ITERATIONS {
             tracing::warn!(
                 cron_end = %rule.cron_end,
-                "provider schedule end search reached iteration cap"
+                "provider schedule end search reached iteration cap; failing closed"
             );
-            break;
+            return WindowLookup::Exhausted;
         }
         if candidate > end.unwrap_or(upper) + shift {
             break;
@@ -785,7 +883,7 @@ fn compute_window(rule: &CompiledRule, now_local: DateTime<chrono_tz::Tz>) -> Op
             end = Some(candidate);
         }
     }
-    Some(RuleWindow { start, end })
+    WindowLookup::Found(RuleWindow { start, end })
 }
 
 /// The largest jump any zone's wall clock makes at once (Antarctica/Troll
@@ -803,12 +901,13 @@ fn max_wall_clock_shift() -> Duration {
 /// because ambiguous local times require the existing iterator behavior.
 fn compute_identical_window_active(
     rule: &CompiledRule,
+    start_sched: &cron::Schedule,
     now_local: DateTime<chrono_tz::Tz>,
 ) -> bool {
     debug_assert_eq!(rule.cron_start, rule.cron_end);
     debug_assert_eq!(now_local.timezone(), chrono_tz::UTC);
     let lower = now_local - Duration::days(SEARCH_BOUND_DAYS);
-    rule.start
+    start_sched
         .after(&lower)
         .next()
         .is_some_and(|candidate| candidate <= now_local)
@@ -851,7 +950,7 @@ pub fn evaluate(
     now_local: DateTime<chrono_tz::Tz>,
 ) -> EvaluationOutcome {
     // Request-local window memoization keyed by rule identity (start, end).
-    let mut windows: HashMap<(String, String), Option<RuleWindow>> = HashMap::new();
+    let mut windows: HashMap<(String, String), WindowLookup> = HashMap::new();
     // Identical UTC start/end expressions need only establish whether one
     // match exists in the bounded past; cache that boolean separately rather
     // than constructing a synthetic latest-match RuleWindow. Non-UTC
@@ -859,15 +958,17 @@ pub fn evaluate(
     let mut identical_active: HashMap<String, bool> = HashMap::new();
 
     fn window_for(
-        windows: &mut HashMap<(String, String), Option<RuleWindow>>,
+        windows: &mut HashMap<(String, String), WindowLookup>,
         rule: &CompiledRule,
+        start_sched: &cron::Schedule,
+        end_sched: &cron::Schedule,
         now_local: DateTime<chrono_tz::Tz>,
-    ) -> Option<RuleWindow> {
+    ) -> WindowLookup {
         let key = (rule.cron_start.clone(), rule.cron_end.clone());
         if let Some(cached) = windows.get(&key) {
             return *cached;
         }
-        let computed = compute_window(rule, now_local);
+        let computed = compute_window(rule, start_sched, end_sched, now_local);
         windows.insert(key, computed);
         computed
     }
@@ -875,13 +976,14 @@ pub fn evaluate(
     fn identical_window_for(
         active: &mut HashMap<String, bool>,
         rule: &CompiledRule,
+        start_sched: &cron::Schedule,
         now_local: DateTime<chrono_tz::Tz>,
     ) -> bool {
         let key = rule.cron_start.clone();
         if let Some(cached) = active.get(&key) {
             return *cached;
         }
-        let computed = compute_identical_window_active(rule, now_local);
+        let computed = compute_identical_window_active(rule, start_sched, now_local);
         active.insert(key, computed);
         computed
     }
@@ -949,13 +1051,26 @@ pub fn evaluate(
         let mut allow_match = false;
         let mut pin_match = false;
         for rule in effective {
-            let active =
-                if rule.cron_start == rule.cron_end && now_local.timezone() == chrono_tz::UTC {
-                    identical_window_for(&mut identical_active, rule, now_local)
-                } else {
-                    window_for(&mut windows, rule, now_local)
-                        .is_some_and(|window| window.is_active(now_local))
-                };
+            let active = match (&rule.start, &rule.end) {
+                (Some(start_sched), Some(end_sched)) if !schedules.invalid_timezone => {
+                    if rule.cron_start == rule.cron_end && now_local.timezone() == chrono_tz::UTC {
+                        identical_window_for(&mut identical_active, rule, start_sched, now_local)
+                    } else {
+                        match window_for(&mut windows, rule, start_sched, end_sched, now_local) {
+                            WindowLookup::Found(window) => window.is_active(now_local),
+                            WindowLookup::Inactive => false,
+                            WindowLookup::Exhausted => match rule.kind {
+                                ScheduleRuleKind::Deny => true,
+                                ScheduleRuleKind::AllowOnly | ScheduleRuleKind::Pin => false,
+                            },
+                        }
+                    }
+                }
+                _ => match rule.kind {
+                    ScheduleRuleKind::Deny => true,
+                    ScheduleRuleKind::AllowOnly | ScheduleRuleKind::Pin => false,
+                },
+            };
             match rule.kind {
                 ScheduleRuleKind::Deny => denied |= active,
                 ScheduleRuleKind::AllowOnly => {
@@ -1394,6 +1509,7 @@ mod tests {
     ) -> CompiledSchedules {
         let mut schedules = CompiledSchedules {
             timezone,
+            invalid_timezone: false,
             global: BTreeMap::new(),
             bindings: BTreeMap::new(),
         };
@@ -1443,7 +1559,13 @@ mod tests {
     // deliberately produce only a handful of iterator candidates; the
     // every-minute performance test above remains the preserved native gate.
     fn legacy_active(rule: &CompiledRule, now_local: TestInstant) -> bool {
-        compute_window(rule, now_local).is_some_and(|window| window.is_active(now_local))
+        let (Some(start), Some(end)) = (&rule.start, &rule.end) else {
+            return rule.kind == ScheduleRuleKind::Deny;
+        };
+        matches!(
+            compute_window(rule, start, end, now_local),
+            WindowLookup::Found(window) if window.is_active(now_local)
+        )
     }
 
     #[test]
@@ -1453,12 +1575,13 @@ mod tests {
             let compiled =
                 CompiledRule::compile(&rule(ScheduleRuleKind::Deny, expression, expression))
                     .expect("identical sparse rule compiles");
+            let start = compiled.start.as_ref().unwrap();
             assert_eq!(
-                compute_identical_window_active(&compiled, now),
+                compute_identical_window_active(&compiled, start, now),
                 legacy_active(&compiled, now),
                 "shortcut differs for {expression}"
             );
-            assert!(compute_identical_window_active(&compiled, now));
+            assert!(compute_identical_window_active(&compiled, start, now));
         }
     }
 
@@ -1470,16 +1593,25 @@ mod tests {
         let lower_rule =
             CompiledRule::compile(&rule(ScheduleRuleKind::Deny, "0 12 29 2 *", "0 12 29 2 *"))
                 .expect("leap-day rule compiles");
-        assert!(!compute_identical_window_active(&lower_rule, at_lower));
+        let start = lower_rule.start.as_ref().unwrap();
+        assert!(!compute_identical_window_active(
+            &lower_rule,
+            start,
+            at_lower
+        ));
         assert_eq!(
-            compute_identical_window_active(&lower_rule, at_lower),
+            compute_identical_window_active(&lower_rule, start, at_lower),
             legacy_active(&lower_rule, at_lower)
         );
 
         let outside_bound = utc_at(2026, 8, 20, 12, 0);
-        assert!(!compute_identical_window_active(&lower_rule, outside_bound));
+        assert!(!compute_identical_window_active(
+            &lower_rule,
+            start,
+            outside_bound
+        ));
         assert_eq!(
-            compute_identical_window_active(&lower_rule, outside_bound),
+            compute_identical_window_active(&lower_rule, start, outside_bound),
             legacy_active(&lower_rule, outside_bound)
         );
     }
@@ -2130,8 +2262,9 @@ mod tests {
             "m",
             utc_at(2026, 8, 20, 12, 0),
         );
-        assert_eq!(eligible_priorities(&invalid_outcome), vec![2]);
-        assert!(invalid_outcome.time_excluded_entries.is_empty());
+        // Invalid gating rules fail closed rather than silently widening access (r33-sched-2).
+        assert!(invalid_outcome.ordered_eligible.is_empty());
+        assert_eq!(excluded_priorities(&invalid_outcome), vec![2]);
     }
 
     // --- Lookup-key resolution (canonical / glob fallback / account_ref) ---
@@ -2685,8 +2818,94 @@ mod tests {
         assert_eq!(remap_dow_field_to_crate("*/0"), "*/0");
         assert_eq!(remap_dow_field_to_crate("0-6/2"), "1-7/2");
         assert_eq!(remap_dow_field_to_crate("1-5/2,0,7"), "2-6/2,1,1");
+        assert_eq!(remap_dow_field_to_crate("0-7"), "1-7");
+        assert_eq!(remap_dow_field_to_crate("1-7"), "2-7,1");
+        assert_eq!(remap_dow_field_to_crate("5-7"), "6-7,1");
+        assert_eq!(remap_dow_field_to_crate("6-7"), "7,1");
+        assert_eq!(remap_dow_field_to_crate("0-5"), "1-6");
+        assert_eq!(remap_dow_field_to_crate("1-5"), "2-6");
+        assert_eq!(remap_dow_field_to_crate("7-7"), "1");
+        assert_eq!(remap_dow_field_to_crate("1-7/2"), "2-7/2,1");
+        assert_eq!(remap_dow_field_to_crate("2-7/2"), "3-7/2");
+        assert_eq!(remap_dow_field_to_crate("0-7/0"), "1-7/0");
+        assert_eq!(remap_dow_field_to_crate("7-7/0"), "1/0");
         assert!(validate_cron_expression("0 9 * * */2").is_ok());
         assert!(validate_cron_expression("0 9 * * */0").is_err());
+        assert!(validate_cron_expression("0 9 * * 0-7/0").is_err());
+        let all_days = compile_standard_cron("0 9 * * 0-7").expect("0-7 compiles");
+        assert!(all_days.includes(utc_at(2026, 8, 22, 9, 0))); // Saturday
+        assert!(all_days.includes(utc_at(2026, 8, 23, 9, 0))); // Sunday
+        let weekend = compile_standard_cron("0 9 * * 5-7").expect("5-7 compiles");
+        assert!(weekend.includes(utc_at(2026, 8, 21, 9, 0))); // Friday
+        assert!(weekend.includes(utc_at(2026, 8, 22, 9, 0))); // Saturday
+        assert!(weekend.includes(utc_at(2026, 8, 23, 9, 0))); // Sunday
+        assert!(!weekend.includes(utc_at(2026, 8, 24, 9, 0))); // Monday
+    }
+
+    #[test]
+    fn r33_sched_2_invalid_timezone_and_invalid_allow_only_fail_closed_without_dropping_unscheduled()
+     {
+        let raw = base_config_json(
+            r#",
+            "timezone": "Not/AZone",
+            "route": {
+                "r": [
+                    {
+                        "name": "scheduled-deny",
+                        "endpoint": "https://example.test/v1",
+                        "api_key": "k",
+                        "format": "openai",
+                        "priority": 1,
+                        "time_schedule": {"rules": [{"kind": "deny", "cron_start": "0 1 * * *", "cron_end": "0 2 * * *"}]}
+                    },
+                    {
+                        "name": "unscheduled",
+                        "endpoint": "https://example.test/v1",
+                        "api_key": "k",
+                        "format": "openai",
+                        "priority": 2
+                    }
+                ]
+            }"#,
+        );
+        let config: ModelWardenConfig = serde_json::from_str(&raw).unwrap();
+        let compiled = CompiledSchedules::from_config(&config);
+        let deny_binding = config.route["r"][0].time_schedule.clone().unwrap();
+        let entries = [
+            with_schedule(entry("scheduled-deny", None, "m", 1), deny_binding),
+            entry("unscheduled", None, "m", 2),
+        ];
+        let outcome = evaluate(
+            &entries,
+            &compiled,
+            Some("r"),
+            None,
+            "m",
+            utc_at(2026, 8, 20, 12, 0),
+        );
+        assert_eq!(eligible_names(&outcome), vec!["unscheduled"]);
+        assert_eq!(excluded_priorities(&outcome), vec![1]);
+
+        let invalid_allow = binding_schedule(
+            BindingScheduleMode::Inherit,
+            true,
+            vec![rule(ScheduleRuleKind::AllowOnly, "not cron", "0 5 * * *")],
+        );
+        let allow_schedules = compiled_with(chrono_tz::UTC, &[], &[]);
+        let allow_entries = [with_schedule(
+            entry("invalid-allow", None, "m", 1),
+            invalid_allow,
+        )];
+        let allow_outcome = evaluate(
+            &allow_entries,
+            &allow_schedules,
+            None,
+            None,
+            "m",
+            utc_at(2026, 8, 20, 12, 0),
+        );
+        assert!(allow_outcome.ordered_eligible.is_empty());
+        assert_eq!(excluded_priorities(&allow_outcome), vec![1]);
     }
 
     #[test]
