@@ -2029,7 +2029,7 @@ fn preserve_responses_terminal_reason(source: &Value, chat: &mut Value) {
             })
         });
     let preserved = match status {
-        Some("failed") => Some("failed"),
+        Some("failed" | "cancelled") => Some("failed"),
         Some("incomplete") => match reason {
             Some("content_filter" | "refusal") => Some("content_filter"),
             Some("pause_turn") => Some("pause_turn"),
@@ -2037,8 +2037,9 @@ fn preserve_responses_terminal_reason(source: &Value, chat: &mut Value) {
             Some("max_output_tokens") | None => Some("length"),
             Some(_) => Some("incomplete"),
         },
-        _ if has_refusal_block => Some("content_filter"),
-        _ => None,
+        Some("completed") | None if has_refusal_block => Some("content_filter"),
+        Some("completed") | None => None,
+        Some(_) => Some("incomplete"),
     };
     if let Some(finish_reason) = preserved
         && let Some(choice) = chat
@@ -4074,6 +4075,7 @@ fn messages_response_to_chat(value: Value, requested_model: &str) -> Result<Valu
         .cloned()
         .unwrap_or_default();
     let mut text = Vec::new();
+    let mut refusals = Vec::new();
     let mut reasoning = Vec::new();
     let mut thinking_blocks = Vec::new();
     let mut tool_calls = Vec::new();
@@ -4082,6 +4084,17 @@ fn messages_response_to_chat(value: Value, requested_model: &str) -> Result<Valu
             Some("text") => {
                 if let Some(value) = block.get("text").and_then(Value::as_str) {
                     text.push(value.to_string());
+                }
+            }
+            Some("refusal") => {
+                if let Some(value) = block
+                    .get("refusal")
+                    .or_else(|| block.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    refusals.push(value.to_string());
+                } else {
+                    refusals.push(String::new());
                 }
             }
             Some("thinking") => {
@@ -4117,6 +4130,7 @@ fn messages_response_to_chat(value: Value, requested_model: &str) -> Result<Valu
             _ => {}
         }
     }
+    let has_refusal_block = !refusals.is_empty();
     let finish_reason = match value.get("stop_reason").and_then(Value::as_str) {
         Some("tool_use") => "tool_calls",
         Some("max_tokens") => "length",
@@ -4124,10 +4138,20 @@ fn messages_response_to_chat(value: Value, requested_model: &str) -> Result<Valu
         Some("pause_turn") => "pause_turn",
         Some("incomplete") => "incomplete",
         Some("failed") => "failed",
-        _ if !tool_calls.is_empty() => "tool_calls",
-        _ => "stop",
+        Some("end_turn" | "stop_sequence") | None if has_refusal_block => "content_filter",
+        Some("end_turn" | "stop_sequence") | None if !tool_calls.is_empty() => "tool_calls",
+        Some("end_turn" | "stop_sequence") | None => "stop",
+        Some(_) => "incomplete",
     };
     let mut message = json!({"role": "assistant", "content": text.join("")});
+    if has_refusal_block {
+        let joined = refusals
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        message["refusal"] = json!(joined);
+    }
     if !reasoning.is_empty() {
         message["reasoning_content"] = json!(reasoning.join("\n"));
     }
@@ -4229,6 +4253,16 @@ fn chat_response_to_messages(value: Value, requested_model: &str) -> Result<Valu
     if !text.is_empty() {
         content.push(json!({"type": "text", "text": text}));
     }
+    let refusal_text = message
+        .get("refusal")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if let Some(refusal) = refusal_text {
+        content.push(json!({"type": "refusal", "refusal": refusal}));
+    }
+    let has_refusal = message
+        .get("refusal")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()));
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
         for tool_call in tool_calls {
             let function = tool_call.get("function").unwrap_or(&Value::Null);
@@ -4283,13 +4317,15 @@ fn chat_response_to_messages(value: Value, requested_model: &str) -> Result<Valu
         "model": value.get("model").cloned().unwrap_or_else(|| json!(requested_model)),
         "content": content,
         "stop_reason": match finish {
-            Some("tool_calls") => "tool_use",
+            Some("tool_calls" | "function_call") => "tool_use",
             Some("length") => "max_tokens",
-            Some("content_filter" | "refusal") => "refusal",
+            Some("content_filter" | "refusal" | "sensitive") => "refusal",
             Some("pause_turn") => "pause_turn",
             Some("incomplete") => "incomplete",
-            Some("failed") => "failed",
-            _ => "end_turn",
+            Some("failed" | "network_error" | "error") => "failed",
+            Some("stop" | "stop_sequence") | None if has_refusal => "refusal",
+            Some("stop" | "stop_sequence") | None => "end_turn",
+            Some(_) => "incomplete",
         },
         "stop_sequence": Value::Null,
         "usage": mapped_usage
@@ -4319,13 +4355,27 @@ fn chat_response_to_responses(
         output.push(json!({"id":"reasoning_modelwarden","type":"reasoning","summary":[{"type":"summary_text","text":thinking}]}));
     }
     let text = content_as_text(message.get("content").unwrap_or(&Value::Null));
+    let refusal = message
+        .get("refusal")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let has_refusal = message
+        .get("refusal")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()));
+    let mut msg_parts = Vec::new();
     if !text.is_empty() {
+        msg_parts.push(json!({"type": "output_text", "text": text, "annotations": []}));
+    }
+    if let Some(refusal_text) = refusal {
+        msg_parts.push(json!({"type": "refusal", "refusal": refusal_text}));
+    }
+    if !msg_parts.is_empty() {
         output.push(json!({
             "id": "msg_modelwarden",
             "type": "message",
-            "status": "completed",
+            "status": if has_refusal { "incomplete" } else { "completed" },
             "role": "assistant",
-            "content": [{"type": "output_text", "text": text, "annotations": []}],
+            "content": msg_parts,
         }));
     }
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
@@ -4367,19 +4417,25 @@ fn chat_response_to_responses(
             Some(json!({"reason": "max_output_tokens"})),
             None,
         ),
-        Some("content_filter" | "refusal") => (
+        Some("content_filter" | "refusal" | "sensitive") => (
             "incomplete",
             Some(json!({"reason": "content_filter"})),
             None,
         ),
         Some("pause_turn") => ("incomplete", Some(json!({"reason": "pause_turn"})), None),
         Some("incomplete") => ("incomplete", Some(json!({"reason": "incomplete"})), None),
-        Some("failed") => (
+        Some("failed" | "network_error" | "error") => (
             "failed",
             None,
             Some(json!({"code": "upstream_failed", "message": "upstream response failed"})),
         ),
-        _ => ("completed", None, None),
+        Some("stop" | "tool_calls" | "function_call") | None if has_refusal => (
+            "incomplete",
+            Some(json!({"reason": "content_filter"})),
+            None,
+        ),
+        Some("stop" | "tool_calls" | "function_call") | None => ("completed", None, None),
+        Some(_) => ("incomplete", Some(json!({"reason": "incomplete"})), None),
     };
     let mut response = json!({
         "id": value.get("id").cloned().unwrap_or_else(|| json!("resp_modelwarden")),
@@ -4406,6 +4462,7 @@ fn collapse_chat_sse(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut model = None;
     let mut created = None;
     let mut content = String::new();
+    let mut refusal_content = String::new();
     let mut reasoning_content = String::new();
     let mut thinking_blocks: Vec<Value> = Vec::new();
     let mut finish_reason = None;
@@ -4444,6 +4501,9 @@ fn collapse_chat_sse(body: &[u8]) -> Result<Vec<u8>, String> {
         if let Some(text) = delta.get("content").and_then(Value::as_str) {
             content.push_str(text);
         }
+        if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+            refusal_content.push_str(refusal);
+        }
         if let Some(chunks) = delta.get("tool_calls").and_then(Value::as_array) {
             for tool_chunk in chunks {
                 let index = tool_chunk.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -4475,6 +4535,9 @@ fn collapse_chat_sse(body: &[u8]) -> Result<Vec<u8>, String> {
         return Ok(body.to_vec());
     }
     let mut message = json!({"role": "assistant", "content": content});
+    if !refusal_content.is_empty() {
+        message["refusal"] = json!(refusal_content);
+    }
     if !reasoning_content.is_empty() {
         message["reasoning_content"] = json!(reasoning_content);
     }
@@ -4487,6 +4550,7 @@ fn collapse_chat_sse(body: &[u8]) -> Result<Vec<u8>, String> {
         }
         message["tool_calls"] = Value::Array(tool_calls.into_values().collect());
     }
+    let has_refusal = !refusal_content.is_empty();
     let mut response = json!({
         "id": id.unwrap_or_else(|| json!("chatcmpl-modelwarden")),
         "object": "chat.completion",
@@ -4495,7 +4559,7 @@ fn collapse_chat_sse(body: &[u8]) -> Result<Vec<u8>, String> {
         "choices": [{
             "index": 0,
             "message": message,
-            "finish_reason": finish_reason.unwrap_or_else(|| json!(if tool_calls_is_present(&message) { "tool_calls" } else { "stop" })),
+            "finish_reason": finish_reason.unwrap_or_else(|| json!(if has_refusal { "content_filter" } else if tool_calls_is_present(&message) { "tool_calls" } else { "stop" })),
         }],
     });
     if let Some(usage) = usage {
@@ -4710,6 +4774,19 @@ fn encode_chat_sse(value: &Value) -> Result<Vec<u8>, String> {
             }),
         )?;
     }
+    let refusal = message
+        .get("refusal")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if let Some(refusal_text) = refusal {
+        push_sse_data(
+            &mut events,
+            &json!({
+                "id": base["id"], "object": base["object"], "created": base["created"], "model": base["model"],
+                "choices": [{"index": 0, "delta": {"refusal": refusal_text}, "finish_reason": Value::Null}],
+            }),
+        )?;
+    }
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
         let chunks = tool_calls
             .iter()
@@ -4736,11 +4813,16 @@ fn encode_chat_sse(value: &Value) -> Result<Vec<u8>, String> {
             }),
         )?;
     }
+    let default_finish = if refusal.is_some() {
+        json!("content_filter")
+    } else {
+        json!("stop")
+    };
     push_sse_data(
         &mut events,
         &json!({
             "id": base["id"], "object": base["object"], "created": base["created"], "model": base["model"],
-            "choices": [{"index": 0, "delta": {}, "finish_reason": choice.get("finish_reason").cloned().unwrap_or_else(|| json!("stop"))}],
+            "choices": [{"index": 0, "delta": {}, "finish_reason": choice.get("finish_reason").filter(|v| !v.is_null()).cloned().unwrap_or(default_finish)}],
             "usage": value.get("usage").cloned().unwrap_or(Value::Null),
         }),
     )?;
@@ -4785,7 +4867,28 @@ fn encode_responses_sse(value: &Value) -> Result<Vec<u8>, String> {
                     .flatten()
                     .enumerate()
                 {
-                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    if block.get("type").and_then(Value::as_str) == Some("refusal")
+                        && let Some(refusal) = block.get("refusal").and_then(Value::as_str)
+                    {
+                        push_named_sse(
+                            &mut events,
+                            "response.refusal.delta",
+                            &json!({
+                                "type": "response.refusal.delta", "output_index": index,
+                                "content_index": content_index, "delta": refusal,
+                                "item_id": item.get("id").cloned().unwrap_or(Value::Null),
+                            }),
+                        )?;
+                        push_named_sse(
+                            &mut events,
+                            "response.refusal.done",
+                            &json!({
+                                "type": "response.refusal.done", "output_index": index,
+                                "content_index": content_index, "refusal": refusal,
+                                "item_id": item.get("id").cloned().unwrap_or(Value::Null),
+                            }),
+                        )?;
+                    } else if let Some(text) = block.get("text").and_then(Value::as_str) {
                         push_named_sse(
                             &mut events,
                             "response.output_text.delta",
@@ -4834,10 +4937,28 @@ fn encode_responses_sse(value: &Value) -> Result<Vec<u8>, String> {
             &json!({"type": "response.output_item.done", "output_index": index, "item": item}),
         )?;
     }
+    let output_has_refusal = value
+        .get("output")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("message")
+                    && item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part.get("type").and_then(Value::as_str) == Some("refusal")
+                            })
+                        })
+            })
+        });
     let terminal_event = match value.get("status").and_then(Value::as_str) {
         Some("incomplete") => "response.incomplete",
-        Some("failed") => "response.failed",
-        _ => "response.completed",
+        Some("failed" | "cancelled") => "response.failed",
+        Some("completed") | None if output_has_refusal => "response.incomplete",
+        Some("completed") | None => "response.completed",
+        Some(_) => "response.incomplete",
     };
     push_named_sse(
         &mut events,
@@ -4931,13 +5052,26 @@ fn encode_messages_sse(value: &Value) -> Result<Vec<u8>, String> {
             &json!({"type": "content_block_stop", "index": index}),
         )?;
     }
+    let has_refusal_block = value
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("refusal"))
+        });
+    let default_stop = if has_refusal_block {
+        json!("refusal")
+    } else {
+        json!("end_turn")
+    };
     push_named_sse(
         &mut events,
         "message_delta",
         &json!({
             "type": "message_delta",
             "delta": {
-                "stop_reason": value.get("stop_reason").cloned().unwrap_or_else(|| json!("end_turn")),
+                "stop_reason": value.get("stop_reason").filter(|v| !v.is_null()).cloned().unwrap_or(default_stop),
                 "stop_sequence": value.get("stop_sequence").cloned().unwrap_or(Value::Null),
             },
             "usage": value.get("usage").cloned().unwrap_or_else(|| json!({"output_tokens": 0})),
@@ -10897,5 +11031,159 @@ mod responses_input_history_tests {
                 "{kind} response block must not flatten silently to function"
             );
         }
+    }
+
+    #[test]
+    fn r19_m3_buffered_refusals_and_unknown_terminal_reasons_preserve_state() {
+        // 1. Empty-content refusal stays refusal across Messages -> Chat -> Responses -> SSE.
+        let empty_msg_refusal = json!({
+            "id": "msg_ref",
+            "type": "message",
+            "role": "assistant",
+            "model": "m",
+            "content": [],
+            "stop_reason": "refusal",
+            "usage": {"input_tokens": 2, "output_tokens": 1}
+        });
+        let chat = convert_response(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+            empty_msg_refusal.clone(),
+            "m",
+        )
+        .unwrap();
+        assert_eq!(chat["choices"][0]["finish_reason"], "content_filter");
+
+        let resp = convert_response(
+            WireProtocol::Messages,
+            WireProtocol::Responses,
+            empty_msg_refusal,
+            "m",
+        )
+        .unwrap();
+        assert_eq!(resp["status"], "incomplete");
+        assert_eq!(resp["incomplete_details"]["reason"], "content_filter");
+        let resp_sse = String::from_utf8(encode_responses_sse(&resp).unwrap()).unwrap();
+        assert!(resp_sse.contains("event: response.incomplete"));
+        assert!(!resp_sse.contains("event: response.completed"));
+
+        // 2. Refusal payload survives Chat -> Messages -> Chat -> Responses + SSE.
+        let chat_refusal = json!({
+            "id": "chatcmpl-ref",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": null, "refusal": "Policy refusal"},
+                "finish_reason": "stop"
+            }]
+        });
+        let msg = convert_response(
+            WireProtocol::ChatCompletions,
+            WireProtocol::Messages,
+            chat_refusal.clone(),
+            "m",
+        )
+        .unwrap();
+        assert_eq!(msg["stop_reason"], "refusal");
+        assert_eq!(msg["content"][0]["type"], "refusal");
+        assert_eq!(msg["content"][0]["refusal"], "Policy refusal");
+        let msg_sse = String::from_utf8(encode_messages_sse(&msg).unwrap()).unwrap();
+        assert!(msg_sse.contains("Policy refusal"));
+        assert!(msg_sse.contains("\"stop_reason\":\"refusal\""));
+
+        let back_to_chat = convert_response(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+            msg,
+            "m",
+        )
+        .unwrap();
+        assert_eq!(
+            back_to_chat["choices"][0]["finish_reason"],
+            "content_filter"
+        );
+        assert_eq!(
+            back_to_chat["choices"][0]["message"]["refusal"],
+            "Policy refusal"
+        );
+
+        let to_resp = convert_response(
+            WireProtocol::ChatCompletions,
+            WireProtocol::Responses,
+            chat_refusal.clone(),
+            "m",
+        )
+        .unwrap();
+        assert_eq!(to_resp["status"], "incomplete");
+        assert_eq!(to_resp["incomplete_details"]["reason"], "content_filter");
+        assert_eq!(to_resp["output"][0]["content"][0]["type"], "refusal");
+        assert_eq!(
+            to_resp["output"][0]["content"][0]["refusal"],
+            "Policy refusal"
+        );
+        let resp_sse = String::from_utf8(encode_responses_sse(&to_resp).unwrap()).unwrap();
+        assert!(resp_sse.contains("event: response.refusal.done"));
+        assert!(resp_sse.contains("Policy refusal"));
+        assert!(resp_sse.contains("event: response.incomplete"));
+
+        // 3. Unknown terminal reasons fail closed to incomplete across all directions.
+        let unknown_chat = json!({
+            "id": "chatcmpl-unk",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "mystery"}]
+        });
+        assert_eq!(
+            convert_response(
+                WireProtocol::ChatCompletions,
+                WireProtocol::Messages,
+                unknown_chat.clone(),
+                "m"
+            )
+            .unwrap()["stop_reason"],
+            "incomplete"
+        );
+        assert_eq!(
+            convert_response(
+                WireProtocol::ChatCompletions,
+                WireProtocol::Responses,
+                unknown_chat,
+                "m"
+            )
+            .unwrap()["status"],
+            "incomplete"
+        );
+        let unknown_msg = json!({
+            "id": "msg_unk",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "stop_reason": "mystery"
+        });
+        assert_eq!(
+            convert_response(
+                WireProtocol::Messages,
+                WireProtocol::ChatCompletions,
+                unknown_msg,
+                "m"
+            )
+            .unwrap()["choices"][0]["finish_reason"],
+            "incomplete"
+        );
+        let unknown_resp = json!({
+            "id": "resp_unk",
+            "status": "mystery_status",
+            "output": []
+        });
+        assert_eq!(
+            convert_response(
+                WireProtocol::Responses,
+                WireProtocol::ChatCompletions,
+                unknown_resp,
+                "m"
+            )
+            .unwrap()["choices"][0]["finish_reason"],
+            "incomplete"
+        );
     }
 }

@@ -3773,6 +3773,20 @@ impl ResponsesSseAccumulator {
                     self.final_response = Some(response.clone());
                 }
             }
+            Some("response.failed") => {
+                if let Some(mut response) = value.get("response").cloned() {
+                    if response.get("status").is_none() {
+                        response["status"] = json!("failed");
+                    }
+                    self.final_response = Some(response);
+                } else {
+                    self.final_response = Some(json!({
+                        "status": "failed",
+                        "output": [],
+                        "error": value.get("error").cloned().unwrap_or_else(|| json!({"code": "upstream_failed", "message": "upstream response failed"})),
+                    }));
+                }
+            }
             Some("response.output_item.added") => {
                 if let Some(item) = value.get("item") {
                     self.output
@@ -3791,6 +3805,12 @@ impl ResponsesSseAccumulator {
             }
             Some("response.output_text.done") => {
                 self.set_text_done(value);
+            }
+            Some("response.refusal.delta") => {
+                self.append_refusal_delta(value);
+            }
+            Some("response.refusal.done") => {
+                self.set_refusal_done(value);
             }
             Some("response.function_call_arguments.delta") => {
                 self.append_arguments_delta(value);
@@ -3855,6 +3875,66 @@ impl ResponsesSseAccumulator {
             .and_then(Value::as_object_mut)
         {
             block.insert("text".into(), json!(text));
+        }
+    }
+
+    fn append_refusal_delta(&mut self, value: &Value) {
+        let delta = value.get("delta").and_then(Value::as_str).unwrap_or("");
+        if delta.is_empty() {
+            return;
+        }
+        let output_index = responses_output_index(value);
+        let content_index = value
+            .get("content_index")
+            .and_then(Value::as_u64)
+            .map(|index| index as usize)
+            .unwrap_or(0);
+        let item = self
+            .output
+            .entry(output_index)
+            .or_insert_with(responses_message_item);
+        let content = ensure_message_content(item);
+        while content.len() <= content_index {
+            content.push(json!({"type": "refusal", "refusal": ""}));
+        }
+        if let Some(block) = content
+            .get_mut(content_index)
+            .and_then(Value::as_object_mut)
+        {
+            block.insert("type".into(), json!("refusal"));
+            match block.get_mut("refusal") {
+                Some(Value::String(text)) => text.push_str(delta),
+                _ => {
+                    block.insert("refusal".into(), json!(delta));
+                }
+            }
+        }
+    }
+
+    fn set_refusal_done(&mut self, value: &Value) {
+        let Some(refusal) = value.get("refusal").and_then(Value::as_str) else {
+            return;
+        };
+        let output_index = responses_output_index(value);
+        let content_index = value
+            .get("content_index")
+            .and_then(Value::as_u64)
+            .map(|index| index as usize)
+            .unwrap_or(0);
+        let item = self
+            .output
+            .entry(output_index)
+            .or_insert_with(responses_message_item);
+        let content = ensure_message_content(item);
+        while content.len() <= content_index {
+            content.push(json!({"type": "refusal", "refusal": ""}));
+        }
+        if let Some(block) = content
+            .get_mut(content_index)
+            .and_then(Value::as_object_mut)
+        {
+            block.insert("type".into(), json!("refusal"));
+            block.insert("refusal".into(), json!(refusal));
         }
     }
 
@@ -5201,21 +5281,50 @@ fn usage_token_value(usage: &serde_json::Value, keys: &[&str]) -> Option<u32> {
         .and_then(|value| u32::try_from(value).ok())
 }
 
+fn responses_output_refusals(value: &Value) -> Vec<String> {
+    let Some(output) = value.get("output").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut refusals = Vec::new();
+    for item in output {
+        if item.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(content) = item.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in content {
+            if part.get("type").and_then(Value::as_str) == Some("refusal") {
+                let text = part
+                    .get("refusal")
+                    .or_else(|| part.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                refusals.push(text.to_string());
+            }
+        }
+    }
+    refusals
+}
+
 pub(crate) fn responses_chat_finish_reason(value: &Value, emitted_tool: bool) -> &'static str {
-    if emitted_tool {
-        "tool_calls"
-    } else if value.get("status").and_then(Value::as_str) == Some("incomplete") {
-        if value
+    let has_refusal_block = !responses_output_refusals(value).is_empty();
+    match value.get("status").and_then(Value::as_str) {
+        Some("failed" | "cancelled") => "failed",
+        Some("incomplete") => match value
             .pointer("/incomplete_details/reason")
             .and_then(Value::as_str)
-            == Some("content_filter")
         {
-            "content_filter"
-        } else {
-            "length"
-        }
-    } else {
-        "stop"
+            Some("content_filter" | "refusal") => "content_filter",
+            Some("pause_turn") => "pause_turn",
+            Some("incomplete") => "incomplete",
+            Some("max_output_tokens") | None => "length",
+            Some(_) => "incomplete",
+        },
+        Some("completed") | None if has_refusal_block => "content_filter",
+        Some("completed") | None if emitted_tool => "tool_calls",
+        Some("completed") | None => "stop",
+        Some(_) => "incomplete",
     }
 }
 
@@ -5234,6 +5343,7 @@ pub(crate) fn responses_value_to_chat_completion(value: &Value, requested_model:
         .and_then(Value::as_i64)
         .unwrap_or_else(current_unix_time);
     let (content, reasoning, tool_calls) = responses_output_to_chat_message_parts(value);
+    let refusals = responses_output_refusals(value);
     let finish_reason = responses_chat_finish_reason(value, !tool_calls.is_empty());
 
     let mut message = Map::new();
@@ -5242,6 +5352,14 @@ pub(crate) fn responses_value_to_chat_completion(value: &Value, requested_model:
         message.insert("content".into(), Value::Null);
     } else {
         message.insert("content".into(), json!(content));
+    }
+    if !refusals.is_empty() {
+        let joined = refusals
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        message.insert("refusal".into(), json!(joined));
     }
     if !reasoning.is_empty() {
         message.insert("reasoning_content".into(), json!(reasoning));
@@ -7782,13 +7900,51 @@ pub(crate) fn validate_session_header_strict(headers: &HeaderMap) -> Result<(), 
     Ok(())
 }
 
-/// EC-1: derive the request rate-limit bucket key from the authenticated
-/// client/API-key hash and peer IP, never from attacker-minted per-request
-/// `request_id`/`id` body fields or untrusted session headers.
-pub(crate) fn rate_limit_bucket_key(
-    headers: &HeaderMap,
-    remote_peer_ip: Option<std::net::IpAddr>,
-) -> String {
+/// Validate request-body session/id fields (`id`, `request_id`,
+/// `client_metadata.session_id`, `client_metadata.thread_id`) strictly at the
+/// API boundary (EC-1). Absent and `null` fields are allowed; any
+/// present string failing [`valid_native_session_str`] is rejected with `Err`.
+pub(crate) fn validate_request_body_session_ids(
+    body: &serde_json::Value,
+) -> Result<(), &'static str> {
+    let Some(obj) = body.as_object() else {
+        return Ok(());
+    };
+    for (field, err) in [
+        ("id", "Invalid id field value"),
+        ("request_id", "Invalid request_id field value"),
+    ] {
+        if let Some(raw) = obj.get(field).and_then(serde_json::Value::as_str)
+            && valid_native_session_str(raw).is_none()
+        {
+            return Err(err);
+        }
+    }
+    if let Some(meta) = obj
+        .get("client_metadata")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (field, err) in [
+            (
+                "session_id",
+                "Invalid client_metadata.session_id field value",
+            ),
+            ("thread_id", "Invalid client_metadata.thread_id field value"),
+        ] {
+            if let Some(raw) = meta.get(field).and_then(serde_json::Value::as_str)
+                && valid_native_session_str(raw).is_none()
+            {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Derive a non-secret, fixed-width fingerprint for the presented API/client
+/// key (`key:<16 hex>` or `keyless`), shared by rate-limit bucketing and
+/// HTTP tool-definition drift LRU namespacing (R19-L-2).
+pub(crate) fn authenticated_principal_key(headers: &HeaderMap) -> String {
     let presented_key = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -7800,13 +7956,23 @@ pub(crate) fn rate_limit_bucket_key(
                 .and_then(|v| v.to_str().ok())
         })
         .filter(|v| !v.is_empty());
-    let key_part = match presented_key {
+    match presented_key {
         Some(key) => {
             let digest = crate::auth::sha256_hex(key.as_bytes());
             format!("key:{}", &digest[..16])
         }
         None => "keyless".to_string(),
-    };
+    }
+}
+
+/// EC-1: derive the request rate-limit bucket key from the authenticated
+/// client/API-key hash and peer IP, never from attacker-minted per-request
+/// `request_id`/`id` body fields or untrusted session headers.
+pub(crate) fn rate_limit_bucket_key(
+    headers: &HeaderMap,
+    remote_peer_ip: Option<std::net::IpAddr>,
+) -> String {
+    let key_part = authenticated_principal_key(headers);
     let peer_part = remote_peer_ip
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "local".to_string());
@@ -16362,6 +16528,86 @@ mod session_header_validation_tests {
         let scrubbed = redact_client_identity(&id, &["custom_tok".into()]);
         assert!(!scrubbed.cwd.unwrap().contains("supersecret"));
         assert!(!scrubbed.terminal_name.unwrap().contains("supersecret"));
+    }
+
+    #[test]
+    fn ec1_validate_request_body_session_ids_rejects_unsafe_values() {
+        use super::validate_request_body_session_ids;
+
+        // Absent / null / valid ASCII ids are accepted.
+        assert!(validate_request_body_session_ids(&json!({})).is_ok());
+        assert!(
+            validate_request_body_session_ids(&json!({"id": null, "request_id": null})).is_ok()
+        );
+        assert!(
+            validate_request_body_session_ids(&json!({
+                "id": "chatcmpl-abc_1.2:ok",
+                "request_id": "resp_1",
+                "client_metadata": {
+                    "session_id": "sess-1",
+                    "thread_id": "thread:2"
+                }
+            }))
+            .is_ok()
+        );
+
+        let oversized = "x".repeat(MAX_NATIVE_SESSION_ID_BYTES + 1);
+        for bad in [
+            "",
+            "../bad/",
+            "a/b",
+            "bad\nid",
+            "has space",
+            oversized.as_str(),
+        ] {
+            assert!(validate_request_body_session_ids(&json!({"id": bad})).is_err());
+            assert!(validate_request_body_session_ids(&json!({"request_id": bad})).is_err());
+            assert!(
+                validate_request_body_session_ids(&json!({"client_metadata": {"session_id": bad}}))
+                    .is_err()
+            );
+            assert!(
+                validate_request_body_session_ids(&json!({"client_metadata": {"thread_id": bad}}))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn r19_m3_responses_value_to_chat_preserves_refusals_and_unknown_status() {
+        use super::{responses_chat_finish_reason, responses_value_to_chat_completion};
+
+        let refusal_resp = json!({
+            "id": "resp_refusal",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "refusal", "refusal": "cannot comply"}]
+            }]
+        });
+        let chat = responses_value_to_chat_completion(&refusal_resp, "m");
+        assert_eq!(chat["choices"][0]["finish_reason"], "content_filter");
+        assert_eq!(chat["choices"][0]["message"]["refusal"], "cannot comply");
+
+        let empty_refusal = json!({
+            "id": "resp_empty_refusal",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "refusal"},
+            "output": []
+        });
+        assert_eq!(
+            responses_chat_finish_reason(&empty_refusal, false),
+            "content_filter"
+        );
+        assert_eq!(
+            responses_chat_finish_reason(&json!({"status": "failed"}), false),
+            "failed"
+        );
+        assert_eq!(
+            responses_chat_finish_reason(&json!({"status": "mystery_status"}), false),
+            "incomplete"
+        );
     }
 
     #[test]

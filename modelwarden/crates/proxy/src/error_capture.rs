@@ -355,6 +355,11 @@ impl<S: Subscriber> Layer<S> for ErrorCaptureLayer {
             .remove("message")
             .and_then(|value| value.as_str().map(str::to_owned))
             .unwrap_or_else(|| metadata.name().to_owned());
+        if fields.1 > 0 {
+            fields
+                .0
+                .insert("dropped_fields_count".into(), fields.1.into());
+        }
         fields.0.insert("module".into(), metadata.target().into());
         fields
             .0
@@ -381,11 +386,12 @@ impl<S: Subscriber> Layer<S> for ErrorCaptureLayer {
 }
 
 #[derive(Default)]
-struct Fields(serde_json::Map<String, serde_json::Value>);
+struct Fields(serde_json::Map<String, serde_json::Value>, usize);
 
 impl Visit for Fields {
     fn record_str(&mut self, field: &Field, value: &str) {
         if self.0.len() >= 16 {
+            self.1 = self.1.saturating_add(1);
             return;
         }
         let mut end = value.len().min(2048);
@@ -1495,6 +1501,51 @@ mod tests {
         assert!(
             groups.iter().all(|group| group.count == 2),
             "every secret pair must collapse to count=2, got: {groups:?}"
+        );
+    }
+
+    #[test]
+    fn r36_a2_fields_record_str_tracks_dropped_field_count_past_16() {
+        use tracing::field::Visit;
+        use tracing_subscriber::prelude::*;
+
+        #[derive(Clone)]
+        struct Probe(std::sync::Arc<std::sync::Mutex<Option<Fields>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Probe {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let mut f = Fields::default();
+                struct Repeat<'a>(&'a mut Fields);
+                impl Visit for Repeat<'_> {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        _value: &dyn std::fmt::Debug,
+                    ) {
+                        for k in 0..16 {
+                            self.0.0.insert(format!("k{k}"), "v".into());
+                        }
+                        self.0.record_str(field, "overflow-1");
+                        self.0.record_str(field, "overflow-2");
+                    }
+                }
+                event.record(&mut Repeat(&mut f));
+                *self.0.lock().unwrap() = Some(f);
+            }
+        }
+        let probe = Probe(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let subscriber = tracing_subscriber::registry().with(probe.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!("cap-test");
+        });
+        let seen = probe.0.lock().unwrap().take().unwrap();
+        assert_eq!(seen.0.len(), 16);
+        assert_eq!(
+            seen.1, 2,
+            "expected dropped_fields_count == 2 when 2 fields exceed the 16-field cap"
         );
     }
 }

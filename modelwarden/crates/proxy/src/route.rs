@@ -384,6 +384,76 @@ impl ImageBypassLedger {
         }
         true
     }
+
+    pub(crate) fn try_engage_guard(
+        &self,
+        route_key: &str,
+        now: std::time::Instant,
+        window_secs: u64,
+    ) -> Option<ImageBypassGuard> {
+        let engagement = self.try_engage(route_key, now, window_secs)?;
+        Some(ImageBypassGuard::new(self.clone(), engagement))
+    }
+}
+
+/// RAII guard for a per-route D3 cooldown-bypass slot. Refunds the engagement
+/// automatically on `Drop` unless marked dispatched (directly or via the bound
+/// dispatch flag), guaranteeing zero-dispatch early exits cannot consume the
+/// route's cooldown-bypass budget.
+#[derive(Debug)]
+pub(crate) struct ImageBypassGuard {
+    ledger: ImageBypassLedger,
+    engagement: Option<ImageBypassEngagement>,
+    dispatched: bool,
+    dispatched_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl ImageBypassGuard {
+    pub(crate) fn new(ledger: ImageBypassLedger, engagement: ImageBypassEngagement) -> Self {
+        Self {
+            ledger,
+            engagement: Some(engagement),
+            dispatched: false,
+            dispatched_flag: None,
+        }
+    }
+
+    pub(crate) fn bind_dispatched_flag(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.dispatched_flag = Some(flag);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_dispatched(&mut self) {
+        self.dispatched = true;
+    }
+
+    fn was_dispatched(&self) -> bool {
+        self.dispatched
+            || self
+                .dispatched_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refund_if_undispatched(&mut self) -> bool {
+        if self.was_dispatched() {
+            return false;
+        }
+        self.engagement
+            .take()
+            .is_some_and(|engagement| self.ledger.refund(&engagement))
+    }
+}
+
+impl Drop for ImageBypassGuard {
+    fn drop(&mut self) {
+        if !self.was_dispatched()
+            && let Some(engagement) = self.engagement.take()
+        {
+            self.ledger.refund(&engagement);
+        }
+    }
 }
 
 /// Apply provider-health cooldown filter to a sorted-by-priority provider
@@ -3604,6 +3674,61 @@ mod tests {
         );
         assert!(ledger.refund(&second));
         assert!(ledger.try_engage("route", now, 30).is_some());
+    }
+
+    #[test]
+    fn r19_l3_image_bypass_guard_refunds_on_zero_dispatch_and_retains_when_dispatched() {
+        let ledger = ImageBypassLedger::new();
+        let now = std::time::Instant::now();
+
+        // Exit 1: dropped without dispatch (e.g. budget error / InvalidRequest) -> refunded.
+        {
+            let _guard = ledger.try_engage_guard("route", now, 30).unwrap();
+            assert!(ledger.try_engage_guard("route", now, 30).is_none());
+        }
+        assert!(
+            ledger.try_engage_guard("route", now, 30).is_some(),
+            "undispatched drop must refund slot"
+        );
+
+        // Exit 2: explicit refund_if_undispatched refunds once; second call is no-op.
+        let mut guard = ledger.try_engage_guard("route", now, 30).unwrap();
+        assert!(guard.refund_if_undispatched());
+        assert!(!guard.refund_if_undispatched());
+        drop(guard);
+
+        // Exit 3: mark_dispatched retains the consumed slot across Drop.
+        {
+            let mut guard = ledger.try_engage_guard("route", now, 30).unwrap();
+            guard.mark_dispatched();
+            assert!(!guard.refund_if_undispatched());
+        }
+        assert!(
+            ledger.try_engage_guard("route", now, 30).is_none(),
+            "dispatched guard must keep slot consumed"
+        );
+
+        // Exit 4: bound AtomicBool governs refund on drop.
+        let ledger2 = ImageBypassLedger::new();
+        let dispatched_false = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut guard = ledger2.try_engage_guard("route", now, 30).unwrap();
+            guard.bind_dispatched_flag(Arc::clone(&dispatched_false));
+        }
+        assert!(
+            ledger2.try_engage_guard("route", now, 30).is_some(),
+            "bound false flag must refund slot"
+        );
+
+        let dispatched_true = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        {
+            let mut guard = ledger2.try_engage_guard("route", now, 30).unwrap();
+            guard.bind_dispatched_flag(Arc::clone(&dispatched_true));
+        }
+        assert!(
+            ledger2.try_engage_guard("route", now, 30).is_none(),
+            "bound true flag must retain slot"
+        );
     }
 
     #[test]

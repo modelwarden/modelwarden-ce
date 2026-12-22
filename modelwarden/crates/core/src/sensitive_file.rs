@@ -198,7 +198,10 @@ pub fn read_sensitive_file_sync(path: &Path, max_bytes: usize) -> io::Result<Sen
 /// Read a bounded regular non-symlink file synchronously (using `O_NOFOLLOW`
 /// where supported) without enforcing strict `0o600` private permissions.
 /// Suitable for reading operator-managed configuration files while still
-/// rejecting symlinks, FIFOs, and oversized inputs.
+/// rejecting symlinks, Windows reparse points, FIFOs, and oversized inputs.
+///
+/// On platforms that are neither Unix nor Windows, symlink/reparse checks rely
+/// on `symlink_metadata` alone (without an atomic no-follow open flag).
 pub fn read_regular_non_symlink_bounded_sync(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     let limit = u64::try_from(max_bytes)
         .ok()
@@ -210,6 +213,17 @@ pub fn read_regular_non_symlink_bounded_sync(path: &Path, max_bytes: usize) -> i
             io::ErrorKind::InvalidInput,
             "path must refer to a regular non-symlink file",
         ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path must not refer to a reparse point",
+            ));
+        }
     }
     #[cfg(unix)]
     let file = {
@@ -223,7 +237,16 @@ pub fn read_regular_non_symlink_bounded_sync(path: &Path, max_bytes: usize) -> i
             .custom_flags(NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(path)?
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?
+    };
+    #[cfg(not(any(unix, windows)))]
     let file = std::fs::File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -231,6 +254,17 @@ pub fn read_regular_non_symlink_bounded_sync(path: &Path, max_bytes: usize) -> i
             io::ErrorKind::InvalidInput,
             "path is not a regular file",
         ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "opened path is a reparse point",
+            ));
+        }
     }
     if meta.len() >= limit {
         return Err(io::Error::new(
@@ -291,18 +325,33 @@ pub async fn read_sensitive_file_async(
 }
 
 /// Read a bounded regular non-secret file (for example, a public TLS
-/// certificate PEM) without following a final symbolic link.
+/// certificate PEM) without following a final symbolic link or Windows
+/// reparse point.
 pub fn read_bounded_regular_file_sync(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     let limit = u64::try_from(max_bytes)
         .ok()
         .and_then(|size| size.checked_add(1))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file size limit"))?;
     #[cfg(not(unix))]
-    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "path must not be a symbolic link",
-        ));
+    {
+        let sym = std::fs::symlink_metadata(path)?;
+        if sym.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "path must not be a symbolic link",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "path must not be a reparse point",
+                ));
+            }
+        }
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -311,6 +360,12 @@ pub fn read_bounded_regular_file_sync(path: &Path, max_bytes: usize) -> io::Resu
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -318,6 +373,17 @@ pub fn read_bounded_regular_file_sync(path: &Path, max_bytes: usize) -> io::Resu
             io::ErrorKind::InvalidData,
             "path is not a regular file",
         ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "opened path is a reparse point",
+            ));
+        }
     }
     if metadata.len() >= limit {
         return Err(io::Error::new(
@@ -481,12 +547,29 @@ pub fn read_non_symlink_owned_file_sync(
             "configuration path is not a regular file",
         ));
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to follow reparse point for configuration file",
+            ));
+        }
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
     let opened_meta = file.metadata()?;
@@ -495,6 +578,17 @@ pub fn read_non_symlink_owned_file_sync(
             io::ErrorKind::InvalidInput,
             "opened configuration path is not a regular file",
         ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if opened_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "opened configuration path is a reparse point",
+            ));
+        }
     }
     #[cfg(unix)]
     {
@@ -533,6 +627,10 @@ pub async fn read_non_symlink_owned_file_async(
 
 /// Remove a regular non-symlink file owned by the current user without following
 /// symlinks. Returns `Ok(false)` if already absent.
+///
+/// Legacy pathname helper: checks metadata and then unlinks by pathname, so it
+/// does not hold a pinned-parent handle or identity check across the gap. For
+/// secret or security-critical files, prefer [`remove_protected_file_if_identity`].
 pub fn remove_non_symlink_owned_file_sync(path: &Path) -> io::Result<bool> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -544,6 +642,17 @@ pub fn remove_non_symlink_owned_file_sync(path: &Path) -> io::Result<bool> {
             io::ErrorKind::PermissionDenied,
             "refusing to remove symlink as regular file",
         ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to remove reparse point as regular file",
+            ));
+        }
     }
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -582,6 +691,11 @@ pub async fn remove_non_symlink_owned_file_async(path: &Path) -> io::Result<bool
 
 /// Quarantine a corrupt regular non-symlink file by renaming it to `quarantine_path`
 /// and syncing the parent directory. Refuses symlinks and non-regular files.
+///
+/// Legacy pathname helper: checks metadata and then renames by pathname without
+/// a pinned-parent handle or identity check across the gap. Use only for
+/// operator-owned non-secret recovery workflows where the parent directory is
+/// already trusted.
 pub fn quarantine_non_symlink_file_sync(path: &Path, quarantine_path: &Path) -> io::Result<bool> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -593,6 +707,17 @@ pub fn quarantine_non_symlink_file_sync(path: &Path, quarantine_path: &Path) -> 
             io::ErrorKind::PermissionDenied,
             "refusing to quarantine symlink or non-regular file",
         ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to quarantine reparse point as regular file",
+            ));
+        }
     }
     #[cfg(unix)]
     {

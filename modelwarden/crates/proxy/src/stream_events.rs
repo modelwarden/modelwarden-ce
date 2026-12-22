@@ -166,12 +166,64 @@ pub(crate) fn raw_data_contains_tool_indicator(data: &str) -> bool {
     false
 }
 
+/// True when raw malformed/truncated SSE JSON text mentions terminal, finish,
+/// refusal, or error indicators (raw or after `\uXXXX`/JSON-escape decoding).
+pub(crate) fn raw_data_contains_terminal_or_refusal_indicator(data: &str) -> bool {
+    const TERMINAL_INDICATORS: &[&str] = &[
+        "finish_reason",
+        "finishReason",
+        "stop_reason",
+        "stopReason",
+        "refusal",
+        "content_filter",
+        "incomplete_details",
+        "response.failed",
+        "response.incomplete",
+        "response.completed",
+        "response.cancelled",
+        "message_delta",
+        "message_stop",
+        "\"error\"",
+    ];
+    if TERMINAL_INDICATORS
+        .iter()
+        .any(|needle| data.contains(needle))
+    {
+        return true;
+    }
+    let (decoded, _) = decode_json_escapes_for_indicator_scan(data);
+    if matches!(decoded, Cow::Owned(_)) {
+        return TERMINAL_INDICATORS
+            .iter()
+            .any(|needle| decoded.contains(needle));
+    }
+    false
+}
+
+/// True when an SSE `data` payload that failed strict JSON parsing is a
+/// malformed non-heartbeat JSON frame (rather than a benign keepalive token).
+pub(crate) fn is_malformed_non_heartbeat_json_frame(data: &str) -> bool {
+    let trimmed = data.trim();
+    if trimmed.is_empty()
+        || trimmed == "[DONE]"
+        || trimmed.eq_ignore_ascii_case("keepalive")
+        || trimmed.eq_ignore_ascii_case("ping")
+        || trimmed.eq_ignore_ascii_case("heartbeat")
+    {
+        return false;
+    }
+    trimmed.starts_with(['{', '['])
+        || raw_data_contains_tool_indicator(trimmed)
+        || raw_data_contains_terminal_or_refusal_indicator(trimmed)
+}
+
 /// Parse one closed SSE `data` payload with strict duplicate-key checking.
 ///
 /// - Valid JSON that violates duplicate-key / case-folded action-key rules
 ///   fails closed immediately as `ProviderStreamEvent::ProtocolError`.
-/// - Malformed/truncated JSON that contains tool-call indicators also fails
-///   closed immediately instead of falling back to raw `Passthrough`.
+/// - Malformed/truncated JSON that contains tool-call indicators or
+///   finish/refusal/terminal/error indicators also fails closed immediately
+///   instead of falling back to raw `Passthrough`.
 /// - Benign non-JSON heartbeats (e.g. `data: not-json`) remain `Passthrough`.
 fn parse_sse_json_or_event(data: &str) -> Result<Value, ProviderStreamEvent> {
     match parse_json_value_checking_tool_dups(data) {
@@ -188,6 +240,14 @@ fn parse_sse_json_or_event(data: &str) -> Result<Value, ProviderStreamEvent> {
                     code: "malformed_tool_json_sse_frame",
                     message: format!(
                         "upstream SSE frame contained malformed JSON with tool-call syntax: {err}"
+                    ),
+                });
+            }
+            if raw_data_contains_terminal_or_refusal_indicator(data) {
+                return Err(ProviderStreamEvent::ProtocolError {
+                    code: "malformed_terminal_json_sse_frame",
+                    message: format!(
+                        "upstream SSE frame contained malformed JSON with terminal/refusal syntax: {err}"
                     ),
                 });
             }
@@ -2799,5 +2859,34 @@ data: {"type":"content_block_stop","index":-1}
                 }
             }
         }
+    }
+
+    #[test]
+    fn r19_l4_malformed_terminal_or_refusal_json_fails_closed() {
+        for raw in [
+            "data: {\"choices\":[{\"delta\":{\"refusal\":\"no\"},\"finish_reason\":\"content_filter\"\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"ref\\u0075sal\"\n\n",
+            "data: {\"type\":\"response.incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"\n\n",
+        ] {
+            let format = if raw.contains("message_delta") {
+                ProviderFormat::Anthropic
+            } else if raw.contains("response.incomplete") {
+                ProviderFormat::OpenAIResponses
+            } else {
+                ProviderFormat::OpenAI
+            };
+            match parse_stream_event(format, raw.as_bytes()) {
+                ProviderStreamEvent::ProtocolError { code, .. } => {
+                    assert_eq!(code, "malformed_terminal_json_sse_frame", "raw={raw:?}");
+                }
+                other => {
+                    panic!("expected malformed_terminal_json_sse_frame for {raw:?}, got {other:?}")
+                }
+            }
+        }
+        assert!(is_malformed_non_heartbeat_json_frame("{\"broken\":"));
+        assert!(!is_malformed_non_heartbeat_json_frame("keepalive"));
+        assert!(!is_malformed_non_heartbeat_json_frame("ping"));
+        assert!(!is_malformed_non_heartbeat_json_frame("[DONE]"));
     }
 }

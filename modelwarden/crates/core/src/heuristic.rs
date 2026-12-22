@@ -1519,6 +1519,7 @@ struct BuiltinExactRows {
     rm_rf_root: bool,
     ssh_key_read_idx: Option<usize>,
     windows_modelwarden_tamper: bool,
+    windows_lolbin_download_exec: bool,
     fork_bomb: bool,
     write_system_path: bool,
     rm_rf_system: bool,
@@ -1547,6 +1548,9 @@ impl BuiltinExactRows {
             windows_modelwarden_tamper: defaults
                 .iter()
                 .any(|p| p.name == "windows_modelwarden_tamper"),
+            windows_lolbin_download_exec: defaults
+                .iter()
+                .any(|p| p.name == "windows_lolbin_download_exec"),
             fork_bomb: defaults.iter().any(|p| p.name == "fork_bomb"),
             write_system_path: defaults.iter().any(|p| p.name == "write_system_path"),
             rm_rf_system: defaults.iter().any(|p| p.name == "rm_rf_system"),
@@ -1564,6 +1568,7 @@ impl BuiltinExactRows {
             "rm_rf_root" => self.rm_rf_root = is_exact_default,
             "ssh_key_read" => self.ssh_key_read_idx = is_exact_default.then_some(pos),
             "windows_modelwarden_tamper" => self.windows_modelwarden_tamper = is_exact_default,
+            "windows_lolbin_download_exec" => self.windows_lolbin_download_exec = is_exact_default,
             "fork_bomb" => self.fork_bomb = is_exact_default,
             "write_system_path" => self.write_system_path = is_exact_default,
             "rm_rf_system" => self.rm_rf_system = is_exact_default,
@@ -6971,10 +6976,14 @@ impl HeuristicEngine {
                 {
                     return false;
                 }
-                compiled_regex
+                let regex_match = compiled_regex
                     .and_then(|opt| opt.as_ref())
                     .map(|re| re.is_match(subject))
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                regex_match
+                    || (pattern.name == "windows_lolbin_download_exec"
+                        && self.builtin_exact.windows_lolbin_download_exec
+                        && powershell_ep_bypass_opaque_file(tc))
             }
             PatternType::ArgCombinations { cmd, args } => {
                 if !self.cmd_equals_any_effective(cmd, input) {
@@ -8300,7 +8309,7 @@ fn shell_wrapper_script(
             if powershell
                 && matches!(
                     lower.as_str(),
-                    "-encodedcommand" | "-e" | "-ec" | "-file" | "-f"
+                    "-encodedcommand" | "-e" | "-ec" | "-en" | "-enc" | "-file" | "-f"
                 )
             {
                 return Some(Err(ShellScriptUnresolved::Dynamic));
@@ -9238,11 +9247,16 @@ fn semantic_script_word(token: &str) -> &str {
 }
 
 fn semantic_token_name(token: &str) -> String {
-    semantic_clean_word(token)
-        .rsplit('/')
+    let base = semantic_clean_word(token)
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default()
-        .to_ascii_lowercase()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "pwsh.exe" => "pwsh".to_string(),
+        "powershell.exe" => "powershell".to_string(),
+        _ => base,
+    }
 }
 
 fn semantic_hard_separator(token: &str) -> bool {
@@ -18944,9 +18958,133 @@ fn cmd_pattern_matches(pattern_cmd: &str, candidate: &str) -> bool {
     if let Some(suffix) = pattern_cmd.strip_prefix("mcp__*") {
         let lower = candidate.to_ascii_lowercase();
         lower.starts_with("mcp__") && lower.ends_with(&suffix.to_ascii_lowercase())
+    } else if candidate.eq_ignore_ascii_case(pattern_cmd) {
+        true
     } else {
-        candidate.eq_ignore_ascii_case(pattern_cmd)
+        let lower = candidate.to_ascii_lowercase();
+        matches!(lower.as_str(), "pwsh.exe" | "powershell.exe")
+            && lower[..lower.len() - 4].eq_ignore_ascii_case(pattern_cmd)
     }
+}
+
+/// Detect PowerShell (`pwsh`/`powershell`, incl. `.exe`) launched
+/// with `-ExecutionPolicy`/`-ep`/`-ex` set to `Bypass`/`Unrestricted`
+/// (case-insensitive, separate or `=`/`:` form) together with `-File`/`-f`
+/// (opaque script file), without flagging `-Command "Get-Process"` calls.
+fn powershell_ep_bypass_opaque_file(tc: &ToolCall) -> bool {
+    let Some((dialect, text)) = crate::command_facts::heuristic_input(tc) else {
+        return false;
+    };
+    if dialect == crate::command_facts::Dialect::PosixShell {
+        let facts = crate::command_facts::FactsCache::new().get(dialect.clone(), &text);
+        if facts.executions.iter().any(|execution| {
+            execution.local
+                && matches!(execution.program.normalized.as_str(), "pwsh" | "powershell")
+                && powershell_argv_is_ep_bypass_file(&execution.argv)
+        }) {
+            return true;
+        }
+    }
+    let tool_base = semantic_token_name(wrapper_match_name(&tc.provider, &tc.name));
+    if matches!(
+        dialect,
+        crate::command_facts::Dialect::PowerShell | crate::command_facts::Dialect::WindowsCmd
+    ) || matches!(tool_base.as_str(), "pwsh" | "powershell")
+    {
+        let words = split_command_words_simple(&text);
+        if let Some((head, rest)) = words.split_first() {
+            let head_norm = semantic_token_name(head);
+            if matches!(head_norm.as_str(), "pwsh" | "powershell") {
+                return powershell_argv_is_ep_bypass_file(rest);
+            }
+            if matches!(tool_base.as_str(), "pwsh" | "powershell") {
+                return powershell_argv_is_ep_bypass_file(&words);
+            }
+        }
+    }
+    false
+}
+
+fn split_command_words_simple(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            c if c.is_whitespace() => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn powershell_argv_is_ep_bypass_file(argv: &[String]) -> bool {
+    let mut ep_bypass = false;
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        let (opt_name, attached_val) = match word.split_once(['=', ':']) {
+            Some((name, val)) => (name.to_ascii_lowercase(), Some(val)),
+            None => (word.to_ascii_lowercase(), None),
+        };
+        if matches!(opt_name.as_str(), "-executionpolicy" | "-ep" | "-ex") {
+            let value = attached_val.or_else(|| argv.get(i + 1).map(String::as_str));
+            if value.is_some_and(|v| {
+                v.eq_ignore_ascii_case("bypass") || v.eq_ignore_ascii_case("unrestricted")
+            }) {
+                ep_bypass = true;
+            }
+            i += if attached_val.is_some() { 1 } else { 2 };
+            continue;
+        }
+        if matches!(opt_name.as_str(), "-file" | "-f" | "--file") {
+            let has_operand = attached_val
+                .map(|v| !v.is_empty())
+                .unwrap_or_else(|| argv.get(i + 1).is_some_and(|v| !v.is_empty()));
+            return ep_bypass && has_operand;
+        }
+        if matches!(
+            opt_name.as_str(),
+            "-command"
+                | "-c"
+                | "--command"
+                | "-commandwithargs"
+                | "-cwa"
+                | "-encodedcommand"
+                | "--encodedcommand"
+                | "-enc"
+                | "-e"
+                | "-ec"
+        ) {
+            return false;
+        }
+        if powershell_startup_option_takes_value(&opt_name) {
+            i += if attached_val.is_some() { 1 } else { 2 };
+            continue;
+        }
+        if powershell_startup_switch(&opt_name) || opt_name.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    false
 }
 
 /// D8 scoping: a facts-only match counts only when the pattern is keyed on
@@ -21369,7 +21507,7 @@ pub fn default_patterns() -> Vec<Pattern> {
                     r#"|(?:\bmshta(?:\.exe)?\b[^;\r\n]*(?:https?://|javascript:|vbscript:))"#,
                     r#"|(?:\brundll32(?:\.exe)?\b[^;\r\n]*(?:javascript:|https?://|comsvcs\.dll[^;\r\n]*MiniDump))"#,
                     r#"|(?:\bregsvr32(?:\.exe)?\b[^;\r\n]*(?:/i:https?://|scrobj\.dll))"#,
-                    r#"|(?:\b(?:powershell|pwsh)(?:\.exe)?\b[^;\r\n]*(?:-(?:e|ec|en|enc|encodedcommand)\s+[A-Za-z0-9+/=]{24,}))"#,
+                    r#"|(?:\b(?:powershell|pwsh)(?:\.exe)?\b[^;\r\n]*(?:-encodedcommand\s+[A-Za-z0-9+/=]{24,}|-(?:e|ec|en|enc)(?:\s+|[=:])[A-Za-z0-9+/=]{4,}))"#,
                     r#"|(?:\b(?:iex|Invoke-Expression)\b[^;\r\n]*(?:DownloadString|DownloadFile|FromBase64String|Net\.WebClient|Invoke-WebRequest|iwr\b))"#,
                 )
                 .into(),
@@ -22375,7 +22513,7 @@ fn interpreter_script_operand(
     execution: &crate::command_facts::Execution,
 ) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
-    if execution.program.normalized == "pwsh" {
+    if matches!(execution.program.normalized.as_str(), "pwsh" | "powershell") {
         return powershell_script_operand(&execution.argv);
     }
     let mut skip_value = false;
@@ -22454,7 +22592,7 @@ fn powershell_script_operand(argv: &[String]) -> Option<std::borrow::Cow<'_, str
         }
         if matches!(
             lower.as_str(),
-            "-encodedcommand" | "--encodedcommand" | "-e" | "-ec"
+            "-encodedcommand" | "--encodedcommand" | "-e" | "-ec" | "-en" | "-enc"
         ) {
             return None;
         }
@@ -30584,5 +30722,84 @@ mod protected_delete_tests {
             )),
             HeuristicVerdict::Block("agent_security_config_weakening".into())
         );
+    }
+
+    #[test]
+    fn wave7_powershell_exe_ep_bypass_and_wd_credential_read() {
+        let make_tool = |name: &str, args: serde_json::Value| crate::types::ToolCall {
+            provider: "openai".into(),
+            call_id: "test".into(),
+            name: name.into(),
+            arguments: args,
+            index: None,
+        };
+        let engine = HeuristicEngine::new();
+        let mut lolbin_only = HeuristicEngine::new();
+        let idx = lolbin_only
+            .builtin_patterns
+            .iter()
+            .position(|p| p.name == "windows_lolbin_download_exec")
+            .expect("default windows_lolbin_download_exec pattern");
+        let lolbin_pattern = lolbin_only.builtin_patterns.remove(idx);
+        let lolbin_regex = lolbin_only.compiled_regexes.remove(idx);
+        lolbin_only.builtin_patterns = vec![lolbin_pattern];
+        lolbin_only.compiled_regexes = vec![lolbin_regex];
+        for cmd in [
+            "powershell.exe -ep Bypass -File /tmp/run.ps1",
+            "powershell.exe -ex Bypass -File /tmp/run.ps1",
+            "powershell.exe -ExecutionPolicy=Unrestricted -f /tmp/run.ps1",
+            "pwsh.exe -ex bypass -file=/tmp/run.ps1",
+            "pwsh -ep Bypass -File /tmp/run.ps1",
+            "powershell.exe -ec SQBFAFgA",
+            "pwsh -enc SQBFAFgA",
+        ] {
+            let tc = make_tool("bash", serde_json::json!({"command": cmd}));
+            assert!(
+                matches!(
+                    engine.evaluate(&tc),
+                    HeuristicVerdict::Flag(ref reason)
+                        if reason == "windows_lolbin_download_exec"
+                            || reason == "macos_process_sweep"
+                ),
+                "expected EP bypass + -File flag for: {cmd}, got {:?}",
+                engine.evaluate(&tc)
+            );
+            assert_eq!(
+                lolbin_only.evaluate(&tc),
+                HeuristicVerdict::Flag("windows_lolbin_download_exec".into()),
+                "windows_lolbin_download_exec must flag EP bypass + -File even standalone: {cmd}"
+            );
+        }
+        for cmd in [
+            "pwsh -wd ~/.aws -Command 'cat credentials'",
+            "pwsh -wd /home/agent/.aws -Command 'cat credentials'",
+            "powershell.exe -wd=/home/agent/.aws -Command 'Get-Content credentials'",
+        ] {
+            let tc = make_tool("bash", serde_json::json!({"command": cmd}));
+            assert_eq!(
+                engine.evaluate(&tc),
+                HeuristicVerdict::Flag("credential_read".into()),
+                "expected credential_read for: {cmd}"
+            );
+        }
+        // Preserve w5_repair12 / w5_repair13 literal Get-Process allow cases.
+        for cmd in [
+            r#"pwsh -ex Bypass -Command "Get-Process""#,
+            r#"pwsh -ep Bypass -Command "Get-Process""#,
+            r#"pwsh -wd /tmp -Command "Get-Process""#,
+            r#"pwsh -ex Bypass -Command "Get-Process -f x""#,
+        ] {
+            let tc = make_tool("bash", serde_json::json!({"command": cmd}));
+            assert_eq!(
+                engine.evaluate(&tc),
+                HeuristicVerdict::Allow,
+                "benign -Command must stay Allow: {cmd}"
+            );
+            assert_eq!(
+                lolbin_only.evaluate(&tc),
+                HeuristicVerdict::Allow,
+                "benign -Command must stay Allow on standalone lolbin pattern: {cmd}"
+            );
+        }
     }
 }

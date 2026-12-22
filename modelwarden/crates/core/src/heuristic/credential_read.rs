@@ -129,17 +129,40 @@ fn has_indirect_file_list_flag(program: &str, argv: &[String]) -> bool {
                     }
                 } else if let Some(cluster) = word.strip_prefix('-')
                     && !cluster.starts_with('-')
-                    && let Some(pos) = cluster.find('T')
                 {
-                    let tail = &cluster[pos + 1..];
-                    if tail.is_empty() {
-                        if argv.get(i + 1).is_some_and(|v| is_non_empty_list(v)) {
-                            return true;
+                    let mut consumed_next = false;
+                    for (pos, ch) in cluster.char_indices() {
+                        let tail = &cluster[pos + 1..];
+                        match ch {
+                            'T' => {
+                                if tail.is_empty() {
+                                    if argv.get(i + 1).is_some_and(|v| is_non_empty_list(v)) {
+                                        return true;
+                                    }
+                                    consumed_next = true;
+                                } else if is_non_empty_list(tail) {
+                                    return true;
+                                }
+                                break;
+                            }
+                            't' if tail.starts_with(['/', '.', '~']) => {
+                                if is_non_empty_list(tail) {
+                                    return true;
+                                }
+                                break;
+                            }
+                            'f' | 'C' | 'b' | 'V' | 'L' | 'K' | 'N' | 'X' => {
+                                if tail.is_empty() {
+                                    consumed_next = true;
+                                }
+                                break;
+                            }
+                            _ => {}
                         }
+                    }
+                    if consumed_next {
                         i += 2;
                         continue;
-                    } else if is_non_empty_list(tail) {
-                        return true;
                     }
                 }
             }
@@ -532,6 +555,142 @@ fn collect_inline_code_args<'a>(program: &str, argv: &'a [String]) -> Vec<&'a st
     out
 }
 
+fn normalize_ps_program(program: &str) -> &str {
+    if program.eq_ignore_ascii_case("pwsh.exe") {
+        "pwsh"
+    } else if program.eq_ignore_ascii_case("powershell.exe") {
+        "powershell"
+    } else {
+        program
+    }
+}
+
+fn powershell_startup_option_takes_value(option: &str) -> bool {
+    matches!(
+        option,
+        "-configurationfile"
+            | "-configurationname"
+            | "-custompipename"
+            | "-encodedarguments"
+            | "-ep"
+            | "-ex"
+            | "-executionpolicy"
+            | "-if"
+            | "-inp"
+            | "-inputformat"
+            | "-o"
+            | "-of"
+            | "-outputformat"
+            | "-psconsolefile"
+            | "-settings"
+            | "-settingsfile"
+            | "-version"
+            | "-w"
+            | "-wd"
+            | "-windowstyle"
+            | "-wo"
+            | "-workingdirectory"
+    )
+}
+
+fn join_with_wd(wd: Option<&str>, candidate: &str) -> Option<String> {
+    let dir = wd?.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let normalized = candidate.replace('\\', "/");
+    if normalized.starts_with('/')
+        || normalized.starts_with('~')
+        || (normalized.len() >= 2
+            && normalized.as_bytes()[0].is_ascii_alphabetic()
+            && normalized.as_bytes()[1] == b':')
+    {
+        return None;
+    }
+    let rel = normalized.strip_prefix("./").unwrap_or(&normalized);
+    if rel.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}/{rel}",
+        dir.replace('\\', "/").trim_end_matches('/')
+    ))
+}
+
+fn candidate_matches_credential(candidate: &str, wd: Option<&str>) -> bool {
+    is_credential_read_path(candidate)
+        || glob_may_match_credential_path(candidate)
+        || join_with_wd(wd, candidate).is_some_and(|joined| {
+            is_credential_read_path(&joined) || glob_may_match_credential_path(&joined)
+        })
+}
+
+fn powershell_wd_command_reads_credential(argv: &[String]) -> bool {
+    let mut wd: Option<String> = None;
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        let lower = word.to_ascii_lowercase();
+        let (opt, attached_val) = match word.split_once(['=', ':']) {
+            Some((name, val)) => (name.to_ascii_lowercase(), Some(val)),
+            None => (lower, None),
+        };
+        if matches!(opt.as_str(), "-wd" | "-wo" | "-workingdirectory") {
+            if let Some(val) = attached_val {
+                if !val.is_empty() {
+                    wd = Some(val.to_string());
+                }
+                i += 1;
+            } else {
+                if let Some(val) = argv.get(i + 1)
+                    && !val.is_empty()
+                {
+                    wd = Some(val.clone());
+                }
+                i += 2;
+            }
+            continue;
+        }
+        if matches!(
+            opt.as_str(),
+            "-command" | "-c" | "--command" | "-commandwithargs" | "-cwa"
+        ) {
+            let Some(rest) = argv.get(i + 1..) else {
+                return false;
+            };
+            if rest.is_empty() {
+                return false;
+            }
+            let inner = if rest.len() == 1 {
+                rest[0].clone()
+            } else {
+                rest.join(" ")
+            };
+            let facts = FactsCache::new().get(Dialect::PosixShell, &inner);
+            return facts_reads_credential(&facts, wd.as_deref(), false);
+        }
+        if matches!(
+            opt.as_str(),
+            "-file"
+                | "-f"
+                | "--file"
+                | "-encodedcommand"
+                | "--encodedcommand"
+                | "-enc"
+                | "-e"
+                | "-ec"
+        ) {
+            return false;
+        }
+        if powershell_startup_option_takes_value(&opt) {
+            i += if attached_val.is_some() { 1 } else { 2 };
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Whether this call names a credential path in a read fact, an input
 /// redirect, a local argv operand, or an `xargs` pipe-inversion feeding a
 /// reader program (`echo <cred> | xargs cat`, `xargs -a list.txt cat`, R6-1).
@@ -540,11 +699,19 @@ pub(super) fn credential_read(tc: &ToolCall) -> bool {
         return false;
     };
     let facts = FactsCache::new().get(Dialect::PosixShell, &text);
+    facts_reads_credential(&facts, None, true)
+}
+
+fn facts_reads_credential(
+    facts: &crate::command_facts::CommandFacts,
+    wd: Option<&str>,
+    allow_ps_wd: bool,
+) -> bool {
     if facts
         .derived
         .files_read
         .iter()
-        .any(|file| is_credential_read_path(file))
+        .any(|file| candidate_matches_credential(file, wd))
     {
         return true;
     }
@@ -558,15 +725,20 @@ pub(super) fn credential_read(tc: &ToolCall) -> bool {
         matches!(
             redirect.kind,
             RedirectionKind::Input | RedirectionKind::ReadWrite
-        ) && (is_credential_read_path(&redirect.target)
-            || glob_may_match_credential_path(&redirect.target))
+        ) && candidate_matches_credential(&redirect.target, wd)
     }) {
         return true;
     }
     let mut has_xargs_reader = false;
     let mut has_xargs_arg_file = false;
     for execution in facts.executions.iter().filter(|execution| execution.local) {
-        let program = execution.program.normalized.as_str();
+        let program = normalize_ps_program(execution.program.normalized.as_str());
+        if allow_ps_wd
+            && matches!(program, "pwsh" | "powershell")
+            && powershell_wd_command_reads_credential(&execution.argv)
+        {
+            return true;
+        }
         if has_indirect_file_list_flag(program, &execution.argv) {
             return true;
         }
@@ -619,6 +791,10 @@ pub(super) fn credential_read(tc: &ToolCall) -> bool {
             .flat_map(|(_, word)| operand_forms(word))
             .any(|candidate| {
                 glob_may_match_credential_path(&candidate)
+                    || join_with_wd(wd, &candidate).is_some_and(|joined| {
+                        glob_may_match_credential_path(&joined)
+                            || (!is_file_reader(program) && is_credential_read_path(&joined))
+                    })
                     || (!is_file_reader(program) && is_credential_read_path(&candidate))
             })
         {
@@ -642,7 +818,7 @@ pub(super) fn credential_read(tc: &ToolCall) -> bool {
                 .argv
                 .iter()
                 .flat_map(|word| operand_forms(word))
-                .any(|candidate| is_credential_read_path(&candidate))
+                .any(|candidate| candidate_matches_credential(&candidate, wd))
             {
                 return true;
             }
@@ -718,6 +894,37 @@ mod tests {
             r#"node -e "console.log('ok')""#,
             r#"ruby -e "puts 'ok'""#,
             r#"perl -e "print 'ok'""#,
+        ] {
+            assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
+        }
+    }
+
+    #[test]
+    fn wave7_tar_attached_t_and_powershell_wd_credential_read() {
+        for cmd in [
+            "tar -t/tmp/list -f /tmp/x.tar",
+            "tar -t./list -f /tmp/x.tar",
+            "tar -t~/list -f /tmp/x.tar",
+            "tar -T/tmp/list -f /tmp/x.tar",
+            "tar -cvT/tmp/list -f /tmp/x.tar",
+            "tar -f /tmp/x.tar -t/tmp/list",
+            "pwsh -wd ~/.aws -Command 'cat credentials'",
+            "pwsh -wd /home/agent/.aws -Command 'cat credentials'",
+            "pwsh.exe -wd=/home/agent/.aws -Command 'Get-Content credentials'",
+            "powershell.exe -WorkingDirectory ~/.ssh -c 'cat id_rsa'",
+            "pwsh -wo /home/agent/.aws -Command 'cat ./credentials'",
+        ] {
+            assert!(credential_read(&call(cmd)), "expected flag for: {cmd}");
+        }
+        for benign in [
+            "tar -tf archive.tar",
+            "tar -tf/tmp/a.tar",
+            "tar -f/tmp/T",
+            "tar -t/dev/null -f /tmp/x.tar",
+            "tar -tzf /tmp/a.tgz",
+            r#"pwsh -wd /tmp -Command "Get-Process""#,
+            r#"pwsh -wd ~/.aws -Command "Get-Process""#,
+            "pwsh -wd /tmp -Command 'cat notes.txt'",
         ] {
             assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
         }

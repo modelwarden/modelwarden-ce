@@ -199,11 +199,15 @@ pub(super) fn read_tail_entries(
         if skip_oversized_line {
             summary.malformed = summary.malformed.saturating_add(1);
         } else if !trailing_parts.is_empty() {
-            line_buf.clear();
-            for part in trailing_parts.iter().rev() {
-                line_buf.extend_from_slice(part);
+            if trailing_bytes > MAX_REPLAY_LINE_BYTES {
+                summary.malformed = summary.malformed.saturating_add(1);
+            } else {
+                line_buf.clear();
+                for part in trailing_parts.iter().rev() {
+                    line_buf.extend_from_slice(part);
+                }
+                parse_slice(&line_buf, &mut newest_first, &mut summary);
             }
-            parse_slice(&line_buf, &mut newest_first, &mut summary);
         }
     }
 

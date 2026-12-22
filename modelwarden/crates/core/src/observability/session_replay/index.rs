@@ -573,7 +573,7 @@ fn index_file_range(
 
     while let Some((byte_len, oversized)) = read_bounded_line(&mut reader, &mut line, cancellation)?
     {
-        if oversized {
+        if oversized || line.len() > disk::MAX_REPLAY_LINE_BYTES {
             malformed = malformed.saturating_add(1);
             offset = offset.saturating_add(byte_len);
             continue;
@@ -1484,5 +1484,21 @@ mod tests {
             }
         };
         assert!(matches!(err, ReplayHistoryError::Io(_)));
+    }
+
+    #[test]
+    fn r43_a2_load_and_verify_row_rejects_oversized_byte_len() {
+        let cancel = ReplayQueryCancellation::default();
+        let row = IndexedRowRef {
+            id: [0u8; 16],
+            timestamp_ms: 0,
+            file_name: "replay-2026-12-22.jsonl".to_string(),
+            byte_offset: 0,
+            byte_len: (disk::MAX_REPLAY_LINE_BYTES as u64).saturating_add(1),
+            line_sha256: [0u8; 32],
+        };
+        let sources = HashMap::new();
+        let err = load_and_verify_row(&row, &sources, &cancel).unwrap_err();
+        assert!(matches!(err, ReplayHistoryError::Changed));
     }
 }

@@ -298,17 +298,23 @@ fn check_file_permissions(
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut status = PostureStatus::Pass;
     let mut checked_count = 0usize;
+    let mut missing_count = 0usize;
+    let mut missing_labels: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let effective_uid = unsafe { libc::geteuid() };
-        let mut seen = std::collections::HashSet::new();
         for (label, path, strict_group) in candidates {
             if !seen.insert(path.clone()) {
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                missing_count += 1;
+                if missing_labels.len() < 8 {
+                    missing_labels.push(format!("{label} ({})", safe_path_label(&path)));
+                }
                 continue;
             };
             checked_count += 1;
@@ -368,34 +374,63 @@ fn check_file_permissions(
 
     #[cfg(not(unix))]
     {
-        for (_, path, _) in &candidates {
+        for (label, path, _) in &candidates {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
             if std::fs::symlink_metadata(path).is_ok() {
                 checked_count += 1;
+            } else {
+                missing_count += 1;
+                if missing_labels.len() < 8 {
+                    missing_labels.push(format!("{label} ({})", safe_path_label(path)));
+                }
             }
         }
+        status = PostureStatus::Warn;
         if checked_count > 0 {
-            status = PostureStatus::Warn;
             findings.push(format!(
-                "Owner/ACL verification is not supported on this platform; could not verify owner-only ACLs for {checked_count} existing path(s)."
+                "Owner/ACL verification is not evaluated on this platform; could not verify owner-only ACLs for {checked_count} existing path(s)."
             ));
+        } else {
+            findings.push("Owner/ACL verification is not evaluated on this platform.".to_string());
+        }
+        if missing_count > 0 {
+            findings.push(sanitize_line(format!(
+                "{missing_count} configured sensitive path(s) not present: {}",
+                missing_labels.join(", ")
+            )));
         }
     }
 
-    let summary = if findings.is_empty() {
-        if checked_count == 0 {
-            "No existing config or key files detected with overly permissive modes.".to_string()
-        } else {
-            format!(
-                "Verified owner UID and owner-only permissions across {checked_count} config/credential file(s)."
-            )
-        }
-    } else if cfg!(not(unix)) && status == PostureStatus::Warn {
-        format!(
-            "Owner/ACL verification is indeterminate on this platform ({checked_count} path(s) present)."
-        )
+    let missing_note = if missing_count == 0 {
+        String::new()
+    } else if missing_labels.is_empty() {
+        format!(" ({missing_count} configured path(s) not present)")
     } else {
         format!(
-            "Detected {} ownership or permission issue(s) across sensitive config or credential paths.",
+            " ({missing_count} configured path(s) not present: {})",
+            missing_labels.join(", ")
+        )
+    };
+
+    let summary = if cfg!(not(unix)) {
+        format!(
+            "File permissions not evaluated on this platform ({checked_count} present, {missing_count} missing)."
+        )
+    } else if findings.is_empty() {
+        if checked_count == 0 {
+            format!(
+                "No existing config or key files detected with overly permissive modes.{missing_note}"
+            )
+        } else {
+            format!(
+                "Verified owner UID and owner-only permissions across {checked_count} config/credential file(s).{missing_note}"
+            )
+        }
+    } else {
+        format!(
+            "Detected {} ownership or permission issue(s) across sensitive config or credential paths.{missing_note}",
             findings.len()
         )
     };

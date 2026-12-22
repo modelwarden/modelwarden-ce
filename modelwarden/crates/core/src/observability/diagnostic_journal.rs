@@ -309,6 +309,17 @@ fn prune(records: &mut VecDeque<Line>, capacity: usize, retention_ms: i64) {
     }
 }
 
+/// Capped exponential backoff between automatic write retries after persistent
+/// write failures (`50ms`, `100ms`, `200ms`, ..., capped at `60s`).
+fn retry_backoff(consecutive_failures: u32) -> Duration {
+    if consecutive_failures == 0 {
+        return Duration::from_millis(50);
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(11);
+    let millis = 50u64.saturating_mul(1u64 << shift);
+    Duration::from_millis(millis.min(60_000))
+}
+
 fn run_worker(
     receiver: Receiver<Command>,
     path: PathBuf,
@@ -319,6 +330,7 @@ fn run_worker(
     projector: DiagnosticProjector,
 ) {
     let mut dirty = false;
+    let mut write_failures: u32 = 0;
     let mut last_write = Instant::now();
     let mut last_prune = Instant::now();
     let mut last_policy = policy
@@ -368,7 +380,13 @@ fn run_worker(
                 let result = write_snapshot(&path, &records);
                 last_write = Instant::now();
                 health.failed.store(result.is_err(), Ordering::Relaxed);
-                dirty = result.is_err();
+                if result.is_ok() {
+                    write_failures = 0;
+                    dirty = false;
+                } else {
+                    write_failures = write_failures.saturating_add(1);
+                    dirty = true;
+                }
                 let _ = reply.send(result.map_err(|error| error.to_string()));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -395,6 +413,7 @@ fn run_worker(
             .clone();
         if current_policy != last_policy {
             last_policy = current_policy;
+            write_failures = 0;
             dirty = true;
         }
         if last_prune.elapsed() >= Duration::from_secs(1) {
@@ -403,14 +422,21 @@ fn run_worker(
             dirty |= old_len != records.len();
             last_prune = Instant::now();
         }
-        // Flush periodically even while events arrive continuously.
-        if dirty && last_write.elapsed() >= Duration::from_millis(50) {
+        // Flush periodically even while events arrive continuously, backing off
+        // exponentially across persistent write failures.
+        if dirty && last_write.elapsed() >= retry_backoff(write_failures) {
             prune(&mut records, capacity, last_policy.retention_ms());
             redact_records(&mut records, &last_policy.redact_keys, &projector);
             let result = write_snapshot(&path, &records);
             last_write = Instant::now();
             health.failed.store(result.is_err(), Ordering::Relaxed);
-            dirty = result.is_err();
+            if result.is_ok() {
+                write_failures = 0;
+                dirty = false;
+            } else {
+                write_failures = write_failures.saturating_add(1);
+                dirty = true;
+            }
         }
     }
 }
@@ -535,5 +561,16 @@ mod tests {
             DiagnosticJournal::open(path, 10, 7).is_err(),
             "a snapshot with unsafe permissions must not be hydrated"
         );
+    }
+
+    #[test]
+    fn r43_a1_retry_backoff_grows_exponentially_and_caps() {
+        assert_eq!(retry_backoff(0), Duration::from_millis(50));
+        assert_eq!(retry_backoff(1), Duration::from_millis(50));
+        assert_eq!(retry_backoff(2), Duration::from_millis(100));
+        assert_eq!(retry_backoff(3), Duration::from_millis(200));
+        assert_eq!(retry_backoff(10), Duration::from_millis(25_600));
+        assert_eq!(retry_backoff(12), Duration::from_secs(60));
+        assert_eq!(retry_backoff(u32::MAX), Duration::from_secs(60));
     }
 }

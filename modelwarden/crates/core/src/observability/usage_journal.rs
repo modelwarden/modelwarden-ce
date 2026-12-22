@@ -1645,7 +1645,11 @@ impl DayWriter {
     }
 
     fn prune_if_due(&mut self, day: NaiveDate) {
-        if self.last_prune_day == Some(day) {
+        // Guard against future-dated records or transient forward clock jumps
+        // triggering premature expiration or poisoning `last_prune_day` (R39-B1).
+        let today = Utc::now().date_naive();
+        let effective_day = day.min(today);
+        if self.last_prune_day == Some(effective_day) {
             return;
         }
         let retention = self
@@ -1653,14 +1657,14 @@ impl DayWriter {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .effective_retention_days();
-        let prune = prune_expired(&self.dir, day, retention);
+        let prune = prune_expired(&self.dir, effective_day, retention);
         self.health
             .skipped_links
             .fetch_add(prune.skipped_links, Ordering::Relaxed);
         if let Some(kind) = prune.first_error {
             tracing::warn!(?kind, "usage journal prune failed");
         }
-        self.last_prune_day = Some(day);
+        self.last_prune_day = Some(effective_day);
     }
 
     /// One error per UTC day: the io kind only, never a path or content.

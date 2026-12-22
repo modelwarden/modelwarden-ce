@@ -1301,38 +1301,46 @@ fn tar_effects(argv: &[String]) -> Vec<FileEffectTarget> {
             }
             if word.starts_with('-') && !word.starts_with("--") && word.len() > 1 {
                 let flags = &word[1..];
-                if flags.chars().any(|c| matches!(c, 'c' | 'r' | 'u' | 'A')) {
-                    creating = true;
-                }
-                if flags.contains('x') {
-                    extracting = true;
-                }
-                if flags.contains('O') {
-                    to_stdout = true;
-                }
-                if let Some(pos) = flags.find('f') {
+                let mut consumed_next = false;
+                for (pos, ch) in flags.char_indices() {
                     let tail = &flags[pos + 1..];
-                    if tail.is_empty() {
-                        archive = argv.get(i + 1).map(String::as_str);
-                        i += 2;
-                        continue;
+                    match ch {
+                        'c' | 'r' | 'u' | 'A' => creating = true,
+                        'x' => extracting = true,
+                        'O' => to_stdout = true,
+                        'f' => {
+                            if tail.is_empty() {
+                                archive = argv.get(i + 1).map(String::as_str);
+                                consumed_next = true;
+                            } else {
+                                archive = Some(tail);
+                            }
+                            break;
+                        }
+                        'C' => {
+                            if tail.is_empty() {
+                                chdir = argv.get(i + 1).map(String::as_str);
+                                consumed_next = true;
+                            } else {
+                                chdir = Some(tail);
+                            }
+                            break;
+                        }
+                        'T' | 'X' => {
+                            if tail.is_empty() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        't' if tail.starts_with(['/', '.', '~']) => {
+                            // Attached indirect file-list operand (`-t/path`, `-t./list`, `-t~/list`);
+                            // stop scanning so characters in the path are not treated as tar flags.
+                            break;
+                        }
+                        _ => {}
                     }
-                    archive = Some(tail);
-                    i += 1;
-                    continue;
                 }
-                if let Some(pos) = flags.find('C') {
-                    let tail = &flags[pos + 1..];
-                    if tail.is_empty() {
-                        chdir = argv.get(i + 1).map(String::as_str);
-                        i += 2;
-                        continue;
-                    }
-                    chdir = Some(tail);
-                    i += 1;
-                    continue;
-                }
-                i += 1;
+                i += if consumed_next { 2 } else { 1 };
                 continue;
             }
             if i == 0 && !word.starts_with('-') && !word.contains('/') {

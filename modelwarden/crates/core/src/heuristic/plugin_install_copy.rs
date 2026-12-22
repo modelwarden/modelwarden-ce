@@ -1817,6 +1817,16 @@ fn is_folder_writer(execution: &Execution) -> bool {
             .iter()
             .any(|word| FIND_ACTIONS.contains(&word.as_str()));
     }
+    if matches!(program, "pwsh" | "powershell") {
+        let args: Vec<String> = execution
+            .argv
+            .iter()
+            .map(|word| word.to_ascii_lowercase())
+            .collect();
+        if nested_shell_text(program, &args).is_some() {
+            return false;
+        }
+    }
     FOLDER_WRITERS.contains(&program) || program.starts_with("python3.")
 }
 

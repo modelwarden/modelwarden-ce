@@ -647,10 +647,29 @@ impl SessionReplayStore {
         self
     }
 
-    /// Writers pass the live configured keys with each capture, so a changed key list reaches the next record.
+    /// Writers pass the live configured keys with each capture, so a changed
+    /// key list reaches subsequent captures, sidecar persistence, and retained
+    /// non-`client_capture` ring entries. Entries with `client_capture` set
+    /// keep their in-memory payload byte-exact as originally captured (and are
+    /// re-redacted when persisted to sidecars).
     pub fn use_redact_keys(&mut self, redact_keys: &[String]) {
         if self.redact_keys != redact_keys {
             self.redact_keys = redact_keys.to_vec();
+            for entry in &mut self.inner {
+                if entry.client_capture.is_some() {
+                    continue;
+                }
+                entry.request_body_redacted =
+                    crate::redaction::redact_json(&entry.request_body_redacted, &self.redact_keys);
+                entry.response_body_redacted =
+                    crate::redaction::redact_json(&entry.response_body_redacted, &self.redact_keys);
+                for tool_call in &mut entry.tool_calls {
+                    tool_call.arguments_redacted = crate::redaction::redact_json(
+                        &tool_call.arguments_redacted,
+                        &self.redact_keys,
+                    );
+                }
+            }
         }
     }
 
@@ -1623,5 +1642,47 @@ mod tests {
         let stored = store.get_session_owned(id).expect("stored");
         let len = serde_json::to_vec(&stored).unwrap().len();
         assert!(len <= 512, "in-memory record exceeded limit: {len}");
+    }
+
+    #[test]
+    fn r42_a4_use_redact_keys_re_redacts_non_receipt_entries_only() {
+        let mut store = SessionReplayStore::with_capacity(4);
+        let mut plain = sample_entry(1);
+        let plain_id = plain.id;
+        plain.request_body_redacted = serde_json::json!({ "custom_tok": "secret-val-1" });
+        plain.response_body_redacted = serde_json::json!({ "custom_tok": "secret-val-2" });
+        store.append_in_memory(plain);
+
+        let mut receipt = sample_entry(2);
+        let receipt_id = receipt.id;
+        receipt.client_capture = Some(ClientReplayCapture {
+            wire_format: "openai".into(),
+            completion: "complete".into(),
+            response_bytes: 28,
+            response_body_omitted: false,
+            safety_bypass_reason: None,
+        });
+        receipt.response_body_redacted = serde_json::json!({ "custom_tok": "exact-receipt" });
+        store.append_in_memory(receipt);
+
+        store.use_redact_keys(&["custom_tok".into()]);
+        let stored_plain = store.get_session_owned(plain_id).expect("plain entry");
+        assert!(
+            !stored_plain
+                .request_body_redacted
+                .to_string()
+                .contains("secret-val-1")
+        );
+        assert!(
+            !stored_plain
+                .response_body_redacted
+                .to_string()
+                .contains("secret-val-2")
+        );
+        let stored_receipt = store.get_session_owned(receipt_id).expect("receipt entry");
+        assert_eq!(
+            stored_receipt.response_body_redacted["custom_tok"],
+            "exact-receipt"
+        );
     }
 }

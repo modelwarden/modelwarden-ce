@@ -919,6 +919,11 @@ pub struct ObservabilityStore {
     /// events and its final status only while this still equals its own, so a
     /// delayed pass cannot add events or overwrite a newer pass's status.
     replay_generation: u64,
+    /// Non-nil `event_id`s already applied by `ingest_replay_batch` (bounded
+    /// FIFO), preventing repeated replay invocations from double-counting
+    /// buckets/metrics (R45-A2).
+    replayed_event_ids: HashSet<uuid::Uuid>,
+    replayed_event_order: VecDeque<uuid::Uuid>,
     /// The usage replay's own generation; independent of the audit pass.
     usage_replay_generation: u64,
     /// One usage replay pass per store: a later call applies nothing.
@@ -1128,6 +1133,8 @@ impl ObservabilityStore {
             request_traffic: RequestTrafficLedger::new(),
             replay_status: ReplayStatus::default(),
             replay_generation: 0,
+            replayed_event_ids: HashSet::new(),
+            replayed_event_order: VecDeque::new(),
             usage_replay_generation: 0,
             usage_replay_started: false,
             usage_replay_usage_applied: 0,
@@ -1484,15 +1491,35 @@ impl ObservabilityStore {
         );
     }
 
+    fn record_replayed_event_id(&mut self, id: uuid::Uuid) -> bool {
+        const MAX_REPLAY_DEDUP_IDS: usize = 200_000;
+        if !self.replayed_event_ids.insert(id) {
+            return false;
+        }
+        self.replayed_event_order.push_back(id);
+        if self.replayed_event_order.len() > MAX_REPLAY_DEDUP_IDS
+            && let Some(oldest) = self.replayed_event_order.pop_front()
+        {
+            self.replayed_event_ids.remove(&oldest);
+        }
+        true
+    }
+
     /// Ingest a batch of lightweight replay rows under a single write lock,
     /// pruning once per batch instead of per line (`BUG-016-03`, $O(N)$ vs
     /// $O(N \cdot K)$). Returns `false` if a newer replay pass superseded
-    /// `generation`.
+    /// `generation`. Non-nil `event_id`s already applied by a replay pass are
+    /// skipped so repeated replays do not double-count metrics (`R45-A2`).
     pub fn ingest_replay_batch(&mut self, generation: u64, rows: &[ReplayAuditRow]) -> bool {
         if !self.replay_generation_is(generation) {
             return false;
         }
+        let mut applied_any = false;
         for row in rows {
+            if !row.event_id.is_nil() && !self.record_replayed_event_id(row.event_id) {
+                continue;
+            }
+            applied_any = true;
             self.ingest_replay_parts_deferred(
                 &row.timestamp,
                 &row.provider,
@@ -1508,7 +1535,7 @@ impl ObservabilityStore {
                 row.latency_ms,
             );
         }
-        if !rows.is_empty() {
+        if applied_any {
             self.prune_now();
         }
         true
@@ -6739,5 +6766,42 @@ mod tests {
         assert!((costs[0].total_cost - 1.8).abs() < 1e-6);
         // Second record (now - 60): post-cutoff 4.0/1k in + 8.0/1k out = 2.0 + 0.8 = 2.8
         assert!((costs[1].total_cost - 2.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn r45_a2_ingest_replay_batch_deduplicates_non_nil_event_ids() {
+        let mut store = ObservabilityStore::new();
+        let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let make_row = |event_id: uuid::Uuid| {
+            serde_json::from_value::<ReplayAuditRow>(serde_json::json!({
+                "timestamp": now,
+                "event_id": event_id,
+                "session_id": "s1",
+                "provider": "openai",
+                "model": "m1",
+                "tool_name": "bash",
+                "tool_args_redacted": {},
+                "heuristic_result": "none",
+                "final_action": "Allow",
+                "risk_level": "low",
+                "latency_ms": 10
+            }))
+            .expect("valid replay row")
+        };
+
+        let id1 = uuid::Uuid::new_v4();
+        let id2 = uuid::Uuid::new_v4();
+        let gen1 = store.begin_replay_pass();
+        assert!(store.ingest_replay_batch(gen1, &[make_row(id1)]));
+        // Replaying the same event id in the same pass or a new pass must not double-count.
+        assert!(store.ingest_replay_batch(gen1, &[make_row(id1)]));
+        let gen2 = store.begin_replay_pass();
+        assert!(store.ingest_replay_batch(gen2, &[make_row(id1), make_row(id2)]));
+        // Legacy rows without event_id (Uuid::nil) remain accepted.
+        assert!(store.ingest_replay_batch(gen2, &[make_row(uuid::Uuid::nil())]));
+
+        let models = store.get_model_list(1440);
+        let m1 = models.iter().find(|m| m.model == "m1").expect("m1 bucket");
+        assert_eq!(m1.total_calls, 3, "expected id1 once + id2 + nil row");
     }
 }

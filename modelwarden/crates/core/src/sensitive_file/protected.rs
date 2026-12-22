@@ -972,6 +972,15 @@ fn combine_create_cleanup_error(error: io::Error, cleanup: io::Result<()>) -> io
     }
 }
 
+fn combine_replace_cleanup_error(error: io::Error, cleanup: io::Result<()>) -> io::Error {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup_error) => io::Error::other(format!(
+            "protected replace failed ({error}); temporary cleanup also failed: {cleanup_error}"
+        )),
+    }
+}
+
 /// Write a protected file and return the fingerprint captured through the
 /// still-open temporary/replacement handle. This internal variant lets the
 /// expected-write registry bind suppression to the exact object that became
@@ -1023,17 +1032,21 @@ fn write_protected_file_sync_with_checks(
         Ok::<_, io::Error>(())
     })();
     if let Err(error) = result {
-        let _ = backend::discard_temp(&context, &temporary, &file);
+        let cleanup = backend::discard_temp(&context, &temporary, &file);
         drop(file);
-        return Err(ProtectedReplaceError::before_replace(error));
+        return Err(ProtectedReplaceError::before_replace(
+            combine_replace_cleanup_error(error, cleanup),
+        ));
     }
 
     if let Err(error) =
         check_current().and_then(|()| backend::replace(&context, &file, &temporary, destination))
     {
-        let _ = backend::discard_temp(&context, &temporary, &file);
+        let cleanup = backend::discard_temp(&context, &temporary, &file);
         drop(file);
-        return Err(ProtectedReplaceError::before_replace(error));
+        return Err(ProtectedReplaceError::before_replace(
+            combine_replace_cleanup_error(error, cleanup),
+        ));
     }
     let fingerprint = match backend::fingerprint_open_file(&file) {
         Ok(fingerprint) => fingerprint,

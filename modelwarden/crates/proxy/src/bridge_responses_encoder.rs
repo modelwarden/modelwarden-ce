@@ -191,6 +191,7 @@ enum Trip {
     ToolIdentityAmbiguous,
     InvalidUtf8,
     MalformedToolArguments,
+    MalformedJsonFrame,
 }
 
 impl Trip {
@@ -202,6 +203,7 @@ impl Trip {
             Self::ToolIdentityAmbiguous => "tool_identity_ambiguous",
             Self::InvalidUtf8 => "invalid_utf8",
             Self::MalformedToolArguments => "malformed_tool_arguments",
+            Self::MalformedJsonFrame => "malformed_json_sse_frame",
         }
     }
 
@@ -218,6 +220,9 @@ impl Trip {
             Self::InvalidUtf8 => "the upstream SSE frame contained invalid UTF-8 bytes",
             Self::MalformedToolArguments => {
                 "the tool call arguments failed strict canonical JSON object validation"
+            }
+            Self::MalformedJsonFrame => {
+                "the upstream SSE frame contained malformed non-heartbeat JSON"
             }
         }
     }
@@ -582,6 +587,9 @@ impl Encoder {
             return Ok(Flow::Continue);
         }
         let Some(value) = value else {
+            if crate::stream_events::is_malformed_non_heartbeat_json_frame(data) {
+                return Err(Trip::MalformedJsonFrame);
+            }
             return Ok(Flow::Continue);
         };
         if !self.ignored_tool_shape_reported && carries_ignored_tool_shape(&value) {
@@ -1082,7 +1090,9 @@ fn finish_terminal(reason: Option<&Value>, saw_done: bool, truncated_suffix: boo
     match reason.map(Value::as_str) {
         Some(Some("stop" | "tool_calls" | "function_call")) => Terminal::Completed,
         Some(Some("length")) => Terminal::Incomplete(Some("max_output_tokens")),
-        Some(Some("content_filter" | "sensitive")) => Terminal::Incomplete(Some("content_filter")),
+        Some(Some("content_filter" | "sensitive" | "refusal")) => {
+            Terminal::Incomplete(Some("content_filter"))
+        }
         Some(Some("network_error" | "error")) => Terminal::Failed(FINISH_FAILURE_MESSAGE),
         Some(_) => Terminal::Incomplete(None),
         None if saw_done => Terminal::Completed,
@@ -3254,6 +3264,25 @@ mod tests {
             run.error.is_some(),
             "conflicting call_id on nameless fragments must fail closed: {}",
             run.text()
+        );
+    }
+
+    #[tokio::test]
+    async fn r19_l4_malformed_non_heartbeat_refusal_frame_fails_closed() {
+        let malformed = "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"},\"finish_reason\":\"content_filter\"\n\n";
+        let run = run_encoder(
+            Encoder::new(bypass_context()),
+            vec![Ok(format!("{malformed}{DONE}").into_bytes())],
+        )
+        .await;
+        let text = run.text();
+        assert!(
+            text.contains("response.failed"),
+            "malformed non-heartbeat refusal frame must fail closed, got: {text}"
+        );
+        assert!(
+            !text.contains("response.completed"),
+            "malformed non-heartbeat refusal frame must never emit response.completed: {text}"
         );
     }
 }

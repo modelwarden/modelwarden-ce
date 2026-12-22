@@ -23,6 +23,10 @@ pub(super) fn open(_: &Path, _: ProtectedFileAccess) -> io::Result<ProtectedFile
     Err(unsupported())
 }
 
+pub(super) fn open_append(_: &Path, _: bool) -> io::Result<ProtectedFile> {
+    Err(unsupported())
+}
+
 pub(super) fn prepare_write(_: &Path) -> io::Result<WriteContext> {
     Err(unsupported())
 }

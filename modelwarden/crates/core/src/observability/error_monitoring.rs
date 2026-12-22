@@ -1,6 +1,6 @@
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use uuid::Uuid;
 
 use crate::observability::diagnostic_journal::DiagnosticJournal;
@@ -171,14 +171,16 @@ struct GroupInfo {
 
 type GroupKey = (ErrorCategory, ErrorSeverity, u64, u64);
 
+fn sha256_u64(input: &str) -> u64 {
+    let digest = Sha256::digest(input.as_bytes());
+    u64::from_le_bytes(digest[..8].try_into().expect("sha256 digest >= 8 bytes"))
+}
+
 fn group_key_for(report: &ErrorReport) -> GroupKey {
-    let mut msg_hasher = std::collections::hash_map::DefaultHasher::new();
     if let Some(fingerprint) = report.fingerprint.as_deref() {
-        fingerprint.hash(&mut msg_hasher);
-        return (report.category, report.severity, msg_hasher.finish(), 0);
+        return (report.category, report.severity, sha256_u64(fingerprint), 0);
     }
-    report.message.hash(&mut msg_hasher);
-    let msg_fingerprint = msg_hasher.finish();
+    let msg_fingerprint = sha256_u64(&report.message);
     (
         report.category,
         report.severity,
@@ -540,11 +542,56 @@ impl ErrorStore {
         Ok(())
     }
 
+    /// Update the configured redaction keys for future captures, the
+    /// persistent journal, and all retained in-memory entries (recomputing
+    /// group keys whenever redaction alters a report's message, fingerprint,
+    /// or stack).
     pub fn set_redact_keys(&mut self, keys: Vec<String>) {
         if let Some(journal) = &self.journal {
             journal.set_redact_keys(keys.clone());
         }
+        if self.redact_keys == keys {
+            return;
+        }
         self.redact_keys = keys;
+        let mut moves = Vec::new();
+        for (index, entry) in self.inner.iter_mut().enumerate() {
+            let old_key = group_key_for(entry);
+            let redacted = entry.redacted(&self.redact_keys);
+            let new_key = group_key_for(&redacted);
+            *entry = redacted;
+            if old_key != new_key {
+                moves.push((
+                    index,
+                    old_key,
+                    new_key,
+                    entry.id,
+                    entry.occurrence_count(),
+                    entry.first_seen(),
+                    entry.timestamp_ms,
+                ));
+            }
+        }
+        for (index, old_key, new_key, id, occurrences, first_seen, timestamp) in moves {
+            self.leave_group(old_key, id, occurrences);
+            let group = self.groups.entry(new_key).or_insert(GroupInfo {
+                count: 0,
+                first_seen_ms: first_seen,
+                last_seen_ms: timestamp,
+                representative_id: id,
+            });
+            group.count = group.count.saturating_add(occurrences);
+            group.first_seen_ms = group.first_seen_ms.min(first_seen);
+            group.last_seen_ms = group.last_seen_ms.max(timestamp);
+            if self
+                .inner
+                .iter()
+                .position(|report| report.id == group.representative_id)
+                .is_none_or(|representative| index < representative)
+            {
+                group.representative_id = id;
+            }
+        }
     }
 
     /// The configured keys this store's outputs mask, for a caller that writes
@@ -824,9 +871,7 @@ pub struct GroupedErrorView {
 
 fn stable_stack_hash(stack: &str) -> u64 {
     let normalized = normalize_stack(stack);
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    normalized.hash(&mut hasher);
-    hasher.finish()
+    sha256_u64(&normalized)
 }
 
 fn normalize_stack(stack: &str) -> String {
@@ -1548,5 +1593,23 @@ mod tests {
         assert_eq!(store.group_count(), 1);
         let groups = store.grouped_list(0, 10);
         assert_eq!(groups[0].count, 3);
+    }
+
+    #[test]
+    fn r42_a1_set_redact_keys_re_redacts_retained_entries_and_updates_groups() {
+        let mut store = ErrorStore::new();
+        let report = sample_report(1, ErrorCategory::ConfigError, "secret_tok=supersecret123");
+        let id = report.id;
+        store.push_distinct(report);
+        store.set_redact_keys(vec!["secret_tok".into()]);
+        let stored = store.get(id).expect("retained report");
+        assert!(
+            !stored.message.contains("supersecret123"),
+            "set_redact_keys must re-redact retained message: {}",
+            stored.message
+        );
+        let groups = store.grouped_list(0, 10);
+        assert_eq!(groups.len(), 1);
+        assert!(!groups[0].message.contains("supersecret123"));
     }
 }

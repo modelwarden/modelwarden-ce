@@ -123,7 +123,18 @@ const ANY_SCRIPT_EXTENSIONS: &[&str] = &[
 /// (`judge_context::hydrate_invoked_scripts` runners that are not shells;
 /// shells and `source` are resolved by the wrapper registry).
 const INTERPRETERS: &[&str] = &[
-    "python", "python3", "perl", "ruby", "php", "node", "lua", "pwsh", "bun", "deno", "tsx",
+    "python",
+    "python3",
+    "perl",
+    "ruby",
+    "php",
+    "node",
+    "lua",
+    "pwsh",
+    "powershell",
+    "bun",
+    "deno",
+    "tsx",
     "ts-node",
 ];
 
@@ -1151,7 +1162,17 @@ fn extra_reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a str> {
                     for (pos, ch) in flags.char_indices() {
                         match ch {
                             'c' => create = true,
-                            'x' | 't' => extract_or_list = true,
+                            'x' => extract_or_list = true,
+                            't' => {
+                                let tail = &flags[pos + 1..];
+                                if tail.starts_with(['/', '.', '~']) {
+                                    if literal_or_tilde_path(tail) {
+                                        list_files.push(tail);
+                                    }
+                                    break;
+                                }
+                                extract_or_list = true;
+                            }
                             'f' => {
                                 let tail = &flags[pos + 1..];
                                 if tail.is_empty() {
@@ -2188,6 +2209,9 @@ pub(crate) fn interpreter_script<'a>(program: &str, args: &[&'a str]) -> Option<
     if !is_interpreter(program) {
         return None;
     }
+    if matches!(program, "pwsh" | "powershell") {
+        return exact_interpreter_script(program, args, args.len());
+    }
     let mut iter = args.iter().copied().peekable();
     if matches!(program, "bun" | "deno") {
         // `deno run [flags] script.ts` / `bun run [flags] script.ts` / `bun script.ts`
@@ -2807,11 +2831,93 @@ pub(crate) fn exact_interpreter_script<'a>(
                 (&["-c", "-d", "-z"], &["-n", "-q", "--no-header"])
             }
             "lua" => (&["-l"], &["-i", "-v"]),
-            "pwsh" if arg.eq_ignore_ascii_case("-File") => {
-                return args
-                    .get(index + 1)
-                    .copied()
-                    .filter(|path| literal_path(path));
+            "pwsh" | "powershell" => {
+                if arg.eq_ignore_ascii_case("-file")
+                    || arg.eq_ignore_ascii_case("-f")
+                    || arg.eq_ignore_ascii_case("--file")
+                {
+                    return args
+                        .get(index + 1)
+                        .copied()
+                        .filter(|path| literal_path(path));
+                }
+                if let Some((opt, val)) = arg.split_once(['=', ':'])
+                    && (opt.eq_ignore_ascii_case("-file")
+                        || opt.eq_ignore_ascii_case("--file")
+                        || opt.eq_ignore_ascii_case("-f"))
+                {
+                    return literal_path(val).then_some(val);
+                }
+                let lower = arg.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "-command"
+                        | "-c"
+                        | "--command"
+                        | "-commandwithargs"
+                        | "-cwa"
+                        | "-encodedcommand"
+                        | "--encodedcommand"
+                        | "-enc"
+                        | "-e"
+                        | "-ec"
+                ) {
+                    return None;
+                }
+                let (opt_name, attached) = match lower.split_once(['=', ':']) {
+                    Some((name, _)) => (name, true),
+                    None => (lower.as_str(), false),
+                };
+                if matches!(
+                    opt_name,
+                    "-configurationfile"
+                        | "-configurationname"
+                        | "-custompipename"
+                        | "-encodedarguments"
+                        | "-ep"
+                        | "-ex"
+                        | "-executionpolicy"
+                        | "-if"
+                        | "-inp"
+                        | "-inputformat"
+                        | "-o"
+                        | "-of"
+                        | "-outputformat"
+                        | "-psconsolefile"
+                        | "-settings"
+                        | "-settingsfile"
+                        | "-version"
+                        | "-w"
+                        | "-wd"
+                        | "-windowstyle"
+                        | "-wo"
+                        | "-workingdirectory"
+                ) {
+                    if attached {
+                        index += 1;
+                    } else {
+                        args.get(index + 1)?;
+                        index += 2;
+                    }
+                    continue;
+                }
+                if matches!(
+                    opt_name,
+                    "-interactive"
+                        | "-login"
+                        | "-mta"
+                        | "-noexit"
+                        | "-nologo"
+                        | "-noprofile"
+                        | "-noprofileloadtime"
+                        | "-noninteractive"
+                        | "-sshservermode"
+                        | "-sta"
+                ) {
+                    index += 1;
+                    continue;
+                }
+                return None;
             }
             _ => return None,
         };
@@ -3385,6 +3491,83 @@ mod tests {
                     .any(|p| p.contains(".aws/credentials") || p == "/work/.env"),
                 "expected pattern file in files_read for `{cmd}`, got {:?}",
                 facts.derived.files_read
+            );
+        }
+    }
+
+    #[test]
+    fn wave7_tar_attached_t_and_powershell_file_aliases() {
+        assert_eq!(
+            reader_operands("tar", &["-t/tmp/list", "-f", "/tmp/x.tar"]),
+            vec!["/tmp/list"]
+        );
+        assert_eq!(
+            reader_operands("tar", &["-t./list", "-f", "/tmp/x.tar"]),
+            vec!["./list"]
+        );
+        assert_eq!(
+            reader_operands("tar", &["-t~/list", "-f", "/tmp/x.tar"]),
+            vec!["~/list"]
+        );
+        assert_eq!(
+            reader_operands("tar", &["-T/tmp/list", "-f", "/tmp/x.tar"]),
+            vec!["/tmp/list"]
+        );
+        assert_eq!(
+            reader_operands("tar", &["-tf", "archive.tar"]),
+            vec!["archive.tar"]
+        );
+        assert_eq!(
+            reader_operands("tar", &["-tf/tmp/a.tar"]),
+            vec!["/tmp/a.tar"]
+        );
+
+        for (prog, args, expected) in [
+            (
+                "powershell",
+                &["-ex", "Bypass", "-File", "/tmp/run.ps1"][..],
+                Some("/tmp/run.ps1"),
+            ),
+            (
+                "pwsh",
+                &[
+                    "-ep=Bypass",
+                    "-inp",
+                    "Text",
+                    "-if",
+                    "Text",
+                    "-o",
+                    "Text",
+                    "-of",
+                    "Text",
+                    "-settings",
+                    "/tmp/pwsh.json",
+                    "-w",
+                    "Hidden",
+                    "-wd",
+                    "/tmp",
+                    "-wo",
+                    "/tmp",
+                    "-f",
+                    "/tmp/run.ps1",
+                ][..],
+                Some("/tmp/run.ps1"),
+            ),
+            (
+                "powershell",
+                &["-ExecutionPolicy=Unrestricted", "-File=/tmp/run.ps1"][..],
+                Some("/tmp/run.ps1"),
+            ),
+            (
+                "pwsh",
+                &["-ex", "Bypass", "-Command", "Get-Process"][..],
+                None,
+            ),
+        ] {
+            assert_eq!(
+                interpreter_script(prog, args),
+                expected,
+                "unexpected interpreter_script for {prog} {args:?}"
             );
         }
     }

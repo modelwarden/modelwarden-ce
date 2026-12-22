@@ -129,6 +129,7 @@ pub(crate) fn extract_model_from_value(value: &serde_json::Value) -> Option<Stri
     value.get("model")?.as_str().map(String::from)
 }
 
+#[cfg(test)]
 pub(crate) fn extract_model(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()

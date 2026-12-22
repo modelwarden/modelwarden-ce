@@ -118,6 +118,20 @@ async fn chat_completion(
                         );
                     }
                 };
+            if let Err(msg) = crate::response::validate_session_header_strict(&headers) {
+                return super::request_errors::invalid_request_response(
+                    WireProtocol::ChatCompletions,
+                    msg,
+                );
+            }
+            if let Some(request_body) = request_body_value.as_ref()
+                && let Err(msg) = crate::response::validate_request_body_session_ids(request_body)
+            {
+                return super::request_errors::invalid_request_response(
+                    WireProtocol::ChatCompletions,
+                    msg,
+                );
+            }
             let Some(model) = request_body_value
                 .as_ref()
                 .and_then(extract_model_from_value)
@@ -151,12 +165,6 @@ async fn chat_completion(
                 );
             }
             let empty_request = serde_json::Value::Null;
-            if let Err(msg) = crate::response::validate_session_header_strict(&headers) {
-                return super::request_errors::invalid_request_response(
-                    WireProtocol::ChatCompletions,
-                    msg,
-                );
-            }
             let mut session_scope = session_scope_from_headers(
                 &headers,
                 &model,
@@ -299,13 +307,15 @@ async fn chat_completion(
                 }
                 let detect_drift = config.mcp_gateway.schema_pinning.enabled
                     && config.mcp_gateway.schema_pinning.detect_http_session_drift;
+                let principal_key = crate::response::authenticated_principal_key(&headers);
                 let hits = state
                     .tool_def_inspector
-                    .inspect_and_inject_for_protocol_with_session(
+                    .inspect_and_inject_for_protocol_with_principal_session(
                         &config.blocklist_patterns,
                         request_body,
                         WireProtocol::ChatCompletions,
                         crate::tool_def_inspect::ClientTools::Unknown,
+                        &principal_key,
                         session_scope.is_explicit.then_some(session_id.as_str()),
                         detect_drift,
                     );
@@ -471,7 +481,7 @@ async fn chat_completion(
                 }
             };
 
-            let (plan, bypass_engaged, bypass_engagement, bypassed_time_excluded) =
+            let (plan, bypass_engaged, mut bypass_guard, bypassed_time_excluded) =
                 match crate::handlers::image_plan::resolve_image_plan_with_gate(
                     &state,
                     &config,
@@ -490,14 +500,9 @@ async fn chat_completion(
                     crate::handlers::image_plan::PlanResolution::Plan {
                         plan,
                         bypass_engaged,
-                        bypass_engagement,
+                        bypass_guard,
                         bypassed_time_excluded,
-                    } => (
-                        plan,
-                        bypass_engaged,
-                        bypass_engagement,
-                        bypassed_time_excluded,
-                    ),
+                    } => (plan, bypass_engaged, bypass_guard, bypassed_time_excluded),
                     crate::handlers::image_plan::PlanResolution::Early(response) => {
                         return response;
                     }
@@ -515,6 +520,9 @@ async fn chat_completion(
             let pending_context_overflow = std::sync::Arc::new(std::sync::Mutex::new(None));
             let upstream_dispatched =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if let Some(guard) = bypass_guard.as_mut() {
+                guard.bind_dispatched_flag(upstream_dispatched.clone());
+            }
             let mut outcome = crate::image_routing::execute_image_routing_plan(
                 &plan,
                 WireProtocol::ChatCompletions,
@@ -700,11 +708,6 @@ async fn chat_completion(
                     );
                 }
                 crate::image_routing::ImageRoutingOutcome::ContextExcluded => {
-                    crate::handlers::image_plan::refund_zero_dispatch_bypass(
-                        &state,
-                        bypass_engagement.as_ref(),
-                        &upstream_dispatched,
-                    );
                     crate::handlers::record_terminal_skips(
                         &state,
                         route_canonical.as_deref().unwrap_or(&model),
@@ -1416,4 +1419,47 @@ async fn forward_chat_completion(
         context_fit: forwarded.context_fit,
         health_outcome: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ec1_chat_rejects_invalid_body_id_before_route_lookup() {
+        let mut config = mw_core::config::ModelWardenConfig::default_valid();
+        config.api_key = "test-key".into();
+        let state = crate::server::test_state(config);
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        headers.insert("authorization", "Bearer test-key".parse().unwrap());
+
+        let bad_body = Bytes::from_static(
+            br#"{"model":"gpt-4","id":"../bad/","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let resp =
+            handle_chat_completion(State(state.clone()), None, headers.clone(), bad_body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"]["type"], "invalid_request_error");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Invalid id"),
+            "unexpected error body: {json}"
+        );
+
+        let valid_body = Bytes::from_static(
+            br#"{"model":"unconfigured-route","id":"chatcmpl-ok_1.2:a","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let resp = handle_chat_completion(State(state), None, headers, valid_body).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains("Invalid id"),
+            "valid chat id must pass EC-1 boundary validation: {text}"
+        );
+    }
 }

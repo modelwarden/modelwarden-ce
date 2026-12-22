@@ -190,21 +190,18 @@ fn map_chat_finish_to_anthropic_stop(reason: Option<&str>, saw_tool: bool) -> &'
     match reason {
         Some("tool_calls" | "function_call") => "tool_use",
         Some("length") => "max_tokens",
-        Some("content_filter" | "sensitive") => "refusal",
-        Some("stop") => {
+        Some("content_filter" | "refusal" | "sensitive") => "refusal",
+        Some("pause_turn") => "pause_turn",
+        Some("incomplete") => "incomplete",
+        Some("failed" | "network_error" | "error") => "failed",
+        Some("stop" | "stop_sequence") | None => {
             if saw_tool {
                 "tool_use"
             } else {
                 "end_turn"
             }
         }
-        _ => {
-            if saw_tool {
-                "tool_use"
-            } else {
-                "end_turn"
-            }
-        }
+        Some(_) => "incomplete",
     }
 }
 
@@ -212,21 +209,18 @@ fn map_anthropic_stop_to_chat_finish(reason: Option<&str>, saw_tool: bool) -> &'
     match reason {
         Some("tool_use") => "tool_calls",
         Some("max_tokens") => "length",
-        Some("refusal") => "content_filter",
-        Some("end_turn" | "stop_sequence" | "pause_turn") => {
+        Some("refusal" | "content_filter") => "content_filter",
+        Some("pause_turn") => "pause_turn",
+        Some("incomplete") => "incomplete",
+        Some("failed") => "failed",
+        Some("end_turn" | "stop_sequence") | None => {
             if saw_tool {
                 "tool_calls"
             } else {
                 "stop"
             }
         }
-        _ => {
-            if saw_tool {
-                "tool_calls"
-            } else {
-                "stop"
-            }
-        }
+        Some(_) => "incomplete",
     }
 }
 
@@ -599,8 +593,12 @@ impl IncrementalBridgeEncoder {
             (WireProtocol::Messages, WireProtocol::Responses) => {
                 let (status, reason) = match self.anthropic_stop_reason.as_deref() {
                     Some("max_tokens") => ("incomplete", Some("max_output_tokens")),
-                    Some("refusal") => ("incomplete", Some("content_filter")),
-                    _ => ("completed", None),
+                    Some("refusal" | "content_filter") => ("incomplete", Some("content_filter")),
+                    Some("pause_turn") => ("incomplete", Some("pause_turn")),
+                    Some("incomplete") => ("incomplete", Some("incomplete")),
+                    Some("failed") => ("failed", None),
+                    Some("end_turn" | "stop_sequence" | "tool_use") | None => ("completed", None),
+                    Some(_) => ("incomplete", Some("incomplete")),
                 };
                 self.emit_responses_terminal(status, reason, None, &mut out);
             }
@@ -698,8 +696,16 @@ impl IncrementalBridgeEncoder {
             self.flush_chat_tools_to_messages(out)?;
             return Ok(());
         }
-        let Ok(value) = serde_json::from_str::<Value>(data) else {
-            return Ok(());
+        let value = match serde_json::from_str::<Value>(data) {
+            Ok(value) => value,
+            Err(err) => {
+                if crate::stream_events::is_malformed_non_heartbeat_json_frame(data) {
+                    let msg = format!("upstream SSE frame contained malformed JSON: {err}");
+                    self.report_error("malformed_json_sse_frame", &msg);
+                    return Err(msg);
+                }
+                return Ok(());
+            }
         };
         if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
             let msg = error
@@ -905,8 +911,16 @@ impl IncrementalBridgeEncoder {
         data: &str,
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
-        let Ok(value) = serde_json::from_str::<Value>(data) else {
-            return Ok(());
+        let value = match serde_json::from_str::<Value>(data) {
+            Ok(value) => value,
+            Err(err) => {
+                if crate::stream_events::is_malformed_non_heartbeat_json_frame(data) {
+                    let msg = format!("upstream SSE frame contained malformed JSON: {err}");
+                    self.report_error("malformed_json_sse_frame", &msg);
+                    return Err(msg);
+                }
+                return Ok(());
+            }
         };
         // Authoritative JSON `data.type` precedence (Bug 4).
         let event_type = value
@@ -1293,8 +1307,16 @@ impl IncrementalBridgeEncoder {
             self.responses_saw_terminal = true;
             return Ok(());
         }
-        let Ok(value) = serde_json::from_str::<Value>(data) else {
-            return Ok(());
+        let value = match serde_json::from_str::<Value>(data) {
+            Ok(value) => value,
+            Err(err) => {
+                if crate::stream_events::is_malformed_non_heartbeat_json_frame(data) {
+                    let msg = format!("upstream SSE frame contained malformed JSON: {err}");
+                    self.report_error("malformed_json_sse_frame", &msg);
+                    return Err(msg);
+                }
+                return Ok(());
+            }
         };
         let event_type = value
             .get("type")
@@ -2536,5 +2558,59 @@ mod tests {
         ));
         assert!(byte_enc.reserve_buffer_bytes(MAX_BUFFERED_BYTES).is_ok());
         assert!(byte_enc.reserve_buffer_bytes(1).is_err());
+    }
+
+    #[test]
+    fn r19_l4_malformed_non_heartbeat_json_frame_and_unknown_stop_fail_closed() {
+        let mut enc = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::ChatCompletions,
+            WireProtocol::Messages,
+        ));
+        let malformed = b"data: {\"choices\":[{\"delta\":{\"refusal\":\"nope\"},\"finish_reason\":\"content_filter\"\n\n";
+        let err = enc.push_chunk(malformed).unwrap_err();
+        assert!(err.contains("malformed JSON"), "unexpected error: {err}");
+
+        // Heartbeat text tokens stay ignored.
+        let mut ok_enc = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::ChatCompletions,
+            WireProtocol::Messages,
+        ));
+        assert!(ok_enc.push_chunk(b"data: keepalive\n\n").is_ok());
+
+        // Messages malformed frame fails closed.
+        let mut msg_enc = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Messages,
+            WireProtocol::ChatCompletions,
+        ));
+        assert!(
+            msg_enc
+                .push_chunk(
+                    b"event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"refusal\"\n\n"
+                )
+                .is_err()
+        );
+
+        // Responses malformed frame fails closed.
+        let mut resp_enc = IncrementalBridgeEncoder::new(test_ctx(
+            WireProtocol::Responses,
+            WireProtocol::Messages,
+        ));
+        assert!(
+            resp_enc
+                .push_chunk(
+                    b"event: response.incomplete\ndata: {\"type\":\"response.incomplete\"\n\n"
+                )
+                .is_err()
+        );
+
+        // Unknown terminal reasons fail closed to "incomplete", never "end_turn"/"stop".
+        assert_eq!(
+            map_chat_finish_to_anthropic_stop(Some("mystery_finish"), false),
+            "incomplete"
+        );
+        assert_eq!(
+            map_anthropic_stop_to_chat_finish(Some("mystery_stop"), false),
+            "incomplete"
+        );
     }
 }

@@ -41,7 +41,7 @@ use mw_core::rate_limit::BucketKind;
 use mw_core::types::{ProviderEntry, ProviderFormat};
 use serde_json::{Value, json};
 
-use crate::auth::{extract_model, validate_model_client_key};
+use crate::auth::{extract_model_from_value, validate_model_client_key};
 use crate::protocol_bridge::WireProtocol;
 use crate::response::{rate_limit_response, session_scope_from_headers};
 use crate::server::AppState;
@@ -86,17 +86,20 @@ pub async fn handle_count_tokens(
         )
     };
 
-    let Some(model) = extract_model(&body) else {
+    let mut request_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if let Err(msg) = crate::response::validate_session_header_strict(&headers) {
+        return super::request_errors::invalid_request_response(WireProtocol::Messages, msg);
+    }
+    if let Err(msg) = crate::response::validate_request_body_session_ids(&request_body) {
+        return super::request_errors::invalid_request_response(WireProtocol::Messages, msg);
+    }
+    let Some(model) = extract_model_from_value(&request_body) else {
         return super::request_errors::invalid_request_response(
             WireProtocol::Messages,
             "Missing or invalid model field",
         );
     };
-    let mut request_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
 
-    if let Err(msg) = crate::response::validate_session_header_strict(&headers) {
-        return super::request_errors::invalid_request_response(WireProtocol::Messages, msg);
-    }
     let session_scope = session_scope_from_headers(&headers, &model, &request_body);
     let session_id = session_scope.session_id.clone();
 

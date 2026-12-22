@@ -35,7 +35,7 @@ pub(crate) enum PlanResolution {
     Plan {
         plan: ImageRoutingPlan,
         bypass_engaged: bool,
-        bypass_engagement: Option<crate::route::ImageBypassEngagement>,
+        bypass_guard: Option<crate::route::ImageBypassGuard>,
         /// Time exclusions of the resolution the plan was actually built
         /// from: empty on the primary path, the bypass resolution's own
         /// `time_excluded_entries` when the D3 bypass engaged. Handlers use
@@ -94,7 +94,7 @@ pub(crate) async fn resolve_image_plan_with_gate(
             PlanResolution::Plan {
                 plan,
                 bypass_engaged: false,
-                bypass_engagement: None,
+                bypass_guard: None,
                 // Primary (filtered) resolution governs; no bypass exclusions.
                 bypassed_time_excluded: Vec::new(),
             }
@@ -290,10 +290,10 @@ pub(crate) async fn resolve_image_plan_with_gate(
                 .upstream_timeouts
                 .provider_health_cooldown_secs
                 .max(1);
-            if let Some(bypass_engagement) =
+            if let Some(bypass_guard) =
                 state
                     .bypass_ledger
-                    .try_engage(route_key, std::time::Instant::now(), window)
+                    .try_engage_guard(route_key, std::time::Instant::now(), window)
             {
                 tracing::info!(
                     route = %model,
@@ -303,7 +303,7 @@ pub(crate) async fn resolve_image_plan_with_gate(
                 PlanResolution::Plan {
                     plan: bypass_plan,
                     bypass_engaged: true,
-                    bypass_engagement: Some(bypass_engagement),
+                    bypass_guard: Some(bypass_guard),
                     // The bypass resolution's own time exclusions govern the
                     // executed chain: a schedule boundary crossing between
                     // the primary and bypass resolutions (sub-second window)
@@ -339,18 +339,6 @@ pub(crate) async fn resolve_image_plan_with_gate(
                 ))
             }
         }
-    }
-}
-
-pub(crate) fn refund_zero_dispatch_bypass(
-    state: &AppState,
-    engagement: Option<&crate::route::ImageBypassEngagement>,
-    upstream_dispatched: &std::sync::atomic::AtomicBool,
-) {
-    if !upstream_dispatched.load(std::sync::atomic::Ordering::Relaxed)
-        && let Some(engagement) = engagement
-    {
-        state.bypass_ledger.refund(engagement);
     }
 }
 

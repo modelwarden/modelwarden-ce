@@ -107,6 +107,88 @@ pub(crate) fn next_complete_sse_event_bounds(
     event_bounds(buffer, start, Input::Live)
 }
 
+/// Error returned when [`IncrementalSseScanner`] exceeds its aggregate
+/// byte-inspection budget across chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SseScanBudgetExceeded;
+
+/// Incremental live SSE frame scanner that preserves the delimiter scan cursor
+/// across chunk arrivals and enforces an aggregate scan-work budget, preventing
+/// O(N²) rescans on heavily fragmented events.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IncrementalSseScanner {
+    resume_from: usize,
+    scanned_bytes: usize,
+    max_scan_bytes: usize,
+}
+
+impl IncrementalSseScanner {
+    pub(crate) fn with_scan_budget(max_scan_bytes: usize) -> Self {
+        Self {
+            resume_from: 0,
+            scanned_bytes: 0,
+            max_scan_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scanned_bytes(&self) -> usize {
+        self.scanned_bytes
+    }
+
+    /// Find the byte bounds of the next complete live SSE event in `buffer`
+    /// at or after `start`, resuming from the saved delimiter cursor instead of
+    /// rescanning bytes already known not to begin a blank line.
+    pub(crate) fn next_event_bounds(
+        &mut self,
+        buffer: &[u8],
+        start: usize,
+    ) -> Result<Option<(usize, usize)>, SseScanBudgetExceeded> {
+        if start > buffer.len() {
+            return Ok(None);
+        }
+        let mut index = start.max(self.resume_from).min(buffer.len());
+        while index < buffer.len() {
+            if self.scanned_bytes >= self.max_scan_bytes {
+                return Err(SseScanBudgetExceeded);
+            }
+            self.scanned_bytes = self.scanned_bytes.saturating_add(1);
+            if !matches!(buffer[index], b'\n' | b'\r') {
+                index += 1;
+                continue;
+            }
+            let Some(first) = line_terminator_len(buffer, index, Input::Live) else {
+                self.resume_from = index;
+                return Ok(None);
+            };
+            let next = index + first;
+            if next == buffer.len() {
+                self.resume_from = index;
+                return Ok(None);
+            }
+            if matches!(buffer[next], b'\n' | b'\r') {
+                let Some(second) = line_terminator_len(buffer, next, Input::Live) else {
+                    self.resume_from = index;
+                    return Ok(None);
+                };
+                let Some(event_end) = next.checked_add(second) else {
+                    return Err(SseScanBudgetExceeded);
+                };
+                self.resume_from = event_end;
+                return Ok(Some((start, event_end)));
+            }
+            index = next;
+        }
+        self.resume_from = buffer.len();
+        Ok(None)
+    }
+
+    /// Update the saved cursor after `buffer.drain(..consumed)`.
+    pub(crate) fn on_drain(&mut self, consumed: usize) {
+        self.resume_from = self.resume_from.saturating_sub(consumed);
+    }
+}
+
 /// [`next_complete_sse_event_bounds`] for closed input: an event already cut
 /// out by the framer, or a body whose end is the stream's end. A CR as the last
 /// byte ends its line there, because no byte can follow it; on live input it
@@ -281,6 +363,79 @@ mod tests {
         let (second_start, second_end) =
             next_complete_sse_event_bounds(&buffer, first_end).unwrap();
         assert_eq!(&buffer[second_start..second_end], b"data: two\n\n");
+    }
+
+    #[test]
+    fn incremental_scanner_handles_split_delimiters_and_stays_linear() {
+        use super::{IncrementalSseScanner, SseScanBudgetExceeded};
+
+        for (chunks, expected) in [
+            (
+                vec!["data: one\n", "\ndata: two\r", "\n\r", "\n"],
+                vec![b"data: one\n\n".as_slice(), b"data: two\r\n\r\n".as_slice()],
+            ),
+            (
+                vec!["data: cr\r", "\r", "data: next\n\n"],
+                vec![b"data: cr\r\r".as_slice(), b"data: next\n\n".as_slice()],
+            ),
+            (
+                vec!["data: mixed\n", "\r", "data: tail\r", "\nx\n\n"],
+                vec![
+                    b"data: mixed\n\r".as_slice(),
+                    b"data: tail\r\nx\n\n".as_slice(),
+                ],
+            ),
+        ] {
+            let mut pending = Vec::new();
+            let mut scanner = IncrementalSseScanner::with_scan_budget(1024);
+            let mut frames = Vec::new();
+            for chunk in chunks {
+                pending.extend_from_slice(chunk.as_bytes());
+                let mut consumed = 0;
+                while let Some((start, end)) =
+                    scanner.next_event_bounds(&pending, consumed).unwrap()
+                {
+                    consumed = end;
+                    frames.push(pending[start..end].to_vec());
+                }
+                pending.drain(..consumed);
+                scanner.on_drain(consumed);
+            }
+            let expected_vecs: Vec<Vec<u8>> = expected.into_iter().map(<[u8]>::to_vec).collect();
+            assert_eq!(frames, expected_vecs);
+        }
+
+        // Single 2000-byte event delivered 1 byte at a time must scan linearly.
+        let mut payload = b"data: ".to_vec();
+        payload.extend(std::iter::repeat_n(b'a', 2000));
+        payload.extend_from_slice(b"\r\n\r\n");
+        let mut pending = Vec::new();
+        let mut scanner = IncrementalSseScanner::with_scan_budget(payload.len() * 4);
+        let mut got = Vec::new();
+        for byte in payload.iter().copied() {
+            pending.push(byte);
+            let mut consumed = 0;
+            while let Some((start, end)) = scanner.next_event_bounds(&pending, consumed).unwrap() {
+                consumed = end;
+                got.push(pending[start..end].to_vec());
+            }
+            pending.drain(..consumed);
+            scanner.on_drain(consumed);
+        }
+        assert_eq!(got, vec![payload.clone()]);
+        assert!(
+            scanner.scanned_bytes() <= payload.len() * 2,
+            "expected linear scan work, got {} for {} bytes",
+            scanner.scanned_bytes(),
+            payload.len()
+        );
+
+        // Exhausting the aggregate scan budget fails closed.
+        let mut tiny = IncrementalSseScanner::with_scan_budget(4);
+        assert_eq!(
+            tiny.next_event_bounds(b"data: 123456\n\n", 0),
+            Err(SseScanBudgetExceeded)
+        );
     }
 
     #[test]

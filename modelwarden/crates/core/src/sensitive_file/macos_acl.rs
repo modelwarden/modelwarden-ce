@@ -20,9 +20,47 @@ const LIMIT_INHERIT: u32 = 1 << 7;
 const ONLY_INHERIT: u32 = 1 << 8;
 const INHERIT_FLAGS: u32 = FILE_INHERIT | DIRECTORY_INHERIT;
 const KNOWN_ENTRY_FLAGS: u32 = 0xf | INHERITED | INHERIT_FLAGS | LIMIT_INHERIT | ONLY_INHERIT;
-const KNOWN_RIGHTS: u32 = 0x3ffe | (1 << 20);
-const MUTATION_RIGHTS: u32 =
-    (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 12) | (1 << 13);
+// Apple XNU `<sys/kauth.h>` / `<sys/acl.h>` vnode authorization rights.
+// Note that `KAUTH_VNODE_READ_DATA` starts at bit 1 (bit 0 is unused in XNU),
+// so the mutation rights occupy bits {2, 4, 5, 6, 8, 10, 12, 13} exactly
+// (refuting R43-A3's off-by-one hypothesis).
+const KAUTH_VNODE_READ_DATA: u32 = 1 << 1;
+const KAUTH_VNODE_WRITE_DATA: u32 = 1 << 2;
+const KAUTH_VNODE_EXECUTE: u32 = 1 << 3;
+const KAUTH_VNODE_DELETE: u32 = 1 << 4;
+const KAUTH_VNODE_APPEND_DATA: u32 = 1 << 5;
+const KAUTH_VNODE_DELETE_CHILD: u32 = 1 << 6;
+const KAUTH_VNODE_READ_ATTRIBUTES: u32 = 1 << 7;
+const KAUTH_VNODE_WRITE_ATTRIBUTES: u32 = 1 << 8;
+const KAUTH_VNODE_READ_EXTATTRIBUTES: u32 = 1 << 9;
+const KAUTH_VNODE_WRITE_EXTATTRIBUTES: u32 = 1 << 10;
+const KAUTH_VNODE_READ_SECURITY: u32 = 1 << 11;
+const KAUTH_VNODE_WRITE_SECURITY: u32 = 1 << 12;
+const KAUTH_VNODE_TAKE_OWNERSHIP: u32 = 1 << 13;
+const KAUTH_VNODE_SYNCHRONIZE: u32 = 1 << 20;
+
+const KNOWN_RIGHTS: u32 = KAUTH_VNODE_READ_DATA
+    | KAUTH_VNODE_WRITE_DATA
+    | KAUTH_VNODE_EXECUTE
+    | KAUTH_VNODE_DELETE
+    | KAUTH_VNODE_APPEND_DATA
+    | KAUTH_VNODE_DELETE_CHILD
+    | KAUTH_VNODE_READ_ATTRIBUTES
+    | KAUTH_VNODE_WRITE_ATTRIBUTES
+    | KAUTH_VNODE_READ_EXTATTRIBUTES
+    | KAUTH_VNODE_WRITE_EXTATTRIBUTES
+    | KAUTH_VNODE_READ_SECURITY
+    | KAUTH_VNODE_WRITE_SECURITY
+    | KAUTH_VNODE_TAKE_OWNERSHIP
+    | KAUTH_VNODE_SYNCHRONIZE;
+const MUTATION_RIGHTS: u32 = KAUTH_VNODE_WRITE_DATA
+    | KAUTH_VNODE_DELETE
+    | KAUTH_VNODE_APPEND_DATA
+    | KAUTH_VNODE_DELETE_CHILD
+    | KAUTH_VNODE_WRITE_ATTRIBUTES
+    | KAUTH_VNODE_WRITE_EXTATTRIBUTES
+    | KAUTH_VNODE_WRITE_SECURITY
+    | KAUTH_VNODE_TAKE_OWNERSHIP;
 
 /// Root-owned shared paths trust only root mutation grants. User ancestors
 /// additionally trust grants to the process's actual effective user UUID.
@@ -1200,5 +1238,41 @@ mod tests {
             MacosAclSnapshot::query_fd(&file).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
+    }
+
+    #[test]
+    fn r43_a3_xnu_kauth_mutation_and_non_mutation_rights_match_table() {
+        assert_eq!(KNOWN_RIGHTS, 0x3ffe | (1 << 20));
+        for right in [
+            KAUTH_VNODE_WRITE_DATA,
+            KAUTH_VNODE_DELETE,
+            KAUTH_VNODE_APPEND_DATA,
+            KAUTH_VNODE_DELETE_CHILD,
+            KAUTH_VNODE_WRITE_ATTRIBUTES,
+            KAUTH_VNODE_WRITE_EXTATTRIBUTES,
+            KAUTH_VNODE_WRITE_SECURITY,
+            KAUTH_VNODE_TAKE_OWNERSHIP,
+        ] {
+            assert_eq!(
+                policy(&export(0, &[([3; 16], 1, right)]), true)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied,
+                "XNU mutation right 0x{right:x} must be rejected for foreign principal"
+            );
+        }
+        for right in [
+            KAUTH_VNODE_READ_DATA,
+            KAUTH_VNODE_EXECUTE,
+            KAUTH_VNODE_READ_ATTRIBUTES,
+            KAUTH_VNODE_READ_EXTATTRIBUTES,
+            KAUTH_VNODE_READ_SECURITY,
+            KAUTH_VNODE_SYNCHRONIZE,
+        ] {
+            assert!(
+                policy(&export(0, &[([3; 16], 1, right)]), true).is_ok(),
+                "XNU non-mutation right 0x{right:x} must remain allowed"
+            );
+        }
     }
 }

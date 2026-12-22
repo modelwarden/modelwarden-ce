@@ -5453,6 +5453,65 @@ fn explicit_wrapper_dir(wrapper: &str, options: &[&FactsWord]) -> Option<String>
                     break;
                 }
             }
+            "pwsh" | "powershell" => {
+                let (opt_name, attached_val) = match val.split_once(['=', ':']) {
+                    Some((name, value)) => (name.to_ascii_lowercase(), Some(value)),
+                    None => (val.to_ascii_lowercase(), None),
+                };
+                if matches!(opt_name.as_str(), "-wd" | "-wo" | "-workingdirectory") {
+                    if let Some(dir) = attached_val {
+                        return valid_abs(dir).then(|| dir.to_string());
+                    }
+                    let next = options.get(i + 1)?;
+                    return (literal(next) && valid_abs(&next.value)).then(|| next.value.clone());
+                }
+                if matches!(
+                    opt_name.as_str(),
+                    "-command"
+                        | "-c"
+                        | "--command"
+                        | "-commandwithargs"
+                        | "-cwa"
+                        | "-file"
+                        | "-f"
+                        | "--file"
+                        | "-encodedcommand"
+                        | "--encodedcommand"
+                        | "-enc"
+                        | "-e"
+                        | "-ec"
+                ) {
+                    break;
+                }
+                if matches!(
+                    opt_name.as_str(),
+                    "-configurationfile"
+                        | "-configurationname"
+                        | "-custompipename"
+                        | "-encodedarguments"
+                        | "-ep"
+                        | "-ex"
+                        | "-executionpolicy"
+                        | "-if"
+                        | "-inp"
+                        | "-inputformat"
+                        | "-o"
+                        | "-of"
+                        | "-outputformat"
+                        | "-psconsolefile"
+                        | "-settings"
+                        | "-settingsfile"
+                        | "-version"
+                        | "-w"
+                        | "-windowstyle"
+                ) {
+                    i += if attached_val.is_some() { 1 } else { 2 };
+                    continue;
+                }
+                if !val.starts_with('-') {
+                    break;
+                }
+            }
             _ => return None,
         }
         i += 1;
@@ -7529,6 +7588,7 @@ fn exact_local_resolution_inner(
                 | "node"
                 | "lua"
                 | "pwsh"
+                | "powershell"
         );
         let hop_end = next_word_index(resolution, hop_pos, words.len());
         let hop_args = &words[(hop.index + 1).min(hop_end)..hop_end];
@@ -7910,11 +7970,16 @@ fn covering(words: &[&FactsWord]) -> Span {
 /// Lower-case basename used to match program names.
 pub(crate) fn normalize_program(value: &str) -> String {
     let value = super::wrappers::without_zsh_equals(value);
-    value
-        .rsplit('/')
+    let base = value
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(value)
-        .to_ascii_lowercase()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "pwsh.exe" => "pwsh".to_string(),
+        "powershell.exe" => "powershell".to_string(),
+        _ => base,
+    }
 }
 
 /// A non-literal word right after a `-c` option of a shell: its command

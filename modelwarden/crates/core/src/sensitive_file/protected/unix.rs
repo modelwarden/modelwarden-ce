@@ -1552,18 +1552,22 @@ pub(super) fn discard_temp(context: &WriteContext, path: &Path, file: &File) -> 
     Ok(())
 }
 
-fn validate_file_metadata(metadata: &fs::Metadata) -> io::Result<()> {
+fn validate_file_owner_and_mode(uid: u32, mode: u32, effective_uid: u32) -> io::Result<()> {
     // Preserve the established Unix policy: effective-UID ownership and no
-    // group/other permission bits. On Linux this is the existing 0600 rule.
-    // SAFETY: geteuid reads the current process credentials.
-    let effective_uid = unsafe { libc::geteuid() };
-    if metadata.uid() != effective_uid || metadata.mode() & 0o077 != 0 {
+    // special (setuid/setgid/sticky) or group/other permission bits.
+    // On Linux this is the existing 0600 rule.
+    if uid != effective_uid || mode & 0o7077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "protected file ownership or permissions are unsafe",
         ));
     }
     Ok(())
+}
+
+fn validate_file_metadata(metadata: &fs::Metadata) -> io::Result<()> {
+    // SAFETY: geteuid reads the current process credentials.
+    validate_file_owner_and_mode(metadata.uid(), metadata.mode(), unsafe { libc::geteuid() })
 }
 
 fn file_identity(metadata: &fs::Metadata, final_path: PathBuf) -> ProtectedFileIdentity {
@@ -2349,7 +2353,7 @@ fn validate_private_directory_snapshot(
     if !snapshot.is_directory
         || snapshot.uid != effective_uid
         || snapshot.mode & 0o700 != 0o700
-        || snapshot.mode & 0o077 != 0
+        || snapshot.mode & 0o7077 != 0
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -2478,7 +2482,7 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
-        for mode in [0o300, 0o500, 0o600, 0o755, 0o1777] {
+        for mode in [0o300, 0o500, 0o600, 0o755, 0o1700, 0o2700, 0o4700, 0o1777] {
             assert_eq!(
                 validate_private_directory_snapshot(&directory_snapshot(1000, mode), 1000)
                     .unwrap_err()
@@ -2569,6 +2573,16 @@ mod tests {
         // The ACL seam does not replace or relax the independent Unix
         // ownership/mode policy.
         validate_file_metadata(&metadata).expect("current-user 0600 remains valid");
+        for special_mode in [0o1600, 0o2600, 0o4600] {
+            assert_eq!(
+                validate_file_owner_and_mode(1000, 0o100_000 | special_mode, 1000)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied,
+                "special mode bits accepted on protected file: {special_mode:o}"
+            );
+        }
+        assert!(validate_file_owner_and_mode(1000, 0o100_600, 1000).is_ok());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640))
             .expect("set group-readable fixture mode");
         assert_eq!(

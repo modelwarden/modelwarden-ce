@@ -655,6 +655,59 @@ pub fn build_router_with_config_path_and_listener(
     build_router_with_config_path_inner(config, config_file_path, Some(listen_host))
 }
 
+/// R19-L-1: authenticate HTTP POST requests to `/v1/chat/completions`,
+/// `/v1/messages`, `/v1/messages/count_tokens`, and `/v1/responses` (and check
+/// the kill switch) before handler `Bytes` extractors buffer up to 10 MiB.
+/// `GET /v1/responses` WebSocket upgrades pass straight through so origin
+/// verification continues to run before API-key validation there.
+async fn require_model_route_auth(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
+    }
+    let path = request.uri().path();
+    let (protocol, uses_model_client_key, lock_config_writer) = if path == "/v1/messages" {
+        (crate::protocol_bridge::WireProtocol::Messages, true, true)
+    } else if path == "/v1/messages/count_tokens" {
+        (crate::protocol_bridge::WireProtocol::Messages, true, false)
+    } else if path == "/v1/responses" {
+        (crate::protocol_bridge::WireProtocol::Responses, false, true)
+    } else {
+        (
+            crate::protocol_bridge::WireProtocol::ChatCompletions,
+            false,
+            true,
+        )
+    };
+    if state.kill_switch.is_active().await {
+        return crate::response::kill_switch_response(protocol);
+    }
+    let _writer = if lock_config_writer {
+        Some(state.config_write_lock.lock().await)
+    } else {
+        None
+    };
+    let config = state.config.read().await;
+    let client_key = state.client_key.snapshot();
+    let authorized = if uses_model_client_key {
+        crate::auth::validate_model_client_key(request.headers(), &config, &client_key)
+    } else {
+        crate::auth::validate_api_key(request.headers(), &config, &client_key)
+    };
+    drop(config);
+    drop(_writer);
+    if !authorized {
+        return axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::UNAUTHORIZED,
+            "Invalid API key",
+        ));
+    }
+    next.run(request).await
+}
+
 pub(crate) fn build_router_with_options(
     config: Arc<RwLock<ModelWardenConfig>>,
     config_file_path: Option<PathBuf>,
@@ -1273,6 +1326,8 @@ fn build_router_inner(
 
     // The served paths come from the danger-tier endpoint keys (14.8), so a
     // ceiling key and the route it names cannot drift apart.
+    // R19-L-1: authenticate HTTP POST model requests (and check kill switch)
+    // before Axum's `Bytes` extractor buffers up to 10 MiB of request body.
     let model_routes = Router::new()
         .route(
             ServedEndpoint::ChatCompletions.key(),
@@ -1289,7 +1344,11 @@ fn build_router_inner(
         .route(
             ServedEndpoint::Responses.key(),
             post(handle_responses).get(handle_responses_websocket),
-        );
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_model_route_auth,
+        ));
     // These operator tools share the existing host and admission layer.
     // Pass the registrations in without installing a second admin router.
     let retained_operator_routes = Router::<AppState>::new()
@@ -10331,6 +10390,49 @@ mod tests {
             }
         }
         assert_eq!(ad_hoc_hits.load(Ordering::SeqCst), 0);
+    }
+    #[tokio::test]
+    async fn r19_l1_model_routes_reject_unauthenticated_posts_before_polling_body() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tower::ServiceExt;
+
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.api_key = "secret-proxy-key".into();
+        let router = build_router_with_options(
+            Arc::new(RwLock::new(cfg)),
+            None,
+            Arc::new(InMemoryAuditStore::new(100)),
+            None,
+        )
+        .router;
+
+        for path in [
+            "/v1/chat/completions",
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/v1/responses",
+        ] {
+            let polled = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&polled);
+            let stream = futures::stream::poll_fn(move |_| {
+                flag.store(true, Ordering::SeqCst);
+                std::task::Poll::Ready(Some(Ok::<axum::body::Bytes, std::io::Error>(
+                    axum::body::Bytes::from_static(b"{}"),
+                )))
+            });
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from_stream(stream))
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path={path}");
+            assert!(
+                !polled.load(Ordering::SeqCst),
+                "unauthenticated POST {path} polled request body before auth!"
+            );
+        }
     }
 }
 #[cfg(test)]

@@ -81,6 +81,10 @@ fn identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
+/// Limitation (R44-A1): non-Unix targets fall back to `(0, 0)` because no
+/// portable `(volume_serial, file_index)` pair is exposed by `std::fs::Metadata`
+/// on Windows without extra handle queries, so a same-name, same-length
+/// replacement cannot be distinguished by object identity there.
 #[cfg(not(unix))]
 fn identity(_metadata: &std::fs::Metadata) -> (u64, u64) {
     (0, 0)

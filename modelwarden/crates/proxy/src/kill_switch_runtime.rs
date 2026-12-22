@@ -64,6 +64,20 @@ impl KillSwitchRuntime {
     }
 }
 
+fn sanitize_path_for_log(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(512));
+    for ch in raw.chars().take(512) {
+        if ch.is_control() {
+            for escaped in ch.escape_debug() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn sentinel_active(config: &KillSwitchConfig) -> bool {
     if !config.enabled || config.sentinel_path.trim().is_empty() {
         return false;
@@ -73,7 +87,7 @@ fn sentinel_active(config: &KillSwitchConfig) -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
             tracing::warn!(
-                path = %config.sentinel_path,
+                path = %sanitize_path_for_log(&config.sentinel_path),
                 error = %error,
                 "failing closed on untrusted or unreadable kill-switch sentinel path"
             );
@@ -226,5 +240,16 @@ mod tests {
         let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
         let missing = temp.path().join("does-not-exist.kill");
         assert!(!sentinel_active(&config(&missing)));
+    }
+
+    #[test]
+    fn r36_b4_sanitize_path_for_log_escapes_control_and_crlf() {
+        let dirty = "/tmp/kill\r\nFAKE_LOG\x1b[31m\0end";
+        let sanitized = sanitize_path_for_log(dirty);
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\0'));
+        assert!(sanitized.contains("\\r\\n"));
     }
 }

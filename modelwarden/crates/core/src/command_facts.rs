@@ -304,26 +304,69 @@ fn extract_windows_script_args(dialect: &Dialect, text: &str) -> Vec<String> {
                 let mut i = 0;
                 while i < rest.len() {
                     let arg = rest[i].as_str();
-                    if arg.eq_ignore_ascii_case("-file") || arg.eq_ignore_ascii_case("-f") {
+                    if arg.eq_ignore_ascii_case("-file")
+                        || arg.eq_ignore_ascii_case("-f")
+                        || arg.eq_ignore_ascii_case("--file")
+                    {
                         if let Some(target) = rest.get(i + 1) {
                             push_script(target);
                         }
                         break;
                     }
-                    if arg.eq_ignore_ascii_case("-command")
-                        || arg.eq_ignore_ascii_case("-c")
-                        || arg.eq_ignore_ascii_case("-encodedcommand")
-                        || arg.eq_ignore_ascii_case("-enc")
-                        || arg.eq_ignore_ascii_case("-ec")
+                    if let Some((opt, target)) = arg.split_once(['=', ':'])
+                        && (opt.eq_ignore_ascii_case("-file")
+                            || opt.eq_ignore_ascii_case("-f")
+                            || opt.eq_ignore_ascii_case("--file"))
                     {
+                        push_script(target);
                         break;
                     }
-                    if arg.eq_ignore_ascii_case("-executionpolicy")
-                        || arg.eq_ignore_ascii_case("-ep")
-                        || arg.eq_ignore_ascii_case("-workingdirectory")
-                        || arg.eq_ignore_ascii_case("-wd")
-                    {
-                        i += 2;
+                    let lower = arg.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "-command"
+                            | "-c"
+                            | "--command"
+                            | "-commandwithargs"
+                            | "-cwa"
+                            | "-encodedcommand"
+                            | "--encodedcommand"
+                            | "-enc"
+                            | "-e"
+                            | "-ec"
+                    ) {
+                        break;
+                    }
+                    let (opt_name, attached) = match lower.split_once(['=', ':']) {
+                        Some((name, _)) => (name, true),
+                        None => (lower.as_str(), false),
+                    };
+                    if matches!(
+                        opt_name,
+                        "-configurationfile"
+                            | "-configurationname"
+                            | "-custompipename"
+                            | "-encodedarguments"
+                            | "-ep"
+                            | "-ex"
+                            | "-executionpolicy"
+                            | "-if"
+                            | "-inp"
+                            | "-inputformat"
+                            | "-o"
+                            | "-of"
+                            | "-outputformat"
+                            | "-psconsolefile"
+                            | "-settings"
+                            | "-settingsfile"
+                            | "-version"
+                            | "-w"
+                            | "-wd"
+                            | "-windowstyle"
+                            | "-wo"
+                            | "-workingdirectory"
+                    ) {
+                        i += if attached { 1 } else { 2 };
                         continue;
                     }
                     if arg.starts_with('-') {
