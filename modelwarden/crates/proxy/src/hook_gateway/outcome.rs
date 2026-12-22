@@ -385,7 +385,7 @@ struct HookOutcomeRequest {
     #[serde(default)]
     tool_result: Option<Value>,
     /// Optional error payload supplied by `PostToolUseFailure` hooks
-    /// (`outcome: "failed"`, #30142) so secrets in `tool_error` are scanned
+    /// (`outcome: "failed"`) so secrets in `tool_error` are scanned
     /// and never silently ignored.
     #[serde(default)]
     tool_error: Option<Value>,
@@ -655,7 +655,7 @@ pub(crate) async fn handle_hook_tool_outcome(
     } else {
         None
     };
-    // #30142: when both `tool_result` and `tool_error` are sent, scan
+    // When both `tool_result` and `tool_error` are sent, scan
     // `tool_error` as well so secrets cannot bypass redaction alongside a
     // clean `tool_result`.
     let builtin_redaction = if config.enabled
@@ -2798,7 +2798,7 @@ mod redaction_tests {
             assert_eq!(scan.value, "<redacted>", "{payload:?}");
         }
 
-        // #30142: `outcome:"failed"` carrying `tool_error` is parsed and scanned.
+        // `outcome:"failed"` carrying `tool_error` is parsed and scanned.
         let secret = format!("sk-proj-{}", "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV");
         let body = serde_json::to_vec(&json!({
             "session_id": "ses-err",

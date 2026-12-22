@@ -6431,7 +6431,7 @@ impl HeuristicEngine {
         if file_effect_hit {
             return true;
         }
-        // #30136 residual #6: direct permission/ownership changes (`chmod`,
+        // Direct permission/ownership changes (`chmod`,
         // `chown`, `chgrp`, `chattr`, `setfacl`) targeting system or sensitive
         // home paths (keeps owner-held `modelwarden_protected_file` disabled).
         let perm_hit = facts
@@ -6547,7 +6547,7 @@ impl HeuristicEngine {
                     })
                 });
         }
-        // #30182: `xargs -I{} sh -c 'echo x > {}'` pipe-inversion writes
+        // `xargs -I{} sh -c 'echo x > {}'` pipe-inversion writes
         // (and bash/zsh/dash/ksh/ash `-c`). Substitute each literal upstream
         // operand for the placeholder and inspect the resulting script's
         // file effects and permission mutations.

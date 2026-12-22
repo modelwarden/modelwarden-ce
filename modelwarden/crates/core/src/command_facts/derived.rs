@@ -1281,8 +1281,7 @@ fn attached_file_flag_value<'a>(program: &str, arg: &'a str) -> Option<&'a str> 
 }
 
 /// Extract literal, parenthesized-concatenated, and `-v`/`BEGIN`-variable
-/// `getline [var] < expr` file paths from `awk` / `gawk` invocations
-/// (#30136 residuals #1 & #2).
+/// `getline [var] < expr` file paths from `awk` / `gawk` invocations.
 pub(crate) fn awk_getline_read_paths(args: &[&str]) -> Vec<String> {
     let mut vars: Vec<(&str, &str)> = Vec::new();
     let mut program_texts: Vec<&str> = Vec::new();
@@ -3276,7 +3275,7 @@ mod tests {
             ]),
             vec!["/home/agent/.aws/credentials"]
         );
-        // #30182 live awk residuals: parenthesized concat pipe-getline,
+        // Awk getline cases: parenthesized concat pipe-getline,
         // ENVIRON["HOME"], sprintf(...), and array slot p[1] getline.
         assert_eq!(
             awk_getline_read_paths(&[
