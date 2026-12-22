@@ -709,7 +709,13 @@ export function keepHookBudgetLater(file, budget) {
 export const OUTPUT_REDACTION_DIR = "output-redaction";
 export const OUTPUT_REDACTION_MAX_BYTES = 512 * 1024;
 export const OUTPUT_REDACTION_TIMEOUT_MS = 5_000;
-const OUTPUT_REDACTION_FILE_MAX_BYTES = 256;
+const OUTPUT_REDACTION_FILE_MAX_BYTES = 1024;
+
+function canonicalRedactionOrigin(value) {
+  if (typeof value !== "string" || value.trim() === "") return undefined;
+  const info = inspectDestination(value);
+  return info.parsed && info.origin ? info.origin : undefined;
+}
 
 export function normalizeOutputRedaction(value) {
   if (!isPlainObject(value)) return undefined;
@@ -718,7 +724,11 @@ export function normalizeOutputRedaction(value) {
   // R5-18: default to fail_closed unless fail_open is explicitly configured.
   const fail_policy = value.fail_policy === "fail_open" ? "fail_open" : "fail_closed";
   const codex_block_on_secret_leak = value.codex_block_on_secret_leak === true;
-  return { mode, fail_policy, codex_block_on_secret_leak };
+  const origin = value.origin !== undefined ? canonicalRedactionOrigin(value.origin) : undefined;
+  if (value.origin !== undefined && origin === undefined) return undefined;
+  return origin !== undefined
+    ? { mode, fail_policy, codex_block_on_secret_leak, origin }
+    : { mode, fail_policy, codex_block_on_secret_leak };
 }
 
 export function sameOutputRedaction(a, b) {
@@ -726,7 +736,8 @@ export function sameOutputRedaction(a, b) {
   if (!a || !b) return false;
   return a.mode === b.mode
     && a.fail_policy === b.fail_policy
-    && a.codex_block_on_secret_leak === b.codex_block_on_secret_leak;
+    && a.codex_block_on_secret_leak === b.codex_block_on_secret_leak
+    && a.origin === b.origin;
 }
 
 export function outputRedactionFile(dataDir, sessionId) {
@@ -796,7 +807,11 @@ export function writeOutputRedactionFile(dir, name, rawValue, { now = Date.now()
   const file = path.join(dir, `${name}.json`);
   const parsed = normalizeOutputRedaction(rawValue);
   if (parsed === undefined) {
-    try { unlinkSync(file); } catch { /* absent */ }
+    try {
+      unlinkSync(file);
+    } catch (error) {
+      if (error?.code !== "ENOENT") return false;
+    }
     if (sweep) sweepHookBudgets(dir, now);
     return true;
   }
@@ -929,9 +944,9 @@ export function sessionModeDir(env, platform = process.platform) {
   const canonical = canonicalDiscoveryDir(env, platform);
   const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
   if (!explicit) return canonical;
-  if (!canonical) return "";
-  const explicitDir = platform === "win32" ? path.win32.dirname(explicit) : path.posix.dirname(explicit);
-  return sameDirectoryPath(explicitDir, canonical, platform) ? canonical : "";
+  const pathImpl = platform === "win32" ? path.win32 : path.posix;
+  if (!pathImpl.isAbsolute(explicit) || explicit.split(/[\\/]+/).includes("..")) return "";
+  return pathImpl.dirname(explicit);
 }
 
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
@@ -1364,7 +1379,7 @@ function clientKey(settings) {
 export const CORRELATION_HEADER_MAX_CHARS = 128;
 const CORRELATION_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const CORRELATION_SECRET_ENV_NAME =
-  /(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER)(?:$|_)/i;
+  /(?:^|_)(?:API_?KEYS?|KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|PRIVATE_?KEYS?|CREDENTIALS?|AUTH|COOKIES?|BEARERS?)(?:$|_)/i;
 const CORRELATION_NUMERIC_PID = /^[1-9][0-9]{0,15}$/;
 const CORRELATION_SPECS = Object.freeze([
   { field: "terminal_id", env: "MODELWARDEN_TERMINAL_ID", header: "X-ModelWarden-Terminal-Id" },
@@ -2525,22 +2540,29 @@ async function preTool(env) {
   const isExplicitRedactionOff = hasExplicitRedaction
     && (verdict.output_redaction === null
       || (isPlainObject(verdict.output_redaction) && verdict.output_redaction.mode === "off"));
+  const activeOrigin = canonicalRedactionOrigin(activeEndpoint.baseUrl);
   const parsedRedaction = hasExplicitRedaction ? normalizeOutputRedaction(verdict.output_redaction) : undefined;
   const shouldUpdateRedaction = parsedRedaction !== undefined || isExplicitRedactionOff;
-  const nextRedaction = parsedRedaction;
+  const nextRedaction = parsedRedaction !== undefined && activeOrigin !== undefined
+    ? { ...parsedRedaction, origin: activeOrigin }
+    : parsedRedaction;
   const budgetChanged = budget !== undefined && budget !== kept;
   const redactionChanged = shouldUpdateRedaction && !sameOutputRedaction(keptRedaction, nextRedaction);
   if (redactionChanged) {
     // Persist synchronously (atomic write, no directory sweep) before finish()
     // so an immediate back-to-back post_tool never races to a stale policy.
     const redactionFile = outputRedactionFile(dataDir, attribution.sessionId);
-    if (redactionFile) {
-      writeOutputRedactionFile(
-        path.dirname(redactionFile),
-        path.basename(redactionFile, ".json"),
-        nextRedaction,
-        { sweep: false },
-      );
+    const persisted = redactionFile
+      ? writeOutputRedactionFile(
+          path.dirname(redactionFile),
+          path.basename(redactionFile, ".json"),
+          nextRedaction,
+          { sweep: false },
+        )
+      : false;
+    if (!persisted && ((nextRedaction ?? keptRedaction)?.fail_policy === "fail_closed")) {
+      cannotCheck(settings, "could not persist output-redaction policy");
+      return;
     }
   }
   if (budgetChanged) {
@@ -2703,6 +2725,7 @@ async function postTool(env) {
       else emitAndExit();
     }, OUTPUT_REDACTION_TIMEOUT_MS + 1000).unref();
 
+    const boundOrigin = redaction?.origin;
     let res;
     try {
       res = await requestWithFailover(settings, "POST", "/v1/hooks/tool-outcome", {
@@ -2711,6 +2734,9 @@ async function postTool(env) {
         timeoutMs: OUTPUT_REDACTION_TIMEOUT_MS,
         maxResponseBytes: MAX_OUTCOME_RESPONSE_BYTES,
         headers: correlationHeaders(env),
+        ...(boundOrigin
+          ? { filterEndpoint: (ep) => canonicalRedactionOrigin(ep.baseUrl) === boundOrigin }
+          : {}),
         env,
       });
     } catch {
@@ -2790,18 +2816,40 @@ function latestMessageByRole(messages, role) {
 }
 
 async function postAgent(env) {
-  // Strictly fail-open: unreachable proxy, timeout, non-200, invalid JSON, or
-  // any error exits 0 silently without blocking the turn.
-  const quiet = () => process.exit(0);
+  // Default fail-open for compatibility with Vibe's strict=false post_agent
+  // registration. When MODELWARDEN_STOP_STRICT is enabled, errors emit
+  // decision: "deny" so Completion Guard fails closed on protection failures.
+  const strictStop = TRUE_VALUES.has(firstNonEmpty(env.MODELWARDEN_STOP_STRICT).toLowerCase());
+  let hardTimer;
+  const clearHardTimer = () => {
+    if (hardTimer) {
+      clearTimeout(hardTimer);
+      hardTimer = undefined;
+    }
+  };
+  const endPostAgent = (output) => {
+    clearHardTimer();
+    finish(output);
+  };
+  const stopFail = (reason) => {
+    if (finished) return;
+    if (strictStop) endPostAgent(deny(`ModelWarden Completion Guard failed closed: ${reason}`));
+    else endPostAgent(undefined);
+  };
+  const quiet = () => stopFail("hook timed out or crashed");
   process.on("uncaughtException", quiet);
   process.on("unhandledRejection", quiet);
   // A closed pipe must not turn into a crash (non-zero exit).
   process.stdout.on("error", () => {});
   const timeoutMs = resolveStopTimeoutMs(env);
-  setTimeout(quiet, timeoutMs + 500).unref();
+  hardTimer = setTimeout(quiet, timeoutMs + 500);
+  hardTimer.unref();
   try {
     const input = JSON.parse(readFileSync(0, "utf8"));
-    if (!isPlainObject(input)) return;
+    if (!isPlainObject(input)) {
+      stopFail("invalid post_agent input");
+      return;
+    }
     if (
       typeof input.hook_event_name === "string" &&
       input.hook_event_name !== "" &&
@@ -2809,11 +2857,15 @@ async function postAgent(env) {
       input.hook_event_name !== "stop" &&
       input.hook_event_name !== "Stop"
     ) {
+      stopFail("unexpected hook event name");
       return;
     }
     // Hard anti-loop guard: never bounce twice on harness re-entry.
     if (input.stop_hook_active === true || input.stopHookActive === true) return;
-    if (typeof input.session_id !== "string" || !SESSION_ID.test(input.session_id)) return;
+    if (typeof input.session_id !== "string" || !SESSION_ID.test(input.session_id)) {
+      stopFail("missing or invalid session ID");
+      return;
+    }
     const attribution = resolveAttribution(input, env);
     if (offlineMode(HOOK_CLIENT, resolveOfflineSessionId(input), env)) return;
 
@@ -2860,29 +2912,36 @@ async function postAgent(env) {
       headers,
       env,
     });
-    if (response.status !== 200) return;
+    if (response.status !== 200) {
+      stopFail(`proxy returned HTTP ${response.status}`);
+      return;
+    }
     let answer;
     try {
       answer = JSON.parse(response.body);
     } catch {
+      stopFail("proxy returned unreadable JSON");
+      return;
+    }
+    if (!isPlainObject(answer)) {
+      stopFail("proxy returned invalid response shape");
       return;
     }
     if (
-      isPlainObject(answer) &&
       answer.action === "bounce" &&
       typeof answer.challenge === "string" &&
       answer.challenge.trim() !== ""
     ) {
       // Vibe's post_agent wire protocol (_foreign_hooks.py:_interpret_post_agent_stdout):
       // `{"decision":"deny","reason":...}` requests a single turn revision; empty stdout accepts.
-      // Flush stdout via finish(...) before exiting so pipes never truncate the verdict.
-      finish({ decision: "deny", reason: answer.challenge.trim() });
+      // Clear the hard timer and flush stdout via finish(...) before exiting so pipes never truncate.
+      endPostAgent({ decision: "deny", reason: answer.challenge.trim() });
       return;
     }
   } catch {
-    // Swallowed on purpose: Stop / post_agent is strictly fail-open.
+    stopFail("proxy unreachable or internal error");
   } finally {
-    finish(undefined);
+    if (!finished) endPostAgent(undefined);
   }
 }
 

@@ -676,7 +676,7 @@ impl SessionReplayStore {
             match self.persist_dir.clone() {
                 Some(dir) => {
                     if let Some(tx) = self.disk_actor.as_ref().and_then(|a| a.tx.as_ref()) {
-                        let _ = tx.send(ReplayDiskCmd::Reconfigure {
+                        let _ = tx.try_send(ReplayDiskCmd::Reconfigure {
                             dir,
                             retention_days: self.retention_days,
                             max_disk_bytes: self.max_disk_bytes,
@@ -695,7 +695,13 @@ impl SessionReplayStore {
                     }
                 }
                 None => {
-                    self.disk_actor = None;
+                    if let Some(old_actor) = self.disk_actor.take() {
+                        // Drop/join the disk worker off the lock holder's thread
+                        // so hot reload never stalls the async executor (R16-B-2).
+                        let _ = std::thread::Builder::new()
+                            .name("mw-replay-drop".into())
+                            .spawn(move || drop(old_actor));
+                    }
                     self.shared
                         .disk_budget_refused
                         .store(false, Ordering::Release);
@@ -753,6 +759,13 @@ impl SessionReplayStore {
             handoff(entry);
             return None;
         }
+        // Enforce `max_record_bytes` in memory when disk persistence is disabled
+        // (R16-C-1) so oversized captures cannot blow up RAM without a store.
+        let entry = if self.disk_actor.is_none() && self.max_record_bytes > 0 {
+            Self::bound_entry_in_memory(entry, self.max_record_bytes, &self.redact_keys)
+        } else {
+            entry
+        };
         if self.inner.len() >= self.max_capacity {
             self.inner.pop_front();
         }
@@ -766,6 +779,36 @@ impl SessionReplayStore {
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             shared: Arc::clone(&self.shared),
         })
+    }
+
+    fn bound_entry_in_memory(
+        mut entry: ReplayEntry,
+        max_record_bytes: u64,
+        redact_keys: &[String],
+    ) -> ReplayEntry {
+        if max_record_bytes == 0 {
+            return entry;
+        }
+        let limit = usize::try_from(max_record_bytes).unwrap_or(usize::MAX);
+        let serialized_len = serde_json::to_vec(&entry).map(|v| v.len()).unwrap_or(0);
+        if serialized_len <= limit {
+            return entry;
+        }
+        let bounded = Self::sidecar_line(&entry, max_record_bytes, redact_keys);
+        if let Ok(parsed) = serde_json::from_str::<ReplayEntry>(&bounded) {
+            return parsed;
+        }
+        let marker: serde_json::Value =
+            serde_json::from_str(TRUNCATED_MARKER).unwrap_or(serde_json::Value::Null);
+        entry.request_body_redacted = marker.clone();
+        entry.response_body_redacted = marker.clone();
+        if let Some(capture) = &mut entry.client_capture {
+            capture.response_body_omitted = true;
+        }
+        for tool_call in &mut entry.tool_calls {
+            tool_call.arguments_redacted = marker.clone();
+        }
+        entry
     }
 
     /// Non-blocking async capture path: mutates only the in-memory ring under
@@ -1567,5 +1610,18 @@ mod tests {
                 "hydration must not create the dir"
             );
         }
+    }
+
+    #[test]
+    fn wave5_r16_c1_append_in_memory_enforces_max_record_bytes() {
+        let mut store = SessionReplayStore::with_capacity(4).with_record_limit(512);
+        let mut entry = sample_entry(1);
+        let id = entry.id;
+        entry.request_body_redacted = serde_json::json!({ "blob": "x".repeat(4_096) });
+        entry.response_body_redacted = serde_json::json!({ "blob": "y".repeat(4_096) });
+        assert!(store.append_in_memory(entry).is_none());
+        let stored = store.get_session_owned(id).expect("stored");
+        let len = serde_json::to_vec(&stored).unwrap().len();
+        assert!(len <= 512, "in-memory record exceeded limit: {len}");
     }
 }

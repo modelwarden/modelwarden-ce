@@ -666,6 +666,15 @@ def _is_canonical_ipv4(host: str) -> bool:
     return all(0 <= int(octet) <= 255 for octet in host.split("."))
 
 
+def _is_strict_loopback_host(hostname: str) -> bool:
+    host = hostname.lower().strip("[]")
+    if host in ("localhost", "::1"):
+        return True
+    if _is_canonical_ipv4(host) and host.startswith("127."):
+        return True
+    return False
+
+
 def _local_hostname(hostname: str) -> bool:
     host = hostname.lower().strip("[]")
     dns_host = host.rstrip(".")
@@ -1425,9 +1434,17 @@ def write_hook_budget(env: Mapping[str, str], session_id: Any, value: Any, now: 
 
 
 OUTPUT_REDACTION_DIR = "output-redaction"
-OUTPUT_REDACTION_FILE_MAX_BYTES = 256
+OUTPUT_REDACTION_FILE_MAX_BYTES = 1024
 OUTPUT_REDACTION_MAX_BYTES = 512 * 1024
 OUTPUT_REDACTION_TIMEOUT_SECONDS = 5.0
+
+
+def _canonical_redaction_origin(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    info = inspect_destination(value)
+    origin = info.get("origin")
+    return origin if info.get("parsed") and isinstance(origin, str) and origin else None
 
 
 def normalize_output_redaction(value: Any) -> dict[str, Any] | None:
@@ -1437,11 +1454,17 @@ def normalize_output_redaction(value: Any) -> dict[str, Any] | None:
     if mode not in ("redact", "block"):
         return None
     fail_policy = "fail_closed" if value.get("fail_policy") == "fail_closed" else "fail_open"
-    return {
+    result: dict[str, Any] = {
         "mode": mode,
         "fail_policy": fail_policy,
         "codex_block_on_secret_leak": value.get("codex_block_on_secret_leak") is True,
     }
+    if "origin" in value and value.get("origin") is not None:
+        origin = _canonical_redaction_origin(value.get("origin"))
+        if origin is None:
+            return None
+        result["origin"] = origin
+    return result
 
 
 def output_redaction_file(env: Mapping[str, str], session_id: Any) -> Path | None:
@@ -1454,15 +1477,29 @@ def output_redaction_file(env: Mapping[str, str], session_id: Any) -> Path | Non
     return root / f"{hashlib.sha256(session_id.encode('utf-8')).hexdigest()[:32]}.json"
 
 
-def read_output_redaction(env: Mapping[str, str], session_id: Any) -> dict[str, Any] | None:
+def read_output_redaction_state(env: Mapping[str, str], session_id: Any) -> tuple[str, dict[str, Any] | None]:
     path = output_redaction_file(env, session_id)
     if path is None:
-        return None
+        return "absent", None
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "error", None
     try:
         document = json.loads(_owned_private_text(path, OUTPUT_REDACTION_FILE_MAX_BYTES, private=True))
-        return normalize_output_redaction(document)
-    except (HookFailure, ValueError, AttributeError):
-        return None
+    except (HookFailure, ValueError, RecursionError):
+        return "error", None
+    parsed = normalize_output_redaction(document)
+    if parsed is None:
+        return "error", None
+    return "present", parsed
+
+
+def read_output_redaction(env: Mapping[str, str], session_id: Any) -> dict[str, Any] | None:
+    state, policy = read_output_redaction_state(env, session_id)
+    return policy if state == "present" else None
 
 
 def write_output_redaction(env: Mapping[str, str], session_id: Any, value: Any, now: float | None = None) -> bool:
@@ -1564,7 +1601,7 @@ def client_key(env: Mapping[str, str], *, endpoint: Mapping[str, Any] | None = N
 CORRELATION_HEADER_MAX_CHARS = 128
 _CORRELATION_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _CORRELATION_SECRET_ENV_NAME = re.compile(
-    r"(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER)(?:$|_)",
+    r"(?:^|_)(?:API_?KEYS?|KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|PRIVATE_?KEYS?|CREDENTIALS?|AUTH|COOKIES?|BEARERS?)(?:$|_)",
     re.IGNORECASE,
 )
 _CORRELATION_NUMERIC_PID = re.compile(r"^[1-9][0-9]{0,15}\Z")
@@ -1811,6 +1848,8 @@ def _open_http_connection(
     if not inspect_destination(base_url)["comparable"]:
         raise HookFailure("the hooks-mode proxy address is invalid")
     target = urlsplit(base_url)
+    if target.scheme == "http" and not _is_strict_loopback_host(target.hostname or ""):
+        raise HookFailure("refusing plaintext non-loopback HTTP proxy address; use https://")
     effective_connect = min(connect_timeout, timeout) if connect_timeout is not None and connect_timeout > 0 else timeout
     if target.scheme == "https":
         ssl_context = load_ca_cert(ca_cert)
@@ -1892,8 +1931,13 @@ def request_with_failover(
     soft_restart_retry: bool = False,
     with_auth: bool = True,
     max_response_bytes: int = MAX_RESPONSE_BYTES,
+    filter_endpoint: Any = None,
 ) -> tuple[int, bytes, dict[str, Any]]:
     endpoints = _state_endpoints(state)
+    if callable(filter_endpoint):
+        endpoints = [ep for ep in endpoints if filter_endpoint(ep)]
+        if not endpoints:
+            raise HookFailure("no eligible ModelWarden endpoint matches the bound policy origin")
     connect_timeout_s = resolve_connect_timeout_ms(env, state) / 1000.0
     cooldown_ms = resolve_failover_cooldown_ms(env, state)
 
@@ -2013,24 +2057,21 @@ def _canonical_discovery_dir(env: Mapping[str, str]) -> Path | None:
 
 
 def session_mode_dir(env: Mapping[str, str]) -> Path | None:
-    """The canonical directory of the proxy's session-mode ledger (R8-1).
+    """The directory of the proxy's session-mode ledger (R8-1).
 
-    Refuses an ambient MODELWARDEN_DISCOVERY_FILE pointing outside the canonical
-    proxy discovery directory.
+    When MODELWARDEN_DISCOVERY_FILE is set, accept its parent directory only if
+    the path is absolute and contains no '..' traversal segments (supporting
+    custom-dir installs and isolated fixtures while keeping private-owner and
+    Ed25519 signature checks enforced).
     """
     canonical = _canonical_discovery_dir(env)
     explicit = (env.get("MODELWARDEN_DISCOVERY_FILE") or "").strip()
     if not explicit:
         return canonical
-    if canonical is None:
+    explicit_path = Path(explicit).expanduser()
+    if not explicit_path.is_absolute() or ".." in explicit_path.parts:
         return None
-    explicit_dir = Path(explicit).expanduser().parent
-    try:
-        if explicit_dir.resolve() != canonical.resolve():
-            return None
-    except OSError:
-        return None
-    return canonical
+    return explicit_path.parent
 
 
 # Ed25519 verification, RFC 8032 section 5.1.7 (verify only). The `cryptography`
@@ -2730,6 +2771,25 @@ def _fit_context_to_body(payload: dict[str, Any], max_bytes: int = HOOK_BODY_MAX
     return {name: value for name, value in payload.items() if name != "context"}
 
 
+def _is_within_codex_session_root(path: str, env: Mapping[str, str]) -> bool:
+    try:
+        home = codex_home(env)
+    except HookFailure:
+        return False
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        return False
+    for name in ("sessions", "archived_sessions"):
+        root = os.path.realpath(home / name)
+        try:
+            if os.path.commonpath([resolved, root]) == root and resolved != root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def read_transcript_context(
     path: Any,
     *,
@@ -2737,6 +2797,7 @@ def read_transcript_context(
     scan_bytes: int = CONTEXT_REQUEST_SCAN_BYTES,
     max_messages: int | None = None,
     current_call_id: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> list[dict[str, str]]:
     """The user/assistant messages and tool-call records of Codex's rollout transcript, for the
     judge's conversation context: every one of the last ``tail_bytes``, whole (plugin 0.4.21).
@@ -2752,7 +2813,12 @@ def read_transcript_context(
         return []
     if max_messages is not None and max_messages < 1:
         return []
+    if env is not None and not _is_within_codex_session_root(path, env):
+        return []
     try:
+        pre_info = os.lstat(path)
+        if not stat.S_ISREG(pre_info.st_mode):
+            return []
         # O_NONBLOCK so a FIFO cannot hang the open; the regular-file check follows. On Windows a
         # reparse point is refused instead of followed (D6).
         descriptor = _open_owned_file(Path(path))
@@ -2760,7 +2826,14 @@ def read_transcript_context(
         return []
     try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or not _owner_matches(descriptor, info):
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_dev != pre_info.st_dev
+            or info.st_ino != pre_info.st_ino
+            or not _owner_matches(descriptor, info)
+        ):
+            return []
+        if not _on_windows() and (info.st_mode & 0o022):
             return []
         size = info.st_size
         tail = _transcript_messages(_read_tail(descriptor, size, tail_bytes), size > tail_bytes, current_call_id)
@@ -2836,7 +2909,11 @@ def pre_tool_use(
             payload["terminal_name"] = name
             payload["terminal_name_source"] = "codex_thread_name"
     if send_context_enabled(env, state):
-        messages = read_transcript_context(data.get("transcript_path"), current_call_id=_optional(data.get("tool_use_id")))
+        messages = read_transcript_context(
+            data.get("transcript_path"),
+            current_call_id=_optional(data.get("tool_use_id")),
+            env=env,
+        )
         if messages:
             context_obj: dict[str, Any] = {"messages": messages, "records": RECORDS_MARK}
             if any(_user_words(message) for message in messages):
@@ -2898,8 +2975,13 @@ def pre_tool_use(
             explicit_off = raw_redaction is None or (
                 isinstance(raw_redaction, dict) and raw_redaction.get("mode") == "off"
             )
-            if parsed_redaction is not None or explicit_off:
+            if parsed_redaction is not None:
+                active_origin = _canonical_redaction_origin(active_base_url)
+                if active_origin is not None:
+                    parsed_redaction = dict(parsed_redaction, origin=active_origin)
                 received["output_redaction"] = parsed_redaction
+            elif explicit_off:
+                received["output_redaction"] = None
     verdict_state = dict(state, base_url=active_base_url) if active_base_url != state["base_url"] else state
     return verdict_output(verdict, verdict_state)
 
@@ -2951,11 +3033,20 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
         session_id = data["session_id"]
         if offline_mode("codex", session_id, env):
             return None
-        redaction = read_output_redaction(env, session_id)
+        redaction_state, redaction = read_output_redaction_state(env, session_id)
+        if redaction_state == "error":
+            fail_closed = True
+            return {
+                "decision": "block",
+                "reason": "ModelWarden output redaction failed closed: redaction policy could not be read.",
+            }
         fail_closed = redaction is not None and redaction.get("fail_policy") == "fail_closed"
+        should_inspect_policy = redaction is not None and (
+            redaction.get("mode") == "block" or redaction.get("codex_block_on_secret_leak") is True
+        )
         state = load_state(env)
         if state is None:
-            if fail_closed and redaction.get("codex_block_on_secret_leak") is True:
+            if fail_closed and should_inspect_policy:
                 return {
                     "decision": "block",
                     "reason": "ModelWarden output redaction failed closed: hook state unavailable.",
@@ -2995,11 +3086,7 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
         else:
             tool_output = None
             has_scan_payload = False
-        inspect_output = (
-            redaction is not None
-            and redaction.get("codex_block_on_secret_leak") is True
-            and has_scan_payload
-        )
+        inspect_output = should_inspect_policy and has_scan_payload
         if not inspect_output:
             request_with_failover(
                 state,
@@ -3018,7 +3105,7 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
                 encoded_len = len(tool_output.encode("utf-8"))
             else:
                 encoded_len = len(json.dumps(tool_output, ensure_ascii=False).encode("utf-8"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             encoded_len = OUTPUT_REDACTION_MAX_BYTES + 1
         if encoded_len > OUTPUT_REDACTION_MAX_BYTES:
             if fail_closed:
@@ -3039,6 +3126,12 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
             return None
 
         body = dict(base_body, tool_result=tool_output)
+        bound_origin = redaction.get("origin") if isinstance(redaction, dict) else None
+        origin_filter = (
+            (lambda ep: _canonical_redaction_origin(ep.get("base_url")) == bound_origin)
+            if isinstance(bound_origin, str) and bound_origin
+            else None
+        )
         try:
             status, resp_body, _ep = request_with_failover(
                 state,
@@ -3050,6 +3143,7 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
                 timeout=OUTPUT_REDACTION_TIMEOUT_SECONDS,
                 extra_headers=correlation_headers(env, state=state),
                 max_response_bytes=MAX_OUTCOME_RESPONSE_BYTES,
+                filter_endpoint=origin_filter,
             )
         except Exception:  # noqa: BLE001
             if fail_closed:
@@ -3067,7 +3161,7 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
             return None
         try:
             answer = json.loads(resp_body.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             if fail_closed:
                 return {
                     "decision": "block",
@@ -3081,15 +3175,44 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
                     "reason": "ModelWarden output redaction failed closed: unreadable proxy response.",
                 }
             return None
-        if answer.get("extension_action") == "block":
+        action = answer.get("extension_action")
+        if action == "block":
+            if "redacted_content" in answer and answer.get("redacted_content") is not None:
+                if fail_closed:
+                    return {
+                        "decision": "block",
+                        "reason": "ModelWarden output redaction failed closed: contradictory proxy response.",
+                    }
+                return None
             reason = answer.get("extension_block_reason")
+            if reason is not None and not isinstance(reason, str):
+                if fail_closed:
+                    return {
+                        "decision": "block",
+                        "reason": "ModelWarden output redaction failed closed: invalid block reason.",
+                    }
+                reason = None
             if not isinstance(reason, str) or not reason:
                 reason = "ModelWarden blocked this tool output because it contained sensitive credentials."
             return {"decision": "block", "reason": reason}
-        if answer.get("extension_action") == "redact" and fail_closed and not isinstance(answer.get("redacted_content"), (str, dict, list)):
+        if action == "redact":
+            if not isinstance(answer.get("redacted_content"), (str, dict, list)):
+                if fail_closed:
+                    return {
+                        "decision": "block",
+                        "reason": "ModelWarden output redaction failed closed: invalid redacted proxy response.",
+                    }
+                return None
             return {
                 "decision": "block",
-                "reason": "ModelWarden output redaction failed closed: invalid redacted proxy response.",
+                "reason": "ModelWarden blocked this tool output because it contained sensitive credentials (in-place redaction is unavailable in Codex).",
+            }
+        if action in ("allow", "none") or ("extension_action" not in answer and answer.get("recorded") is True):
+            return None
+        if fail_closed:
+            return {
+                "decision": "block",
+                "reason": "ModelWarden output redaction failed closed: invalid proxy response action.",
             }
         return None
     except Exception:  # noqa: BLE001 - informational report unless fail-closed redaction triggered
@@ -3182,7 +3305,7 @@ def stop_hook(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
                 user_prompt = val
                 break
         if (not final_response or not user_prompt) and send_context_enabled(env, state):
-            messages = read_transcript_context(data.get("transcript_path"))
+            messages = read_transcript_context(data.get("transcript_path"), env=env)
             if not final_response:
                 final_response = _latest_assistant_message(messages)
             if not user_prompt:
@@ -3393,17 +3516,27 @@ def main(
     finally:
         for timer in timers:
             timer.cancel()
+    if received and "output_redaction" in received:
+        persisted = write_output_redaction(env, received["session_id"], received["output_redaction"])
+        if not persisted:
+            next_policy = received["output_redaction"]
+            _prev_state, prev_policy = read_output_redaction_state(env, received["session_id"])
+            if (
+                (isinstance(next_policy, dict) and next_policy.get("fail_policy") == "fail_closed")
+                or (isinstance(prev_policy, dict) and prev_policy.get("fail_policy") == "fail_closed")
+            ):
+                fail("could not persist output-redaction policy", state)
+                return 0
     delivered = finish(output)
     if not delivered:
         return 1
     if delivered and received:
-        def _persist_session_caches() -> None:
-            if "output_redaction" in received:
-                write_output_redaction(env, received["session_id"], received["output_redaction"])
-            write_hook_budget(env, received["session_id"], received["hook_budget_ms"])
-
         try:
-            writer = threading.Thread(target=_persist_session_caches, daemon=True)
+            writer = threading.Thread(
+                target=write_hook_budget,
+                args=(env, received["session_id"], received["hook_budget_ms"]),
+                daemon=True,
+            )
             writer.start()
         except RuntimeError:
             return 0

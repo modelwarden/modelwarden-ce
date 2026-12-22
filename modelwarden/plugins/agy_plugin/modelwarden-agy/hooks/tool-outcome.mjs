@@ -24,9 +24,14 @@ import {
 } from "./common.mjs";
 
 let written = false;
+let hardTimer;
 function finish() {
   if (written) return;
   written = true;
+  if (hardTimer) {
+    clearTimeout(hardTimer);
+    hardTimer = undefined;
+  }
   try {
     process.stdout.write("{}\n", () => process.exit(0));
   } catch {
@@ -66,6 +71,7 @@ async function main() {
   });
 }
 
-setTimeout(finish, OUTCOME_HTTP_TIMEOUT_MS + 500).unref();
+hardTimer = setTimeout(finish, OUTCOME_HTTP_TIMEOUT_MS + 500);
+hardTimer.unref();
 
 main().then(finish, finish);

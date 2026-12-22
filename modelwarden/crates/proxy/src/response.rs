@@ -1065,6 +1065,7 @@ pub(crate) fn spawn_detached(future: impl Future<Output = ()> + Send + 'static) 
 struct CancellationReplayBuffer {
     bytes: Vec<u8>,
     received_bytes: usize,
+    max_record_bytes: u64,
     capture_bytes: bool,
     store: Option<Arc<RwLock<SessionReplayStore>>>,
     entry: mw_core::types::ProviderEntry,
@@ -1270,12 +1271,18 @@ impl CancellationReplayBuffer {
         started_at: std::time::Instant,
         route_canonical: Option<String>,
     ) -> Self {
-        let capture_bytes = !store
+        let max_record_bytes = store
             .as_ref()
-            .is_some_and(|store| store.try_read().is_ok_and(|store| store.is_handoff()));
+            .and_then(|s| s.try_read().ok().map(|s| s.max_record_bytes()))
+            .unwrap_or(0);
+        // Never buffer response bytes when there is no replay store (R16-C-1).
+        let capture_bytes = store
+            .as_ref()
+            .is_some_and(|s| s.try_read().map_or(true, |s| !s.is_handoff()));
         Self {
             bytes: Vec::new(),
             received_bytes: 0,
+            max_record_bytes,
             capture_bytes,
             store,
             entry,
@@ -1294,14 +1301,33 @@ impl CancellationReplayBuffer {
     }
 
     fn sync_evaluations(&mut self, evaluations: &[Evaluation]) {
-        self.evaluations = evaluations.to_vec();
+        // Append only newly completed evaluations to avoid O(N^2) cloning per
+        // streamed chunk (R16-C-2).
+        if evaluations.len() >= self.evaluations.len() {
+            let start = self.evaluations.len();
+            if evaluations.len() > start {
+                self.evaluations.extend_from_slice(&evaluations[start..]);
+            }
+        } else {
+            self.evaluations = evaluations.to_vec();
+        }
     }
 
     fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.received_bytes = self.received_bytes.saturating_add(bytes.len());
-        if self.capture_bytes {
-            self.bytes.extend_from_slice(bytes);
+        if !self.capture_bytes {
+            return;
         }
+        if self.max_record_bytes > 0
+            && (self.bytes.len().saturating_add(bytes.len()) as u64) > self.max_record_bytes
+        {
+            // Exceeds `max_record_bytes`: stop buffering and discard partial bytes.
+            self.capture_bytes = false;
+            self.bytes.clear();
+            self.bytes.shrink_to_fit();
+            return;
+        }
+        self.bytes.extend_from_slice(bytes);
     }
 
     fn len(&self) -> usize {
@@ -10351,6 +10377,77 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
         let replays = store.read().await.list_sessions_owned(0, 10);
         assert_eq!(replays.len(), 1);
         assert_eq!(replays[0].status, "500");
+    }
+
+    #[tokio::test]
+    async fn cancellation_replay_disables_capture_without_store_and_bounds_record_bytes() {
+        let config = ModelWardenConfig::default_valid();
+        let entry = ProviderEntry {
+            auth_style: None,
+            transport_inferred: false,
+            api_keys: Vec::new(),
+            context_window: None,
+            context_window_source: None,
+            name: "cap-provider".into(),
+            endpoint: "/v1/chat/completions".into(),
+            api_key: String::new(),
+            auth: None,
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "cap-model".into(),
+            chatgpt_subscription: false,
+            claude_subscription_endpoint: false,
+            account_ref: None,
+            time_schedule: None,
+            thinking_profile: None,
+            transparent_forward: false,
+            thinking_wire: None,
+            output_limit: None,
+            native_thinking_budgets: false,
+            thinking_rounding: Default::default(),
+            post_quantum_key_exchange: None,
+            session_header: None,
+            parameter_overrides: None,
+        };
+        let mut no_store = CancellationReplayBuffer::new(
+            None,
+            entry.clone(),
+            config.clone(),
+            None,
+            "no-store-session".into(),
+            Uuid::new_v4(),
+            None,
+            StatusCode::OK,
+            std::time::Instant::now(),
+            None,
+        );
+        no_store.extend_from_slice(b"must-not-buffer");
+        assert!(!no_store.capture_bytes);
+        assert!(no_store.bytes.is_empty());
+
+        let mut replay_cfg = config.session_replay.clone();
+        replay_cfg.max_record_bytes = 8;
+        let mut bounded_store = SessionReplayStore::new();
+        bounded_store.apply_runtime_config(&replay_cfg, std::path::Path::new("."));
+        let store = Arc::new(RwLock::new(bounded_store));
+        let mut bounded = CancellationReplayBuffer::new(
+            Some(store),
+            entry,
+            config,
+            None,
+            "bounded-session".into(),
+            Uuid::new_v4(),
+            None,
+            StatusCode::OK,
+            std::time::Instant::now(),
+            None,
+        );
+        bounded.extend_from_slice(b"12345");
+        assert_eq!(bounded.bytes.len(), 5);
+        bounded.extend_from_slice(b"67890");
+        assert!(!bounded.capture_bytes);
+        assert!(bounded.bytes.is_empty());
+        bounded.completed = true;
     }
 
     #[tokio::test]

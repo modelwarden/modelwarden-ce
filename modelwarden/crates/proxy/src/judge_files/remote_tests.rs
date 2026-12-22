@@ -110,6 +110,7 @@ const ALLOWED_QUALIFIED: &[&str] = &[
     "mw_core::dlp::DlpEngine",
     "mw_core::network_path::off_root",
     "std::collections::BTreeMap",
+    "super::written::mark_file_text",
 ];
 
 /// The source of every helper on the allow-lists that does more than name a

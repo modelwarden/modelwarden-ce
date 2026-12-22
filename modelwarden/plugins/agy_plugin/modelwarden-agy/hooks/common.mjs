@@ -623,9 +623,9 @@ export function sessionModeDir(env, platform = process.platform) {
   const canonical = canonicalDiscoveryDir(env, platform);
   const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
   if (!explicit) return canonical;
-  if (!canonical) return "";
-  const explicitDir = platform === "win32" ? path.win32.dirname(explicit) : path.posix.dirname(explicit);
-  return sameDirectoryPath(explicitDir, canonical, platform) ? canonical : "";
+  const pathImpl = platform === "win32" ? path.win32 : path.posix;
+  if (!pathImpl.isAbsolute(explicit) || explicit.split(/[\\/]+/).includes("..")) return "";
+  return pathImpl.dirname(explicit);
 }
 
 function ownerModeDir(env, platform) {
@@ -2017,7 +2017,7 @@ export async function obtainClientKey(
 export const CORRELATION_HEADER_MAX_CHARS = 128;
 const CORRELATION_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const CORRELATION_SECRET_ENV_NAME =
-  /(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER)(?:$|_)/i;
+  /(?:^|_)(?:API_?KEYS?|KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|PRIVATE_?KEYS?|CREDENTIALS?|AUTH|COOKIES?|BEARERS?)(?:$|_)/i;
 const CORRELATION_NUMERIC_PID = /^[1-9][0-9]{0,15}$/;
 const CORRELATION_SPECS = Object.freeze([
   { field: "terminal_id", env: "MODELWARDEN_TERMINAL_ID", header: "X-ModelWarden-Terminal-Id" },
@@ -3047,14 +3047,64 @@ function recentContext(source, { tailBytes, scanBytes, maxMessages = Infinity, e
   return [...users, ...tailWindow];
 }
 
-function withRegularFileSource(file, use) {
+function expectedTranscriptRoots(env = process.env) {
+  const roots = [];
+  const push = (candidate) => {
+    if (typeof candidate === "string" && candidate.trim() !== "" && path.isAbsolute(candidate.trim())) {
+      roots.push(path.resolve(candidate.trim()));
+    }
+  };
+  const home = firstNonEmpty(env?.HOME, env?.USERPROFILE);
+  if (home) {
+    push(path.join(home, ".gemini"));
+    push(path.join(home, ".antigravity"));
+    push(path.join(home, ".config", "antigravity"));
+  }
+  const xdg = firstNonEmpty(env?.XDG_DATA_HOME);
+  if (xdg) push(path.join(xdg, "antigravity"));
+  push(firstNonEmpty(env?.ANTIGRAVITY_HOME));
+  push(firstNonEmpty(env?.GEMINI_HOME));
+  return roots;
+}
+
+function isWithinDirectory(candidate, root) {
+  let resolvedCandidate = candidate;
+  let resolvedRoot = root;
+  try {
+    resolvedCandidate = realpathSync(candidate);
+  } catch {
+    return false;
+  }
+  try {
+    resolvedRoot = realpathSync(root);
+  } catch {
+    return false;
+  }
+  const rel = path.relative(resolvedRoot, resolvedCandidate);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function isAllowedTranscriptPath(file, env = process.env) {
+  const roots = expectedTranscriptRoots(env);
+  if (roots.length === 0) return false;
+  return roots.some((root) => isWithinDirectory(file, root));
+}
+
+function withRegularFileSource(file, use, { env = process.env, enforceRoot = true } = {}) {
   let fd;
   try {
+    if (enforceRoot && !isAllowedTranscriptPath(file, env)) return [];
+    const preStat = lstatSync(file);
+    if (!preStat.isFile()) return [];
     const openFlags = fsConstants.O_RDONLY
       | (process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
     fd = openSync(file, openFlags);
     const stat = fstatSync(fd);
     if (!stat.isFile()) return [];
+    if (stat.dev !== preStat.dev || stat.ino !== preStat.ino) return [];
+    if (process.platform !== "win32" && typeof process.getuid === "function") {
+      if (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0) return [];
+    }
     return use(fileSource(fd));
   } finally {
     if (fd !== undefined) closeSync(fd);
@@ -3075,6 +3125,8 @@ export function readTranscriptContext(
     tailBytes = TRANSCRIPT_TAIL_BYTES,
     scanBytes = REQUEST_SCAN_BYTES,
     maxMessages = Infinity,
+    env = process.env,
+    enforceRoot = true,
   } = {},
 ) {
   let messages = [];
@@ -3087,7 +3139,7 @@ export function readTranscriptContext(
           maxMessages,
           earlierUsers: CONTEXT_EARLIER_USER_MESSAGES,
         }),
-      );
+      { env, enforceRoot });
     } catch {
       messages = [];
     }

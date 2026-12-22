@@ -986,7 +986,10 @@ impl ExtensionRunner {
             if action == PostToolAction::Redact
                 && let Some(new_text) = redacted_content
             {
-                working_content = new_text;
+                // Re-run DLP + configured redact_keys on extension-supplied
+                // replacement content without collapsing formatting or
+                // truncating valid multi-line tool output to 512 bytes (R14-A-1).
+                working_content = redact_ipc_text(&new_text, &snap.redact_keys, &dlp);
             }
             if matches!(action, PostToolAction::Warn | PostToolAction::Redact) {
                 let note = message

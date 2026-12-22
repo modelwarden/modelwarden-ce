@@ -404,7 +404,30 @@ impl FileLeaseStore {
 
         let mut conflicts = Vec::new();
         for path in &normalized_paths {
-            if let Some(existing) = inner.by_path.get(path)
+            let mut matched_key: Option<String> = None;
+            if inner.by_path.contains_key(path) {
+                matched_key = Some(path.clone());
+            } else {
+                // Hardlink/inode alias check on Unix (R18-F2): two absolute
+                // hardlinks pointing at the same `(dev, ino)` share the lease.
+                #[cfg(unix)]
+                if Path::new(path).is_absolute()
+                    && let Some(cand_id) = unix_file_id(path)
+                {
+                    for (existing_path, existing) in &inner.by_path {
+                        if existing.session_id != clean_session
+                            && existing.expires_at_ms > req.now_epoch_ms
+                            && Path::new(existing_path).is_absolute()
+                            && unix_file_id(existing_path) == Some(cand_id)
+                        {
+                            matched_key = Some(existing_path.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(key) = matched_key
+                && let Some(existing) = inner.by_path.get(&key)
                 && existing.session_id != clean_session
                 && existing.expires_at_ms > req.now_epoch_ms
             {
@@ -738,6 +761,15 @@ fn canonicalize_safe(lexical: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(unix)]
+fn unix_file_id(path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    meta.file_type()
+        .is_file()
+        .then_some((meta.dev(), meta.ino()))
 }
 
 fn path_to_clean_string(path: &Path) -> Option<String> {
@@ -1597,5 +1629,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave5_r18_f2_hardlinks_conflict_via_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.txt");
+        let path_b = dir.path().join("b.txt");
+        std::fs::write(&path_a, "data").unwrap();
+        std::fs::hard_link(&path_a, &path_b).unwrap();
+        let registry = FileLeaseStore::new();
+        let a_str = path_a.to_string_lossy().to_string();
+        let b_str = path_b.to_string_lossy().to_string();
+        let out1 = registry.acquire_or_check(AcquireLeaseRequest {
+            session_id: "sess-a",
+            client: Some("codex"),
+            paths: &[a_str],
+            cwd: None,
+            mode: FileLeaseMode::Deny,
+            ttl_ms: 60_000,
+            now_epoch_ms: 1_000,
+        });
+        assert!(matches!(out1, FileLeaseAcquireOutcome::Acquired { .. }));
+        let out2 = registry.acquire_or_check(AcquireLeaseRequest {
+            session_id: "sess-b",
+            client: Some("codex"),
+            paths: &[b_str],
+            cwd: None,
+            mode: FileLeaseMode::Deny,
+            ttl_ms: 60_000,
+            now_epoch_ms: 1_001,
+        });
+        assert!(matches!(out2, FileLeaseAcquireOutcome::Conflict { .. }));
     }
 }

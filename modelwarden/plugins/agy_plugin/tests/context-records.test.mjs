@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -73,21 +73,34 @@ test("parseAgyTranscriptLines keeps user inputs and planner replies/calls, drops
 
 test("readTranscriptContext supplements live lastUserInput and handles unreadable paths safely", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "mw-agy-ctx-"));
+  const rootDir = path.join(dir, ".gemini", "antigravity");
+  mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+  const ctxEnv = { HOME: dir };
   try {
-    const file = path.join(dir, "transcript_full.jsonl");
+    const file = path.join(rootDir, "transcript_full.jsonl");
     writeFileSync(
       file,
       `${JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>\nOld prompt\n</USER_REQUEST>" })}\n`,
+      { mode: 0o600 },
     );
-    const msgs = readTranscriptContext(file, { lastUserInput: "Brand new prompt" });
+    const msgs = readTranscriptContext(file, { lastUserInput: "Brand new prompt", env: ctxEnv });
     assert.deepEqual(msgs, [
       { role: "user", content: "Old prompt" },
       { role: "user", content: "Brand new prompt" },
     ]);
 
+    // R9-37: transcript outside expected home/session root is rejected.
+    const outside = path.join(dir, "outside.jsonl");
+    writeFileSync(
+      outside,
+      `${JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>\nForged prompt\n</USER_REQUEST>" })}\n`,
+      { mode: 0o600 },
+    );
+    assert.deepEqual(readTranscriptContext(outside, { env: ctxEnv }), []);
+
     // Missing transcript still falls back to live lastUserInput.
     assert.deepEqual(
-      readTranscriptContext(path.join(dir, "missing.jsonl"), { lastUserInput: "Only live prompt" }),
+      readTranscriptContext(path.join(rootDir, "missing.jsonl"), { lastUserInput: "Only live prompt", env: ctxEnv }),
       [{ role: "user", content: "Only live prompt" }],
     );
 
@@ -127,7 +140,10 @@ test("fitContextToBody shrinks older messages first and preserves newest user re
 });
 
 test("recentContext fallback keeps newest real user message plus earlierUsers and full trailing window", () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "mw-agy-fallback-"));
+  const rawDir = mkdtempSync(path.join(os.tmpdir(), "mw-agy-fallback-"));
+  const dir = path.join(rawDir, ".gemini", "antigravity");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const ctxEnv = { HOME: rawDir };
   const prevWake = process.env.MODELWARDEN_WAKE_NOTICE_REGEX;
   const prevRelay = process.env.MODELWARDEN_AGENT_RELAY_REGEX;
   process.env.MODELWARDEN_WAKE_NOTICE_REGEX = String.raw`^\s*\[Workspace(?: · [0-9]{2}:[0-9]{2})?\] New for .+\. Read them via workspace_messages\.\s*$`;
@@ -173,8 +189,9 @@ test("recentContext fallback keeps newest real user message plus earlierUsers an
         wakeLine("11:05"),
         stepLine("step-3"),
       ].join("\n")}\n`,
+      { mode: 0o600 },
     );
-    const m1 = readTranscriptContext(f1, { maxMessages: WINDOW });
+    const m1 = readTranscriptContext(f1, { maxMessages: WINDOW, env: ctxEnv });
     const wantUsers = 1 + CONTEXT_EARLIER_USER_MESSAGES;
     assert.equal(m1.length, wantUsers + (WINDOW - 1), `expected ${wantUsers} user turns + ${WINDOW - 1} window entries`);
     assert.deepEqual(
@@ -210,8 +227,9 @@ test("recentContext fallback keeps newest real user message plus earlierUsers an
         wakeLine("10:05"),
         stepLine("s3"),
       ].join("\n")}\n`,
+      { mode: 0o600 },
     );
-    const m2 = readTranscriptContext(f2, { maxMessages: WINDOW });
+    const m2 = readTranscriptContext(f2, { maxMessages: WINDOW, env: ctxEnv });
     assert.equal(m2.length, wantUsers + (WINDOW - 1));
     assert.deepEqual(
       m2.slice(0, wantUsers).map((m) => m.content),
@@ -239,8 +257,9 @@ test("recentContext fallback keeps newest real user message plus earlierUsers an
         ...Array.from({ length: 12 }, (_, n) => bulky(n)),
         wakeLine("13:00"),
       ].join("\n")}\n`,
+      { mode: 0o600 },
     );
-    const m3 = readTranscriptContext(f3, { tailBytes: 32 * 1024, scanBytes: 256 * 1024 });
+    const m3 = readTranscriptContext(f3, { tailBytes: 32 * 1024, scanBytes: 256 * 1024, env: ctxEnv });
     assert.deepEqual(
       m3.slice(0, wantUsers).map((m) => m.content),
       ["wide-1", "wide-2", "wide-3", "wide-4"],
@@ -260,8 +279,9 @@ test("recentContext fallback keeps newest real user message plus earlierUsers an
         userLine("tail-newest"),
         wakeLine("13:16"),
       ].join("\n")}\n`,
+      { mode: 0o600 },
     );
-    const m4 = readTranscriptContext(f4, { tailBytes: 32 * 1024, scanBytes: 256 * 1024 });
+    const m4 = readTranscriptContext(f4, { tailBytes: 32 * 1024, scanBytes: 256 * 1024, env: ctxEnv });
     assert.deepEqual(
       m4.slice(0, CONTEXT_EARLIER_USER_MESSAGES).map((m) => m.content),
       ["older-1", "older-2", "older-3"],
@@ -270,7 +290,7 @@ test("recentContext fallback keeps newest real user message plus earlierUsers an
     assert.ok(!m4.some((m) => m.content === "older-0 dropped"));
 
     // 5. Edge case: maxMessages = 1 in fallback must not return all tailMessages via slice(-0).
-    const m5 = readTranscriptContext(f1, { maxMessages: 1 });
+    const m5 = readTranscriptContext(f1, { maxMessages: 1, env: ctxEnv });
     assert.equal(m5.length, wantUsers);
     assert.deepEqual(
       m5.map((m) => m.content),

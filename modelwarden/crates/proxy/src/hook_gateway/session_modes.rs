@@ -218,9 +218,14 @@ fn refused(status: StatusCode, code: &str, message: &str) -> Response {
 /// `POST /v1/hooks/session-mode`: set or end one session's mode.
 pub(crate) async fn handle_hook_session_mode(
     State(state): State<AppState>,
+    connect_info: Option<
+        axum::Extension<axum::extract::ConnectInfo<crate::response::PeerConnectAddr>>,
+    >,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let is_remote = crate::response::remote_peer_ip_from_connect_info(connect_info)
+        .is_some_and(|ip| !ip.is_loopback());
     let body = super::surrogates::replace_lone_surrogate_escapes(body);
     {
         let config = state.config.read().await;
@@ -241,12 +246,33 @@ pub(crate) async fn handle_hook_session_mode(
     if request
         .agent_id
         .as_deref()
+        .is_some_and(|id| id.len() > 256 || id.chars().any(char::is_control))
+    {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_session",
+            "valid agent_id is required",
+        );
+    }
+    if request
+        .agent_id
+        .as_deref()
         .is_some_and(|id| !id.trim().is_empty())
     {
         return refused(
             StatusCode::FORBIDDEN,
             "subagent_forbidden",
             "subagents cannot change session mode",
+        );
+    }
+    // Block non-loopback callers from switching into security-weakening modes
+    // over the client API key (R19-B1). Local CLI loopback slash commands keep
+    // working unchanged.
+    if is_remote && request.mode != "on" {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "remote_mode_change_forbidden",
+            "remote callers cannot weaken session enforcement mode",
         );
     }
     let origin = request.origin.as_deref().unwrap_or_default();

@@ -288,21 +288,33 @@ impl SessionModes {
                         if !entry.is_active(now) || !valid_key(&entry.harness, &entry.session_id) {
                             continue;
                         }
-                        if entry.mode == Mode::Offline {
-                            if !OFFLINE_HARNESSES.contains(&entry.harness.as_str()) {
-                                tracing::warn!(
-                                    harness = %entry.harness,
-                                    "rejecting reloaded Offline session mode for unsupported harness"
-                                );
-                                continue;
-                            }
-                            if signed && !verify_offline_entry(&entry, verifying.as_ref()) {
-                                tracing::warn!(
-                                    harness = %entry.harness,
-                                    "rejecting reloaded Offline session mode with invalid or missing Ed25519 signature"
-                                );
-                                continue;
-                            }
+                        if entry.mode == Mode::Offline
+                            && !OFFLINE_HARNESSES.contains(&entry.harness.as_str())
+                        {
+                            tracing::warn!(
+                                harness = %entry.harness,
+                                "rejecting reloaded Offline session mode for unsupported harness"
+                            );
+                            continue;
+                        }
+                        if has_newline(&entry.harness)
+                            || has_newline(&entry.session_id)
+                            || has_newline(&entry.grant_id)
+                            || has_newline(&entry.origin)
+                        {
+                            tracing::warn!(
+                                harness = %entry.harness,
+                                "rejecting reloaded session mode containing newline in signed or origin field"
+                            );
+                            continue;
+                        }
+                        if signed && !verify_entry_signature(&entry, verifying.as_ref()) {
+                            tracing::warn!(
+                                harness = %entry.harness,
+                                mode = %entry.mode.as_str(),
+                                "rejecting reloaded session mode with invalid or missing Ed25519 signature"
+                            );
+                            continue;
                         }
                         entries.insert((entry.harness.clone(), entry.session_id.clone()), entry);
                     }
@@ -391,6 +403,9 @@ impl SessionModes {
         if mode == Mode::Offline && self.dir.is_none() {
             return Err(SetError::SigningUnavailable);
         }
+        if origin.contains(['\n', '\r']) {
+            return Err(SetError::InvalidSessionId);
+        }
         let mut entry = ModeEntry {
             harness: harness.to_string(),
             session_id: session_id.to_string(),
@@ -401,7 +416,9 @@ impl SessionModes {
             origin: origin.chars().take(64).collect(),
             signature: None,
         };
-        if mode == Mode::Offline && self.signed {
+        // Sign ALL modes (`Audit`, `HeuristicsOnly`, `Offline`) when signing is
+        // enabled so ledger-file writes cannot forge proxy-side modes (R18-C1).
+        if self.signed {
             let Some(key) = self.signing.as_ref() else {
                 return Err(SetError::SigningUnavailable);
             };
@@ -910,7 +927,18 @@ fn parse_signing_key_bytes(bytes: &[u8]) -> io::Result<SigningKey> {
     Ok(SigningKey::from_bytes(&bytes))
 }
 
-fn verify_offline_entry(entry: &ModeEntry, verifying: Option<&VerifyingKey>) -> bool {
+fn has_newline(value: &str) -> bool {
+    value.bytes().any(|b| matches!(b, b'\n' | b'\r'))
+}
+
+fn verify_entry_signature(entry: &ModeEntry, verifying: Option<&VerifyingKey>) -> bool {
+    if has_newline(&entry.harness)
+        || has_newline(&entry.session_id)
+        || has_newline(&entry.grant_id)
+        || has_newline(&entry.origin)
+    {
+        return false;
+    }
     let Some(verifying) = verifying else {
         return false;
     };
@@ -1148,7 +1176,10 @@ mod tests {
             let entry = modes
                 .set(harness, "s1", Mode::HeuristicsOnly, 600, "x", NOW)
                 .unwrap();
-            assert_eq!(entry.signature, None, "{harness}: proxy-side, unsigned");
+            assert!(
+                entry.signature.is_some(),
+                "{harness}: signed when signing is on (R18-C1)"
+            );
             assert_eq!(modes.active(harness, "s1", NOW), Some(Mode::HeuristicsOnly));
         }
         let reopened = SessionModes::open(dir.path(), true, NOW);
@@ -1974,5 +2005,34 @@ mod tests {
             assert_eq!(modes.active("pi", &sid, NOW_TS), Some(Mode::Offline));
             assert!(modes.end("pi", &sid, NOW_TS).unwrap());
         }
+    }
+
+    #[test]
+    fn wave5_r18_c1_c2_signs_all_modes_and_rejects_newlines() {
+        let dir = dir();
+        let modes = SessionModes::open(dir.path(), true, NOW);
+        let audit = modes
+            .set("claude-code", "s-audit", Mode::Audit, 600, "x", NOW)
+            .unwrap();
+        assert!(audit.signature.is_some());
+        assert_eq!(
+            modes.set("claude-code", "s-nl", Mode::Audit, 600, "a\nb", NOW),
+            Err(SetError::InvalidSessionId)
+        );
+        // Unsigned reloaded Audit entry must be rejected when `signed == true`.
+        let mut forged = audit.clone();
+        forged.signature = None;
+        let ledger = serde_json::json!({ "version": 1, "entries": [forged] });
+        std::fs::write(
+            dir.path().join(LEDGER_FILE),
+            serde_json::to_vec(&ledger).unwrap(),
+        )
+        .unwrap();
+        let reopened = SessionModes::open(dir.path(), true, NOW);
+        assert_eq!(reopened.active("claude-code", "s-audit", NOW), None);
+        // Signed entry with newline in `grant_id` must be rejected.
+        let mut nl_entry = audit;
+        nl_entry.grant_id = "bad\ngrant".into();
+        assert!(!verify_entry_signature(&nl_entry, None));
     }
 }

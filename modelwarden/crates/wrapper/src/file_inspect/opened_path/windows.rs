@@ -8,7 +8,6 @@
 //! are consumed.  Directory enumeration is then performed on that same
 //! handle; it never reopens `canonical` by name.
 
-use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -374,7 +373,8 @@ pub(super) fn directory_names(
             storage.len() * size_of::<u64>(),
         )
     };
-    let mut names = BTreeSet::new();
+    let mut names = std::collections::BTreeMap::new();
+    let mut scanned = 0usize;
     let mut restart = true;
 
     loop {
@@ -411,7 +411,7 @@ pub(super) fn directory_names(
             }
         }
 
-        if parse_directory_records(buffer, &mut names, limit)? {
+        if parse_directory_records(buffer, &mut names, &mut scanned, limit)? {
             break;
         }
         // The first query restarts the enumeration.  Later queries use the
@@ -419,7 +419,7 @@ pub(super) fn directory_names(
         restart = false;
     }
 
-    Ok(names.into_iter().collect())
+    Ok(names.into_values().collect())
 }
 
 fn verify_handle_path(handle: HANDLE, canonical: &Path) -> io::Result<()> {
@@ -503,7 +503,8 @@ fn final_handle_path(handle: HANDLE) -> io::Result<OsString> {
 
 fn parse_directory_records(
     buffer: &[u8],
-    names: &mut BTreeSet<String>,
+    names: &mut std::collections::BTreeMap<Vec<u16>, String>,
+    scanned: &mut usize,
     limit: usize,
 ) -> io::Result<bool> {
     let name_offset = offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
@@ -605,12 +606,13 @@ fn parse_directory_records(
 
         let is_dot = matches!(utf16.as_slice(), [0x2e] | [0x2e, 0x2e]);
         if !is_dot {
-            // Directory names are display output, matching the existing
-            // read_dir contract.  This lossy conversion is never used for
-            // path authorization; final-handle identity above stays native.
-            let name = String::from_utf16_lossy(&utf16);
-            names.insert(name);
-            if names.len() >= limit {
+            // Key by raw UTF-16 code units so distinct unpaired-surrogate names
+            // never collapse under lossy conversion and defeat `limit` (R15-A-2).
+            *scanned += 1;
+            names
+                .entry(utf16.clone())
+                .or_insert_with(|| String::from_utf16_lossy(&utf16));
+            if *scanned >= limit {
                 return Ok(true);
             }
         }
@@ -805,9 +807,10 @@ mod tests {
                 .copy_from_slice(&unit.to_le_bytes());
         }
 
-        let mut names = BTreeSet::new();
-        assert!(!parse_directory_records(&buffer, &mut names, 10).unwrap());
-        assert_eq!(names.into_iter().collect::<Vec<_>>(), vec!["résumé"]);
+        let mut names = std::collections::BTreeMap::new();
+        let mut scanned = 0usize;
+        assert!(!parse_directory_records(&buffer, &mut names, &mut scanned, 10).unwrap());
+        assert_eq!(names.into_values().collect::<Vec<_>>(), vec!["résumé"]);
     }
 
     #[test]
@@ -819,8 +822,9 @@ mod tests {
         buffer[name_offset..name_offset + 2].copy_from_slice(&0x78_u16.to_le_bytes());
         put_u32(&mut buffer, 0, 1);
 
-        let mut names = BTreeSet::new();
-        assert!(parse_directory_records(&buffer, &mut names, 10).is_err());
+        let mut names = std::collections::BTreeMap::new();
+        let mut scanned = 0usize;
+        assert!(parse_directory_records(&buffer, &mut names, &mut scanned, 10).is_err());
     }
 
     #[test]
@@ -831,9 +835,10 @@ mod tests {
         put_u32(&mut buffer, name_length_offset, 2);
         buffer[name_offset..name_offset + 2].copy_from_slice(&0xd800_u16.to_le_bytes());
 
-        let mut names = BTreeSet::new();
-        assert!(!parse_directory_records(&buffer, &mut names, 10).unwrap());
-        assert_eq!(names.into_iter().collect::<Vec<_>>(), vec!["\u{fffd}"]);
+        let mut names = std::collections::BTreeMap::new();
+        let mut scanned = 0usize;
+        assert!(!parse_directory_records(&buffer, &mut names, &mut scanned, 10).unwrap());
+        assert_eq!(names.into_values().collect::<Vec<_>>(), vec!["\u{fffd}"]);
     }
 
     #[test]

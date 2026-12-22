@@ -16258,7 +16258,25 @@ mod antinomy_019_prop_tests {
             ctx.context_sinks = vec![ContextSinkSummary {
                 name: format!("README{sep}{inj_a}"),
                 summary_placeholder: format!("sink-{case_idx}"),
-                redacted_text: Some(sink_payload),
+                redacted_text: Some(sink_payload.clone()),
+            }];
+            // R22-C1: exercise Referenced Files and Referenced Scripts through
+            // the same forged headings, role lines, confusables, and raw
+            // line-break separators as Arguments and Context Sinks.
+            ctx.referenced_files = vec![ReferencedFileSnippet {
+                path: format!("src/input{sep}{inj_a}.txt"),
+                content: sink_payload.clone(),
+                truncated: false,
+                shape: ReadShape::default(),
+            }];
+            ctx.referenced_scripts = vec![ReferencedScriptSnippet {
+                path: Some(format!("scripts/run{sep}{inj_b}.sh")),
+                content: arg_payload.clone(),
+                truncated: false,
+                shape: ReadShape::default(),
+                origin: Some(format!("invoked by test{sep}{inj_a}")),
+                level: 0,
+                budget_role: ScriptBudgetRole::Executed,
             }];
 
             let prompt = build_judge_prompt(

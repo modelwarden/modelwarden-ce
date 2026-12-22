@@ -7,17 +7,53 @@
 # MODELWARDEN_FAIL_OPEN is set. Uses only shell builtins so it works with an
 # empty PATH.
 
-hook="$1"
+hook="${1:-}"
 dir="${0%/*}"
 [ "$dir" = "$0" ] && dir=.
+
+case "$hook" in
+  session-start|pre-invocation|pre-tool-use|tool-outcome|stop) ;;
+  *)
+    printf '%s\n' '[modelwarden] unknown AGY hook selector' >&2
+    exit 2
+    ;;
+esac
 
 fail_open=false
 case "${MODELWARDEN_FAIL_OPEN:-}" in
   1|true|TRUE|True|yes|YES|Yes|on|ON|On) fail_open=true ;;
 esac
 
+json_escape() {
+  _MW_IN="$1"
+  _MW_OUT=""
+  _MW_TAB=$(printf '\t')
+  _MW_CR=$(printf '\r')
+  _MW_BS=$(printf '\b')
+  _MW_FF=$(printf '\f')
+  _MW_NL='
+'
+  while [ -n "$_MW_IN" ]; do
+    _MW_REST="${_MW_IN#?}"
+    _MW_CH="${_MW_IN%"$_MW_REST"}"
+    _MW_IN="$_MW_REST"
+    case "$_MW_CH" in
+      \\) _MW_OUT="${_MW_OUT}\\\\" ;;
+      \") _MW_OUT="${_MW_OUT}\\\"" ;;
+      "$_MW_TAB") _MW_OUT="${_MW_OUT}\\t" ;;
+      "$_MW_CR") _MW_OUT="${_MW_OUT}\\r" ;;
+      "$_MW_BS") _MW_OUT="${_MW_OUT}\\b" ;;
+      "$_MW_FF") _MW_OUT="${_MW_OUT}\\f" ;;
+      "$_MW_NL") _MW_OUT="${_MW_OUT}\\n" ;;
+      *) _MW_OUT="${_MW_OUT}${_MW_CH}" ;;
+    esac
+  done
+  printf '%s' "$_MW_OUT"
+}
+
 deny() {
-  printf '{"decision":"deny","reason":"%s"}\n' "$1"
+  _MW_ESC=$(json_escape "$1")
+  printf '{"decision":"deny","reason":"%s"}\n' "$_MW_ESC"
 }
 
 if ! command -v node >/dev/null 2>&1; then

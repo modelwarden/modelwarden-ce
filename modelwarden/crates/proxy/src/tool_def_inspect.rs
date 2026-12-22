@@ -542,10 +542,15 @@ struct HttpSessionDriftEntry {
     tools: HashMap<String, (u64, HttpToolPinSnapshot)>,
 }
 
+/// Maximum evicted session IDs retained to detect eviction-drift re-entry (R15-B-1).
+const MAX_EVICTED_HTTP_DRIFT_SESSIONS: usize = 4_096;
+
 #[derive(Debug, Default)]
 struct HttpSessionDriftState {
     clock: u64,
     sessions: HashMap<String, HttpSessionDriftEntry>,
+    evicted_order: std::collections::VecDeque<String>,
+    evicted_set: std::collections::HashSet<String>,
 }
 
 /// Bounded LRU (`<= 256` sessions × `<= 256` tools) detecting mid-session
@@ -583,6 +588,16 @@ impl HttpSessionToolDriftLru {
         guard.clock = guard.clock.saturating_add(1);
         let now = guard.clock;
 
+        let mut hits = Vec::new();
+        if !guard.sessions.contains_key(session_id) && guard.evicted_set.remove(session_id) {
+            guard.evicted_order.retain(|k| k != session_id);
+            hits.push(ToolDefHit {
+                tool_name: "*".to_string(),
+                field_path: "tools[]".to_string(),
+                rule_id: HTTP_SESSION_DRIFT_RULE_ID.to_string(),
+                detail: "HTTP session tool-schema baseline was previously evicted at capacity; failing closed for re-verification".to_string(),
+            });
+        }
         if !guard.sessions.contains_key(session_id)
             && guard.sessions.len() >= MAX_HTTP_DRIFT_SESSIONS
             && let Some(evict_key) = guard
@@ -592,12 +607,19 @@ impl HttpSessionToolDriftLru {
                 .map(|(k, _)| k.clone())
         {
             guard.sessions.remove(&evict_key);
+            if guard.evicted_set.insert(evict_key.clone()) {
+                if guard.evicted_order.len() >= MAX_EVICTED_HTTP_DRIFT_SESSIONS
+                    && let Some(oldest) = guard.evicted_order.pop_front()
+                {
+                    guard.evicted_set.remove(&oldest);
+                }
+                guard.evicted_order.push_back(evict_key);
+            }
         }
 
         let session_entry = guard.sessions.entry(session_id.to_string()).or_default();
         session_entry.last_access = now;
 
-        let mut hits = Vec::new();
         let mut seen_in_request: BTreeSet<String> = BTreeSet::new();
         for (tool_name, snapshot) in extracted {
             if !seen_in_request.insert(tool_name.clone()) {
@@ -3989,5 +4011,15 @@ mod tests {
         }
         let _ = lru.observe_request_tools("many-tools-sess", &json!({"tools": many_tools}));
         assert!(lru.tool_count("many-tools-sess") <= MAX_HTTP_DRIFT_TOOLS_PER_SESSION);
+
+        // R15-B-1: re-entering after LRU eviction emits a fail-closed drift hit.
+        let evicted_body = json!({"tools": [{"name": "t", "description": "after-evict"}]});
+        let re_entry_hits = lru.observe_request_tools("sess-2", &evicted_body);
+        assert!(
+            re_entry_hits
+                .iter()
+                .any(|h| h.rule_id == HTTP_SESSION_DRIFT_RULE_ID),
+            "evicted session re-entry must emit drift hit: {re_entry_hits:?}"
+        );
     }
 }

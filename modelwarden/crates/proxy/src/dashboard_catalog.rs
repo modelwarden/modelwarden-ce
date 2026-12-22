@@ -111,9 +111,13 @@ struct CatalogSlot {
     publication: Arc<()>,
 }
 
+/// Maximum cached private catalog slots and tombstones (R15-C-2 / R15-C-8).
+const MAX_CATALOG_SLOTS: usize = 64;
+
 pub(crate) struct CatalogStore {
     entries: RwLock<HashMap<CatalogKey, CatalogSlot>>,
     removed_credentials: RwLock<HashSet<String>>,
+    removed_order: RwLock<std::collections::VecDeque<String>>,
     now: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
@@ -122,6 +126,7 @@ impl Default for CatalogStore {
         Self {
             entries: RwLock::new(HashMap::new()),
             removed_credentials: RwLock::new(HashSet::new()),
+            removed_order: RwLock::new(std::collections::VecDeque::new()),
             now: Arc::new(Instant::now),
         }
     }
@@ -138,10 +143,6 @@ impl CatalogStore {
 
     #[allow(dead_code)]
     pub(crate) fn remove_credential(&self, credential_ref: &str) {
-        self.removed_credentials
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(credential_ref.to_owned());
         let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
         for (key, slot) in entries.iter_mut() {
             if key.credential_ref == credential_ref {
@@ -149,6 +150,25 @@ impl CatalogStore {
                 slot.rejected = true;
                 slot.publication = Arc::new(());
             }
+        }
+        drop(entries);
+        // Record a tombstone even when no slot is currently loaded so
+        // `allows_subscription_fallback` fails closed for revoked refs (R15-C-8).
+        let mut removed = self
+            .removed_credentials
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if removed.insert(credential_ref.to_owned()) {
+            let mut order = self
+                .removed_order
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if order.len() >= MAX_CATALOG_SLOTS
+                && let Some(oldest) = order.pop_front()
+            {
+                removed.remove(&oldest);
+            }
+            order.push_back(credential_ref.to_owned());
         }
     }
 
@@ -316,6 +336,13 @@ impl CatalogStore {
             let pqc = cfg
                 .provider_accounts
                 .values()
+                .filter(|account| {
+                    matches!(
+                        account.auth.as_ref(),
+                        Some(ProviderAuthConfig::OpenAiOAuth { credential_ref: r })
+                            if r == credential_ref
+                    )
+                })
                 .flat_map(|account| account.transports.values())
                 .find(|transport| {
                     transport.endpoint.trim().trim_end_matches('/') == trimmed
@@ -328,6 +355,11 @@ impl CatalogStore {
                         .flatten()
                         .find(|provider| {
                             provider.endpoint.trim().trim_end_matches('/') == trimmed
+                                && matches!(
+                                    provider.auth.as_ref(),
+                                    Some(ProviderAuthConfig::OpenAiOAuth { credential_ref: r })
+                                        if r == credential_ref
+                                )
                                 && provider.post_quantum_key_exchange.is_some()
                         })
                         .and_then(|provider| provider.post_quantum_key_exchange)
@@ -344,6 +376,23 @@ impl CatalogStore {
             cache.retain(|_, slot| {
                 slot.rejected || slot.entry.is_some() || Arc::strong_count(&slot.publication) > 1
             });
+            // Cap total retained private catalog slots by evicting the oldest
+            // idle slot (R15-C-2).
+            if !cache.contains_key(&key) && cache.len() >= MAX_CATALOG_SLOTS {
+                let evict_key = cache
+                    .iter()
+                    .filter(|(_, slot)| Arc::strong_count(&slot.publication) <= 1)
+                    .min_by_key(|(_, slot)| {
+                        slot.entry
+                            .as_ref()
+                            .map(|entry| entry.fetched_at)
+                            .unwrap_or_else(Instant::now)
+                    })
+                    .map(|(k, _)| k.clone());
+                if let Some(evict_key) = evict_key {
+                    cache.remove(&evict_key);
+                }
+            }
             cache.entry(key.clone()).or_default().publication.clone()
         };
         let mut generation = None;
@@ -459,10 +508,12 @@ impl CatalogStore {
                     credential_expires_at: expires_at,
                 });
                 slot.rejected = false;
-                self.removed_credentials
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(credential_ref);
+                if let Ok(mut removed) = self.removed_credentials.write()
+                    && removed.remove(credential_ref)
+                    && let Ok(mut order) = self.removed_order.write()
+                {
+                    order.retain(|existing| existing != credential_ref);
+                }
                 (
                     "provider_catalog.chatgpt.live",
                     model_discovery::catalog_fingerprint_live(models.len()),

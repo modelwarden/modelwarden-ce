@@ -952,9 +952,14 @@ async fn send_chatgpt_catalog_request(
     })
 }
 
+const MAX_CHATGPT_CATALOG_MODELS: usize = 512;
+const MAX_CHATGPT_MODEL_SLUG_BYTES: usize = 256;
+
 fn build_chatgpt_catalog(mut models: Vec<ChatGptModelInfo>) -> ChatGptCatalog {
     models.retain(|model| {
-        !model.slug.trim().is_empty()
+        let slug = model.slug.trim();
+        !slug.is_empty()
+            && slug.len() <= MAX_CHATGPT_MODEL_SLUG_BYTES
             && model
                 .visibility
                 .as_deref()
@@ -968,6 +973,9 @@ fn build_chatgpt_catalog(mut models: Vec<ChatGptModelInfo>) -> ChatGptCatalog {
 
     let mut catalog = ChatGptCatalog::default();
     for model in models {
+        if catalog.models.len() >= MAX_CHATGPT_CATALOG_MODELS {
+            break;
+        }
         let slug = model.slug.trim().to_string();
         if catalog.metadata.contains_key(&slug) {
             continue;
@@ -3312,7 +3320,10 @@ async fn probe_source_observed(
         let mut req = effective_client.get(&models_url).timeout(DISCOVERY_TIMEOUT);
         req = match &oauth {
             Some((_, credential)) => req.bearer_auth(&credential.access_token),
-            None => apply_discovery_auth(req, provider),
+            None => match apply_discovery_auth(req, provider) {
+                Ok(req) => req,
+                Err(_) => return ProviderObservation::Failed,
+            },
         };
         // Anthropic answers every request without `anthropic-version` with a
         // 400, so the list failed and the model showed no limits.
@@ -3613,33 +3624,32 @@ fn discovery_source_key(
 fn apply_discovery_auth(
     request: reqwest::RequestBuilder,
     provider: &ProviderConfig,
-) -> reqwest::RequestBuilder {
+) -> Result<reqwest::RequestBuilder, &'static str> {
     let style = discovery_auth_style_for_provider(provider);
     let api_key = discovery_api_key(provider);
     if let Some(kind) = mw_core::claude_subscription::classify(api_key) {
         // Reached only after `probe_source_observed`'s trust check: an access
         // token on an Anthropic binding at a trusted Anthropic origin, sent as
-        // a Bearer whatever the style says. Anything else sends nothing (and
-        // the backstop on the built request refuses it again).
+        // a Bearer whatever the style says. Anything else fails closed instead
+        // of sending an anonymous request (R14-C-8).
         if kind != mw_core::claude_subscription::ClaudeCredential::Access
             || provider.format != ProviderFormat::Anthropic
             || matches!(style, DiscoveryAuthStyle::None)
         {
-            return request;
+            return Err("Claude.ai subscription credential refused for discovery");
         }
-        return match reqwest::header::HeaderValue::from_str(
-            &mw_core::claude_subscription::bearer_value(api_key),
-        ) {
-            Ok(mut value) => {
-                value.set_sensitive(true);
-                request
-                    .header(reqwest::header::AUTHORIZATION, value)
-                    .header("anthropic-beta", mw_core::claude_subscription::OAUTH_BETA)
-            }
-            Err(_) => request,
-        };
+        let bearer = mw_core::claude_subscription::bearer_value(api_key);
+        if mw_core::claude_subscription::bearer_access_token(&bearer).is_none() {
+            return Err("malformed Claude.ai subscription credential");
+        }
+        let mut value = reqwest::header::HeaderValue::from_str(&bearer)
+            .map_err(|_| "malformed Claude.ai subscription credential")?;
+        value.set_sensitive(true);
+        return Ok(request
+            .header(reqwest::header::AUTHORIZATION, value)
+            .header("anthropic-beta", mw_core::claude_subscription::OAUTH_BETA));
     }
-    match style {
+    Ok(match style {
         DiscoveryAuthStyle::None => request,
         DiscoveryAuthStyle::XApiKey => {
             if !api_key.is_empty() {
@@ -3669,7 +3679,7 @@ fn apply_discovery_auth(
                 request
             }
         }
-    }
+    })
 }
 
 fn discovery_api_key(provider: &ProviderConfig) -> &str {
@@ -4280,7 +4290,10 @@ async fn fetch_ollama_model_limit_with_oauth(
         .json(&serde_json::json!({"model": provider.model.as_str()}));
     req = match oauth {
         Some(credential) => req.bearer_auth(&credential.access_token),
-        None => apply_discovery_auth(req, provider),
+        None => match apply_discovery_auth(req, provider) {
+            Ok(req) => req,
+            Err(_) => return ProviderObservation::Failed,
+        },
     };
     let response = match req.send().await {
         Ok(r) => r,
@@ -11459,6 +11472,7 @@ mod tests {
             discovery_http_client().get("https://provider.example/v1/models"),
             provider,
         )
+        .unwrap()
         .build()
         .unwrap();
         assert_eq!(
@@ -11491,6 +11505,7 @@ mod tests {
             discovery_http_client().get("https://provider.example/v1/models"),
             &provider,
         )
+        .unwrap()
         .build()
         .unwrap();
         assert_eq!(

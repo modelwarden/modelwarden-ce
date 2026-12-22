@@ -1668,11 +1668,10 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             return std::path::PathBuf::new();
         }
         if crate::judge_files::remote_mode(config) {
+            // Never anchor the allocation workspace root to an unverified
+            // remote `x-modelwarden-cwd` header (R14-C-2).
             return match self.judge_client_root.as_ref() {
                 None => std::path::PathBuf::from(&config.wrapper_runtime.workspace_root),
-                Some(JudgeClientRoot::Reported { raw, .. }) if !raw.trim().is_empty() => {
-                    std::path::PathBuf::from(raw.trim())
-                }
                 Some(JudgeClientRoot::Known(path)) => path.clone(),
                 _ => std::path::PathBuf::new(),
             };
@@ -1810,17 +1809,22 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         let route = self.route_canonical.as_deref().unwrap_or(&self.route_model);
         let workspace_root = self.allocation_workspace_root(config);
         let context_scope = self.allocation_context_scope(config);
-        let observation = snapshot
-            .lookup_for_observation(AllocationQuery {
-                command: &command,
-                tool_name: &tool_call.name,
-                route_scope: (!route.is_empty()).then_some(route),
-                context_scope: context_scope.as_deref(),
-                workspace_root: &workspace_root,
-                now: chrono::Utc::now(),
-                allow_live_judge: smart_mode,
-            })
-            .ok()??;
+        let observation = match snapshot.lookup_for_observation(AllocationQuery {
+            command: &command,
+            tool_name: &tool_call.name,
+            route_scope: (!route.is_empty()).then_some(route),
+            context_scope: context_scope.as_deref(),
+            workspace_root: &workspace_root,
+            now: chrono::Utc::now(),
+            allow_live_judge: smart_mode,
+        }) {
+            Ok(Some(observation)) => observation,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%error, tool = %tool_call.name, "blocking allocation lookup failed");
+                return None;
+            }
+        };
         let matched = observation.matched();
         match matched.verdict {
             AllocationVerdict::Deny => {
@@ -1892,7 +1896,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         let route = self.route_canonical.as_deref().unwrap_or(&self.route_model);
         let workspace_root = self.allocation_workspace_root(config);
         let context_scope = self.allocation_context_scope(config);
-        let Ok(observation) = snapshot.lookup_for_observation(AllocationQuery {
+        let observation = match snapshot.lookup_for_observation(AllocationQuery {
             command: &command,
             tool_name: &tool_call.name,
             route_scope: (!route.is_empty()).then_some(route),
@@ -1900,8 +1904,14 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             workspace_root: &workspace_root,
             now: chrono::Utc::now(),
             allow_live_judge: smart_mode,
-        }) else {
-            return AllocationResolution::Excluded;
+        }) {
+            Ok(observation) => observation,
+            Err(error) => {
+                // Treat lookup failures (e.g. `BoundExceeded`) as a miss so the
+                // call proceeds to full evaluation instead of looking excluded (R14-C-1).
+                tracing::warn!(%error, tool = %tool_call.name, "allow-fastpath allocation lookup failed");
+                return AllocationResolution::Miss;
+            }
         };
         let Some(observation) = observation else {
             return AllocationResolution::Miss;
@@ -5503,18 +5513,14 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
 
     fn resolve_effective_lease_cwd<'a>(
         judge_client_root: Option<&'a crate::judge_files::JudgeClientRoot>,
-        client_identity: Option<&'a mw_core::client_identity::ClientIdentity>,
+        _client_identity: Option<&'a mw_core::client_identity::ClientIdentity>,
     ) -> Option<&'a std::path::Path> {
-        judge_client_root
-            .and_then(|root| match root.local() {
-                Some(crate::judge_files::JudgeClientRoot::Known(path)) => Some(path.as_path()),
-                _ => None,
-            })
-            .or_else(|| {
-                client_identity
-                    .and_then(|id| id.cwd.as_deref())
-                    .map(std::path::Path::new)
-            })
+        // Never anchor enforced file leases to display-only
+        // `x-modelwarden-client-cwd` (R14-C-10).
+        judge_client_root.and_then(|root| match root.local() {
+            Some(crate::judge_files::JudgeClientRoot::Known(path)) => Some(path.as_path()),
+            _ => None,
+        })
     }
 
     fn effective_lease_cwd(&self) -> Option<&std::path::Path> {

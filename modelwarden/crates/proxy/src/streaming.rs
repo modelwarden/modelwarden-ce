@@ -434,6 +434,9 @@ pub struct StreamPipeline {
     /// Declared provider computer calls finalized on this stream (S3b): a
     /// refusal gives their inert action, never a shell-shaped guess.
     computer_streamed: std::collections::HashSet<(usize, String)>,
+    /// Block indexes observed with Bedrock ConverseStream framing so denials
+    /// and approval-expiry disarms emit Converse `contentBlock*` envelopes (R16-C-3).
+    bedrock_converse_indexes: std::collections::HashSet<usize>,
     /// Native Responses clients need a completed assistant item, not an
     /// unattached text delta. Keep one fixed banner per response until the
     /// authoritative successful terminal snapshot supplies its output index.
@@ -969,6 +972,7 @@ impl StreamPipeline {
             responses_item_actions: HashMap::new(),
             computer_buffer: None,
             computer_streamed: Default::default(),
+            bedrock_converse_indexes: Default::default(),
             responses_judge_unavailable_pending: false,
             responses_judge_unavailable_notice: None,
             responses_terminal_emitted: false,
@@ -3078,6 +3082,9 @@ impl StreamPipeline {
         pending.item_done |= update.item_done;
         pending.identity_conflict |= identity_conflict;
         pending.bedrock_converse |= update.bedrock_converse;
+        if update.bedrock_converse {
+            self.bedrock_converse_indexes.insert(index);
+        }
         if update.builtin_kind.is_some() {
             pending.builtin_kind = update.builtin_kind;
         }
@@ -4773,32 +4780,63 @@ impl StreamPipeline {
                 let start_id = call_id.unwrap_or("tooluse_disarmed");
                 let args_str =
                     serde_json::to_string(&json!({ "command": disarmed_cmd })).unwrap_or_default();
-                let start = json!({
-                    "type": "content_block_start",
-                    "index": index,
-                    "contentBlock": {
-                        "type": "tool_use",
-                        "id": start_id,
-                        "name": effective_name,
-                        "input": {}
-                    }
-                });
-                let delta = json!({
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": args_str
-                    }
-                });
-                let stop = json!({
-                    "type": "content_block_stop",
-                    "index": index
-                });
-                format!(
-                    "event: content_block_start\ndata: {start}\n\nevent: content_block_delta\ndata: {delta}\n\nevent: content_block_stop\ndata: {stop}\n\n"
-                )
-                .into_bytes()
+                if self.bedrock_converse_indexes.contains(&index) {
+                    // Preserve Bedrock ConverseStream envelope on denial/disarm (R16-C-3).
+                    let start = json!({
+                        "contentBlockStart": {
+                            "contentBlockIndex": index,
+                            "start": {
+                                "toolUse": {
+                                    "toolUseId": start_id,
+                                    "name": effective_name,
+                                }
+                            }
+                        }
+                    });
+                    let delta = json!({
+                        "contentBlockDelta": {
+                            "contentBlockIndex": index,
+                            "delta": {
+                                "toolUse": {
+                                    "input": args_str,
+                                }
+                            }
+                        }
+                    });
+                    let stop = json!({
+                        "contentBlockStop": {
+                            "contentBlockIndex": index,
+                        }
+                    });
+                    format!("data: {start}\n\ndata: {delta}\n\ndata: {stop}\n\n").into_bytes()
+                } else {
+                    let start = json!({
+                        "type": "content_block_start",
+                        "index": index,
+                        "contentBlock": {
+                            "type": "tool_use",
+                            "id": start_id,
+                            "name": effective_name,
+                            "input": {}
+                        }
+                    });
+                    let delta = json!({
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": args_str
+                        }
+                    });
+                    let stop = json!({
+                        "type": "content_block_stop",
+                        "index": index
+                    });
+                    format!(
+                        "event: content_block_start\ndata: {start}\n\nevent: content_block_delta\ndata: {delta}\n\nevent: content_block_stop\ndata: {stop}\n\n"
+                    )
+                    .into_bytes()
+                }
             }
             ProviderFormat::Mcp => {
                 let mut payload = serde_json::Map::new();
@@ -10426,5 +10464,39 @@ mod tests {
             pending.protocol_conflict.is_some(),
             "conflicting initial_arguments must set protocol_conflict rather than silently overwriting"
         );
+    }
+
+    #[test]
+    fn bedrock_converse_denial_preserves_converse_envelope() {
+        let mut pipeline = StreamPipeline::new(
+            ProviderFormat::Bedrock,
+            "bedrock-converse-deny".into(),
+            "00000000-0000-0000-0000-000000000000".into(),
+            5,
+        );
+        pipeline.bedrock_converse_indexes.insert(0);
+        let converse = String::from_utf8(pipeline.synthesize_disarmed_tool_delta(
+            0,
+            Some("tooluse_1"),
+            "bash",
+            "blocked",
+        ))
+        .unwrap();
+        assert!(converse.contains("contentBlockStart"), "{converse}");
+        assert!(converse.contains("contentBlockDelta"), "{converse}");
+        assert!(converse.contains("contentBlockStop"), "{converse}");
+        assert!(
+            !converse.contains("event: content_block_start"),
+            "{converse}"
+        );
+
+        let invoke = String::from_utf8(pipeline.synthesize_disarmed_tool_delta(
+            1,
+            Some("tooluse_2"),
+            "bash",
+            "blocked",
+        ))
+        .unwrap();
+        assert!(invoke.contains("event: content_block_start"), "{invoke}");
     }
 }

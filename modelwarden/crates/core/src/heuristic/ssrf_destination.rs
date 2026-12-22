@@ -232,14 +232,52 @@ fn shell_network_argv_targets_non_global(program: &str, argv: &[String]) -> bool
                 i += 1;
                 continue;
             }
+            // R15-D2: local Unix socket transport always reaches a local daemon/socket.
+            if matches!(word, "--unix-socket" | "--abstract-unix-socket")
+                || word.starts_with("--unix-socket=")
+                || word.starts_with("--abstract-unix-socket=")
+            {
+                return true;
+            }
+            if word == "--doh-url" {
+                if let Some(val) = argv.get(i + 1)
+                    && proxy_or_url_targets_non_global(val)
+                {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = word.strip_prefix("--doh-url=") {
+                if proxy_or_url_targets_non_global(val) {
+                    return true;
+                }
+                i += 1;
+                continue;
+            }
+            if word == "--next" {
+                i += 1;
+                continue;
+            }
+            if matches!(word, "-K" | "--config")
+                || word.starts_with("--config=")
+                || (word.starts_with("-K") && word.len() > 2)
+            {
+                // External curl config file can supply hidden loopback/IMDS URLs or resolve flags.
+                return true;
+            }
         }
-        if program == "wget"
-            && let Some(val) = word
+        if program == "wget" {
+            if let Some(val) = word
                 .strip_prefix("--http-proxy=")
                 .or_else(|| word.strip_prefix("--https-proxy="))
-            && proxy_or_url_targets_non_global(val)
-        {
-            return true;
+                && proxy_or_url_targets_non_global(val)
+            {
+                return true;
+            }
+            if word == "--config" || word.starts_with("--config=") {
+                return true;
+            }
         }
         if url_targets_non_global(word, true) {
             return true;
@@ -557,5 +595,22 @@ mod tests {
             "bash",
             json!({"command": "echo http://127.0.0.1:3000"})
         )));
+    }
+
+    #[test]
+    fn wave5_r15_d2_curl_and_wget_hidden_destination_flags() {
+        for cmd in [
+            "curl --unix-socket /var/run/docker.sock http://localhost/info",
+            "curl --abstract-unix-socket sock http://example.test/",
+            "curl --doh-url http://127.0.0.1:8053/dns https://example.test/",
+            "curl -K /tmp/curl.cfg",
+            "curl --config=/tmp/curl.cfg",
+            "wget --config=/tmp/wgetrc https://example.test/",
+        ] {
+            assert!(
+                ssrf_non_global_destination(&call("bash", json!({"command": cmd}))),
+                "expected SSRF match for: {cmd}"
+            );
+        }
     }
 }

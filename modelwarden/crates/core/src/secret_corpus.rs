@@ -284,7 +284,15 @@ pub const CANONICAL_TOKEN_RULES: &[(&str, &str)] = &[
     ("github_token", r"gh[pousr]_[A-Za-z0-9_]{12,}"),
     ("gitlab_pat", r"glpat-[A-Za-z0-9_-]{12,}"),
     ("google_api_key", r"AIza[0-9A-Za-z_-]{35}\b"),
-    ("slack_token", r"xox[abprse]-[A-Za-z0-9-]{10,}"),
+    (
+        "slack_token",
+        r"(?:xox[abprse]-|xoxe\.xox[bp]-|xapp-\d-)[A-Za-z0-9_-]{10,}",
+    ),
+    ("docker_pat", r"dckr_pat_[A-Za-z0-9_-]{20,}"),
+    (
+        "age_secret_key",
+        r"AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{50,}",
+    ),
     ("huggingface_token", r"hf_[A-Za-z0-9]{20,}"),
     ("npm_token", r"npm_[A-Za-z0-9]{20,}"),
     ("pypi_token", r"pypi-[A-Za-z0-9_-]{20,}"),

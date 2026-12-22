@@ -118,7 +118,17 @@ fn dedupe_item_key(item: &InboundToolResult) -> String {
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .unwrap_or(&item.pointer);
-    format!("{}::{}::{}", item.tool_name, item.is_error, id_part)
+    if item.extra_tool_names.is_empty() {
+        format!("{}::{}::{}", item.tool_name, item.is_error, id_part)
+    } else {
+        format!(
+            "{}+{}::{}::{}",
+            item.tool_name,
+            item.extra_tool_names.join(","),
+            item.is_error,
+            id_part
+        )
+    }
 }
 
 /// Surface (b): scan inbound LLM `tool_result` / `function_call_output` /
@@ -192,25 +202,32 @@ pub(crate) async fn post_tool_result_request_gate(
             continue;
         }
 
-        let outcome = state
-            .extension_runner
-            .evaluate_post_tool(
-                SOURCE_LLM_TOOL_RESULT,
-                row.session_id,
-                &item.tool_name,
-                item.call_id.as_deref(),
-                &item.text,
-                item.is_error,
-            )
-            .await;
+        // Evaluate every distinct tool name associated with this call_id so
+        // duplicate-ID collisions cannot bypass `tool_filter` (R14-A-4).
+        let mut combined_action = PostToolAction::Allow;
+        let mut working_text = item.text.clone();
+        let mut item_notices: Vec<String> = Vec::new();
+        let mut any_evaluated = false;
 
-        if outcome.action == PostToolAction::Allow && outcome.annotations.is_empty() {
-            dedupe.insert(dedupe_key, CachedPostToolEntry::Allow);
-            continue;
-        }
-
-        match outcome.action {
-            PostToolAction::Block => {
+        for tool_name in std::iter::once(item.tool_name.as_str())
+            .chain(item.extra_tool_names.iter().map(String::as_str))
+        {
+            let outcome = state
+                .extension_runner
+                .evaluate_post_tool(
+                    SOURCE_LLM_TOOL_RESULT,
+                    row.session_id,
+                    tool_name,
+                    item.call_id.as_deref(),
+                    &working_text,
+                    item.is_error,
+                )
+                .await;
+            if outcome.action == PostToolAction::Allow && outcome.annotations.is_empty() {
+                continue;
+            }
+            any_evaluated = true;
+            if outcome.action == PostToolAction::Block {
                 let reason = outcome
                     .block_reason
                     .clone()
@@ -220,7 +237,7 @@ pub(crate) async fn post_tool_result_request_gate(
                     config,
                     logging,
                     &row,
-                    &item.tool_name,
+                    tool_name,
                     item.call_id.as_deref(),
                     &outcome,
                 )
@@ -230,22 +247,51 @@ pub(crate) async fn post_tool_result_request_gate(
                         &reason, row.wire,
                     ));
                 }
+            } else {
+                if outcome.action == PostToolAction::Redact {
+                    working_text = outcome.content.clone();
+                }
+                if let Some(notice) = &outcome.notice
+                    && !item_notices.contains(notice)
+                {
+                    item_notices.push(notice.clone());
+                }
+                record_post_tool_audit(
+                    state,
+                    config,
+                    logging,
+                    &row,
+                    tool_name,
+                    item.call_id.as_deref(),
+                    &outcome,
+                )
+                .await;
             }
+            if outcome.action > combined_action {
+                combined_action = outcome.action;
+            }
+        }
+
+        if !any_evaluated {
+            dedupe.insert(dedupe_key, CachedPostToolEntry::Allow);
+            continue;
+        }
+
+        match combined_action {
+            PostToolAction::Block => {}
             PostToolAction::Redact => {
                 if !config.audit_only {
                     if let Some(target) = pointer_mut_by_path(body, &item.pointer)
                         && target.is_string()
                     {
-                        *target = Value::String(outcome.content.clone());
+                        *target = Value::String(working_text.clone());
                     }
-                    if let Some(notice) = &outcome.notice {
-                        notices.push(notice.clone());
-                    }
+                    notices.extend(item_notices);
                 }
                 dedupe.insert(
                     dedupe_key,
                     CachedPostToolEntry::Redact {
-                        redacted_content: outcome.content.clone(),
+                        redacted_content: working_text.clone(),
                     },
                 );
                 // Also mark the mutated text as already processed so a client
@@ -254,26 +300,17 @@ pub(crate) async fn post_tool_result_request_gate(
                     (
                         row.session_id.to_string(),
                         item_key,
-                        sha256_bytes(&outcome.content),
+                        sha256_bytes(&working_text),
                         hooks_gen,
                     ),
                     CachedPostToolEntry::Allow,
                 );
-                record_post_tool_audit(
-                    state,
-                    config,
-                    logging,
-                    &row,
-                    &item.tool_name,
-                    item.call_id.as_deref(),
-                    &outcome,
-                )
-                .await;
             }
             PostToolAction::Warn => {
+                let joined_notice = (!item_notices.is_empty()).then(|| item_notices.join("\n"));
                 let mut mutated_text: Option<String> = None;
                 if !config.audit_only
-                    && let Some(notice) = &outcome.notice
+                    && let Some(notice) = &joined_notice
                 {
                     notices.push(notice.clone());
                     if let Some(target) = pointer_mut_by_path(body, &item.pointer)
@@ -288,7 +325,7 @@ pub(crate) async fn post_tool_result_request_gate(
                 dedupe.insert(
                     dedupe_key,
                     CachedPostToolEntry::Warn {
-                        notice: outcome.notice.clone(),
+                        notice: joined_notice,
                     },
                 );
                 if let Some(combined) = mutated_text {
@@ -302,30 +339,10 @@ pub(crate) async fn post_tool_result_request_gate(
                         CachedPostToolEntry::Allow,
                     );
                 }
-                record_post_tool_audit(
-                    state,
-                    config,
-                    logging,
-                    &row,
-                    &item.tool_name,
-                    item.call_id.as_deref(),
-                    &outcome,
-                )
-                .await;
             }
             PostToolAction::Allow => {
-                // Non-empty annotations on Allow MUST be audited!
+                // Non-empty annotations on Allow were already audited above.
                 dedupe.insert(dedupe_key, CachedPostToolEntry::Allow);
-                record_post_tool_audit(
-                    state,
-                    config,
-                    logging,
-                    &row,
-                    &item.tool_name,
-                    item.call_id.as_deref(),
-                    &outcome,
-                )
-                .await;
             }
         }
     }
@@ -893,12 +910,24 @@ pub(crate) fn build_post_tool_audit_event(
 struct InboundToolResult {
     pointer: String,
     tool_name: String,
+    /// Additional distinct tool names declared under the same `call_id`
+    /// (prevents duplicate-ID `tool_filter` bypasses; R14-A-4).
+    extra_tool_names: Vec<String>,
     call_id: Option<String>,
     text: String,
     is_error: bool,
 }
 
-fn collect_tool_names_by_call_id(body: &Value) -> HashMap<String, String> {
+const MAX_TOOL_NAMES_PER_CALL_ID: usize = 8;
+
+fn insert_call_tool_name(map: &mut HashMap<String, Vec<String>>, id: &str, name: &str) {
+    let entry = map.entry(id.to_string()).or_default();
+    if !entry.iter().any(|existing| existing == name) && entry.len() < MAX_TOOL_NAMES_PER_CALL_ID {
+        entry.push(name.to_string());
+    }
+}
+
+fn collect_tool_names_by_call_id(body: &Value) -> HashMap<String, Vec<String>> {
     let mut map = HashMap::new();
     if let Some(messages) = body.get("messages").and_then(Value::as_array) {
         for msg in messages {
@@ -911,7 +940,7 @@ fn collect_tool_names_by_call_id(body: &Value) -> HashMap<String, String> {
                             .and_then(|f| f.get("name"))
                             .and_then(Value::as_str),
                     ) {
-                        map.insert(id.to_string(), name.to_string());
+                        insert_call_tool_name(&mut map, id, name);
                     }
                 }
             }
@@ -924,7 +953,7 @@ fn collect_tool_names_by_call_id(body: &Value) -> HashMap<String, String> {
                             block.get("name").and_then(Value::as_str),
                         )
                     {
-                        map.insert(id.to_string(), name.to_string());
+                        insert_call_tool_name(&mut map, id, name);
                     }
                 }
             }
@@ -944,13 +973,13 @@ fn collect_tool_names_by_call_id(body: &Value) -> HashMap<String, String> {
                     if let (Some(id), Some(name)) =
                         (call_id, item.get("name").and_then(Value::as_str))
                     {
-                        map.insert(id.to_string(), name.to_string());
+                        insert_call_tool_name(&mut map, id, name);
                     }
                 }
                 "local_shell_call" | "shell_call" | "apply_patch_call" | "computer_call"
                 | "tool_search_call" => {
                     if let Some(id) = call_id {
-                        map.insert(id.to_string(), item_type.to_string());
+                        insert_call_tool_name(&mut map, id, item_type);
                     }
                 }
                 _ => {}
@@ -960,9 +989,35 @@ fn collect_tool_names_by_call_id(body: &Value) -> HashMap<String, String> {
     map
 }
 
+fn resolve_tool_names(
+    explicit_name: Option<&str>,
+    call_id: Option<&str>,
+    names_by_id: &HashMap<String, Vec<String>>,
+    fallback: &str,
+) -> (String, Vec<String>) {
+    let mut names: Vec<String> = Vec::new();
+    if let Some(explicit) = explicit_name.filter(|s| !s.is_empty()) {
+        names.push(explicit.to_string());
+    }
+    if let Some(id) = call_id
+        && let Some(declared) = names_by_id.get(id)
+    {
+        for name in declared {
+            if !names.iter().any(|existing| existing == name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    if names.is_empty() {
+        return (fallback.to_string(), Vec::new());
+    }
+    let primary = names.remove(0);
+    (primary, names)
+}
+
 fn collect_inbound_tool_results(
     body: &Value,
-    names_by_id: &HashMap<String, String>,
+    names_by_id: &HashMap<String, Vec<String>>,
 ) -> Vec<InboundToolResult> {
     let mut out = Vec::new();
     if let Some(messages) = body.get("messages").and_then(Value::as_array) {
@@ -973,21 +1028,17 @@ fn collect_inbound_tool_results(
                     .get("tool_call_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                let tool_name = msg
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        call_id
-                            .as_deref()
-                            .and_then(|id| names_by_id.get(id))
-                            .cloned()
-                    })
-                    .unwrap_or_else(|| "tool_result".into());
+                let (tool_name, extra_tool_names) = resolve_tool_names(
+                    msg.get("name").and_then(Value::as_str),
+                    call_id.as_deref(),
+                    names_by_id,
+                    "tool_result",
+                );
                 collect_content_leaves(
                     msg.get("content"),
                     &format!("$/messages/{idx}/content"),
                     &tool_name,
+                    &extra_tool_names,
                     call_id.as_deref(),
                     false,
                     &mut out,
@@ -1003,17 +1054,12 @@ fn collect_inbound_tool_results(
                         .get("tool_use_id")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    let tool_name = block
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            call_id
-                                .as_deref()
-                                .and_then(|id| names_by_id.get(id))
-                                .cloned()
-                        })
-                        .unwrap_or_else(|| "tool_result".into());
+                    let (tool_name, extra_tool_names) = resolve_tool_names(
+                        block.get("name").and_then(Value::as_str),
+                        call_id.as_deref(),
+                        names_by_id,
+                        "tool_result",
+                    );
                     let is_error = block
                         .get("is_error")
                         .and_then(Value::as_bool)
@@ -1022,6 +1068,7 @@ fn collect_inbound_tool_results(
                         block.get("content"),
                         &format!("$/messages/{idx}/content/{bidx}/content"),
                         &tool_name,
+                        &extra_tool_names,
                         call_id.as_deref(),
                         is_error,
                         &mut out,
@@ -1051,17 +1098,12 @@ fn collect_inbound_tool_results(
                 .get("call_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let tool_name = item
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| {
-                    call_id
-                        .as_deref()
-                        .and_then(|id| names_by_id.get(id))
-                        .cloned()
-                })
-                .unwrap_or_else(|| item_type.to_string());
+            let (tool_name, extra_tool_names) = resolve_tool_names(
+                item.get("name").and_then(Value::as_str),
+                call_id.as_deref(),
+                names_by_id,
+                item_type,
+            );
             let is_error = item
                 .get("status")
                 .and_then(Value::as_str)
@@ -1070,18 +1112,30 @@ fn collect_inbound_tool_results(
                 item.get("output"),
                 &format!("$/input/{idx}/output"),
                 &tool_name,
+                &extra_tool_names,
                 call_id.as_deref(),
                 is_error,
                 &mut out,
             );
-            // `tool_search_output` may carry results under `"tools"` or `"content"`.
-            if item.get("output").is_none()
-                && let Some(content) = item.get("content")
-            {
+            // Inspect coexisting `"content"` alongside `"output"` so dual-field
+            // tool outputs cannot hide uninspected payloads (R14-A-3).
+            if let Some(content) = item.get("content") {
                 collect_content_leaves(
                     Some(content),
                     &format!("$/input/{idx}/content"),
                     &tool_name,
+                    &extra_tool_names,
+                    call_id.as_deref(),
+                    is_error,
+                    &mut out,
+                );
+            }
+            if let Some(tools) = item.get("tools") {
+                collect_content_leaves(
+                    Some(tools),
+                    &format!("$/input/{idx}/tools"),
+                    &tool_name,
+                    &extra_tool_names,
                     call_id.as_deref(),
                     is_error,
                     &mut out,
@@ -1096,6 +1150,7 @@ fn collect_content_leaves(
     value: Option<&Value>,
     pointer: &str,
     tool_name: &str,
+    extra_tool_names: &[String],
     call_id: Option<&str>,
     is_error: bool,
     out: &mut Vec<InboundToolResult>,
@@ -1107,40 +1162,46 @@ fn collect_content_leaves(
         Value::String(text) if !text.is_empty() => out.push(InboundToolResult {
             pointer: pointer.to_string(),
             tool_name: tool_name.to_string(),
+            extra_tool_names: extra_tool_names.to_vec(),
             call_id: call_id.map(str::to_owned),
             text: text.clone(),
             is_error,
         }),
         Value::Array(items) => {
             for (idx, item) in items.iter().enumerate() {
-                if let Some(text) = item.get("text").and_then(Value::as_str)
-                    && !text.is_empty()
-                {
-                    out.push(InboundToolResult {
-                        pointer: format!("{pointer}/{idx}/text"),
-                        tool_name: tool_name.to_string(),
-                        call_id: call_id.map(str::to_owned),
-                        text: text.to_string(),
-                        is_error,
-                    });
-                } else if let Some(text) = item.as_str()
+                if let Some(text) = item.as_str()
                     && !text.is_empty()
                 {
                     out.push(InboundToolResult {
                         pointer: format!("{pointer}/{idx}"),
                         tool_name: tool_name.to_string(),
+                        extra_tool_names: extra_tool_names.to_vec(),
                         call_id: call_id.map(str::to_owned),
                         text: text.to_string(),
                         is_error,
                     });
                 } else if item.is_object() {
-                    // Structured outputs (e.g. `shell_call_output` items with `stdout`/`stderr`).
+                    if let Some(text) = item.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        out.push(InboundToolResult {
+                            pointer: format!("{pointer}/{idx}/text"),
+                            tool_name: tool_name.to_string(),
+                            extra_tool_names: extra_tool_names.to_vec(),
+                            call_id: call_id.map(str::to_owned),
+                            text: text.to_string(),
+                            is_error,
+                        });
+                    }
+                    // Structured outputs (e.g. `shell_call_output` items with `stdout`/`stderr`)
+                    // must still be inspected even when `"text"` coexists (R14-A-3).
                     for field in ["stdout", "stderr", "output", "content"] {
                         if let Some(val) = item.get(field) {
                             collect_content_leaves(
                                 Some(val),
                                 &format!("{pointer}/{idx}/{field}"),
                                 tool_name,
+                                extra_tool_names,
                                 call_id,
                                 is_error,
                                 out,
@@ -1158,6 +1219,7 @@ fn collect_content_leaves(
                         Some(val),
                         &format!("{pointer}/{field}"),
                         tool_name,
+                        extra_tool_names,
                         call_id,
                         is_error,
                         out,
@@ -1364,5 +1426,40 @@ mod tests {
             json!("[REDACTED]")
         );
         assert_eq!(response["result"]["resource"]["text"], json!("[REDACTED]"));
+    }
+
+    #[test]
+    fn coexisting_fields_and_duplicate_call_ids_are_all_collected() {
+        let body = json!({
+            "input": [
+                {"type": "function_call", "call_id": "dup-1", "name": "Bash", "arguments": "{}"},
+                {"type": "function_call", "call_id": "dup-1", "name": "Read", "arguments": "{}"},
+                {
+                    "type": "tool_search_output",
+                    "call_id": "dup-1",
+                    "output": [
+                        {"text": "from-text", "stdout": "from-stdout"}
+                    ],
+                    "content": "from-content",
+                    "tools": "from-tools"
+                }
+            ]
+        });
+        let names = collect_tool_names_by_call_id(&body);
+        assert_eq!(
+            names.get("dup-1").map(Vec::as_slice),
+            Some(&["Bash".to_string(), "Read".to_string()][..])
+        );
+        let leaves = collect_inbound_tool_results(&body, &names);
+        let texts: Vec<&str> = leaves.iter().map(|l| l.text.as_str()).collect();
+        for expected in ["from-text", "from-stdout", "from-content", "from-tools"] {
+            assert!(texts.contains(&expected), "missing {expected} in {texts:?}");
+        }
+        assert!(
+            leaves
+                .iter()
+                .all(|l| l.tool_name == "Bash" && l.extra_tool_names == vec!["Read".to_string()]),
+            "duplicate call_id must preserve every declared tool name"
+        );
     }
 }

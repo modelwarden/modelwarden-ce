@@ -308,7 +308,7 @@ fn is_native_credential_read_path(raw: &str) -> bool {
 
     let extracted = extract_file_uri_path(trimmed).unwrap_or(trimmed);
     let without_query = extracted.split(['?', '#']).next().unwrap_or(extracted);
-    let decoded = percent_decode_once(without_query);
+    let decoded = percent_decode_bounded(without_query);
 
     if decoded.contains('\0') {
         // NUL-byte smuggling (literal `\0` or `%00`): inspect both the prefix
@@ -338,6 +338,28 @@ fn extract_file_uri_path(input: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+const MAX_PERCENT_DECODE_PASSES: usize = 4;
+
+fn percent_decode_bounded(input: &str) -> Cow<'_, str> {
+    if !input.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(input);
+    }
+    let mut current = match percent_decode_once(input) {
+        Cow::Borrowed(_) => return Cow::Borrowed(input),
+        Cow::Owned(next) => next,
+    };
+    for _ in 1..MAX_PERCENT_DECODE_PASSES {
+        if !current.as_bytes().contains(&b'%') {
+            break;
+        }
+        match percent_decode_once(&current) {
+            Cow::Owned(next) if next != current => current = next,
+            _ => break,
+        }
+    }
+    Cow::Owned(current)
 }
 
 fn percent_decode_once(input: &str) -> Cow<'_, str> {
@@ -457,6 +479,7 @@ fn contains_home_store_dir(
 mod tests {
     use serde_json::json;
 
+    use super::is_native_credential_read_path;
     use crate::config::heuristics::PatternTier;
     use crate::heuristic::HeuristicEngine;
     use crate::types::{HeuristicVerdict, ToolCall};
@@ -747,5 +770,13 @@ mod tests {
             engine.evaluate(&call),
             HeuristicVerdict::Block("mcp_argument_injection".into())
         );
+    }
+
+    #[test]
+    fn wave5_r14_s7_multi_pass_percent_decoding_catches_double_encoded_env() {
+        assert!(is_native_credential_read_path(
+            "file:///work/sub/%252e%252e/%252eenv"
+        ));
+        assert!(is_native_credential_read_path("/work/%25252eenv"));
     }
 }

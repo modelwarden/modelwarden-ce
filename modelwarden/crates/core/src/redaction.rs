@@ -161,7 +161,7 @@ static FAST_CONTENT_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?:AKIA|ASIA)[0-9A-Z]{16}",
         r"(?i)(?:sk|rk)_live_",
         r"(?i)sk-[A-Za-z0-9_-]{12}",
-        r"github_pat_|gh[pousr]_|glpat-|AIza|xox[abprse]-|hf_|npm_|pypi-|eyJ",
+        r"github_pat_|gh[pousr]_|glpat-|AIza|xox[abprse]-|xoxe\.|xapp-|dckr_pat_|AGE-SECRET-KEY-1|hf_|npm_|pypi-|eyJ",
         r"\$argon2|\$2[aby]\$",
         r"(?i)(?:bearer|basic)",
         r"(?i)(?:token|password|passwd|passphrase|secret|api[_-]?key|access[_-]?key|credential|authorization|cookie|private[_-]?key|privatekey|hmac[_-]?key|hmackey|admin[_-]?bearer)",
@@ -184,7 +184,7 @@ static FAST_REPLAY_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?:AKIA|ASIA)[0-9A-Z]{16}",
         r"(?i)(?:sk|rk)_live_",
         r"(?i)sk-[A-Za-z0-9_-]{12}",
-        r"github_pat_|gh[pousr]_|glpat-|AIza|xox[abprse]-|hf_|npm_|pypi-|eyJ",
+        r"github_pat_|gh[pousr]_|glpat-|AIza|xox[abprse]-|xoxe\.|xapp-|dckr_pat_|AGE-SECRET-KEY-1|hf_|npm_|pypi-|eyJ",
         r"\$argon2|\$2[aby]\$",
         r"(?i)(?:bearer|basic|pass|secret|key|token|auth|cookie|cred|hmac|private|signature)",
         r"://[^\s/]+@",
@@ -3252,15 +3252,29 @@ fn redact_array_elements(
 ) -> Vec<Value> {
     let mut force_mask = vec![false; values.len()];
     if values.len() >= 2 {
-        // 1. Split PEM blocks across array elements (stripping ANSI/OSC/BS/\0/ZW first).
-        let stripped_strs: Vec<Option<String>> = values
+        // 1. Split PEM blocks across array elements (stripping ANSI/OSC/BS/\0/ZW first),
+        // covering both bare string arrays and content-block object arrays (b06_split_pem).
+        const BLOCK_TEXT_KEYS: [&str; 6] =
+            ["text", "content", "output", "stdout", "stderr", "value"];
+        let extract_block_text = |v: &Value| -> Option<(String, Option<&'static str>)> {
+            if let Some(s) = v.as_str() {
+                return Some((strip_obfuscation_view(s).as_str().to_owned(), None));
+            }
+            if let Some(obj) = v.as_object() {
+                for key in BLOCK_TEXT_KEYS {
+                    if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                        return Some((strip_obfuscation_view(s).as_str().to_owned(), Some(key)));
+                    }
+                }
+            }
+            None
+        };
+        let extracted: Vec<Option<(String, Option<&'static str>)>> =
+            values.iter().map(extract_block_text).collect();
+        let pem_refs: Vec<Option<&str>> = extracted
             .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(|s| strip_obfuscation_view(s).as_str().to_owned())
-            })
+            .map(|e| e.as_ref().map(|(s, _)| s.as_str()))
             .collect();
-        let pem_refs: Vec<Option<&str>> = stripped_strs.iter().map(Option::as_deref).collect();
         for idx in crate::private_key_block::pem_array_element_indices(&pem_refs) {
             if idx < force_mask.len() {
                 force_mask[idx] = true;
@@ -3453,7 +3467,20 @@ fn redact_array_elements(
         .enumerate()
         .map(|(idx, value)| {
             if force_mask[idx] {
-                Value::String(MASK.into())
+                if let Some(obj) = value.as_object() {
+                    const BLOCK_TEXT_KEYS: [&str; 6] =
+                        ["text", "content", "output", "stdout", "stderr", "value"];
+                    let mut masked = obj.clone();
+                    for key in BLOCK_TEXT_KEYS {
+                        if masked.get(key).is_some_and(Value::is_string) {
+                            masked.insert(key.into(), Value::String(MASK.into()));
+                            break;
+                        }
+                    }
+                    Value::Object(masked)
+                } else {
+                    Value::String(MASK.into())
+                }
             } else {
                 redact_node(
                     value,
@@ -5375,6 +5402,21 @@ mod tests {
             assert_eq!(pem_out[i], "<redacted>", "index {i}: {pem_out}");
         }
         assert_eq!(pem_out[4], "after_pem");
+
+        // 5. b06_split_pem: 2-element content-block object array (strict 64-char base64 & fake).
+        let a64 = "A".repeat(64);
+        let b64 = "B".repeat(64);
+        for body_el0 in [a64.clone(), "AgEAAoIBAQC7".repeat(4)] {
+            let obj_arr = serde_json::json!([
+                {"type": "text", "text": format!("{dash}BEGIN PRIVATE KEY{dash}\n{body_el0}\n")},
+                {"type": "text", "text": format!("{b64}\n{dash}END PRIVATE KEY{dash}\n")},
+            ]);
+            let obj_out = redact_json(&obj_arr, &[]);
+            assert_eq!(obj_out[0]["type"], "text");
+            assert_eq!(obj_out[0]["text"], "<redacted>", "{obj_out}");
+            assert_eq!(obj_out[1]["type"], "text");
+            assert_eq!(obj_out[1]["text"], "<redacted>", "{obj_out}");
+        }
 
         // Sanity: plain token still redacts.
         assert_eq!(redact_text(&full_sk), "<redacted>");

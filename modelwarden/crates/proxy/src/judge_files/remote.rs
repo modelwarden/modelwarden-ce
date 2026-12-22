@@ -574,6 +574,9 @@ impl WrapperClient for RemoteFileGuard<'_> {
             &self.redact_keys,
             self.dlp.as_ref(),
         );
+        // Mark remote wrapper content that mimics a trusted ModelWarden
+        // written label so remote peers cannot forge `has_trusted_written_prefix` (R21-A1).
+        let content = super::written::mark_file_text(content);
         Ok(JudgeToolResponse {
             content,
             truncated,

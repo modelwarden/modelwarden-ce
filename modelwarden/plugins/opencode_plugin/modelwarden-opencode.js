@@ -584,14 +584,14 @@ function sameDirectoryPath(a, b) {
     }
 }
 
-// R8-1: refuse ambient MODELWARDEN_DISCOVERY_FILE outside canonical discovery dir.
+// R8-1: accept explicit absolute MODELWARDEN_DISCOVERY_FILE without '..' traversal.
 function sessionModeDir(env) {
     const canonical = canonicalDiscoveryDir(env);
     const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
     if (!explicit) return canonical;
-    if (!canonical) return "";
-    const explicitDir = process.platform === "win32" ? win32.dirname(explicit) : posix.dirname(explicit);
-    return sameDirectoryPath(explicitDir, canonical) ? canonical : "";
+    const pathImpl = process.platform === "win32" ? win32 : posix;
+    if (!pathImpl.isAbsolute(explicit) || explicit.split(/[\\/]+/).includes("..")) return "";
+    return pathImpl.dirname(explicit);
 }
 
 // Offline mode for a session, when the owner set one (plan
@@ -1262,7 +1262,7 @@ async function keyFor(proxy, refresh = false) {
 const CORRELATION_HEADER_MAX_CHARS = 128;
 const CORRELATION_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const CORRELATION_SECRET_ENV_NAME =
-    /(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER)(?:$|_)/i;
+    /(?:^|_)(?:API_?KEYS?|KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|PRIVATE_?KEYS?|CREDENTIALS?|AUTH|COOKIES?|BEARERS?)(?:$|_)/i;
 const CORRELATION_NUMERIC_PID = /^[1-9][0-9]{0,15}$/;
 const CORRELATION_SPECS = Object.freeze([
     { field: "terminal_id", env: "MODELWARDEN_TERMINAL_ID", header: "X-ModelWarden-Terminal-Id" },

@@ -287,11 +287,29 @@ pub fn is_pem_end_marker(text: &str) -> bool {
 }
 
 /// True when a standalone array element is a strict RFC 1421 PEM header or
-/// strict base64 body line (never matches Unix paths or shell commands).
+/// strict base64 body chunk (single- or multi-line; never matches Unix paths or
+/// shell commands).
 pub fn is_pem_body_fragment(text: &str, after_valid_line: bool) -> bool {
     let trimmed = text.trim_matches([' ', '\t', '\r', '\n']);
-    !trimmed.is_empty()
-        && (HEADER_RE.is_match(trimmed) || is_strict_pem_base64_line(trimmed, after_valid_line))
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut seen_line = after_valid_line;
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim_matches([' ', '\t', '\r', '\n']);
+        if line.is_empty() {
+            continue;
+        }
+        if HEADER_RE.is_match(line) {
+            continue;
+        }
+        if is_strict_pem_base64_line(line, seen_line) {
+            seen_line = true;
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 /// Return indices of string elements in a sibling array slice that belong to a
@@ -1211,5 +1229,15 @@ mod tests {
 
         let fake = [Some(begin.as_str()), Some("rm -rf /"), Some(end.as_str())];
         assert_eq!(pem_array_element_indices(&fake), vec![0]);
+
+        // Wave 5: b06_split_pem exact 2-element shape (BEGIN+b64, b64+END).
+        let a64 = "A".repeat(64);
+        let b64 = "B".repeat(64);
+        let elem0 = format!("{begin}\n{a64}\n");
+        let elem1 = format!("{b64}\n{end}\n");
+        assert_eq!(
+            pem_array_element_indices(&[Some(elem0.as_str()), Some(elem1.as_str())]),
+            vec![0, 1]
+        );
     }
 }

@@ -1261,10 +1261,26 @@ impl RegistryInner {
     fn touch_or_insert_session_ceiling(&mut self, session_id: &str) -> &mut SessionCeilingEntry {
         if !self.session_ceilings.contains_key(session_id) {
             while self.session_ceilings.len() >= self.max_session_ceilings.max(1) {
-                let Some((&oldest_seq, oldest_key)) = self.session_ceiling_lru.iter().next() else {
+                // Prefer evicting idle/zeroed entries before active counters or
+                // currently-blocked sessions so churn cannot silently reset an
+                // active session's ceiling (R16-A-2).
+                let victim = self
+                    .session_ceilings
+                    .iter()
+                    .min_by_key(|(_, e)| {
+                        let tier = if e.blocked_reason.is_some() {
+                            2u8
+                        } else if e.granted_approvals > 0 || !e.ask_timestamps.is_empty() {
+                            1u8
+                        } else {
+                            0u8
+                        };
+                        (tier, e.lru_seq)
+                    })
+                    .map(|(k, e)| (k.clone(), e.lru_seq));
+                let Some((oldest_key, oldest_seq)) = victim else {
                     break;
                 };
-                let oldest_key = oldest_key.clone();
                 self.session_ceiling_lru.remove(&oldest_seq);
                 self.session_ceilings.remove(&oldest_key);
             }
@@ -3634,6 +3650,100 @@ impl DecisionRegistry {
                 } else {
                     (want, resolution)
                 };
+                // Pre-issue the bounded-TTL consume-once retry grant for an
+                // operator-approved QUEUED entry BEFORE transitioning to a
+                // terminal status so grant-table overflow, collision, or
+                // persistence failure never produces a terminal `Approved` /
+                // `ApprovedNoClient` with no usable retry grant (R16-A-3).
+                let queued_needs_grant = operator_source.is_some()
+                    && want == TerminalStatus::Approved
+                    && entry.view.state == PendingState::Queued
+                    && entry.generation == current;
+                let mut pre_issued_grant_expires_at: Option<i64> = None;
+                let (want, resolution) = if queued_needs_grant {
+                    let grant_expires_at =
+                        queued_grant_expires_at(entry.view.created_at, entry.view.expires_at, now);
+                    let key = (
+                        entry.view.session_id.clone(),
+                        entry.call_digest,
+                        entry.class,
+                    );
+                    let tool_name = entry.view.tool_name.clone();
+                    let pending_event_id = entry.view.pending_event_id;
+                    let generation = entry.generation;
+                    let active_collision = inner.pre_approvals.get(&key).is_some_and(|existing| {
+                        existing.generation == current
+                            && existing.expires_at.is_none_or(|exp| now < exp)
+                    });
+                    if active_collision {
+                        tracing::warn!(
+                            tool = %tool_name,
+                            "refusing to overwrite colliding active pre-approval grant; denying queued approval"
+                        );
+                        (
+                            TerminalStatus::Denied,
+                            ApprovalResolution::Denied {
+                                reason: "colliding active retry grant already exists".into(),
+                            },
+                        )
+                    } else {
+                        inner.pre_approvals.remove(&key);
+                        if inner.pre_approvals.len() >= inner.max_pre_approvals {
+                            inner.sweep_expired_pre_approvals(now);
+                        }
+                        if inner.pre_approvals.len() < inner.max_pre_approvals {
+                            let policy_generation = inner.policy_generation;
+                            inner.pre_approvals.insert(
+                                key.clone(),
+                                Grant {
+                                    grant: PreApprovalGrant {
+                                        tool_name,
+                                        pending_event_id: Some(pending_event_id),
+                                    },
+                                    generation,
+                                    policy_generation,
+                                    source: operator_source,
+                                    expires_at: Some(grant_expires_at),
+                                },
+                            );
+                            match inner.persist_pre_approvals(now) {
+                                Ok(()) => {
+                                    inner.record_persist_ok();
+                                    pre_issued_grant_expires_at = Some(grant_expires_at);
+                                    (want, resolution)
+                                }
+                                Err(error) => {
+                                    inner.pre_approvals.remove(&key);
+                                    inner.record_persist_err(&error);
+                                    tracing::warn!(
+                                        kind = ?error.kind(),
+                                        "failed to persist queued pre-approval grant; rolled back and denying"
+                                    );
+                                    (
+                                        TerminalStatus::Denied,
+                                        ApprovalResolution::Denied {
+                                            reason: "failed to persist retry grant".into(),
+                                        },
+                                    )
+                                }
+                            }
+                        } else {
+                            tracing::warn!(
+                                max_pre_approvals = inner.max_pre_approvals,
+                                "pre-approval grant table full; denying queued approval"
+                            );
+                            (
+                                TerminalStatus::Denied,
+                                ApprovalResolution::Denied {
+                                    reason: "retry grant table full".into(),
+                                },
+                            )
+                        }
+                    }
+                } else {
+                    (want, resolution)
+                };
+                let entry = inner.entries.get_mut(token).expect("entry present");
                 let EntryStatus::Live(sender) =
                     std::mem::replace(&mut entry.status, EntryStatus::Terminal(want))
                 else {
@@ -3648,6 +3758,10 @@ impl DecisionRegistry {
                 };
                 entry.status = EntryStatus::Terminal(final_status);
                 entry.resolved_at = Some(now);
+                if let Some(grant_expires_at) = pre_issued_grant_expires_at {
+                    entry.retry_grant_issued = true;
+                    entry.retry_grant_expires_at = Some(grant_expires_at);
+                }
                 if !matches!(
                     final_status,
                     TerminalStatus::Expired
@@ -3664,8 +3778,6 @@ impl DecisionRegistry {
                 let view = Box::new(entry.view.clone());
                 let pending_event_id = entry.view.pending_event_id;
                 let generation = entry.generation;
-                let call_digest = entry.call_digest;
-                let class = entry.class;
                 let floor_keys = if entry.floor_keys.is_empty() {
                     vec![(entry.view.session_id.clone(), entry.call_digest)]
                 } else {
@@ -3675,75 +3787,6 @@ impl DecisionRegistry {
                 let clear_floor = final_status == TerminalStatus::Approved
                     || (final_status == TerminalStatus::ApprovedNoClient
                         && view.state == PendingState::Queued);
-
-                // Atomically issue a bounded-TTL consume-once pre-approval for
-                // an operator-approved QUEUED entry (BOTH Shared and ClaudeCode)
-                // under the same `self.inner.lock()`.
-                if operator_source.is_some()
-                    && matches!(
-                        final_status,
-                        TerminalStatus::Approved | TerminalStatus::ApprovedNoClient
-                    )
-                    && view.state == PendingState::Queued
-                    && generation == current
-                {
-                    let grant_expires_at =
-                        queued_grant_expires_at(view.created_at, view.expires_at, now);
-                    let key = (view.session_id.clone(), call_digest, class);
-                    let active_collision = inner.pre_approvals.get(&key).is_some_and(|existing| {
-                        existing.generation == current
-                            && existing.expires_at.is_none_or(|exp| now < exp)
-                    });
-                    if active_collision {
-                        tracing::warn!(
-                            tool = %view.tool_name,
-                            "refusing to overwrite colliding active pre-approval grant"
-                        );
-                    } else {
-                        inner.pre_approvals.remove(&key);
-                        if inner.pre_approvals.len() >= inner.max_pre_approvals {
-                            inner.sweep_expired_pre_approvals(now);
-                        }
-                        if inner.pre_approvals.len() < inner.max_pre_approvals {
-                            let policy_generation = inner.policy_generation;
-                            inner.pre_approvals.insert(
-                                key.clone(),
-                                Grant {
-                                    grant: PreApprovalGrant {
-                                        tool_name: view.tool_name.clone(),
-                                        pending_event_id: Some(pending_event_id),
-                                    },
-                                    generation,
-                                    policy_generation,
-                                    source: operator_source,
-                                    expires_at: Some(grant_expires_at),
-                                },
-                            );
-                            match inner.persist_pre_approvals(now) {
-                                Ok(()) => {
-                                    inner.record_persist_ok();
-                                    if let Some(entry) = inner.entries.get_mut(token) {
-                                        entry.retry_grant_issued = true;
-                                        entry.retry_grant_expires_at = Some(grant_expires_at);
-                                    }
-                                }
-                                Err(error) => {
-                                    inner.pre_approvals.remove(&key);
-                                    inner.record_persist_err(&error);
-                                    tracing::warn!(
-                                        kind = ?error.kind(),
-                                        "failed to persist queued pre-approval grant; rolled back"
-                                    );
-                                }
-                            }
-                        } else {
-                            tracing::warn!(
-                                max_pre_approvals = inner.max_pre_approvals,
-                                "pre-approval grant table full; refusing new grant"
-                            );
-                        }
-                    }
-                }
                 let count_granted_approval = approves
                     && generation == current
                     && (final_status == TerminalStatus::Approved

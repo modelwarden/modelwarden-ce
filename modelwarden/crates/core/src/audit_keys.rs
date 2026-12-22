@@ -37,10 +37,10 @@ pub(crate) fn baseline_signing_key(
             "audit signing key is missing beside existing evidence; restore its signing key",
         ));
     }
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *bytes).map_err(|error| io::Error::other(error.to_string()))?;
     let temporary = log_dir.join(format!(".audit-key-{}.tmp", uuid::Uuid::new_v4()));
-    crate::sensitive_file::write_sensitive_file_sync(&temporary, &bytes)?;
+    crate::sensitive_file::write_sensitive_file_sync(&temporary, &*bytes)?;
     // Publishing a fully written inode with create-only hard_link avoids both
     // partial key reads and replacing another constructor/process's key.
     let result = std::fs::hard_link(&temporary, &path);

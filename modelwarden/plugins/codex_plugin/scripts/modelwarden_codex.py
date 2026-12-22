@@ -3661,10 +3661,10 @@ def _served_plugin_digest(base: str, key: str | None, timeout: float) -> dict[st
     except ValueError as exc:
         raise _error("invalid_arguments", "the ModelWarden proxy address has an invalid port") from exc
     connection_class = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+    if target.scheme == "http" and not _is_loopback_host(target.hostname or ""):
+        raise _error("invalid_arguments", "non-loopback ModelWarden proxy addresses must use https://")
     headers = {"Accept": "application/json", "Connection": "close"}
     if key is not None:
-        if target.scheme == "http" and not _is_loopback_host(target.hostname or ""):
-            raise _error("invalid_arguments", "refusing to send client credential over plaintext non-loopback HTTP")
         headers["Authorization"] = f"Bearer {key}"
     connection = connection_class(target.hostname, port, timeout=timeout)
     try:
@@ -4017,6 +4017,8 @@ def hook_report_send(base: str, home: Path | None, body: Mapping[str, Any], time
     try:
         key = _hooks_client_key(_paths(home)) if home is not None else None
         target = urlsplit(base)
+        if target.scheme == "http" and not _is_loopback_host(target.hostname or ""):
+            return None
         port = target.port or (443 if target.scheme == "https" else 80)
         payload = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         headers = {"Content-Type": "application/json", "Accept": "application/json", "Connection": "close"}

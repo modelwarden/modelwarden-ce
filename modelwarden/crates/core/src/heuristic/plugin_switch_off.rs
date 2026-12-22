@@ -1856,6 +1856,8 @@ fn windows_shell_targets_harness_path(text: &str) -> bool {
                 | "copy"
                 | "xcopy"
                 | "robocopy"
+                | "tee-object"
+                | "tee"
         );
         if !(is_legacy_tamper_verb || is_new_ps_write_verb) {
             continue;

@@ -69,6 +69,9 @@ pub struct CronMonitorStore {
     last_tick: HashMap<String, i64>,
     last_duration: HashMap<String, u64>,
     last_error: HashMap<String, String>,
+    /// Epoch seconds when each job was registered (or last replaced), so a job
+    /// that never delivers its first tick alerts after cadence + grace (R14-B-7).
+    registered_at: HashMap<String, i64>,
     alerts: VecDeque<CronJobAlertDetail>,
     /// The problem (missed, delayed, failed) each job was last recorded in,
     /// so an unchanged problem adds no new alert (Bulwark's cron-r1 C3).
@@ -92,20 +95,35 @@ impl CronMonitorStore {
     }
 
     pub fn from_config_jobs(config_jobs: &[CronJobConfig]) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
         let jobs = definitions_from_config(config_jobs);
+        let registered_at = jobs.keys().map(|k| (k.clone(), now)).collect();
         Self {
             jobs,
             ticks: VecDeque::with_capacity(10000),
             last_tick: HashMap::new(),
             last_duration: HashMap::new(),
             last_error: HashMap::new(),
+            registered_at,
             alerts: VecDeque::with_capacity(1000),
             reported: HashMap::new(),
         }
     }
 
     pub fn replace_jobs(&mut self, config_jobs: &[CronJobConfig]) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
         self.jobs = definitions_from_config(config_jobs);
+        self.registered_at
+            .retain(|name, _| self.jobs.contains_key(name));
+        for name in self.jobs.keys() {
+            self.registered_at.entry(name.clone()).or_insert(now);
+        }
         self.last_tick
             .retain(|name, _| self.jobs.contains_key(name));
         self.last_duration
@@ -195,10 +213,29 @@ impl CronMonitorStore {
     }
 
     /// The job's current problem as an alert, or None while it is healthy or
-    /// has never ticked. Lateness comes before a failure, as on the page.
+    /// still within its initial startup window. Lateness comes before a
+    /// failure, as on the page.
     fn problem_at(&self, job_name: &str, now: i64) -> Option<CronJobAlertDetail> {
         let def = self.jobs.get(job_name)?;
-        let last = *self.last_tick.get(job_name)?;
+        let Some(&last) = self.last_tick.get(job_name) else {
+            // R14-B-7: alert when a job never delivers its first tick within
+            // `expected_cadence_secs + grace_secs` of registration.
+            let registered = *self.registered_at.get(job_name)?;
+            let elapsed = now - registered;
+            if elapsed > (def.expected_cadence_secs + def.grace_secs) as i64 {
+                return Some(CronJobAlertDetail {
+                    job_name: job_name.to_string(),
+                    reason: "missed".to_string(),
+                    expected_cadence_secs: def.expected_cadence_secs,
+                    last_tick_at: None,
+                    detail: format!(
+                        "Job '{}' has never reported a tick since registration (elapsed: {}s, cadence: {}s, grace: {}s)",
+                        job_name, elapsed, def.expected_cadence_secs, def.grace_secs
+                    ),
+                });
+            }
+            return None;
+        };
         let elapsed = now - last;
         let (reason, detail) = if elapsed > (def.expected_cadence_secs + def.grace_secs) as i64 {
             (
@@ -370,7 +407,17 @@ impl CronMonitorStore {
                         )
                     }
                 }
-                None => (CronJobStatus::Waiting, None, None),
+                None => {
+                    let overdue = self.registered_at.get(name).is_some_and(|reg| {
+                        now.saturating_sub(*reg)
+                            > (def.expected_cadence_secs + def.grace_secs) as i64
+                    });
+                    if overdue {
+                        (CronJobStatus::Missed, None, None)
+                    } else {
+                        (CronJobStatus::Waiting, None, None)
+                    }
+                }
             };
             views.push(CronJobStatusView {
                 name: name.clone(),
@@ -754,5 +801,25 @@ mod status_transition_tests {
         store.record_tick_at("health-probe", None, None, 100);
         assert_eq!(store.get_status_at(100)[0].status, CronJobStatus::Healthy);
         assert!(store.get_alerts().is_empty());
+    }
+
+    #[test]
+    fn wave5_r14_b7_job_without_first_tick_alerts_after_window() {
+        let mut store = CronMonitorStore::from_config_jobs(&[CronJobConfig {
+            name: "never-ticked".to_string(),
+            expected_cadence_secs: 60,
+            grace_secs: 15,
+        }]);
+        store
+            .registered_at
+            .insert("never-ticked".to_string(), 1_000);
+        assert_eq!(store.get_status_at(1_070)[0].status, CronJobStatus::Waiting);
+        assert!(store.check_missed(1_070).is_empty());
+        assert_eq!(store.get_status_at(1_076)[0].status, CronJobStatus::Missed);
+        let alerts = store.check_missed(1_076);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].job_name, "never-ticked");
+        assert_eq!(alerts[0].reason, "missed");
+        assert_eq!(alerts[0].last_tick_at, None);
     }
 }

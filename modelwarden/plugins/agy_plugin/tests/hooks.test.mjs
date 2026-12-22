@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { appendFileSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -55,10 +55,13 @@ async function withMockProxy(handler, fn) {
 
 test("PreToolUse: none returns EMPTY stdout (never allow/{}), deny returns reason + audit_url, ask folds to deny", async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "mw-agy-e2e-"));
-  const transcript = path.join(tmp, "transcript_full.jsonl");
+  const transcriptDir = path.join(tmp, ".gemini", "antigravity");
+  mkdirSync(transcriptDir, { recursive: true, mode: 0o700 });
+  const transcript = path.join(transcriptDir, "transcript_full.jsonl");
   writeFileSync(
     transcript,
     `${JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "<USER_REQUEST>\nRun tests\n</USER_REQUEST>" })}\n`,
+    { mode: 0o600 },
   );
 
   try {

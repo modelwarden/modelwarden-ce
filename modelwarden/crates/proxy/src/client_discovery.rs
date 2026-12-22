@@ -115,10 +115,11 @@ impl ClientDiscovery {
         {
             return;
         }
-        if let Some((old_path, _)) = published.take()
+        if let Some((old_path, _)) = published.as_ref().map(|(p, b)| (p.clone(), b.clone()))
             && target.as_ref() != Some(&old_path)
+            && remove_if_own(&old_path, identity.pid)
         {
-            remove_if_own(&old_path, identity.pid);
+            *published = None;
         }
         let (Some(path), Some(bytes)) = (target, bytes) else {
             return;
@@ -167,13 +168,21 @@ impl ClientDiscovery {
     }
 
     /// Remove the published file if it still records this process.
+    /// Keeps `published` recorded if removal fails so shutdown can retry (R15-C-4).
     pub fn withdraw(&self) {
         let mut state = self.lock();
         let Some(pid) = state.identity.as_ref().map(|identity| identity.pid) else {
             return;
         };
-        if let Some((path, _)) = state.published.take() {
-            remove_if_own(&path, pid);
+        let Some((path, _)) = state
+            .published
+            .as_ref()
+            .map(|(p, id)| (p.clone(), id.clone()))
+        else {
+            return;
+        };
+        if remove_if_own(&path, pid) {
+            state.published = None;
         }
     }
 
@@ -369,13 +378,16 @@ fn client_key_location(config: &ModelWardenConfig) -> Value {
     }
 }
 
-fn remove_if_own(path: &Path, pid: u32) {
+/// Returns `true` when the file is confirmed gone, owned by another process,
+/// or successfully removed; returns `false` on I/O errors so callers retain
+/// `published` and retry removal later (R15-C-4).
+fn remove_if_own(path: &Path, pid: u32) -> bool {
     let handle = match open_protected_file(path, ProtectedFileAccess::ReadOnly) {
         Ok(handle) => handle,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "client discovery file could not be inspected for removal");
-            return;
+            return false;
         }
     };
     let mut content = Vec::new();
@@ -391,11 +403,13 @@ fn remove_if_own(path: &Path, pid: u32) {
     };
     if recorded_pid != Some(u64::from(pid)) {
         tracing::info!(path = %path.display(), "client discovery file belongs to another instance; left in place");
-        return;
+        return true;
     }
     if let Err(error) = remove_protected_file_if_identity(path, handle.identity()) {
         tracing::warn!(path = %path.display(), %error, "client discovery file could not be removed");
+        return false;
     }
+    true
 }
 
 #[cfg(test)]

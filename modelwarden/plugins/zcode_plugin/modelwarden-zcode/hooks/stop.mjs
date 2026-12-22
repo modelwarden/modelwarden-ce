@@ -160,7 +160,15 @@ async function main() {
   }
 }
 
+let exited = false;
+let stopTimer;
 function exitWithFlush() {
+  if (exited) return;
+  exited = true;
+  if (stopTimer) {
+    clearTimeout(stopTimer);
+    stopTimer = undefined;
+  }
   if (process.stdout.writableLength > 0) {
     process.stdout.write("", () => process.exit(0));
   } else {
@@ -179,7 +187,8 @@ function isEntryModule() {
 if (isEntryModule()) {
   process.stdout.on("error", () => {});
   const stopTimeoutMs = resolveStopTimeoutMs(process.env);
-  setTimeout(() => exitWithFlush(), stopTimeoutMs + 500).unref();
+  stopTimer = setTimeout(() => exitWithFlush(), stopTimeoutMs + 500);
+  stopTimer.unref();
   main().then(
     () => exitWithFlush(),
     () => exitWithFlush(),

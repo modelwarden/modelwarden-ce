@@ -395,7 +395,15 @@ fn is_host_or_url_field(field_path: &str) -> bool {
     }
     let leaf = field_path.rsplit('.').next().unwrap_or(field_path);
     let leaf = leaf.split('[').next().unwrap_or(leaf);
-    let lower = leaf.to_ascii_lowercase();
+    let lower = if leaf.is_ascii() {
+        leaf.to_ascii_lowercase()
+    } else {
+        use unicode_normalization::UnicodeNormalization;
+        leaf.nfkc()
+            .map(crate::redaction::fold_confusable_char)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
     matches!(
         lower.as_str(),
         "host"
@@ -578,6 +586,18 @@ fn classify_ssrf_host(
         {
             return Some(SsrfHitKind::ObfuscatedLoopback);
         }
+        // R15-A3: reuse egress non-global IP classification for ULA, 6to4,
+        // Teredo, NAT64, benchmark, discard, multicast, and documentation IPv6
+        // while leaving canonical plain `[::1]` allowed.
+        let ip = std::net::IpAddr::V6(v6);
+        let canon = crate::egress::canonicalize_ip(ip);
+        let is_plain_canonical_loopback = v6.is_loopback() && no_zone == "::1" && !idna_obfuscated;
+        if !is_plain_canonical_loopback
+            && (in_url || in_host_context || has_port || bracketed)
+            && (crate::egress::is_non_global_ip(ip) || crate::egress::is_non_global_ip(canon))
+        {
+            return Some(SsrfHitKind::ObfuscatedLoopback);
+        }
         return None;
     }
     if let Some(v4) = parse_inet_aton_ipv4(no_zone) {
@@ -592,6 +612,16 @@ fn classify_ssrf_host(
             has_port,
             idna_obfuscated,
         ) {
+            return Some(SsrfHitKind::ObfuscatedLoopback);
+        }
+        // R15-A3: reuse egress non-global IP classification for CGNAT,
+        // benchmark, multicast, loopback /8 beyond .1, and RFC 1918 while
+        // keeping canonical plain `127.0.0.1` allowed per existing tests.
+        let is_plain_canonical_loopback = no_zone == "127.0.0.1" && !idna_obfuscated;
+        if !is_plain_canonical_loopback
+            && (in_url || in_host_context || has_port)
+            && crate::egress::is_non_global_ip(std::net::IpAddr::V4(v4))
+        {
             return Some(SsrfHitKind::ObfuscatedLoopback);
         }
     }
@@ -679,7 +709,10 @@ fn is_whatwg_network_special_scheme(prefix: &str) -> bool {
     }
     chars.reverse();
     let scheme: String = chars.into_iter().collect();
-    matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp")
+    matches!(
+        scheme.as_str(),
+        "http" | "https" | "ws" | "wss" | "ftp" | "gopher" | "dict" | "jar" | "tftp"
+    )
 }
 
 fn scan_url_authorities_in_text(text: &str) -> Option<SsrfHitKind> {
@@ -1338,7 +1371,15 @@ fn is_access_or_exec_field(field_path: &str) -> bool {
     }
     let leaf = field_path.rsplit('.').next().unwrap_or(field_path);
     let leaf = leaf.split('[').next().unwrap_or(leaf);
-    let lower = leaf.to_ascii_lowercase();
+    let lower = if leaf.is_ascii() {
+        leaf.to_ascii_lowercase()
+    } else {
+        use unicode_normalization::UnicodeNormalization;
+        leaf.nfkc()
+            .map(crate::redaction::fold_confusable_char)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
     matches!(
         lower.as_str(),
         "path"

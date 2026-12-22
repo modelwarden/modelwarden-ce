@@ -23,6 +23,9 @@ struct SessionState {
     is_conversation_scope: bool,
 }
 
+const MAX_BREAKER_SESSIONS: usize = 4_096;
+const MIN_HISTORY_CAP: usize = 64;
+
 /// Per-session circuit breaker that hard-blocks repeated same-tool+args
 /// calls even in audit-only mode. Only `enabled: false` in the proxy path
 /// bypasses this primitive.
@@ -65,7 +68,11 @@ impl CircuitBreaker {
     pub fn check(&mut self, session_id: &str, tool_name: &str, args_hash: u64) -> bool {
         let now = Instant::now();
         self.gc_idle_sessions(now);
+        self.ensure_session_capacity(session_id);
 
+        let history_cap = (self.max_consecutive as usize)
+            .saturating_add(1)
+            .max(MIN_HISTORY_CAP);
         let state = self.sessions.entry(session_id.to_string()).or_default();
         state.last_seen = Some(now);
 
@@ -87,6 +94,10 @@ impl CircuitBreaker {
             return true;
         }
 
+        if state.history.len() >= history_cap {
+            let excess = state.history.len() + 1 - history_cap;
+            state.history.drain(0..excess);
+        }
         state.history.push(CallRecord {
             tool_name: tool_name.into(),
             args_hash,
@@ -112,16 +123,27 @@ impl CircuitBreaker {
     pub fn seed(&mut self, session_id: &str, calls: &[(String, u64)]) {
         let now = Instant::now();
         self.gc_idle_sessions(now);
+        self.ensure_session_capacity(session_id);
+        let history_cap = (self.max_consecutive as usize)
+            .saturating_add(1)
+            .max(MIN_HISTORY_CAP);
         let state = self.sessions.entry(session_id.to_string()).or_default();
         state.last_seen = Some(now);
         state.is_conversation_scope = true;
-        state
-            .history
-            .extend(calls.iter().map(|(tool_name, args_hash)| CallRecord {
-                tool_name: tool_name.clone(),
-                args_hash: *args_hash,
-                timestamp: now,
-            }));
+        let start = calls.len().saturating_sub(history_cap);
+        state.history.extend(
+            calls[start..]
+                .iter()
+                .map(|(tool_name, args_hash)| CallRecord {
+                    tool_name: tool_name.clone(),
+                    args_hash: *args_hash,
+                    timestamp: now,
+                }),
+        );
+        if state.history.len() > history_cap {
+            let excess = state.history.len() - history_cap;
+            state.history.drain(0..excess);
+        }
     }
 
     /// Drop a session's state entirely: a per-response conversation key when
@@ -146,6 +168,23 @@ impl CircuitBreaker {
 
     pub fn trip_counter(&self) -> Arc<AtomicU64> {
         self.trip_count.clone()
+    }
+
+    fn ensure_session_capacity(&mut self, incoming_session_id: &str) {
+        if self.sessions.contains_key(incoming_session_id) {
+            return;
+        }
+        while self.sessions.len() >= MAX_BREAKER_SESSIONS {
+            let Some(oldest) = self
+                .sessions
+                .iter()
+                .min_by_key(|(k, s)| (s.last_seen, k.as_str()))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.sessions.remove(&oldest);
+        }
     }
 
     fn gc_idle_sessions(&mut self, now: Instant) {
@@ -276,5 +315,18 @@ mod tests {
         }
         assert!(!cb.check("conv", "rm", 1));
         assert!(cb.check("conv", "rm", 1));
+    }
+
+    #[test]
+    fn wave5_caps_session_count_and_per_session_history() {
+        let mut cb = CircuitBreaker::with_idle_secs(3, 600);
+        for i in 0..150 {
+            assert!(!cb.check("burst", "read", i));
+        }
+        assert!(cb.sessions["burst"].history.len() <= MIN_HISTORY_CAP);
+        for i in 0..(MAX_BREAKER_SESSIONS + 16) {
+            assert!(!cb.check(&format!("s-{i}"), "ls", 1));
+        }
+        assert!(cb.sessions.len() <= MAX_BREAKER_SESSIONS);
     }
 }

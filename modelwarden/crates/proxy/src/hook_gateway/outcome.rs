@@ -1649,7 +1649,28 @@ fn redact_value_preserving_shape(
             }
         }
         Value::Array(items) => {
-            let opt_strs: Vec<Option<&str>> = items.iter().map(Value::as_str).collect();
+            const BLOCK_TEXT_KEYS: [&str; 6] =
+                ["text", "content", "output", "stdout", "stderr", "value"];
+            let extracted_pem: Vec<Option<(String, Option<&'static str>)>> = items
+                .iter()
+                .map(|v| {
+                    if let Some(s) = v.as_str() {
+                        return Some((s.to_owned(), None));
+                    }
+                    if let Some(obj) = v.as_object() {
+                        for key in BLOCK_TEXT_KEYS {
+                            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                                return Some((s.to_owned(), Some(key)));
+                            }
+                        }
+                    }
+                    None
+                })
+                .collect();
+            let opt_strs: Vec<Option<&str>> = extracted_pem
+                .iter()
+                .map(|e| e.as_ref().map(|(s, _)| s.as_str()))
+                .collect();
             let pem_indices: std::collections::BTreeSet<usize> =
                 mw_core::private_key_block::pem_array_element_indices(&opt_strs)
                     .into_iter()
@@ -1659,12 +1680,25 @@ fn redact_value_preserving_shape(
             let mut depth_exceeded = false;
             let mut out = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
-                if pem_indices.contains(&idx)
-                    && let Value::String(s) = item
-                {
-                    modified |= s != mw_core::secret_corpus::MASK;
-                    out.push(Value::String(mw_core::secret_corpus::MASK.to_owned()));
-                    continue;
+                if pem_indices.contains(&idx) {
+                    if let Value::String(s) = item {
+                        modified |= s != mw_core::secret_corpus::MASK;
+                        out.push(Value::String(mw_core::secret_corpus::MASK.to_owned()));
+                        continue;
+                    }
+                    if let Value::Object(obj) = item
+                        && let Some(Some((_, Some(key)))) = extracted_pem.get(idx)
+                        && let Some(s) = obj.get(*key).and_then(Value::as_str)
+                    {
+                        let mut masked = obj.clone();
+                        modified |= s != mw_core::secret_corpus::MASK;
+                        masked.insert(
+                            (*key).to_owned(),
+                            Value::String(mw_core::secret_corpus::MASK.to_owned()),
+                        );
+                        out.push(Value::Object(masked));
+                        continue;
+                    }
                 }
                 if let Some(spans) = split_spans.get(&idx)
                     && let Value::String(s) = item
@@ -2280,5 +2314,25 @@ mod redaction_tests {
         let parsed_both = parse_outcome(&both_body).unwrap();
         assert_eq!(parsed_both.tool_result_raw, Some(json!("ok")));
         assert_eq!(parsed_both.tool_error_raw, Some(json!(secret)));
+    }
+
+    #[test]
+    fn b06_split_pem_masks_both_elements_in_content_block_arrays() {
+        let dlp = test_dlp();
+        let dash = "-----";
+        let a64 = "A".repeat(64);
+        let b64 = "B".repeat(64);
+        for body0 in [a64, "AgEAAoIBAQC7".repeat(4)] {
+            let input = json!([
+                {"type": "text", "text": format!("{dash}BEGIN PRIVATE KEY{dash}\n{body0}\n")},
+                {"type": "text", "text": format!("{b64}\n{dash}END PRIVATE KEY{dash}\n")},
+            ]);
+            let scan = redact_hook_tool_result(&input, Some("Bash"), &[], &dlp, false);
+            assert!(scan.modified);
+            assert_eq!(scan.value[0]["type"], "text");
+            assert_eq!(scan.value[0]["text"], "<redacted>", "{}", scan.value);
+            assert_eq!(scan.value[1]["type"], "text");
+            assert_eq!(scan.value[1]["text"], "<redacted>", "{}", scan.value);
+        }
     }
 }

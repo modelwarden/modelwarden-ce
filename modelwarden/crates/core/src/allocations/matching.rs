@@ -617,7 +617,19 @@ fn is_ident(value: &str) -> bool {
 }
 
 fn is_workspace_path(value: &str, workspace_root: &Path) -> bool {
-    if value.is_empty() || value.starts_with('~') || value.starts_with('-') || value.contains('\0')
+    let bytes = value.as_bytes();
+    let looks_like_call = bytes
+        .windows(2)
+        .any(|w| (w[0].is_ascii_alphanumeric() || matches!(w[0], b'_' | b'.')) && w[1] == b'(');
+    if value.is_empty()
+        || value.starts_with('~')
+        || value.starts_with('-')
+        || value.contains('\0')
+        || value.contains("://")
+        || looks_like_call
+        || value.chars().any(|c| {
+            c.is_control() || matches!(c, '"' | '\'' | '`' | ';' | '|' | '&' | '$' | '<' | '>')
+        })
     {
         return false;
     }
@@ -801,26 +813,44 @@ fn inline_execution(command: &Subcommand) -> bool {
     if head == "eval" {
         return true;
     }
-    let inline_engine = is_python(&head) || is_node(&head) || is_shell(&head);
+    let inline_engine = is_python(&head)
+        || is_node(&head)
+        || is_shell(&head)
+        || matches!(head.as_str(), "ruby" | "perl" | "php");
     if !inline_engine {
         return false;
     }
+    let is_ps = head == "pwsh" || head == "powershell";
     let mut index = 0;
     while let Some(word) = args.get(index) {
         if !word.literal {
             return true;
         }
         let value = word.value.as_str();
-        if value == "--" || !value.starts_with('-') || value == "-" {
+        if value == "--" || (!(value.starts_with('-') || value == "+o") || value == "-") {
             return false;
         }
         if (is_python(&head) && short_option_contains(value, 'c'))
             || (is_node(&head)
                 && (short_option_contains(value, 'e')
+                    || short_option_contains(value, 'p')
                     || value == "--eval"
-                    || value.starts_with("--eval=")))
+                    || value.starts_with("--eval=")
+                    || value == "--print"
+                    || value.starts_with("--print=")))
+            || (matches!(head.as_str(), "ruby" | "perl")
+                && (short_option_contains(value, 'e')
+                    || (head == "perl" && short_option_contains(value, 'E'))))
+            || (head == "php" && short_option_contains(value, 'r'))
+            || (is_ps
+                && (value.eq_ignore_ascii_case("-command")
+                    || value.eq_ignore_ascii_case("-c")
+                    || value.eq_ignore_ascii_case("-encodedcommand")
+                    || value.eq_ignore_ascii_case("-enc")))
             || (is_shell(&head)
                 && (value == "-c"
+                    || value == "+o"
+                    || value.starts_with("+o")
                     || value
                         .strip_prefix('-')
                         .is_some_and(|flags| !flags.is_empty() && flags.contains('c'))))
@@ -838,7 +868,18 @@ fn inline_execution(command: &Subcommand) -> bool {
                         | "--conditions"
                         | "--inspect-port"
                 ))
-            || (is_shell(&head) && matches!(value, "-O" | "+O"));
+            || (is_shell(&head) && matches!(value, "-O" | "+O"))
+            || (is_ps
+                && (value.eq_ignore_ascii_case("-executionpolicy")
+                    || value.eq_ignore_ascii_case("-ep")
+                    || value.eq_ignore_ascii_case("-workingdirectory")
+                    || value.eq_ignore_ascii_case("-wd")
+                    || value.eq_ignore_ascii_case("-inputformat")
+                    || value.eq_ignore_ascii_case("-outputformat")
+                    || value.eq_ignore_ascii_case("-windowstyle")
+                    || value.eq_ignore_ascii_case("-version")
+                    || value.eq_ignore_ascii_case("-settingsfile")
+                    || value.eq_ignore_ascii_case("-configurationname")));
         index += if consumes_value { 2 } else { 1 };
     }
     false
@@ -1243,7 +1284,15 @@ fn family_with_numeric_suffix(value: &str, family: &str) -> bool {
 }
 
 fn basename(value: &str) -> &str {
-    value.rsplit('/').next().unwrap_or(value)
+    // Normalize both POSIX `/` and Windows `\` separators and strip trailing
+    // `.exe` (case-insensitive) so `C:\Python\python.exe -c ...` cannot evade
+    // the inline-execution floor or template lint (R14-C-4).
+    let base = value.rsplit(['/', '\\']).next().unwrap_or(value);
+    if base.len() >= 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    }
 }
 
 fn walk_commands(
@@ -1386,5 +1435,30 @@ mod sudo_identity_tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn wave5_r14_c3_c4_c5_windows_exe_workspace_path_and_inline_floors() {
+        let root = Path::new("/work/repo");
+        assert!(!is_workspace_path("file:///etc/passwd", root));
+        assert!(!is_workspace_path("print(123)", root));
+        assert!(is_workspace_path("src/main.rs", root));
+        for cmd in [
+            r"'C:\Python312\python.exe' -c 'print(1)'",
+            r"C:\\Python312\\python.exe -c 'print(1)'",
+            "C:/Python312/python.exe -c 'print(1)'",
+            r"node.exe -e '1'",
+            "node -p '1'",
+            "ruby -e 'puts 1'",
+            "perl -e 'print 1'",
+            "php -r 'echo 1;'",
+            "pwsh -Command 'Write-Host 1'",
+            "bash +o posix -c 'echo hi'",
+        ] {
+            assert!(
+                hard_safety_floor(cmd, AllocationKind::Exact).unwrap(),
+                "expected hard_safety_floor hit for: {cmd}"
+            );
+        }
     }
 }

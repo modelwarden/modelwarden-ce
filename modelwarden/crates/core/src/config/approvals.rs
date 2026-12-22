@@ -269,6 +269,10 @@ impl ApprovalsConfig {
 
     pub fn validate(&self) -> Vec<String> {
         let mut errors = Vec::new();
+        if self.max_asks_per_session_per_minute > 4_096 {
+            errors
+                .push("approvals.max_asks_per_session_per_minute must not exceed 4096".to_string());
+        }
         if self.hold_ttl_secs == 0 {
             errors.push("approvals.hold_ttl_secs must be greater than 0".to_string());
         }

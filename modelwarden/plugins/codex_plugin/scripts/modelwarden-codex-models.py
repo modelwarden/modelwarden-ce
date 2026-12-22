@@ -181,6 +181,16 @@ def _validate_http_bearer(api_key: str) -> str:
     return api_key
 
 
+def _is_loopback_host(hostname: str) -> bool:
+    host = hostname.lower().strip("[]")
+    if host in {"localhost", "::1"}:
+        return True
+    parts = host.split(".")
+    if len(parts) == 4 and all(part.isdigit() and (part == "0" or not part.startswith("0")) and int(part) <= 255 for part in parts):
+        return parts[0] == "127"
+    return False
+
+
 def _models_url(base_url: str) -> str:
     if not isinstance(base_url, str) or not base_url:
         raise _fail("ModelWarden base URL is required")
@@ -189,6 +199,8 @@ def _models_url(base_url: str) -> str:
     parsed = urlsplit(base_url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise _fail("ModelWarden base URL must use http or https")
+    if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname):
+        raise _fail("non-loopback ModelWarden base URLs must use https://")
     if parsed.username is not None or parsed.password is not None:
         raise _fail("ModelWarden base URL must not contain credentials")
     if parsed.query or parsed.fragment:

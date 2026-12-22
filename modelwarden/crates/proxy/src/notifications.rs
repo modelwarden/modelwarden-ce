@@ -76,6 +76,7 @@ async fn send_http_json(
     endpoint: &str,
     payload: &serde_json::Value,
     channel_label: &str,
+    idempotency_key: Option<&str>,
 ) -> Result<(), NotificationError> {
     require_prepared(config)?;
     let url = reqwest::Url::parse(endpoint)
@@ -104,6 +105,14 @@ async fn send_http_json(
             ));
         }
     }
+    if let Some(key) = idempotency_key.map(str::trim).filter(|k| !k.is_empty()) {
+        let header_name = reqwest::header::HeaderName::from_static("idempotency-key");
+        if !headers.contains_key(&header_name)
+            && let Ok(val) = reqwest::header::HeaderValue::from_str(key)
+        {
+            headers.insert(header_name, val);
+        }
+    }
     let host = url.host_str().unwrap_or_default().to_string();
     let response = policy
         .scope_pinned_dns(
@@ -113,11 +122,14 @@ async fn send_http_json(
         )
         .await
         .map_err(http_notification_error)?;
-    if !response.status().is_success() {
-        return Err(NotificationError::Http(format!(
-            "{channel_label} returned {}",
-            response.status()
-        )));
+    let status = response.status();
+    if !status.is_success() {
+        let msg = format!("{channel_label} returned {status}");
+        // Do not retry non-retryable 4xx client errors (R16-B-1).
+        if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 422) {
+            return Err(NotificationError::Config(msg));
+        }
+        return Err(NotificationError::Http(msg));
     }
     Ok(())
 }
@@ -402,6 +414,7 @@ impl NotificationSender for WebhookSender {
             self.config.endpoint.trim(),
             &payload,
             "webhook",
+            Some(&event.id),
         )
         .await
     }
@@ -465,7 +478,14 @@ impl NotificationSender for SlackSender {
                 "ts": event.triggered_at,
             }]
         });
-        Self::post(&self.client, &self.config, &self.egress_policy, payload).await
+        Self::post(
+            &self.client,
+            &self.config,
+            &self.egress_policy,
+            payload,
+            Some(&event.id),
+        )
+        .await
     }
 }
 
@@ -475,6 +495,7 @@ impl SlackSender {
         config: &NotificationChannelConfig,
         policy: &EgressPolicy,
         payload: serde_json::Value,
+        idempotency_key: Option<&str>,
     ) -> Result<(), NotificationError> {
         send_http_json(
             client,
@@ -483,6 +504,7 @@ impl SlackSender {
             config.endpoint.trim(),
             &payload,
             "Slack",
+            idempotency_key,
         )
         .await
     }
@@ -554,6 +576,7 @@ impl NotificationSender for DiscordSender {
             self.config.endpoint.trim(),
             &payload,
             "Discord",
+            Some(&event.id),
         )
         .await
     }
@@ -710,6 +733,7 @@ impl NotificationSender for PagerDutySender {
             pd_url,
             &payload,
             "PagerDuty",
+            Some(&event.id),
         )
         .await
     }

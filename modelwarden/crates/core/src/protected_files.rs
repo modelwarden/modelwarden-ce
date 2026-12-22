@@ -895,7 +895,19 @@ impl ProtectedFiles {
         let mut parts: Vec<&str> = Vec::new();
         for component in Path::new(rest).components() {
             match component {
-                Component::Normal(part) => parts.push(part.to_str()?),
+                Component::Normal(part) => {
+                    let seg = part.to_str()?;
+                    // Win32 strips trailing dots and spaces from path components
+                    // (R20-C1), so `<dir>/name.` and `<dir>/name ` alias `name`
+                    // even when the tail does not exist on disk or on cross-OS checks.
+                    let seg = if self.backslash_separators {
+                        let trimmed = seg.trim_end_matches(['.', ' ']);
+                        if trimmed.is_empty() { seg } else { trimmed }
+                    } else {
+                        seg
+                    };
+                    parts.push(seg);
+                }
                 Component::ParentDir => {
                     parts.pop();
                 }
@@ -1542,6 +1554,19 @@ mod tests {
         assert!(
             owner_modes.is_secret(&pins_str),
             "owner_modes must protect mcp-tool-pins.json from reads and writes"
+        );
+    }
+
+    #[test]
+    fn wave5_r20_c1_windows_trailing_dot_and_space_normalize_to_base_name() {
+        let win = ProtectedFiles::with_platform(None, true, true);
+        assert_eq!(
+            win.normalize_absolute(r"C:\mw\config.json."),
+            win.normalize_absolute(r"C:\mw\config.json")
+        );
+        assert_eq!(
+            win.normalize_absolute(r"C:\mw\config.json "),
+            win.normalize_absolute(r"C:\mw\config.json")
         );
     }
 }

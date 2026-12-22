@@ -11,6 +11,11 @@ const SESSION_IDLE_TTL_SECS: u64 = 600;
 /// Eviction sweeps run lazily, at most once every this many calls. Keeps the
 /// per-call overhead constant while still bounding worst-case memory.
 const SESSION_SWEEP_INTERVAL_CHECKS: u64 = 1024;
+/// Hard upper bound on distinct tracked session buckets (R18-A1). When the map
+/// is full of active sessions, new unseen IDs share an overflow bucket so
+/// rotating session IDs cannot grow memory unboundedly or mint fresh buckets
+/// (R18-A2).
+const MAX_RATE_LIMIT_SESSIONS: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BucketKind {
@@ -135,6 +140,10 @@ impl SessionLimits {
 #[derive(Debug)]
 pub struct RateLimiter {
     sessions: DashMap<String, SessionLimits>,
+    /// Shared fallback bucket used when `sessions` is saturated with active
+    /// entries so rotating session IDs cannot grow memory unboundedly or mint
+    /// fresh buckets (R18-A1, R18-A2).
+    overflow: std::sync::Mutex<Option<SessionLimits>>,
     /// Counts calls to `check_at` so we can run an eviction sweep every N calls
     /// without per-call cost. Wraps with `wrapping_add`; only used modulo the
     /// sweep interval so wraparound is harmless.
@@ -145,6 +154,7 @@ impl RateLimiter {
     pub fn new() -> Self {
         Self {
             sessions: DashMap::new(),
+            overflow: std::sync::Mutex::new(None),
             check_counter: AtomicU64::new(0),
         }
     }
@@ -177,6 +187,28 @@ impl RateLimiter {
             self.evict_idle(now);
         }
 
+        if let Some(mut existing) = self.sessions.get_mut(session_id) {
+            existing.reset_if_config_changed(config, now);
+            existing.last_seen = now;
+            return match bucket {
+                BucketKind::Request => existing.requests.try_take_at(1.0, now),
+                BucketKind::JudgeCall => existing.judge_calls.try_take_at(1.0, now),
+            };
+        }
+        if self.sessions.len() >= MAX_RATE_LIMIT_SESSIONS {
+            self.evict_idle(now);
+        }
+        if self.sessions.len() >= MAX_RATE_LIMIT_SESSIONS {
+            let mut guard = self.overflow.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = guard.get_or_insert_with(|| SessionLimits::new(config, now));
+            slot.reset_if_config_changed(config, now);
+            slot.last_seen = now;
+            return match bucket {
+                BucketKind::Request => slot.requests.try_take_at(1.0, now),
+                BucketKind::JudgeCall => slot.judge_calls.try_take_at(1.0, now),
+            };
+        }
+
         let mut session = self
             .sessions
             .entry(session_id.to_owned())
@@ -196,6 +228,13 @@ impl RateLimiter {
         let ttl = Duration::from_secs(SESSION_IDLE_TTL_SECS);
         self.sessions
             .retain(|_, session| now.duration_since(session.last_seen) < ttl);
+        if let Ok(mut guard) = self.overflow.lock()
+            && guard
+                .as_ref()
+                .is_some_and(|s| now.duration_since(s.last_seen) >= ttl)
+        {
+            *guard = None;
+        }
     }
 
     #[doc(hidden)]
@@ -207,5 +246,44 @@ impl RateLimiter {
 impl Default for RateLimiter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotating_session_ids_are_capped_and_share_overflow_bucket() {
+        let limiter = RateLimiter::new();
+        let now = Instant::now();
+        let cfg = RateLimitConfig {
+            requests_per_minute: 2,
+            judge_calls_per_minute: 2,
+        };
+        for i in 0..MAX_RATE_LIMIT_SESSIONS {
+            assert!(
+                limiter
+                    .check_at(&format!("s-{i}"), BucketKind::Request, cfg, now)
+                    .allowed
+            );
+        }
+        assert_eq!(limiter.session_count(), MAX_RATE_LIMIT_SESSIONS);
+        assert!(
+            limiter
+                .check_at("overflow-a", BucketKind::Request, cfg, now)
+                .allowed
+        );
+        assert!(
+            limiter
+                .check_at("overflow-b", BucketKind::Request, cfg, now)
+                .allowed
+        );
+        assert!(
+            !limiter
+                .check_at("overflow-c", BucketKind::Request, cfg, now)
+                .allowed
+        );
+        assert_eq!(limiter.session_count(), MAX_RATE_LIMIT_SESSIONS);
     }
 }

@@ -3262,12 +3262,23 @@ async fn resolve_provider_auth_for_request(
                 Some(ProviderAuthMaterial::ApiKey(entry.api_key.clone())),
                 None,
             )),
-            mw_core::claude_subscription::StaticKeySend::SubscriptionBearer => Ok((
-                Some(ProviderAuthMaterial::ClaudeSubscription(
-                    entry.api_key.clone(),
-                )),
-                None,
-            )),
+            mw_core::claude_subscription::StaticKeySend::SubscriptionBearer => {
+                let bearer = mw_core::claude_subscription::bearer_value(&entry.api_key);
+                if mw_core::claude_subscription::bearer_access_token(&bearer).is_none()
+                    || HeaderValue::from_str(&bearer).is_err()
+                {
+                    return Err(UpstreamFailure::permanent_refusal(format!(
+                        "provider '{}': malformed Claude.ai subscription credential",
+                        entry.name
+                    )));
+                }
+                Ok((
+                    Some(ProviderAuthMaterial::ClaudeSubscription(
+                        entry.api_key.clone(),
+                    )),
+                    None,
+                ))
+            }
             mw_core::claude_subscription::StaticKeySend::Refused(reason) => Err(
                 UpstreamFailure::permanent_refusal(format!("provider '{}': {reason}", entry.name)),
             ),

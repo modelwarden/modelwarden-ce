@@ -326,6 +326,16 @@ pub(crate) async fn handle_hook_stop(
     };
     let client = request.client;
     let session_id = super::client_session_id(&client, raw_session_id);
+    if request
+        .agent_id
+        .as_deref()
+        .is_some_and(|id| id.len() > 256 || id.chars().any(char::is_control))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "agent_id must be at most 256 bytes without control characters",
+        );
+    }
     let is_subagent = request
         .agent_id
         .as_deref()
@@ -671,18 +681,13 @@ pub(crate) async fn handle_hook_stop(
         }
         extension_annotations = ext_outcome.annotations;
         decision_sources.push("extension:stop_evaluate");
-        // R2-4 (stop side): if any enabled stop_evaluate hook configured with
-        // `on_error: deny` errored, fail closed with a bounce rather than
-        // allowing completion with `bounced: false`.
-        let has_on_error_deny = config.extensions.hooks.iter().any(|h| {
-            h.enabled
-                && h.point == mw_core::config::ExtensionPoint::StopEvaluate
-                && matches!(h.on_error, mw_core::config::ExtensionOnError::Deny)
+        // R2-4 / R14-A-2: fail closed with a bounce only when a stop_evaluate
+        // hook with `on_error: deny` actually errored (its annotation carries
+        // both `extension_error` and `verdict == "bounce"`).
+        let stop_hook_deny_errored = extension_annotations.iter().any(|a| {
+            a.verdict.as_deref() == Some("bounce") && a.tags.iter().any(|t| t == "extension_error")
         });
-        let stop_hook_errored = extension_annotations
-            .iter()
-            .any(|a| a.tags.iter().any(|t| t == "extension_error"));
-        if has_on_error_deny && stop_hook_errored {
+        if stop_hook_deny_errored {
             let trig = "stop_extension_on_error_deny".to_string();
             if !combined_triggers.contains(&trig) {
                 combined_triggers.push(trig);

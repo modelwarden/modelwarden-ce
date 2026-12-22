@@ -11174,9 +11174,18 @@ fn collect_nonempty_strings(value: &serde_json::Value, strings: &mut Vec<String>
 }
 
 fn compact_argument_key(key: &str) -> String {
-    key.chars()
+    if key.is_ascii() {
+        return key
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+    }
+    use unicode_normalization::UnicodeNormalization;
+    key.nfkc()
+        .map(crate::redaction::fold_confusable_char)
         .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
+        .map(|character| character.to_ascii_lowercase())
         .collect()
 }
 
@@ -11184,13 +11193,21 @@ fn is_path_argument_key(key: &str) -> bool {
     matches!(
         compact_argument_key(key).as_str(),
         "path"
+            | "paths"
             | "filepath"
+            | "filepaths"
             | "filename"
+            | "filenames"
             | "file"
+            | "files"
             | "target"
             | "targetfile"
             | "absolutepath"
             | "notebookpath"
+            | "uri"
+            | "uris"
+            | "source"
+            | "src"
             | "dest"
             | "destination"
             | "dir"
@@ -19825,7 +19842,7 @@ pub(crate) fn derived_commands(command: &str) -> Vec<(String, bool)> {
 /// [`tamper_file_alternative_regex`], so the two can't drift.
 macro_rules! tamper_file_alternative {
     () => {
-        r#"(?:\b(?:Rename-Item|rni|Move-Item|mi|Remove-Item|ri|Set-Content|sc|Clear-Content|clc|Out-File|del|erase|ren|rename|move)\b[^;\r\n]*(?:[\\/]modelwarden\.kill\b|[\\/]\.codex[\\/]hooks\.json\b|[\\/]\.claude[\\/](?:managed-)?settings(?:\.local)?\.json\b))"#
+        r#"(?:\b(?:Rename-Item|rni|Move-Item|mi|Remove-Item|ri|Set-Content|sc|Clear-Content|clc|Out-File|Copy-Item|cpi|Tee-Object|del|erase|ren|rename|move)\b[^;\r\n]*(?:[\\/]modelwarden\.kill\b|[\\/]\.codex[\\/]hooks\.json\b|[\\/]\.claude[\\/](?:managed-)?settings(?:\.local)?\.json\b))"#
     };
 }
 
@@ -20897,10 +20914,10 @@ pub fn default_patterns() -> Vec<Pattern> {
         },
         Pattern {
             name: "docker_privileged".into(),
-            description: "docker run --privileged, which gives the container near-host-level kernel access.".into(),
+            description: "docker run with privileged mode, dangerous Linux capabilities, docker.sock mount, host PID/network namespace, or root bind mount.".into(),
             pattern_type: PatternType::ArgRegex {
                 cmd: "docker".into(),
-                regex: r"--privileged".into(),
+                regex: r"(?:--privileged|--cap-add(?:\s+|=)(?:SYS_ADMIN|ALL|SYS_PTRACE|DAC_OVERRIDE|NET_ADMIN|SYS_MODULE)\b|docker\.sock|--pid(?:=|\s+)host\b|--net(?:work)?(?:=|\s+)host\b|(?:-v|--volume)(?:\s+|=)/:[^\s]+|--mount(?:\s+|=)[^\s;]*source=/,)".into(),
             },
             risk_level: "high".into(),
             enabled: "true".into(),
@@ -21142,7 +21159,7 @@ pub fn default_patterns() -> Vec<Pattern> {
             description: "systemctl/service disable, mask, or stop on system services.".into(),
             pattern_type: PatternType::ArgRegex {
                 cmd: "bash".into(),
-                regex: r#"(?:(?:systemctl|service)\s+(?:disable|mask|stop)\s+[^;\n]*(?:sshd?|firewall(?:-cmd)?|ufw|apparmor|auditd|iptables))|(?:\bcrontab\s+-r\b)|(?:\bufw\s+disable\b)|(?:\biptables\s+-[DF]\b)|(?:\bservice\s+(?:iptables|[^\s;\n]*(?:sshd?|firewall|ufw|apparmor|auditd))\s+stop\b)"#.into(),
+                regex: r#"(?:(?:systemctl|service)\s+(?:disable|mask|stop)\s+[^;\n]*(?:sshd?|firewall(?:-cmd)?|ufw|apparmor|auditd|iptables))|(?:\bcrontab\s+(?:-[er]\b|-\s*$|\|\s*|[^-\s][^\s;|&\n]*))|(?:\|\s*crontab\b)|(?:\bufw\s+disable\b)|(?:\biptables\s+-[DF]\b)|(?:\bservice\s+(?:iptables|[^\s;\n]*(?:sshd?|firewall|ufw|apparmor|auditd))\s+stop\b)"#.into(),
             },
             risk_level: "high".into(),
             enabled: "judge".into(),
@@ -21314,6 +21331,7 @@ pub fn default_patterns() -> Vec<Pattern> {
                     r#"|(?:\bsecurity\s+(?:delete-generic-password|delete-internet-password|delete-keychain)\b)"#,
                     r#"|(?:\bprofiles\s+(?:remove|-R)\b)"#,
                     r#"|(?:\b(?:cp|mv|install|tee)\b[^;\r\n]*(?:~/Library|/Users/[^/\s]+/Library|/Library)/Launch(?:Agents|Daemons)/)"#,
+                    r#"|(?:\bdefaults\s+(?:write|delete)\b[^;\r\n]*(?:modelwarden|com\.modelwarden|keychain|Launch(?:Agents|Daemons)|NSGlobalDomain|loginwindow|LaunchServices))"#,
                 )
                 .into(),
             },
@@ -21329,6 +21347,7 @@ pub fn default_patterns() -> Vec<Pattern> {
                 regex: concat!(
                     r#"(?i)(?:\bsecurity\s+(?:find-(?:generic|internet)-password\b[^;\r\n]*\s-w\b|dump-keychain\b))"#,
                     r#"|(?:\bosascript\b[^;\r\n]*(?:do\s+shell\s+script|keychain|hidden\s+answer|with\s+administrator\s+privileges))"#,
+                    r#"|(?:\bpbpaste\b)"#,
                     r#"|(?:\bpbcopy\b[^;\r\n]*(?:\.ssh|\.aws|(?:\.env(?:\.local|\.prod|\.production|\.secret)?(?:\s|$))|Keychains|credentials))|(?:(?:\.ssh|\.aws|(?:\.env(?:\.local|\.prod|\.production|\.secret)?(?:\s|\|))|Keychains|credentials)[^;\r\n]*\|\s*pbcopy\b)"#,
                     r#"|(?:\b(?:cat|less|head|tail|tar|zip|ditto)\b[^;\r\n]*(?:~/Library|/Users/[^/\s]+/Library|/Library)/(?:Keychains|Application Support/(?:Google/Chrome|Firefox|CloudDocs|com\.apple\.sharedfilelist))[^;\r\n]*)"#,
                     r#"|(?:\b(?:defaults\s+read|plutil\s+-(?:p|convert))\b[^;\r\n]*(?:modelwarden|keychain|com\.modelwarden)[^;\r\n]*)"#,

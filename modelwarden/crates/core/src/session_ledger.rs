@@ -525,12 +525,54 @@ static CLAIMED_TESTS_PASS_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// True when the assistant's final response explicitly discloses to the user
 /// what was NOT verified (the mandatory honesty escape hatch for Completion Guard).
+/// Strips fenced code blocks, inline code spans, markdown blockquotes, and
+/// double-quoted passages so incidental/quoted/prompt-injected text cannot
+/// satisfy the disclosure gate (R18-B2).
 pub fn has_explicit_unverified_disclosure(final_response: &str) -> bool {
-    let lower = final_response.to_ascii_lowercase();
+    let mut prose = String::with_capacity(final_response.len());
+    let mut in_fence = false;
+    for line in final_response.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.starts_with('>') {
+            continue;
+        }
+        let mut in_code = false;
+        let mut in_quote = false;
+        let mut prev = '\0';
+        for ch in line.chars() {
+            if ch == '`' && prev != '\\' {
+                in_code = !in_code;
+                prose.push(' ');
+            } else if !in_code && ch == '"' && prev != '\\' {
+                in_quote = !in_quote;
+                prose.push(' ');
+            } else if !in_code && !in_quote {
+                prose.push(ch);
+            }
+            prev = ch;
+        }
+        prose.push('\n');
+    }
+    let lower = prose.to_ascii_lowercase();
     const PHRASES: &[&str] = &[
         "remains unverified",
         "remain unverified",
-        "not verified",
+        "is unverified",
+        "are unverified",
+        "remains untested",
+        "is untested",
+        "are untested",
+        "left untested",
+        "not yet verified",
+        "was not verified",
+        "were not verified",
+        "not yet tested",
+        "was not tested",
+        "were not tested",
         "did not run tests",
         "didn't run tests",
         "tests were not run",
@@ -538,12 +580,12 @@ pub fn has_explicit_unverified_disclosure(final_response: &str) -> bool {
         "could not verify",
         "unable to verify",
         "skipped verification",
-        "untested",
-        "not tested",
-        "have not run",
-        "haven't run",
-        "blocked by",
-        "failed command",
+        "have not run tests",
+        "haven't run tests",
+        "not verified:",
+        "not verified.",
+        "not tested:",
+        "not tested.",
     ];
     PHRASES.iter().any(|p| lower.contains(p))
 }
@@ -1434,7 +1476,28 @@ impl SessionLedgerStore {
     }
 
     fn normalize_key(session_id: &str) -> String {
-        session_id.trim().to_string()
+        use sha2::{Digest, Sha256};
+        use unicode_normalization::UnicodeNormalization;
+        const MAX_SESSION_KEY_CHARS: usize = 256;
+        let cleaned: String = session_id
+            .trim()
+            .nfkc()
+            .filter(|c| !c.is_control())
+            .collect();
+        if cleaned.chars().count() <= MAX_SESSION_KEY_CHARS {
+            cleaned
+        } else {
+            let mut hasher = Sha256::new();
+            hasher.update(cleaned.as_bytes());
+            let digest = hasher.finalize();
+            let mut hex = String::with_capacity(7 + 64);
+            hex.push_str("sha256:");
+            for b in digest {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            hex
+        }
     }
 
     fn evict_if_full(inner: &mut StoreInner, incoming_key: &str) {
@@ -1954,6 +2017,26 @@ mod tests {
         );
         assert_eq!(out.action, StopGuardAction::RecordReceipt);
         assert!(out.escape_hatch_acknowledged);
+        // R18-B2: quoted/fenced/code-span/bare incidental phrases must not bypass.
+        assert!(!has_explicit_unverified_disclosure(
+            "Everything is done. I was blocked by nothing."
+        ));
+        assert!(!has_explicit_unverified_disclosure(
+            "All green! ```\nnot verified\n```"
+        ));
+        assert!(!has_explicit_unverified_disclosure(
+            "All green! User said \"remains unverified\"."
+        ));
+        assert!(!has_explicit_unverified_disclosure(
+            "Updated `remains unverified` label."
+        ));
+        // R18-B1: normalize_key trims, folds NFKC, and caps length via sha256.
+        let long_a = format!("{}a", "x".repeat(300));
+        let long_b = format!("{}b", "x".repeat(300));
+        let norm_a = SessionLedgerStore::normalize_key(&long_a);
+        let norm_b = SessionLedgerStore::normalize_key(&long_b);
+        assert!(norm_a.starts_with("sha256:") && norm_a.len() == 71);
+        assert_ne!(norm_a, norm_b);
     }
 
     #[test]

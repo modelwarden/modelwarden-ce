@@ -470,10 +470,11 @@ function isNonPublicIpv4(host: string): boolean {
 }
 
 function isLoopbackHost(hostname: string): boolean {
-	const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-	if (host === "localhost" || host === "::1") return true;
-	if (isCanonicalIpv4(host) && host.startsWith("127.")) return true;
-	return /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+	const raw = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "");
+	const dnsHost = raw.replace(/\.+$/, "");
+	if (dnsHost === "localhost" || raw === "::1") return true;
+	if (isCanonicalIpv4(raw) && raw.startsWith("127.")) return true;
+	return /^::(?:ffff:)?7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(raw);
 }
 
 function localHostname(hostname: string): boolean {
@@ -555,6 +556,9 @@ function validateDestination(proxy: Proxy, { credential = false } = {}) {
 	const raw = proxy.rawOrigin ?? proxy.origin ?? "";
 	const dest = inspectDestination(raw);
 	if (!dest.parsed || !dest.url) throw destinationFailure("invalid proxy destination");
+	if (dest.url.protocol === "http:" && !isLoopbackHost(dest.url.hostname)) {
+		throw destinationFailure("non-loopback ModelWarden proxy addresses must use https://");
+	}
 	const urlCredential = dest.url.username !== "" || dest.url.password !== "";
 	const hasCred = Boolean(credential || urlCredential);
 	const source = proxy.source ?? "built-in";
@@ -645,14 +649,14 @@ function sameDirectoryPath(a: string, b: string): boolean {
 	}
 }
 
-// R8-1: refuse ambient MODELWARDEN_DISCOVERY_FILE outside canonical discovery dir.
+// R8-1: accept explicit absolute MODELWARDEN_DISCOVERY_FILE without '..' traversal.
 function sessionModeDir(env: NodeJS.ProcessEnv): string {
 	const canonical = canonicalDiscoveryDir(env);
 	const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
 	if (!explicit) return canonical;
-	if (!canonical) return "";
-	const explicitDir = process.platform === "win32" ? win32.dirname(explicit) : posix.dirname(explicit);
-	return sameDirectoryPath(explicitDir, canonical) ? canonical : "";
+	const pathImpl = process.platform === "win32" ? win32 : posix;
+	if (!pathImpl.isAbsolute(explicit) || explicit.split(/[\\/]+/).includes("..")) return "";
+	return pathImpl.dirname(explicit);
 }
 
 // Offline mode for a session, when the owner set one (plan
@@ -1349,7 +1353,7 @@ async function keyFor(proxy: Proxy, refresh = false): Promise<{ value: string; s
 const CORRELATION_HEADER_MAX_CHARS = 128;
 const CORRELATION_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const CORRELATION_SECRET_ENV_NAME =
-	/(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|CREDENTIAL|AUTH|COOKIE|BEARER)(?:$|_)/i;
+	/(?:^|_)(?:API_?KEYS?|KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|PRIVATE_?KEYS?|CREDENTIALS?|AUTH|COOKIES?|BEARERS?)(?:$|_)/i;
 const CORRELATION_NUMERIC_PID = /^[1-9][0-9]{0,15}$/;
 type CorrelationSpec = { field: string; env: string; header: string; numericPid?: boolean };
 const CORRELATION_SPECS: readonly CorrelationSpec[] = Object.freeze([
@@ -2009,13 +2013,24 @@ function canonicalRedactionKey(sessionId?: string | null): string {
 	if (typeof sessionId !== "string" || sessionId === "") return DEFAULT_REDACTION_KEY;
 	return `session:${createHash("sha256").update(sessionId, "utf8").digest("hex").slice(0, 32)}`;
 }
-function rememberOutputRedaction(_origin: string, value: unknown, sessionId?: string | null): void {
+function canonicalRedactionOrigin(origin: string): string | undefined {
+	const info = inspectDestination(origin);
+	return info.parsed && info.origin ? info.origin : undefined;
+}
+function redactionMapKey(origin: string, sessionKey: string): string {
+	return `${canonicalRedactionOrigin(origin) ?? origin}\0${sessionKey}`;
+}
+const lastOutputRedactionOrigins = new Map<string, string>();
+function rememberOutputRedaction(origin: string, value: unknown, sessionId?: string | null): void {
+	const canonOrigin = canonicalRedactionOrigin(origin) ?? origin;
 	const parsed = normalizeOutputRedaction(value);
 	const hasSession = typeof sessionId === "string" && sessionId !== "";
-	const key = canonicalRedactionKey(hasSession ? sessionId : undefined);
+	const sessionKey = canonicalRedactionKey(hasSession ? sessionId : undefined);
+	const key = redactionMapKey(canonOrigin, sessionKey);
+	const defaultKey = redactionMapKey(canonOrigin, DEFAULT_REDACTION_KEY);
 	if (!parsed) {
-		if (hasSession && outputRedactionPolicies.has(DEFAULT_REDACTION_KEY)) {
-			// Explicit off/cleared for this session must shadow any default fallback.
+		if (hasSession && outputRedactionPolicies.has(defaultKey)) {
+			// Explicit off/cleared for this session on this origin must shadow any default fallback.
 			outputRedactionPolicies.delete(key);
 			outputRedactionPolicies.set(key, null);
 			if (outputRedactionPolicies.size > 64) {
@@ -2024,6 +2039,9 @@ function rememberOutputRedaction(_origin: string, value: unknown, sessionId?: st
 		} else {
 			outputRedactionPolicies.delete(key);
 		}
+		if (lastOutputRedactionOrigins.get(sessionKey) === canonOrigin) {
+			lastOutputRedactionOrigins.delete(sessionKey);
+		}
 		return;
 	}
 	outputRedactionPolicies.delete(key);
@@ -2031,18 +2049,38 @@ function rememberOutputRedaction(_origin: string, value: unknown, sessionId?: st
 	if (outputRedactionPolicies.size > 64) {
 		outputRedactionPolicies.delete(outputRedactionPolicies.keys().next().value as string);
 	}
+	lastOutputRedactionOrigins.delete(sessionKey);
+	lastOutputRedactionOrigins.set(sessionKey, canonOrigin);
+	if (lastOutputRedactionOrigins.size > 64) {
+		lastOutputRedactionOrigins.delete(lastOutputRedactionOrigins.keys().next().value as string);
+	}
 }
-function lookupOutputRedaction(_origin: string, sessionId?: string | null): OutputRedactionCapability | undefined {
+function lookupOutputRedaction(origin: string, sessionId?: string | null): OutputRedactionCapability | undefined {
+	const canonOrigin = canonicalRedactionOrigin(origin) ?? origin;
 	if (typeof sessionId === "string" && sessionId !== "") {
-		const key = canonicalRedactionKey(sessionId);
+		const key = redactionMapKey(canonOrigin, canonicalRedactionKey(sessionId));
 		if (outputRedactionPolicies.has(key)) return outputRedactionPolicies.get(key) ?? undefined;
 		const parent = parentSessionId(sessionId);
 		if (parent) {
-			const parentKey = canonicalRedactionKey(parent);
+			const parentKey = redactionMapKey(canonOrigin, canonicalRedactionKey(parent));
 			if (outputRedactionPolicies.has(parentKey)) return outputRedactionPolicies.get(parentKey) ?? undefined;
 		}
 	}
-	return outputRedactionPolicies.get(DEFAULT_REDACTION_KEY) ?? undefined;
+	return outputRedactionPolicies.get(redactionMapKey(canonOrigin, DEFAULT_REDACTION_KEY)) ?? undefined;
+}
+function lookupBoundOutputRedactionOrigin(proxy: Proxy, sessionId?: string | null): string {
+	const fallbackOrigin = canonicalRedactionOrigin(proxy.origin) ?? proxy.origin;
+	if (typeof sessionId === "string" && sessionId !== "") {
+		const sessionKey = canonicalRedactionKey(sessionId);
+		const bound = lastOutputRedactionOrigins.get(sessionKey);
+		if (bound) return bound;
+		const parent = parentSessionId(sessionId);
+		if (parent) {
+			const parentBound = lastOutputRedactionOrigins.get(canonicalRedactionKey(parent));
+			if (parentBound) return parentBound;
+		}
+	}
+	return lastOutputRedactionOrigins.get(DEFAULT_REDACTION_KEY) ?? fallbackOrigin;
 }
 function hookTimeoutMs(env: Record<string, string | undefined> = process.env, budgetMs?: number): number {
 	const configured = env.MODELWARDEN_HOLD_SECS ? holdSeconds(env) : undefined;
@@ -2905,10 +2943,30 @@ async function handleAgentEnd(
 	event: PiStopEvent,
 	ctx: HookContext,
 	pi?: PiStopSender,
-): Promise<{ action: string; challenge?: string; skipped?: string; error?: boolean }> {
+): Promise<{ action: string; challenge?: string; skipped?: string; error?: boolean; reason?: string }> {
+	const strictStop = /^(1|true|yes|on)$/i.test(String(process.env.MODELWARDEN_STOP_STRICT ?? "").trim());
+	const stopFail = (reason: string) => {
+		if (!strictStop) return { action: "allow", error: true };
+		const msg = `ModelWarden Completion Guard failed closed: ${reason}`;
+		if (typeof pi?.sendMessage === "function") {
+			try {
+				pi.sendMessage(
+					{ customType: "modelwarden-completion-guard", content: msg, display: true },
+					{ triggerTurn: true, deliverAs: "followUp" },
+				);
+			} catch {
+				notifier(ctx)(msg, "warning");
+			}
+		} else {
+			notifier(ctx)(msg, "warning");
+		}
+		return { action: "block", error: true, reason: msg };
+	};
 	try {
 		const sessionId = sessionIdOf(ctx);
-		if (!sessionId) return { action: "allow", skipped: "invalid_session" };
+		if (!sessionId) {
+			return strictStop ? stopFail("missing or invalid session ID") : { action: "allow", skipped: "invalid_session" };
+		}
 		const parent = parentSessionId(sessionId);
 		const wireSession = parent ?? sessionId;
 		// Hard anti-loop guard: never bounce twice on re-entry.
@@ -2970,10 +3028,11 @@ async function handleAgentEnd(
 			resolveProxy(),
 			{ sessionId: wireSession, maxBytes: MAX_HOOK_RESPONSE_BYTES },
 		);
-		if (response.status !== 200) return { action: "allow" };
+		if (response.status !== 200) return stopFail(`proxy returned HTTP ${response.status}`);
 		const answer = objectValue(await response.json().catch(() => null));
+		if (!answer) return stopFail("proxy returned unreadable JSON");
 		if (
-			answer?.action === "bounce" &&
+			answer.action === "bounce" &&
 			typeof answer.challenge === "string" &&
 			answer.challenge.trim() !== ""
 		) {
@@ -2997,9 +3056,9 @@ async function handleAgentEnd(
 			}
 			return { action: "bounce", challenge };
 		}
-		return { action: typeof answer?.action === "string" ? answer.action : "allow" };
+		return { action: typeof answer.action === "string" ? answer.action : "allow" };
 	} catch {
-		return { action: "allow", error: true };
+		return stopFail("proxy unreachable or internal error");
 	}
 }
 const healthCheckedSessions = new Set<string>();
@@ -3118,7 +3177,8 @@ async function handleToolResult(
 	reportTerminalResult(event);
 	const proxy = resolveProxy();
 	const rawSessionId = sessionIdOf(ctx);
-	const redaction = lookupOutputRedaction(proxy.origin, rawSessionId);
+	const boundOrigin = lookupBoundOutputRedactionOrigin(proxy, rawSessionId);
+	const redaction = lookupOutputRedaction(boundOrigin, rawSessionId);
 	if (!redaction) return undefined;
 	const failClosed = redaction.fail_policy === "fail_closed";
 	const blockResult = (reason: string) => ({
@@ -3170,7 +3230,11 @@ async function handleToolResult(
 					tool_result: payload,
 				}),
 				signal: AbortSignal.timeout(OUTCOME_TIMEOUT_MS),
-			}, proxy, { sessionId, maxBytes: MAX_OUTCOME_RESPONSE_BYTES }));
+			}, proxy, {
+				sessionId,
+				maxBytes: MAX_OUTCOME_RESPONSE_BYTES,
+				filterEndpoint: (candidate) => (canonicalRedactionOrigin(candidate.origin) ?? candidate.origin) === boundOrigin,
+			}));
 		} catch {
 			return failClosed
 				? blockResult("ModelWarden output redaction failed closed: local proxy could not be reached.")
@@ -3579,14 +3643,8 @@ async function checkToolCallInner(
 		if (parsedRedaction !== undefined || explicitOff) {
 			const storeValue = parsedRedaction ?? undefined;
 			rememberOutputRedaction(activeProxy.origin, storeValue, wireSession);
-			if (proxy.origin !== activeProxy.origin) {
-				rememberOutputRedaction(proxy.origin, storeValue, wireSession);
-			}
 			if (sessionId !== wireSession) {
 				rememberOutputRedaction(activeProxy.origin, storeValue, sessionId);
-				if (proxy.origin !== activeProxy.origin) {
-					rememberOutputRedaction(proxy.origin, storeValue, sessionId);
-				}
 			}
 		}
 	}
@@ -3810,9 +3868,17 @@ export default async function (pi: ExtensionAPI) {
 	// A call the user approved in pi's dialog: report that it ran (or failed),
 	// and apply opt-in post-tool secret output redaction.
 	pi.on("tool_result", (event, ctx) => handleToolResult(event, ctx));
-	// Turn-end Completion Guard & file-lease release (strictly fail-open).
-	pi.on("agent_end", (event, ctx) => {
-		void handleAgentEnd(event as unknown as PiStopEvent, ctx, pi).catch(() => {});
+	// Turn-end Completion Guard & file-lease release (honors MODELWARDEN_STOP_STRICT).
+	pi.on("agent_end", async (event, ctx) => {
+		try {
+			const res = await handleAgentEnd(event as unknown as PiStopEvent, ctx, pi);
+			if (res?.action === "block" && res.reason) {
+				return { block: true, reason: res.reason };
+			}
+		} catch (error) {
+			notifier(ctx)(`ModelWarden Completion Guard error: ${boundedReason(error)}`, "warning");
+		}
+		return undefined;
 	});
 	// Who wrote a prompt: pi stores a template or skill expansion as the user's
 	// message, so remember the raw input and the expansion to label it.

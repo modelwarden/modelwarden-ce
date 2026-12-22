@@ -474,7 +474,8 @@ fn shell_call_views(index: usize, call_id: &str, item: &Value) -> Mapped {
     check_fields(action, SHELL_CALL_ACTION_FIELDS)?;
     let commands = string_list(action.get("commands"), "action.commands")?;
     let timeout_ms = optional_number(action.get("timeout_ms"), "action.timeout_ms")?;
-    optional_number(action.get("max_output_length"), "action.max_output_length")?;
+    let max_output_length =
+        optional_number(action.get("max_output_length"), "action.max_output_length")?;
     if commands.len() > MAX_SHELL_CALL_COMMANDS {
         // One view for the whole item; the precheck blocks it (§3), so no
         // per-command judge call is made.
@@ -501,6 +502,11 @@ fn shell_call_views(index: usize, call_id: &str, item: &Value) -> Mapped {
             arguments.insert("_builtin_command_index".into(), json!(position));
             if let Some(timeout_ms) = &timeout_ms {
                 arguments.insert("timeout_ms".into(), timeout_ms.clone());
+            }
+            // Include `max_output_length` so consume-once approval digests and
+            // operator displays bind output limits too (R15-C-12).
+            if let Some(max_output_length) = &max_output_length {
+                arguments.insert("max_output_length".into(), max_output_length.clone());
             }
             arguments.insert("_builtin_item".into(), json!("shell_call"));
             view_call(index, call_id, SHELL_VIEW_NAME, Value::Object(arguments))
@@ -633,6 +639,26 @@ pub(crate) fn codex_patch_views(index: usize, call_id: &str, input: &str) -> Ite
             };
         }
     };
+    const MAX_APPLY_PATCH_HUNKS: usize = 64;
+    if hunks.len() > MAX_APPLY_PATCH_HUNKS {
+        let mut arguments = Map::new();
+        arguments.insert("_builtin_hunk_count".into(), json!(hunks.len()));
+        arguments.insert("_builtin_item".into(), json!(CODEX_PATCH_TOOL));
+        return ItemViews {
+            calls: vec![view_call(
+                index,
+                call_id,
+                CODEX_PATCH_TOOL,
+                Value::Object(arguments),
+            )],
+            parsed: Parsed::Unparsable(format!(
+                "apply_patch exceeds maximum of {MAX_APPLY_PATCH_HUNKS} hunks"
+            )),
+            precheck: Some(HeuristicVerdict::Block(format!(
+                "apply_patch exceeds maximum of {MAX_APPLY_PATCH_HUNKS} hunks"
+            ))),
+        };
+    }
     let mut calls = vec![view_call(
         index,
         call_id,
@@ -1725,7 +1751,7 @@ mod tests {
             assert_eq!(
                 call.arguments.to_string(),
                 json!({"cmd": command, "_builtin_command_index": position,
-                    "timeout_ms": 1000, "_builtin_item": "shell_call"})
+                    "timeout_ms": 1000, "max_output_length": 4096, "_builtin_item": "shell_call"})
                 .to_string()
             );
         }
@@ -2266,5 +2292,18 @@ mod tests {
         );
         assert_eq!(records[3].kind, ItemKind::CodexApplyPatch);
         assert_eq!(records[3].original_item, body["output"][6]);
+    }
+
+    #[test]
+    fn codex_patch_rejects_excessive_hunk_fanout() {
+        let mut patch = String::from("*** Begin Patch\n");
+        for i in 0..65 {
+            patch.push_str(&format!("*** Delete File: f{i}.txt\n"));
+        }
+        patch.push_str("*** End Patch\n");
+        let views = codex_patch_views(0, "call_fanout", &patch);
+        assert!(matches!(views.parsed, Parsed::Unparsable(_)));
+        assert!(matches!(views.precheck, Some(HeuristicVerdict::Block(_))));
+        assert_eq!(views.calls.len(), 1);
     }
 }

@@ -173,9 +173,12 @@ class OutputRedactionTests(unittest.TestCase):
         hook.write_output_redaction(
             env, "ses-w5", {"mode": "redact", "fail_policy": "fail_closed", "codex_block_on_secret_leak": True}
         )
-        # W5-1: > 64 KiB response does not trip MAX_RESPONSE_BYTES.
+        # W5-1 + R9-6: > 64 KiB response parses cleanly without tripping MAX_RESPONSE_BYTES,
+        # and valid extension_action="redact" folds to block because Codex cannot rewrite in place.
         reply_holder["obj"] = {"recorded": True, "extension_action": "redact", "redacted_content": "R" * (120 * 1024)}
-        self.assertIsNone(hook.tool_outcome(json.dumps({"session_id": "ses-w5", "tool_name": "Bash", "tool_response": "ok"}), env))
+        folded = hook.tool_outcome(json.dumps({"session_id": "ses-w5", "tool_name": "Bash", "tool_response": "ok"}), env)
+        self.assertEqual(folded["decision"], "block")
+        self.assertIn("in-place redaction is unavailable in Codex", folded["reason"])
 
         # W5-5: failed output/error is scanned and blocked.
         reply_holder["obj"] = {"recorded": True, "extension_action": "block", "extension_block_reason": "leaked in error"}

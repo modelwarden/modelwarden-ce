@@ -153,14 +153,13 @@ async fn handle_inner(
     default_action: &str,
 ) -> Response {
     let body = super::surrogates::replace_lone_surrogate_escapes(body);
+    let is_remote = crate::response::remote_peer_ip_from_connect_info(connect_info)
+        .is_some_and(|ip| !ip.is_loopback());
     let has_key = {
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
         let has_key = client_key.key_for_config(&config).ok().flatten().is_some();
-        if !has_key
-            && crate::response::remote_peer_ip_from_connect_info(connect_info)
-                .is_some_and(|ip| !ip.is_loopback())
-        {
+        if is_remote && !has_key {
             return error(StatusCode::UNAUTHORIZED, "API key required");
         }
         if !validate_api_key(&headers, &config, &client_key)
@@ -215,6 +214,16 @@ async fn handle_inner(
         );
     }
     let action = req.action.as_deref().unwrap_or(default_action);
+    // Do not allow remote callers to mutate session judge instructions via the
+    // client API key alone, even when overriding `action` in a DELETE body
+    // (R19-B1 / R20-B).
+    if is_remote && action != "clear" {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "remote_instructions_forbidden",
+            "remote callers cannot set session judge instructions",
+        );
+    }
     // S-3: reject self-asserted `origin: "user_prompt_submit"` (or any prompt
     // origin) for mutations when no hook/client credential is configured.
     if action != "get" && !has_key {

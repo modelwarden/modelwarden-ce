@@ -227,6 +227,7 @@ describe("vibe post_tool output redaction", () => {
         mode: "redact",
         fail_policy: "fail_closed",
         codex_block_on_secret_leak: false,
+        origin: srv.url,
       });
 
       // Omitted output_redaction (try_read contention / older peer) keeps cache.
@@ -237,6 +238,7 @@ describe("vibe post_tool output redaction", () => {
         mode: "redact",
         fail_policy: "fail_closed",
         codex_block_on_secret_leak: false,
+        origin: srv.url,
       });
 
       // Malformed output_redaction also keeps cache.

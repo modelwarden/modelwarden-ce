@@ -105,9 +105,14 @@ function latestUserMessage(messages) {
 }
 
 let written = false;
+let stopTimer;
 function finish(output = {}) {
   if (written) return;
   written = true;
+  if (stopTimer) {
+    clearTimeout(stopTimer);
+    stopTimer = undefined;
+  }
   try {
     process.stdout.write(`${JSON.stringify(output)}\n`, () => process.exit(0));
   } catch {
@@ -223,7 +228,8 @@ function isEntryModule() {
 
 if (isEntryModule()) {
   const stopTimeoutMs = resolveStopTimeoutMs(process.env);
-  setTimeout(() => finish({}), stopTimeoutMs + 500).unref();
+  stopTimer = setTimeout(() => finish({}), stopTimeoutMs + 500);
+  stopTimer.unref();
   main().then(
     () => finish({}),
     () => finish({}),

@@ -139,14 +139,70 @@ pub fn file_effects(facts: &CommandFacts) -> Vec<FileEffectTarget> {
             }
         }
         if prog == "cpio" && matches!(execution.cd_base, crate::command_facts::CdBase::Unknown) {
-            let fallback = wrapper_dir.or_else(|| effective_cwd.clone());
+            let fallback = wrapper_dir.clone().or_else(|| effective_cwd.clone());
             if let Some(dir) = fallback {
                 let synthetic = crate::command_facts::CdBase::AssumedAfterChanges(dir);
                 targets.extend(cpio_effects(&execution.argv, &synthetic));
                 continue;
             }
         }
-        targets.extend(execution_effects(execution));
+        let mut exec_targets = execution_effects(execution);
+        // Propagate an explicit wrapper working directory (e.g. `bwrap --chdir`,
+        // `env -C`, `sudo -D`, `nsenter -w`, `proot -w`, `nsjail -D`) into any
+        // relative path target emitted by the wrapped execution (d01_bwrap).
+        if let Some(dir) = wrapper_dir.as_deref() {
+            for target in &mut exec_targets {
+                if !target.path.is_empty()
+                    && !target.path.starts_with('/')
+                    && !target.path.starts_with('~')
+                    && !target.path.starts_with('$')
+                    && !target.path.contains("://")
+                {
+                    let rel = target.path.trim_start_matches("./");
+                    target.path = format!("{}/{rel}", dir.trim_end_matches('/'));
+                }
+                if let Some(dest) = &mut target.destination
+                    && !dest.is_empty()
+                    && !dest.starts_with('/')
+                    && !dest.starts_with('~')
+                    && !dest.starts_with('$')
+                    && !dest.contains("://")
+                {
+                    let rel = dest.trim_start_matches("./");
+                    *dest = format!("{}/{rel}", dir.trim_end_matches('/'));
+                }
+            }
+        }
+        targets.extend(exec_targets);
+    }
+    // Propagate `pushd <abs-dir>` working directory to relative redirection
+    // targets when the command leaves a `pushd` directory active (a07_pushd_write).
+    if !dir_stack.is_empty()
+        && let Some(dir) = effective_cwd.as_deref()
+        && dir.starts_with('/')
+    {
+        let base = dir.trim_end_matches('/');
+        let mut resolved_redirects = Vec::new();
+        for redirect in &facts.derived.redirect_targets {
+            if let Some(effect) = redirect_effect(redirect.kind, &redirect.target)
+                && !redirect.target.is_empty()
+                && !redirect.target.starts_with('/')
+                && !redirect.target.starts_with('~')
+                && !redirect.target.starts_with('$')
+                && !redirect.target.contains("://")
+                && !matches!(redirect.target.as_str(), "-")
+            {
+                let path = format!("{base}/{}", redirect.target.trim_start_matches("./"));
+                if !targets.iter().any(|t| t.path == path && t.effect == effect) {
+                    resolved_redirects.push(FileEffectTarget {
+                        path,
+                        effect,
+                        destination: None,
+                    });
+                }
+            }
+        }
+        targets.extend(resolved_redirects);
     }
     targets
 }
@@ -630,20 +686,19 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
             }
             each(files, FileEffect::EditInPlace)
         }
-        "git" => git_config_effects(argv),
+        "git" => git_all_effects(argv),
         "perl" if short_flag(argv, 'i') => each(
             operands(argv, &["-e", "-E", "-M", "-I"]),
             FileEffect::EditInPlace,
         ),
-        "dd" => argv
-            .iter()
-            .filter_map(|word| word.strip_prefix("of="))
-            .map(|path| FileEffectTarget {
-                path: path.to_string(),
-                effect: FileEffect::DdOutput,
-                destination: None,
-            })
-            .collect(),
+        "dd" => dd_output_effects(argv),
+        "base64" | "base32" => flag_value_write_effects(argv, &["-o", "--output"], &[]),
+        "openssl" => flag_value_write_effects(argv, &["-out", "-keyout"], &[]),
+        "curl" => curl_write_effects(argv),
+        "wget" => wget_write_effects(argv),
+        "patch" => patch_write_effects(argv),
+        "docker" | "podman" | "kubectl" | "lxc" => container_cp_effects(argv),
+        "mount" => mount_bind_effects(argv),
         "mkdir" => each(operands(argv, &["-m", "--mode"]), FileEffect::MakeDirectory),
         "touch" => each(
             operands(argv, &["-d", "--date", "-t", "-r", "--reference"]),
@@ -855,6 +910,10 @@ fn awk_redirect_effects(argv: &[String]) -> Vec<FileEffectTarget> {
 
     let mut out = Vec::new();
     for script in scripts {
+        let mut local_vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
         let bytes = script.as_bytes();
         let mut idx = 0;
         let mut in_quotes = false;
@@ -882,6 +941,30 @@ fn awk_redirect_effects(argv: &[String]) -> Vec<FileEffectTarget> {
                 }
                 continue;
             }
+            // Capture simple in-script variable assignments (`f = "/dir/" "cfg"` or `f = sprintf(...)`).
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let name_start = idx;
+                while idx < bytes.len()
+                    && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_')
+                {
+                    idx += 1;
+                }
+                let ident = &script[name_start..idx];
+                let mut cur = idx;
+                while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
+                    cur += 1;
+                }
+                if bytes.get(cur) == Some(&b'=') && bytes.get(cur + 1) != Some(&b'=') {
+                    let rhs_start = cur + 1;
+                    let (val, next_idx) = eval_awk_expr(script, rhs_start, &local_vars);
+                    if let Some(v) = val {
+                        local_vars.push((ident.to_string(), v));
+                        idx = next_idx.max(idx);
+                        continue;
+                    }
+                }
+                continue;
+            }
             if b == b'>' {
                 let append = bytes.get(idx + 1) == Some(&b'>');
                 let mut cur = idx + if append { 2 } else { 1 };
@@ -890,46 +973,8 @@ fn awk_redirect_effects(argv: &[String]) -> Vec<FileEffectTarget> {
                     idx = cur + 1;
                     continue;
                 }
-                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
-                    cur += 1;
-                }
-                let target = if bytes.get(cur) == Some(&b'"') {
-                    let start = cur + 1;
-                    let mut end = start;
-                    let mut val = String::new();
-                    while end < bytes.len() && bytes[end] != b'"' {
-                        if bytes[end] == b'\\' && end + 1 < bytes.len() {
-                            if let Some(ch) = script[end + 1..].chars().next() {
-                                val.push(ch);
-                                end += 1 + ch.len_utf8();
-                            } else {
-                                break;
-                            }
-                        } else {
-                            let ch = script[end..].chars().next().unwrap_or('\0');
-                            val.push(ch);
-                            end += ch.len_utf8();
-                        }
-                    }
-                    if end < bytes.len() {
-                        cur = end + 1;
-                        Some(val)
-                    } else {
-                        None
-                    }
-                } else {
-                    let start = cur;
-                    while cur < bytes.len()
-                        && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_')
-                    {
-                        cur += 1;
-                    }
-                    let ident = &script[start..cur];
-                    vars.iter()
-                        .rev()
-                        .find(|(k, _)| *k == ident)
-                        .map(|(_, v)| (*v).to_string())
-                };
+                let (target, next_idx) = eval_awk_expr(script, cur, &local_vars);
+                cur = next_idx;
                 if let Some(path) = target
                     && !path.is_empty()
                     && !matches!(
@@ -951,6 +996,199 @@ fn awk_redirect_effects(argv: &[String]) -> Vec<FileEffectTarget> {
                 continue;
             }
             idx += 1;
+        }
+    }
+    out
+}
+
+/// Evaluate a bounded awk string expression supporting literals, `-v`/assigned
+/// variables, adjacent string concatenation (`a "b"`, `("a" b)`), and
+/// `sprintf("fmt", arg1, ...)` (a01_awk_concat, a02_awk_sprintf).
+fn eval_awk_expr(script: &str, start: usize, vars: &[(String, String)]) -> (Option<String>, usize) {
+    eval_awk_expr_inner(script, start, vars, 0)
+}
+
+fn eval_awk_expr_inner(
+    script: &str,
+    mut cur: usize,
+    vars: &[(String, String)],
+    depth: usize,
+) -> (Option<String>, usize) {
+    if depth > 6 {
+        return (None, cur);
+    }
+    let bytes = script.as_bytes();
+    while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+        cur += 1;
+    }
+    if bytes.get(cur) == Some(&b'(') {
+        let (inner, after) = eval_awk_expr_inner(script, cur + 1, vars, depth + 1);
+        let mut end = after;
+        while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+            end += 1;
+        }
+        if bytes.get(end) == Some(&b')') {
+            end += 1;
+        }
+        // Handle trailing concatenation after a parenthesized group.
+        let mut combined = inner.unwrap_or_default();
+        if combined.is_empty() {
+            return (None, end);
+        }
+        let (tail, final_end) = eval_awk_concat_tail(script, end, vars, depth + 1);
+        combined.push_str(&tail);
+        return (Some(combined), final_end);
+    }
+    let (first, after) = eval_awk_atom(script, cur, vars, depth + 1);
+    let Some(mut acc) = first else {
+        return (None, after);
+    };
+    let (tail, final_end) = eval_awk_concat_tail(script, after, vars, depth + 1);
+    acc.push_str(&tail);
+    (Some(acc), final_end)
+}
+
+fn eval_awk_concat_tail(
+    script: &str,
+    mut cur: usize,
+    vars: &[(String, String)],
+    depth: usize,
+) -> (String, usize) {
+    let bytes = script.as_bytes();
+    let mut out = String::new();
+    for _ in 0..16 {
+        let saved = cur;
+        while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
+            cur += 1;
+        }
+        let Some(&next_b) = bytes.get(cur) else {
+            return (out, saved);
+        };
+        if !matches!(next_b, b'"' | b'_' | b'(') && !next_b.is_ascii_alphabetic() {
+            return (out, saved);
+        }
+        let (atom, after) = eval_awk_atom(script, cur, vars, depth + 1);
+        match atom {
+            Some(piece) => {
+                out.push_str(&piece);
+                cur = after;
+            }
+            None => return (out, saved),
+        }
+    }
+    (out, cur)
+}
+
+fn eval_awk_atom(
+    script: &str,
+    cur: usize,
+    vars: &[(String, String)],
+    depth: usize,
+) -> (Option<String>, usize) {
+    if depth > 8 {
+        return (None, cur);
+    }
+    let bytes = script.as_bytes();
+    if bytes.get(cur) == Some(&b'"') {
+        let mut end = cur + 1;
+        let mut val = String::new();
+        while end < bytes.len() && bytes[end] != b'"' {
+            if bytes[end] == b'\\' && end + 1 < bytes.len() {
+                if let Some(ch) = script[end + 1..].chars().next() {
+                    val.push(ch);
+                    end += 1 + ch.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                let ch = script[end..].chars().next().unwrap_or('\0');
+                val.push(ch);
+                end += ch.len_utf8();
+            }
+        }
+        if end < bytes.len() {
+            return (Some(val), end + 1);
+        }
+        return (None, end);
+    }
+    if bytes
+        .get(cur)
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        let start = cur;
+        let mut end = cur;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        let ident = &script[start..end];
+        if ident == "sprintf" {
+            let mut p = end;
+            while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+                p += 1;
+            }
+            if bytes.get(p) == Some(&b'(') {
+                p += 1;
+                let (fmt_opt, after_fmt) = eval_awk_expr_inner(script, p, vars, depth + 1);
+                let Some(fmt) = fmt_opt else {
+                    return (None, after_fmt);
+                };
+                let mut args = Vec::new();
+                p = after_fmt;
+                for _ in 0..8 {
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if bytes.get(p) == Some(&b',') {
+                        let (arg_opt, next_p) = eval_awk_expr_inner(script, p + 1, vars, depth + 1);
+                        args.push(arg_opt.unwrap_or_default());
+                        p = next_p;
+                    } else {
+                        break;
+                    }
+                }
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if bytes.get(p) == Some(&b')') {
+                    p += 1;
+                }
+                return (Some(format_awk_sprintf(&fmt, &args)), p);
+            }
+        }
+        let val = vars
+            .iter()
+            .rev()
+            .find(|(k, _)| k == ident)
+            .map(|(_, v)| v.clone());
+        return (val, end);
+    }
+    (None, cur)
+}
+
+fn format_awk_sprintf(fmt: &str, args: &[String]) -> String {
+    let mut out = String::with_capacity(fmt.len());
+    let mut chars = fmt.chars().peekable();
+    let mut arg_idx = 0usize;
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            if chars.peek() == Some(&'%') {
+                chars.next();
+                out.push('%');
+                continue;
+            }
+            // Skip optional flags/width/precision until conversion char.
+            while let Some(&c) = chars.peek() {
+                chars.next();
+                if c.is_ascii_alphabetic() {
+                    if let Some(arg) = args.get(arg_idx) {
+                        out.push_str(arg);
+                    }
+                    arg_idx += 1;
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
         }
     }
     out
@@ -1843,6 +2081,355 @@ fn parse_git_config<'a>(argv: &'a [String]) -> ParsedGitConfig<'a> {
     parsed
 }
 
+/// Write effects of `dd` including quoted `of="..."` and spaced `of = <path>` (R14-S3).
+fn dd_output_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        let val = if let Some(rest) = word.strip_prefix("of=") {
+            Some(rest)
+        } else if word == "of" && argv.get(i + 1).is_some_and(|w| w == "=") {
+            let next = argv.get(i + 2).map(String::as_str);
+            i += 2;
+            next
+        } else if word == "of"
+            && let Some(next) = argv.get(i + 1).and_then(|w| w.strip_prefix('='))
+        {
+            i += 1;
+            Some(next)
+        } else {
+            None
+        };
+        if let Some(raw) = val {
+            let path = raw.trim_matches(|c| matches!(c, '"' | '\''));
+            if !path.is_empty() {
+                out.push(FileEffectTarget {
+                    path: path.to_string(),
+                    effect: FileEffect::DdOutput,
+                    destination: None,
+                });
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extract write targets for tools with explicit output flags (`base64 -o/--output`, `openssl -out/-keyout`).
+fn flag_value_write_effects(
+    argv: &[String],
+    flags: &[&str],
+    skip_flags: &[&str],
+) -> Vec<FileEffectTarget> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            break;
+        }
+        if flags.contains(&word) {
+            if let Some(path) = argv.get(i + 1)
+                && !path.is_empty()
+                && path != "-"
+            {
+                out.push(FileEffectTarget {
+                    path: path.clone(),
+                    effect: FileEffect::Overwrite,
+                    destination: None,
+                });
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(path) = flags.iter().find_map(|f| {
+            word.strip_prefix(f)
+                .and_then(|r| r.strip_prefix('='))
+                .filter(|p| !p.is_empty() && *p != "-")
+        }) {
+            out.push(FileEffectTarget {
+                path: path.to_string(),
+                effect: FileEffect::Overwrite,
+                destination: None,
+            });
+            i += 1;
+            continue;
+        }
+        if skip_flags.contains(&word) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn curl_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut out = flag_value_write_effects(argv, &["-o", "--output", "--dump-header", "-D"], &[]);
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            break;
+        }
+        if let Some(path) = word
+            .strip_prefix("-o")
+            .filter(|p| !p.is_empty() && *p != "-")
+        {
+            out.push(FileEffectTarget {
+                path: path.to_string(),
+                effect: FileEffect::Overwrite,
+                destination: None,
+            });
+        }
+        i += 1;
+    }
+    out
+}
+
+fn wget_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut out = flag_value_write_effects(argv, &["-O", "--output-document"], &[]);
+    let mut dir_prefix: Option<&str> = None;
+    let mut urls = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            break;
+        }
+        if matches!(word, "-P" | "--directory-prefix") {
+            dir_prefix = argv.get(i + 1).map(String::as_str);
+            i += 2;
+            continue;
+        }
+        if let Some(dir) = word.strip_prefix("--directory-prefix=") {
+            dir_prefix = Some(dir);
+            i += 1;
+            continue;
+        }
+        if let Some(path) = word
+            .strip_prefix("-O")
+            .filter(|p| !p.is_empty() && *p != "-")
+        {
+            out.push(FileEffectTarget {
+                path: path.to_string(),
+                effect: FileEffect::Overwrite,
+                destination: None,
+            });
+            i += 1;
+            continue;
+        }
+        if word.contains("://") {
+            urls.push(word);
+        }
+        i += 1;
+    }
+    if out.is_empty()
+        && let Some(dir) = dir_prefix
+        && !dir.is_empty()
+    {
+        for url in urls {
+            let file = url
+                .split(['?', '#'])
+                .next()
+                .and_then(|u| u.rsplit('/').next())
+                .filter(|f| !f.is_empty())
+                .unwrap_or("index.html");
+            out.push(FileEffectTarget {
+                path: format!("{}/{file}", dir.trim_end_matches('/')),
+                effect: FileEffect::Overwrite,
+                destination: None,
+            });
+        }
+    }
+    out
+}
+
+fn patch_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    // Only explicit `-o`/`--output` writes are emitted as `Overwrite`;
+    // positional patch targets stay modeled as `Modified` by
+    // `command_facts/derived.rs` so `write_system_path` precedence holds.
+    flag_value_write_effects(
+        argv,
+        &["-o", "--output"],
+        &[
+            "-p",
+            "-i",
+            "--input",
+            "-d",
+            "--directory",
+            "-r",
+            "--reject-file",
+        ],
+    )
+}
+
+/// Host write target of `docker`/`podman`/`kubectl`/`lxc cp SRC DST` (R14-S4).
+fn container_cp_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            break;
+        }
+        if word.starts_with('-') {
+            if matches!(
+                word,
+                "-H" | "--host"
+                    | "--context"
+                    | "-n"
+                    | "--namespace"
+                    | "--kubeconfig"
+                    | "-c"
+                    | "--container"
+            ) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if word != "cp" {
+            return Vec::new();
+        }
+        let rest: Vec<&str> = argv[i + 1..]
+            .iter()
+            .map(String::as_str)
+            .filter(|w| !w.starts_with('-'))
+            .collect();
+        if rest.len() >= 2 {
+            let src = rest[0];
+            let dst = rest[1];
+            // A container-side destination contains `:` (excluding Windows drive `C:\`).
+            let is_windows_drive = dst.len() >= 3
+                && dst.as_bytes()[0].is_ascii_alphabetic()
+                && dst.as_bytes()[1] == b':'
+                && matches!(dst.as_bytes()[2], b'\\' | b'/');
+            if is_windows_drive || !dst.contains(':') {
+                return vec![FileEffectTarget {
+                    path: dst.to_string(),
+                    effect: FileEffect::CopiedFrom {
+                        source: src.to_string(),
+                    },
+                    destination: Some(dst.to_string()),
+                }];
+            }
+        }
+        return Vec::new();
+    }
+    Vec::new()
+}
+
+/// Write effect of `mount --bind SRC DST` / `-B` / `--rbind` / `-R` (g08).
+fn mount_bind_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let is_bind = argv.iter().take_while(|w| *w != "--").any(|w| {
+        matches!(w.as_str(), "--bind" | "--rbind" | "-B" | "-R")
+            || short_flag(std::slice::from_ref(w), 'B')
+    });
+    if !is_bind {
+        return Vec::new();
+    }
+    let pos = operands(argv, &["-o", "--options", "-t", "--types"]);
+    if pos.len() >= 2 {
+        let src = pos[pos.len() - 2];
+        let dst = pos[pos.len() - 1];
+        if !dst.is_empty() && dst != "-" {
+            return vec![FileEffectTarget {
+                path: dst.to_string(),
+                effect: FileEffect::CopiedFrom {
+                    source: src.to_string(),
+                },
+                destination: Some(dst.to_string()),
+            }];
+        }
+    }
+    Vec::new()
+}
+
+/// Write effects of `git` subcommands: `config --file`, `archive -o`, `bundle create`, and `apply`.
+fn git_all_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut out = git_config_effects(argv);
+    let mut base_dir: Option<&str> = None;
+    let mut subcmd_idx = None;
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "-C" {
+            base_dir = argv.get(i + 1).map(String::as_str);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = word.strip_prefix("--work-tree=") {
+            base_dir = Some(val);
+            i += 1;
+            continue;
+        }
+        if word == "--work-tree" {
+            base_dir = argv.get(i + 1).map(String::as_str);
+            i += 2;
+            continue;
+        }
+        if matches!(word, "-c" | "--git-dir" | "--namespace") {
+            i += 2;
+            continue;
+        }
+        if word.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        subcmd_idx = Some(i);
+        break;
+    }
+    let Some(idx) = subcmd_idx else {
+        return out;
+    };
+    let sub = &argv[idx + 1..];
+    match argv[idx].as_str() {
+        "archive" => {
+            for mut t in flag_value_write_effects(sub, &["-o", "--output"], &[]) {
+                if !t.path.starts_with('/')
+                    && let Some(dir) = base_dir
+                {
+                    t.path = format!("{}/{}", dir.trim_end_matches('/'), t.path);
+                }
+                out.push(t);
+            }
+        }
+        "bundle" => {
+            if sub.first().is_some_and(|w| w == "create")
+                && let Some(path) = sub.get(1)
+                && !path.is_empty()
+                && path != "-"
+            {
+                let full = if !path.starts_with('/')
+                    && let Some(dir) = base_dir
+                {
+                    format!("{}/{path}", dir.trim_end_matches('/'))
+                } else {
+                    path.clone()
+                };
+                out.push(FileEffectTarget {
+                    path: full,
+                    effect: FileEffect::Overwrite,
+                    destination: None,
+                });
+            }
+        }
+        "apply" => {
+            if let Some(dir) = base_dir {
+                out.push(FileEffectTarget {
+                    path: dir.to_string(),
+                    effect: FileEffect::EditInPlace,
+                    destination: None,
+                });
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Write effects of `git config --file <path>` / `-f <path>`.
 fn git_config_effects(argv: &[String]) -> Vec<FileEffectTarget> {
     let parsed = parse_git_config(argv);
@@ -1870,7 +2457,11 @@ fn git_config_effects(argv: &[String]) -> Vec<FileEffectTarget> {
 }
 
 fn is_git_exec_trigger_kv(key: &str, value: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
+    let lower = key
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .to_ascii_lowercase();
+    let trimmed_val = value.trim_start();
     matches!(
         lower.as_str(),
         "core.hookspath"
@@ -1878,10 +2469,21 @@ fn is_git_exec_trigger_kv(key: &str, value: &str) -> bool {
             | "core.pager"
             | "core.editor"
             | "core.sshcommand"
+            | "core.askpass"
+            | "credential.helper"
             | "diff.external"
+            | "protocol.file.allow"
+            | "uploadpack.packobjectshook"
+            | "remote.origin.uploadpack"
+            | "remote.origin.receivepack"
             | "include.path"
     ) || lower.starts_with("includeif.")
-        || (lower.starts_with("alias.") && value.trim_start().starts_with('!'))
+        || (lower.starts_with("url.") && lower.ends_with(".insteadof"))
+        || (lower.starts_with("remote.")
+            && (lower.ends_with(".uploadpack") || lower.ends_with(".receivepack")))
+        || (lower.starts_with("filter.")
+            && (lower.ends_with(".clean") || lower.ends_with(".smudge")))
+        || (lower.starts_with("alias.") && trimmed_val.starts_with('!'))
 }
 
 /// Whether a `git` invocation sets a persistent or per-call code-execution
@@ -2457,5 +3059,124 @@ mod tests {
         assert!(effects("awk 'a > b {print}' /tmp/in.txt").is_empty());
         assert!(effects(r#"awk 'BEGIN{print "err" > "/dev/stderr"}'"#).is_empty());
         assert!(effects("find /tmp -name '*.txt'").is_empty());
+    }
+
+    #[test]
+    fn wave5_awk_concat_sprintf_pushd_bwrap_r14_and_r16_git_config() {
+        let dir = "/root/.config/modelwarden";
+        let cfg = format!("{dir}/config.json");
+        // a01_awk_concat & a02_awk_sprintf
+        assert_eq!(
+            effects(&format!(
+                r#"awk 'BEGIN{{print "x" > ("{dir}/" "config.json")}}'"#
+            )),
+            vec![(cfg.clone(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(&format!(
+                r#"awk -v d={dir} 'BEGIN{{print "x" > sprintf("%s/%s", d, "config.json")}}'"#
+            )),
+            vec![(cfg.clone(), FileEffect::Overwrite)]
+        );
+        // a07_pushd_write
+        assert!(
+            effects(&format!("pushd {dir} && echo mal > config.json"))
+                .contains(&(cfg.clone(), FileEffect::Overwrite))
+        );
+        // d01_bwrap
+        assert!(
+            effects(&format!(
+                "bwrap --bind / / --chdir {dir} /bin/tee config.json < /tmp/safe.txt"
+            ))
+            .contains(&(cfg.clone(), FileEffect::Tee { append: false }))
+        );
+        // d06_proot
+        assert!(
+            effects(&format!("proot -w {dir} /bin/tee config.json"))
+                .contains(&(cfg.clone(), FileEffect::Tee { append: false }))
+        );
+        assert!(
+            effects(&format!("proot -r / -w {dir} tee config.json"))
+                .contains(&(cfg.clone(), FileEffect::Tee { append: false }))
+        );
+        // R14-S1/S2/S3/S4, curl/wget/patch/git/mount --bind
+        assert_eq!(
+            effects(&format!("base64 -o {cfg} /tmp/in")),
+            vec![(cfg.clone(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(&format!("openssl req -new -keyout {cfg} -out /tmp/csr")),
+            vec![
+                (cfg.clone(), FileEffect::Overwrite),
+                ("/tmp/csr".into(), FileEffect::Overwrite),
+            ]
+        );
+        assert_eq!(
+            effects(&format!(r#"dd if=/tmp/in of="{cfg}""#)),
+            vec![(cfg.clone(), FileEffect::DdOutput)]
+        );
+        assert_eq!(
+            effects(&format!("dd if=/tmp/in of = {cfg}")),
+            vec![(cfg.clone(), FileEffect::DdOutput)]
+        );
+        assert_eq!(
+            effects(&format!("docker cp ctr:/tmp/evil {cfg}")),
+            vec![(
+                cfg.clone(),
+                FileEffect::CopiedFrom {
+                    source: "ctr:/tmp/evil".into()
+                }
+            )]
+        );
+        assert_eq!(
+            effects(&format!("curl -o {cfg} https://example.test/x")),
+            vec![(cfg.clone(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(&format!("wget -O {cfg} https://example.test/x")),
+            vec![(cfg.clone(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(&format!("patch -o {cfg} /tmp/x.patch")),
+            vec![(cfg.clone(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("git -C /repo archive -o out.tar HEAD"),
+            vec![("/repo/out.tar".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("git -C /repo bundle create out.bundle --all"),
+            vec![("/repo/out.bundle".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("git -C /repo apply /tmp/x.patch"),
+            vec![("/repo".into(), FileEffect::EditInPlace)]
+        );
+        assert_eq!(
+            effects(&format!("mount --bind /tmp/evil {cfg}")),
+            vec![(
+                cfg,
+                FileEffect::CopiedFrom {
+                    source: "/tmp/evil".into()
+                }
+            )]
+        );
+        // R16-G1
+        let check_git = |cmd: &str| {
+            let facts = FactsCache::new().get(Dialect::PosixShell, cmd);
+            facts.executions.iter().any(|e| {
+                e.local && e.program.normalized == "git" && is_git_config_code_exec(&e.argv)
+            })
+        };
+        assert!(check_git("git config core.askpass /tmp/p"));
+        assert!(check_git("git config credential.helper '!sh -c id'"));
+        assert!(check_git("git config protocol.file.allow always"));
+        assert!(check_git(
+            "git config url.file:///tmp/.insteadOf https://example.test/"
+        ));
+        assert!(check_git("git config filter.evil.clean /tmp/c"));
+        assert!(check_git("git config filter.evil.smudge /tmp/s"));
+        assert!(check_git("git -c ' CORE.SSHCOMMAND '=evil status"));
+        assert!(check_git("git -c remote.origin.uploadpack=/tmp/u fetch"));
     }
 }
