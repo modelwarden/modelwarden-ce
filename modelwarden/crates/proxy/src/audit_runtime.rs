@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,49 @@ use mw_core::observability::error_monitoring::{
 };
 use mw_core::types::AuditEvent;
 
-type LoggerInitialization = OnceLock<Result<Arc<AuditLogger>, AuditError>>;
+const MAX_LOGGER_CACHE_ENTRIES: usize = 16;
+const MAX_LOGGER_CACHE_OVERFLOW_INFLIGHT: usize = 32;
+const MAX_INIT_WAITERS: usize = 128;
+const ACTIVATE_BACKOFF_BASE: Duration = Duration::from_secs(1);
+const ACTIVATE_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+struct LoggerInitialization {
+    result: OnceLock<Result<Arc<AuditLogger>, AuditError>>,
+    notify: tokio::sync::Notify,
+    waiters: AtomicUsize,
+}
+
+impl LoggerInitialization {
+    fn new() -> Self {
+        Self {
+            result: OnceLock::new(),
+            notify: tokio::sync::Notify::new(),
+            waiters: AtomicUsize::new(0),
+        }
+    }
+}
+
+struct NotifyOnDrop<'a>(&'a tokio::sync::Notify);
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum CacheLookup {
+    Hit(Result<Arc<AuditLogger>, AuditError>),
+    Initializing(Arc<LoggerInitialization>),
+    Miss,
+}
 
 /// Lightweight equality key for cached [`AuditLogger`] instances: compares
 /// only the audit, audit-chain, and redaction-key configuration without
@@ -91,6 +133,8 @@ struct IndexLifecycle {
     closed: bool,
     done: bool,
     failed: bool,
+    activate_failures: u32,
+    activate_retry_after: Option<Instant>,
 }
 struct PendingStart {
     invalidated: Arc<AtomicBool>,
@@ -370,12 +414,20 @@ fn publish_desired(
             state.retiring = Some(worker);
         }
     }
+    let changed_config = changed_directory
+        || state.enabled != enabled
+        || state.retention_days != retention_days
+        || state.logs_redact_keys != logs_redact_keys;
     state.directory = Some(directory);
     state.enabled = enabled;
     state.retention_days = retention_days;
     state.logs_redact_keys = logs_redact_keys;
     state.applied_epoch = epoch;
     state.failed = false;
+    if changed_config {
+        state.activate_failures = 0;
+        state.activate_retry_after = None;
+    }
     if let Some(worker) = state.worker.as_ref().filter(|worker| !worker.is_stopped()) {
         worker.set_retention_days(retention_days);
         // An equivalent key set changes nothing; another one rebuilds the
@@ -414,10 +466,23 @@ fn coordinator_loop(shared: Arc<LifecycleShared>) {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             while !state.dirty && !state.closed {
-                state = shared
-                    .changed
-                    .wait(state)
-                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(retry_at) = state.activate_retry_after {
+                    let now = Instant::now();
+                    if now >= retry_at {
+                        state.activate_retry_after = None;
+                        break;
+                    }
+                    let (next, _) = shared
+                        .changed
+                        .wait_timeout(state, retry_at - now)
+                        .unwrap_or_else(|error| error.into_inner());
+                    state = next;
+                } else {
+                    state = shared
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(|error| error.into_inner());
+                }
             }
             state.dirty = false;
             let retiring = state.retiring.take();
@@ -448,10 +513,14 @@ fn coordinator_loop(shared: Arc<LifecycleShared>) {
                 None // Wait for the already invoked latest observer to publish.
             } else if state.enabled
                 && state
+                    .activate_retry_after
+                    .is_none_or(|retry_at| Instant::now() >= retry_at)
+                && state
                     .worker
                     .as_ref()
                     .is_none_or(|worker| worker.is_stopped())
             {
+                state.activate_retry_after = None;
                 state.worker = None;
                 state.directory.clone().map(|directory| {
                     let invalidated = Arc::new(AtomicBool::new(false));
@@ -500,7 +569,7 @@ fn coordinator_loop(shared: Arc<LifecycleShared>) {
                         hook(worker.clone());
                     } // Outside all state locks.
                 }
-                let publish = {
+                let (publish, activate_failed) = {
                     let mut state = shared
                         .state
                         .lock()
@@ -516,21 +585,38 @@ fn coordinator_loop(shared: Arc<LifecycleShared>) {
                         // Before activation, so the first build uses them.
                         worker.set_logs_redact_keys(&state.logs_redact_keys);
                         state.worker = Some(worker.clone()); // Visible before arm, same short gate.
-                        if worker.activate().is_ok() {
-                            state.realized_epoch = state.applied_epoch;
-                            state.failed = false;
-                            shared.changed.notify_all();
-                            true
-                        } else {
-                            state.worker = None;
-                            state.failed = true;
-                            state.reaping = true;
-                            false
+                        match worker.activate() {
+                            Ok(()) => {
+                                state.activate_failures = 0;
+                                state.activate_retry_after = None;
+                                state.realized_epoch = state.applied_epoch;
+                                state.failed = false;
+                                shared.changed.notify_all();
+                                (true, false)
+                            }
+                            Err(error) => {
+                                state.activate_failures = state.activate_failures.saturating_add(1);
+                                let shift = state.activate_failures.saturating_sub(1).min(5);
+                                let backoff = ACTIVATE_BACKOFF_BASE
+                                    .saturating_mul(1u32 << shift)
+                                    .min(ACTIVATE_BACKOFF_MAX);
+                                state.activate_retry_after = Some(Instant::now() + backoff);
+                                tracing::warn!(
+                                    error_kind = ?error.kind(),
+                                    failures = state.activate_failures,
+                                    backoff_secs = backoff.as_secs(),
+                                    "derived audit index activation failed; backing off before retry"
+                                );
+                                state.worker = None;
+                                state.failed = true;
+                                state.reaping = true;
+                                (false, true)
+                            }
                         }
                     } else {
                         worker.request_stop();
                         state.reaping = true;
-                        false
+                        (false, false)
                     }
                 };
                 if !publish {
@@ -541,7 +627,12 @@ fn coordinator_loop(shared: Arc<LifecycleShared>) {
                         .unwrap_or_else(|error| error.into_inner());
                     state.reaping = false;
                     state.failed |= failed;
-                    state.dirty = true; // Reconcile latest desired, not the stale start.
+                    // On a current activate() failure, honor the bounded backoff
+                    // instead of hot-requeueing immediately; stale cancellations
+                    // still reconcile right away.
+                    if !activate_failed {
+                        state.dirty = true;
+                    }
                     shared.changed.notify_all();
                 }
             }
@@ -648,12 +739,12 @@ fn try_cached_logger(
     cache: &Mutex<LoggerCache>,
     authority: &LifecycleAuthority,
     config: &ModelWardenConfig,
-) -> Option<Result<Arc<AuditLogger>, AuditError>> {
-    let ready = {
+) -> CacheLookup {
+    let lookup = {
         let guard = match cache.lock() {
             Ok(guard) => guard,
             Err(_) => {
-                return Some(Err(AuditError::Io(
+                return CacheLookup::Hit(Err(AuditError::Io(
                     "audit logger cache lock poisoned".into(),
                 )));
             }
@@ -661,21 +752,23 @@ fn try_cached_logger(
         guard
             .iter()
             .find(|(key, _)| key.matches(config))
-            .and_then(|(_, entry)| match entry {
-                CachedLogger::Ready(logger) => Some(Ok(logger.clone())),
+            .map(|(_, entry)| match entry {
+                CachedLogger::Ready(logger) => CacheLookup::Hit(Ok(logger.clone())),
                 CachedLogger::Failed { error, retry_after } if Instant::now() < *retry_after => {
-                    Some(Err(error.clone()))
+                    CacheLookup::Hit(Err(error.clone()))
                 }
-                _ => None,
+                CachedLogger::Initializing(init) => CacheLookup::Initializing(init.clone()),
+                CachedLogger::Failed { .. } => CacheLookup::Miss,
             })
-    }?;
-    match ready {
-        Ok(logger) => {
+            .unwrap_or(CacheLookup::Miss)
+    };
+    match lookup {
+        CacheLookup::Hit(Ok(logger)) => {
             let index = current_index_for_snapshot(authority, config, true);
             logger.replace_index_worker(index);
-            Some(Ok(logger))
+            CacheLookup::Hit(Ok(logger))
         }
-        Err(err) => Some(Err(err)),
+        other => other,
     }
 }
 
@@ -770,7 +863,7 @@ fn shared_logger_with_key_initializer(
     key: AuditLoggerKey,
     initialize: impl FnOnce() -> Result<Arc<AuditLogger>, AuditError>,
 ) -> Result<Arc<AuditLogger>, AuditError> {
-    let initialization = {
+    let (initialization, is_initiator) = {
         let mut cache = cache
             .lock()
             .map_err(|_| AuditError::Io("audit logger cache lock poisoned".into()))?;
@@ -781,45 +874,63 @@ fn shared_logger_with_key_initializer(
                 CachedLogger::Failed { error, retry_after } if Instant::now() < *retry_after => {
                     return Err(error.clone());
                 }
-                CachedLogger::Initializing(initialization) => Some(initialization.clone()),
+                CachedLogger::Initializing(initialization) => (initialization.clone(), false),
                 _ => {
                     cache.remove(index);
-                    None
+                    let initialization = Arc::new(LoggerInitialization::new());
+                    cache.push_back((
+                        key.clone(),
+                        CachedLogger::Initializing(initialization.clone()),
+                    ));
+                    (initialization, true)
                 }
             }
         } else {
-            None
-        }
-        .unwrap_or_else(|| {
-            let initialization = Arc::new(OnceLock::new());
-            if cache.len() >= 16 {
-                cache.pop_front();
+            if cache.len() >= MAX_LOGGER_CACHE_ENTRIES {
+                // r27-aud-2: never evict in-flight Initializing entries; evict
+                // only the oldest settled entry so coalescing cannot break.
+                if let Some(evict_idx) = cache
+                    .iter()
+                    .position(|(_, entry)| !matches!(entry, CachedLogger::Initializing(_)))
+                {
+                    cache.remove(evict_idx);
+                } else if cache.len() >= MAX_LOGGER_CACHE_OVERFLOW_INFLIGHT {
+                    return Err(AuditError::Io(
+                        "audit logger initialization cache saturated".into(),
+                    ));
+                }
             }
+            let initialization = Arc::new(LoggerInitialization::new());
             cache.push_back((
                 key.clone(),
                 CachedLogger::Initializing(initialization.clone()),
             ));
-            initialization
-        })
+            (initialization, true)
+        }
     };
     // Cold key/file/chain work and same-key waits must not hold the global
     // cache mutex: an unrelated audit destination can be slow or unavailable.
-    let logger = initialization.get_or_init(initialize).clone();
-    let mut cache = cache
-        .lock()
-        .map_err(|_| AuditError::Io("audit logger cache lock poisoned".into()))?;
-    if let Some((_, slot)) = cache.iter_mut().find(|(cached_key, _)| *cached_key == key)
-        && matches!(slot, CachedLogger::Initializing(current) if Arc::ptr_eq(current, &initialization))
-    {
-        *slot = match &logger {
-            Ok(logger) => CachedLogger::Ready(logger.clone()),
-            Err(error) => CachedLogger::Failed {
-                error: error.clone(),
-                retry_after: Instant::now() + Duration::from_secs(1),
-            },
-        };
+    if is_initiator {
+        let _notify = NotifyOnDrop(&initialization.notify);
+        let result = initialization.result.get_or_init(initialize).clone();
+        let mut cache = cache
+            .lock()
+            .map_err(|_| AuditError::Io("audit logger cache lock poisoned".into()))?;
+        if let Some((_, slot)) = cache.iter_mut().find(|(cached_key, _)| *cached_key == key)
+            && matches!(slot, CachedLogger::Initializing(current) if Arc::ptr_eq(current, &initialization))
+        {
+            *slot = match &result {
+                Ok(logger) => CachedLogger::Ready(logger.clone()),
+                Err(error) => CachedLogger::Failed {
+                    error: error.clone(),
+                    retry_after: Instant::now() + Duration::from_secs(1),
+                },
+            };
+        }
+        result
+    } else {
+        initialization.result.get_or_init(initialize).clone()
     }
-    logger
 }
 
 /// Record an audit chain signing-key conflict with a fixed fingerprint. The
@@ -922,17 +1033,42 @@ async fn record_delivery_results(
     let result = async {
         let cache = LOGGERS.get_or_init(|| Mutex::new(VecDeque::new()));
         let authority = lifecycle_authority();
-        let logger = match try_cached_logger(cache, &authority, config) {
-            Some(ready) => ready?,
-            None => {
-                // Cold miss or in-flight init: clone only the tiny audit config
-                // subset, never the entire `ModelWardenConfig`.
-                let key = AuditLoggerKey::from_config(config);
-                tokio::task::spawn_blocking(move || shared_logger_for_key(cache, &authority, key))
+        let logger = loop {
+            match try_cached_logger(cache, &authority, config) {
+                CacheLookup::Hit(ready) => break ready?,
+                CacheLookup::Initializing(init) => {
+                    // r27-aud-2: coalesce async waiters via Notify instead of
+                    // consuming a spawn_blocking thread per concurrent event.
+                    if let Some(ready) = init.result.get() {
+                        break ready.clone()?;
+                    }
+                    let prev = init.waiters.fetch_add(1, Ordering::AcqRel);
+                    let _waiter_guard = WaiterGuard(&init.waiters);
+                    if prev >= MAX_INIT_WAITERS {
+                        return Err(AuditError::Io(
+                            "audit logger initialization waiters saturated".into(),
+                        ));
+                    }
+                    let notified = init.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if let Some(ready) = init.result.get() {
+                        break ready.clone()?;
+                    }
+                    notified.await;
+                }
+                CacheLookup::Miss => {
+                    // Cold miss: clone only the tiny audit config subset,
+                    // never the entire `ModelWardenConfig`.
+                    let key = AuditLoggerKey::from_config(config);
+                    break tokio::task::spawn_blocking(move || {
+                        shared_logger_for_key(cache, &authority, key)
+                    })
                     .await
                     .map_err(|_| {
                         AuditError::Io("audit logger initialization task failed".into())
-                    })??
+                    })??;
+                }
             }
         };
         if !logger.should_log(event) {
@@ -1127,6 +1263,63 @@ mod tests {
         );
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn logger_cache_never_evicts_inflight_initializing_entry() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+        let cache = Arc::new(Mutex::new(VecDeque::new()));
+        let mut inflight_cfg = ModelWardenConfig::default_valid();
+        inflight_cfg.audit.enabled = false;
+        inflight_cfg.audit.log_dir = "inflight-0".into();
+
+        let (entered, arrival) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let worker_cache = cache.clone();
+        let worker_cfg = inflight_cfg.clone();
+        let worker_starts = starts.clone();
+        let initiator = std::thread::spawn(move || {
+            shared_logger_with_initializer(&worker_cache, &worker_cfg, || {
+                worker_starts.fetch_add(1, Ordering::SeqCst);
+                entered.send(()).unwrap();
+                gate.recv().unwrap();
+                AuditLogger::try_new_with_baseline_chain(
+                    worker_cfg.audit.clone(),
+                    worker_cfg.audit_chain.clone(),
+                    Vec::new(),
+                )
+                .map(Arc::new)
+            })
+            .unwrap()
+        });
+        arrival.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Fill past MAX_LOGGER_CACHE_ENTRIES with distinct settled keys.
+        for i in 1..=MAX_LOGGER_CACHE_ENTRIES + 2 {
+            let mut other = inflight_cfg.clone();
+            other.audit.log_dir = format!("settled-{i}");
+            let _ = shared_logger_from_cache(&cache, &other).unwrap();
+        }
+
+        // The original in-flight entry must still be pinned in the cache.
+        {
+            let guard = cache.lock().unwrap();
+            let inflight_key = AuditLoggerKey::from_config(&inflight_cfg);
+            assert!(
+                guard
+                    .iter()
+                    .any(|(k, e)| *k == inflight_key && matches!(e, CachedLogger::Initializing(_))),
+                "in-flight Initializing entry must not be evicted at cache cap"
+            );
+        }
+
+        release.send(()).unwrap();
+        let _ = initiator.join().unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -2048,9 +2241,11 @@ mod tests {
         )
         .err()
         .expect("a FullEvent history chain must not load under a new key");
+        // The live writer registry pins the verifying key directly, so a
+        // mismatched key is proved and returns the mismatch marker.
         assert_eq!(
             history_writer.to_string(),
-            mw_core::audit_chain::CHAIN_KEY_MISMATCH_UNPROVEN_MARKER,
+            mw_core::audit_chain::CHAIN_KEY_MISMATCH_MARKER,
             "the writer reports the internal marker; the logger names the chain"
         );
     }

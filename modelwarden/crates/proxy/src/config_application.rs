@@ -487,6 +487,7 @@ pub(crate) async fn finish_config_publication(
         effective.proxy.tls.post_quantum_key_exchange,
         effective.proxy.egress_proxy.clone(),
     );
+    let mut listener_tls_ok = true;
     if let Some(dynamic_acceptor) = state.tls_acceptor_handle() {
         if effective.proxy.tls.enabled {
             match crate::tls_listener::build_tls_acceptor(&effective.proxy.tls).await {
@@ -498,9 +499,10 @@ pub(crate) async fn finish_config_publication(
                     );
                 }
                 Err(error) => {
+                    listener_tls_ok = false;
                     tracing::error!(
                         %error,
-                        "failed to rebuild live TLS acceptor on config update; keeping previous acceptor"
+                        "failed to rebuild live TLS acceptor on config update; keeping previous acceptor and config version"
                     );
                     state
                         .error_store
@@ -523,6 +525,7 @@ pub(crate) async fn finish_config_publication(
                 }
             }
         } else {
+            listener_tls_ok = false;
             tracing::error!(
                 "proxy.tls.enabled is now false while a TLS listener is active; restart required to disable TLS (running acceptor cannot downgrade to plaintext in place)"
             );
@@ -573,7 +576,10 @@ pub(crate) async fn finish_config_publication(
     state
         .session_judge_instructions
         .set_idle_ttl_secs(effective.judge.session_instructions_idle_ttl_secs);
-    state.config_version.fetch_add(1, Ordering::Relaxed);
+    // Do not advance when a dynamic TLS acceptor rebuild or disable failed.
+    if listener_tls_ok {
+        state.config_version.fetch_add(1, Ordering::Relaxed);
+    }
     // Multi-proxy peer config sync is Pro/Enterprise-only and inert in CE.
 }
 

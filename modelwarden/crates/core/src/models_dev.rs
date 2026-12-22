@@ -512,7 +512,7 @@ pub async fn import() -> Result<Catalog, ImportError> {
                 .with_connect_timeout(IMPORT_CONNECT_TIMEOUT)
                 .with_total_timeout(IMPORT_TOTAL_TIMEOUT),
         )
-        .map_err(|error| ImportError::Http(error.to_string()))?;
+        .map_err(|error| ImportError::Http(sanitize_import_error(&error.to_string())))?;
     let response = client
         .get(url)
         .send()
@@ -648,6 +648,18 @@ pub fn global_models_dev_catalog() -> &'static RwLock<Catalog> {
 /// ignored: catalog data is untrusted, so an absurd value never reaches a cost.
 pub const MAX_CATALOG_PRICE_PER_MILLION: f64 = 10_000.0;
 
+fn sanitize_import_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(256));
+    for ch in raw.chars().take(256) {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// The catalog's per-million USD prices for one model, when it lists usable
 /// ones: both finite, not negative and at most
 /// [`MAX_CATALOG_PRICE_PER_MILLION`]. A cache price outside that bound is
@@ -698,11 +710,16 @@ pub fn provider_id_for(provider: &crate::config::ProviderConfig) -> Option<Strin
 /// It affects availability, not safety (review #4873): a wrong value refuses or
 /// compacts a request early, or passes one the upstream then refuses. A dated import is required, and
 /// the value must be a positive integer within the import's validated bounds.
+fn is_valid_rfc3339_timestamp(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && chrono::DateTime::parse_from_rfc3339(trimmed).is_ok()
+}
+
 pub fn context_window_for(
     catalog: &Catalog,
     provider: &crate::config::ProviderConfig,
 ) -> Option<u64> {
-    if catalog.fetched_at.is_empty() {
+    if !is_valid_rfc3339_timestamp(&catalog.fetched_at) {
         return None;
     }
     let provider_id = provider_id_for(provider)?;
@@ -795,11 +812,15 @@ fn try_load(path: &Path) -> Result<Catalog, String> {
         .ok_or("missing providers payload")?;
     let (providers, _stats) = validate_catalog(providers_value)
         .map_err(|errors| format!("validation: {}", errors.join("; ")))?;
-    let fetched_at = envelope
+    let raw_fetched_at = envelope
         .get("fetched_at")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+        .map(str::trim)
+        .unwrap_or_default();
+    if !raw_fetched_at.is_empty() && !is_valid_rfc3339_timestamp(raw_fetched_at) {
+        return Err("invalid RFC3339 fetched_at timestamp".to_string());
+    }
+    let fetched_at = raw_fetched_at.to_string();
     let source = envelope
         .get("source")
         .and_then(Value::as_str)
@@ -919,13 +940,15 @@ fn extract_limit_field(raw: &Value, field: &str, stats: &mut DropStats) -> Optio
 
 fn extract_cost(raw: &Value, stats: &mut DropStats) -> Option<CostEntry> {
     let cost = raw.get("cost")?;
+    let in_price_range =
+        |price: f64| price.is_finite() && (0.0..=MAX_CATALOG_PRICE_PER_MILLION).contains(&price);
     let input = cost.get("input").and_then(Value::as_f64);
     let output = cost.get("output").and_then(Value::as_f64);
-    // A cache price that is not a finite number is dropped on its own; the
-    // input and output prices still stand.
+    // A cache price outside the finite non-negative cap is dropped on its own;
+    // the input and output prices still stand.
     let mut optional = |key: &str| {
         let value = cost.get(key)?;
-        let price = value.as_f64().filter(|price| price.is_finite());
+        let price = value.as_f64().filter(|price| in_price_range(*price));
         if price.is_none() {
             stats.malformed_fields += 1;
         }
@@ -948,14 +971,16 @@ fn extract_cost(raw: &Value, stats: &mut DropStats) -> Option<CostEntry> {
         }
     };
     match (input, output) {
-        (Some(input), Some(output)) if input.is_finite() && output.is_finite() => Some(CostEntry {
-            input,
-            output,
-            cache_read,
-            cache_write,
-            tiers,
-            tiers_unusable_above,
-        }),
+        (Some(input), Some(output)) if in_price_range(input) && in_price_range(output) => {
+            Some(CostEntry {
+                input,
+                output,
+                cache_read,
+                cache_write,
+                tiers,
+                tiers_unusable_above,
+            })
+        }
         _ => {
             stats.malformed_fields += 1;
             None
@@ -2043,5 +2068,50 @@ mod tests {
         assert!(!key_allowed("deepseek/deepseek-v4-pro", false));
         assert!(!key_allowed("/leading", true));
         assert!(!key_allowed("~leading", true));
+    }
+
+    #[test]
+    fn r75_b1_b2_fetched_at_cost_bounds_and_error_sanitization() {
+        // R75-B1: invalid RFC3339 fetched_at fails hydration and context_window_for.
+        let dir = temp_dir("bad-fetched-at");
+        let bad_path = dir.join(FILE_NAME);
+        let bad_json = json!({
+            "schema_version": SCHEMA_VERSION,
+            "source": MODELS_DEV_URL,
+            "fetched_at": "not-a-timestamp",
+            "providers": {"google": {"models": {"gemini-3.8-flash": {"context": 128000}}}}
+        });
+        write_fixture(&bad_path, &serde_json::to_vec(&bad_json).unwrap());
+        assert!(load_from_path(&bad_path).is_empty());
+
+        let spoofed: Catalog = serde_json::from_value(bad_json).unwrap();
+        let binding = crate::config::ProviderConfig {
+            endpoint: "https://generativelanguage.googleapis.com/v1beta".into(),
+            model: "gemini-3.8-flash".into(),
+            ..Default::default()
+        };
+        assert_eq!(context_window_for(&spoofed, &binding), None);
+
+        // R75-B2: base and cache prices are range-bounded consistently with tiers.
+        let cost_fixture = json!({
+            "p": {"models": {
+                "neg-base": {"cost": {"input": -1.0, "output": 1.0}},
+                "huge-base": {"cost": {"input": MAX_CATALOG_PRICE_PER_MILLION + 1.0, "output": 1.0}},
+                "bad-cache": {"cost": {"input": 1.0, "output": 2.0, "cache_read": -0.5, "cache_write": MAX_CATALOG_PRICE_PER_MILLION + 1.0}}
+            }}
+        });
+        let (providers, stats) = validate_json(&cost_fixture).expect("field drops survive");
+        assert_eq!(providers["p"].models["neg-base"].cost, None);
+        assert_eq!(providers["p"].models["huge-base"].cost, None);
+        let ok_base = providers["p"].models["bad-cache"].cost.unwrap();
+        assert_eq!((ok_base.input, ok_base.output), (1.0, 2.0));
+        assert_eq!((ok_base.cache_read, ok_base.cache_write), (None, None));
+        assert_eq!(stats.malformed_fields, 4);
+
+        let sanitized = sanitize_import_error(&format!("err\r\n\t\x1b{}", "a".repeat(400)));
+        assert!(
+            !sanitized.contains('\n') && !sanitized.contains('\r') && !sanitized.contains('\x1b')
+        );
+        assert!(sanitized.chars().count() <= 256);
     }
 }

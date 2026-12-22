@@ -205,10 +205,16 @@ async fn run_independent_judge_completion_audit(
     state
         .session_judge_instructions
         .set_idle_ttl_secs(config.judge.session_instructions_idle_ttl_secs);
-    let session_judge_instructions = state.session_judge_instructions.resolve_for_judge(
+    let session_judge_instructions = match state.session_judge_instructions.try_resolve_for_judge(
         &judge_instructions_scope,
         u64::try_from(crate::response::current_unix_time()).unwrap_or(0),
-    );
+    ) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to resolve session judge instructions for stop audit");
+            None
+        }
+    };
 
     let judge_context = JudgeContext {
         recent_messages,

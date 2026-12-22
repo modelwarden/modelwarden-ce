@@ -167,8 +167,14 @@ impl ConfigWatcher {
     /// Seed all config-file baseline properties from the admitted startup
     /// snapshot. A path observation taken later cannot establish admission.
     async fn seed_baseline(&mut self, admitted: std::io::Result<ProtectedSnapshot>) {
-        if let Ok(snapshot) = admitted.as_ref() {
+        let baseline_parsed = if let Ok(snapshot) = admitted.as_ref() {
             self.last_applied_hash = mw_content_hash(snapshot.bytes.as_slice());
+            serde_json::from_slice::<ModelWardenConfig>(snapshot.bytes.as_slice()).is_ok()
+        } else {
+            false
+        };
+        if !baseline_parsed {
+            self.force_config_reconciliation = true;
         }
         self.config_missing_reported = false;
         *self.invalid_episode_recorded.lock().unwrap() = None;
@@ -177,12 +183,14 @@ impl ConfigWatcher {
         *self.rejected.lock().unwrap() = None;
         self.reported_credential_failure = None;
         // The baseline pass completed, so the watcher is live and the file it
-        // hashed is the applied configuration.
+        // hashed is published as applied only when it parsed cleanly.
         if let Some(status) = &self.status
             && let Ok(mut status) = status.lock()
         {
             status.set_watcher_running(true);
-            status.publish_applied(self.last_applied_hash.clone());
+            if baseline_parsed {
+                status.publish_applied(self.last_applied_hash.clone());
+            }
         }
 
         let protected = {
@@ -834,12 +842,12 @@ impl ConfigWatcher {
         let Some(entry) = self.protected.get(&self.config_path) else {
             return true;
         };
-        if !entry.present {
-            return true;
-        }
+        // Retain the last trusted policy fingerprint across transient config
+        // absences (r27-cfg-4) so deletion+recreation with weaker owner/mode
+        // cannot silently re-baseline.
         match entry.policy_fingerprint {
             Some(fingerprint) => fingerprint == snapshot.policy_fingerprint,
-            _ => true,
+            None => true,
         }
     }
 
@@ -1141,7 +1149,16 @@ impl ConfigWatcher {
                 *episode = Some((hash.to_string(), false));
                 true
             }
-            Some((recorded_hash, _)) if recorded_hash != hash => {
+            Some((recorded_hash, false)) if recorded_hash != hash => {
+                // r27-cfg-3: a writer rotating distinct invalid hashes every
+                // cycle must not starve invalid-config recording indefinitely.
+                // Record immediately when an unrecorded invalid episode is
+                // superseded by another invalid hash; keep `recorded = false`
+                // until a hash settles or is recorded again.
+                *episode = Some((hash.to_string(), false));
+                false
+            }
+            Some((recorded_hash, true)) if recorded_hash != hash => {
                 *episode = Some((hash.to_string(), false));
                 true
             }
@@ -1237,9 +1254,11 @@ impl ConfigWatcher {
                         let was_present = entry.present;
                         entry.present = false;
                         entry.content_hash = None;
-                        entry.identity = None;
-                        entry.security_fingerprint = None;
-                        entry.policy_fingerprint = None;
+                        if !is_config_file {
+                            entry.identity = None;
+                            entry.security_fingerprint = None;
+                            entry.policy_fingerprint = None;
+                        }
                         entry.metadata_alerted = false;
                         entry.content_alerted = false;
                         if was_present && !is_config_file {
@@ -1261,6 +1280,7 @@ impl ConfigWatcher {
                         }
                     }
                     Ok(snapshot) => {
+                        let was_absent = !entry.present;
                         entry.present = true;
                         let mut pending = Pending::None;
                         let hash = crate::auth::sha256_hex(&snapshot.bytes);
@@ -1275,6 +1295,16 @@ impl ConfigWatcher {
                         let security_changed = entry
                             .security_fingerprint
                             .is_some_and(|previous| previous != snapshot.fingerprint);
+                        let policy_changed = entry
+                            .policy_fingerprint
+                            .is_some_and(|previous| previous != snapshot.policy_fingerprint);
+                        if is_config_file && was_absent && (policy_changed || identity_changed) {
+                            tracing::warn!(
+                                policy_changed,
+                                identity_changed,
+                                "config file reappeared after absence; checking retained policy baseline"
+                            );
+                        }
                         let expected_write =
                             (content_changed || identity_changed || security_changed)
                                 && mw_core::sensitive_file::is_expected_write(
@@ -1301,14 +1331,25 @@ impl ConfigWatcher {
                             // Only the content pass may acknowledge publication.
                             // It may still be pending or may have completed
                             // between this pass and the preceding content scan.
-                        } else if security_changed || (!is_config_file && identity_changed) {
+                        } else if security_changed
+                            || (is_config_file && was_absent && policy_changed)
+                            || (!is_config_file && identity_changed)
+                        {
                             if !entry.metadata_alerted {
-                                pending = Pending::Metadata(
-                                    "opened object identity or security metadata changed".into(),
-                                );
+                                pending = Pending::Metadata(if is_config_file && was_absent {
+                                    "config file recreated with changed owner/access policy after absence".into()
+                                } else {
+                                    "opened object identity or security metadata changed".into()
+                                });
                                 entry.metadata_alerted = true;
                             }
-                        } else {
+                        } else if !(is_config_file
+                            && mw_core::sensitive_file::tracked_write_needs_observation(path))
+                        {
+                            // Keep an active metadata alert latched until the
+                            // content pass observes and retires any pending or
+                            // rolled-back tracked write, so consuming that same
+                            // stale receipt does not emit a duplicate alert.
                             entry.metadata_alerted = false;
                         }
                         if !is_config_file && !expected_write {
@@ -1729,16 +1770,42 @@ pub(crate) fn file_watcher_security_posture_refusals(
     {
         push("loop_prevention.behavioral.enabled".to_owned());
     }
+    let baseline_enforcement_map: std::collections::BTreeMap<String, EnforcementLevel> = baseline
+        .path_policy
+        .overrides
+        .iter()
+        .map(|(path, ov)| (path.clone(), ov.enforcement))
+        .collect();
+    let candidate_enforcement_map: std::collections::BTreeMap<String, EnforcementLevel> = candidate
+        .path_policy
+        .overrides
+        .iter()
+        .map(|(path, ov)| (path.clone(), ov.enforcement))
+        .collect();
+    let baseline_override_downgraded = baseline.path_policy.overrides.iter().any(|(path, prev)| {
+        if prev.enforcement == EnforcementLevel::Warn {
+            return false;
+        }
+        let effective_candidate =
+            mw_core::policy_rules::resolve_longest_prefix(path, &candidate_enforcement_map)
+                .map(|(_, level)| *level)
+                .unwrap_or(candidate.enforcement);
+        effective_candidate == EnforcementLevel::Warn
+    });
+    let candidate_override_downgraded = candidate.path_policy.overrides.iter().any(|(path, ov)| {
+        if ov.enforcement != EnforcementLevel::Warn {
+            return false;
+        }
+        let effective_baseline =
+            mw_core::policy_rules::resolve_longest_prefix(path, &baseline_enforcement_map)
+                .map(|(_, level)| *level)
+                .unwrap_or(baseline.enforcement);
+        effective_baseline != EnforcementLevel::Warn
+    });
     if (baseline.enforcement != EnforcementLevel::Warn
         && candidate.enforcement == EnforcementLevel::Warn)
-        || candidate.path_policy.overrides.iter().any(|(path, ov)| {
-            ov.enforcement == EnforcementLevel::Warn
-                && baseline
-                    .path_policy
-                    .overrides
-                    .get(path)
-                    .is_none_or(|prev| prev.enforcement != EnforcementLevel::Warn)
-        })
+        || candidate_override_downgraded
+        || baseline_override_downgraded
     {
         push("enforcement".to_owned());
     }
@@ -6038,10 +6105,40 @@ mod tests {
             "{refused:?}"
         );
 
-        let mut disabled_base = base.clone();
+        let mut disabled_base = ModelWardenConfig::default_valid();
         disabled_base.proxy.tls.enabled = false;
         let mut enabling = disabled_base.clone();
         enabling.proxy.tls.enabled = true;
         assert!(file_watcher_security_posture_refusals(&disabled_base, &enabling).is_empty());
+    }
+
+    #[test]
+    fn removed_deny_path_override_under_global_warn_is_refused() {
+        use mw_core::config::{EnforcementLevel, PathPolicyOverride};
+        let mut base = ModelWardenConfig::default_valid();
+        base.enforcement = EnforcementLevel::Warn;
+        base.path_policy.overrides.insert(
+            "/sensitive".into(),
+            PathPolicyOverride {
+                enforcement: EnforcementLevel::Deny,
+                min_tool_tier: None,
+                require_judge: None,
+            },
+        );
+        let mut removed = base.clone();
+        removed.path_policy.overrides.clear();
+        let refused = file_watcher_security_posture_refusals(&base, &removed);
+        assert!(
+            refused.contains(&"enforcement".to_owned()),
+            "removing a stricter path override under global warn must be refused: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn rotating_distinct_invalid_hashes_cannot_starve_episode_recording() {
+        let (watcher, _path) = watcher_for("rotate-invalid", ModelWardenConfig::default_valid());
+        assert!(watcher.step_invalid_episode("hash-1"));
+        assert!(!watcher.step_invalid_episode("hash-2"));
+        assert!(!watcher.step_invalid_episode("hash-3"));
     }
 }

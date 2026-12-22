@@ -231,8 +231,18 @@ pub(crate) async fn handle_hook_session_goal(
     }
     match action {
         "clear" => {
-            let cleared = state.session_goals.clear_explicit(&req.client, &session_id);
-            Json(json!({ "ok": true, "cleared": cleared })).into_response()
+            let scope = crate::session_goal::SessionGoalStore::scope_key(&req.client, &session_id);
+            match state.session_goals.try_clear_scope(&scope) {
+                Ok(cleared) => Json(json!({ "ok": true, "cleared": cleared })).into_response(),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to clear session goal");
+                    refused(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "goal_store_unavailable",
+                        "session goal store could not be updated",
+                    )
+                }
+            }
         }
         "set" => {
             let Some(goal) = req.goal.as_deref().filter(|g| !g.trim().is_empty()) else {
@@ -243,11 +253,24 @@ pub(crate) async fn handle_hook_session_goal(
                 );
             };
             let config = state.config.read().await.clone();
-            let stored =
-                state
-                    .session_goals
-                    .set_explicit(&req.client, &session_id, goal, &config, now());
-            Json(json!({ "ok": stored.is_some(), "pinned": stored.is_some() })).into_response()
+            match state.session_goals.try_set_explicit(
+                &req.client,
+                &session_id,
+                goal,
+                &config,
+                now(),
+            ) {
+                Ok(stored) => Json(json!({ "ok": stored.is_some(), "pinned": stored.is_some() }))
+                    .into_response(),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to persist session goal");
+                    refused(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "goal_store_unavailable",
+                        "session goal store could not be updated",
+                    )
+                }
+            }
         }
         _ => refused(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -355,8 +378,18 @@ pub(crate) async fn handle_hook_session_goal_delete(
         );
     }
     let session_id = super::client_session_id(&req.client, &req.session_id);
-    let cleared = state.session_goals.clear_explicit(&req.client, &session_id);
-    Json(json!({ "ok": true, "cleared": cleared })).into_response()
+    let scope = crate::session_goal::SessionGoalStore::scope_key(&req.client, &session_id);
+    match state.session_goals.try_clear_scope(&scope) {
+        Ok(cleared) => Json(json!({ "ok": true, "cleared": cleared })).into_response(),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to clear session goal");
+            refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "goal_store_unavailable",
+                "session goal store could not be updated",
+            )
+        }
+    }
 }
 
 #[cfg(test)]

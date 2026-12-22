@@ -692,7 +692,7 @@ impl SessionGoalStore {
 
     /// Use the same session identity for passive observations, judge requests,
     /// and completion markers, regardless of the wire format or chosen backend.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn observe_proxy_turn(
         &self,
         explicit_session: bool,

@@ -65,7 +65,7 @@ static SECRET_FIELD_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word)\s*[=:]\s*)(\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"']+)"#,
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|[a-z0-9_.-]*pass\b|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word)\s*[=:]\s*)(\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"']+)"#,
     ))
     .expect("static secret field rule")
 });
@@ -77,10 +77,31 @@ static SECRET_FIELD_RULE_KEEP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word)\s*[=:]\s*)(\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|[a-z0-9_.-]*pass\b|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word)\s*[=:]\s*)(\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
     ))
     .expect("static secret field keep rule")
 });
+
+/// Skip telemetry keys and non-secret words ending in `pass` (e.g. `bypass`,
+/// `compass`, `render_pass`) matched only via the `pass\b` branch of
+/// [`SECRET_FIELD_RULE`], without altering any other sensitive stem.
+fn should_skip_secret_field_key(key: &str) -> bool {
+    if crate::secret_corpus::is_telemetry_key(key) {
+        return true;
+    }
+    let lower = key.to_ascii_lowercase();
+    lower.ends_with("pass")
+        && !["token", "password", "passwd", "secret", "credential"]
+            .iter()
+            .any(|stem| lower.contains(stem))
+        && !lower.contains("api_key")
+        && !lower.contains("api-key")
+        && !lower.contains("apikey")
+        && !lower.contains("access_key")
+        && !lower.contains("access-key")
+        && !lower.contains("accesskey")
+        && !crate::secret_corpus::is_sensitive_pass_key(key)
+}
 
 /// Secret-named CLI flags (`--password ...`, `--token ...`), anchored at
 /// `credential_start!()` or `--`.
@@ -164,7 +185,7 @@ static FAST_CONTENT_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
         r"github_pat_|gh[pousr]_|glpat-|AIza|xox[abprse]-|xoxe\.|xapp-|dckr_pat_|AGE-SECRET-KEY-1|hf_|npm_|pypi-|eyJ",
         r"\$argon2|\$2[aby]\$",
         r"(?i)(?:bearer|basic)",
-        r"(?i)(?:token|password|passwd|passphrase|pass[ \t]+word|secret|api[_ \t-]?key|access[_ \t-]?key|secret[_ \t-]?key|private[_ \t-]?key|signing[_ \t-]?key|encryption[_ \t-]?key|master[_ \t-]?key|credential|authorization|cookie|privatekey|hmac[_-]?key|hmackey|admin[_-]?bearer)",
+        r"(?i)(?:token|password|passwd|passphrase|pass\b|pass[ \t]+word|secret|api[_ \t-]?key|access[_ \t-]?key|secret[_ \t-]?key|private[_ \t-]?key|signing[_ \t-]?key|encryption[_ \t-]?key|master[_ \t-]?key|credential|authorization|cookie|privatekey|hmac[_-]?key|hmackey|admin[_-]?bearer)",
         r"://[^\s/]+@",
         r"(?i)(?:https?|wss?|ftp|ftps|smtps?):(?:\\|/\\|\\/)[^\s/]*@",
         r"//[^\s/\\:@]*:[^\s/\\]+@",
@@ -976,6 +997,17 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
     );
     // 2. Canonical secret tokens & password hashes (with zero-width normalization).
     let text = mask_canonical_tokens_and_hashes(&text);
+    let built_in = RedactionContext::new(&[]);
+    // 2b. Obfuscated headers/fields/PEM/cookies/URLs/queries with interleaved
+    // ANSI CSI/OSC, `\x08` backspace, `\0`, or zero-width characters (R13-02).
+    // Run BEFORE raw field rules so `;`/whitespace/quotes inside ANSI
+    // sequences (e.g. `\x1b[1;31m`, `\x1b[38;5;196m`) cannot split a secret
+    // value and leave the tail unmasked.
+    let text = if has_zw {
+        mask_obfuscated_spans(&text, &built_in, operators)
+    } else {
+        text
+    };
     // 3. Explicit Authorization header (`Authorization: Bearer <val>` / `Basic <val>`).
     let text = AUTH_HEADER_RULE
         .replace_all(&text, |caps: &regex::Captures<'_>| {
@@ -1043,7 +1075,6 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
             format!("{}{masked}", &caps[1])
         })
         .into_owned();
-    let built_in = RedactionContext::new(&[]);
     // A field under a quoted name, at any depth of JSON escaping (R3-names,
     // review #27158), by the one predicate every path uses.
     let text = match quoted_fields::mask_quoted_fields(&text, &built_in, operators) {
@@ -1086,7 +1117,7 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
                 let prefix = &caps[1];
                 let key = &caps[2];
                 let raw_val = &caps[3];
-                if crate::secret_corpus::is_telemetry_key(key) {
+                if should_skip_secret_field_key(key) {
                     return caps[0].to_owned();
                 }
                 let (open, inner, _, single_quoted) = split_value_quotes(raw_val);
@@ -1273,18 +1304,11 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
         })
         .into_owned();
     // 9. Cookie headers: whole line on Zero-Leak sinks; per-pair on Judge surfaces.
-    let text = match operators {
+    match operators {
         Operators::Mask => COOKIE_LINE_RULE
             .replace_all(&text, "${1}<redacted>")
             .into_owned(),
         Operators::Keep => mask_cookie_pairs_keep(&text).into_owned(),
-    };
-    // 10. Obfuscated headers/fields/PEM/cookies/URLs/queries with interleaved
-    // ANSI CSI/OSC, `\x08` backspace, `\0`, or zero-width characters (#30182).
-    if has_zw {
-        mask_obfuscated_spans(&text, &built_in, operators)
-    } else {
-        text
     }
 }
 
@@ -1339,7 +1363,7 @@ fn mask_obfuscated_spans(text: &str, context: &RedactionContext, operators: Oper
             let (Some(key_m), Some(val_m)) = (caps.get(2), caps.get(3)) else {
                 continue;
             };
-            if crate::secret_corpus::is_telemetry_key(key_m.as_str()) {
+            if should_skip_secret_field_key(key_m.as_str()) {
                 continue;
             }
             let (_, inner, _, single_quoted) = split_value_quotes(val_m.as_str());
@@ -1523,7 +1547,7 @@ fn mask_homoglyph_secret_fields(text: &str, operators: Operators) -> String {
             continue;
         };
         let key = key_m.as_str();
-        if crate::secret_corpus::is_telemetry_key(key) {
+        if should_skip_secret_field_key(key) {
             continue;
         }
         let orig_k_start = starts[key_m.start()];
@@ -5486,5 +5510,51 @@ mod tests {
         }
         assert_eq!(redact_text("max tokens: 4096"), "max tokens: 4096");
         assert_eq!(redact_text("token count: 12"), "token count: 12");
+    }
+
+    #[test]
+    fn r13_01_terminal_pass_keys_and_r13_02_ansi_interleaved_secrets() {
+        let secret = "fx91c2d9e4b7z8q3";
+        for input in [
+            format!("DB_PASS={secret}"),
+            format!("dbPass={secret}"),
+            format!("smtp-pass: {secret}"),
+            format!("pass={secret}"),
+            format!(r#"{{"DB_PASS":"{secret}"}}"#),
+            format!(r#"{{"dbPass":"{secret}"}}"#),
+            format!("DB_PASS=abc\x1b[1;31m{secret}\x1b[0m"),
+            format!("DB\x1b[38;5;196m_PASS\x1b[0m={secret}"),
+            format!("DB_PASS=abc\x1b]0;title\x07{secret}\x1b[0m"),
+            format!("DB_PASS=abc\x1b]0;title\x1b\\{secret}"),
+            format!("AWS_SECRET_ACCESS_KEY=abc\x1b[1;31m{secret}\x1b[0m"),
+        ] {
+            let out = redact_text(&input);
+            assert!(
+                !out.contains(secret),
+                "leaked secret in {input:?} -> {out:?}"
+            );
+            assert_eq!(redact_text(&out), out, "not idempotent for {input:?}");
+        }
+        for benign in [
+            "passport=US12345",
+            "passage=long_text",
+            "pass_count=3",
+            "bypass=true",
+            "compass=north",
+            "surpass=1",
+            "trespass=0",
+            "pass_rate=99",
+            "passed=true",
+            "passing=true",
+            "pass_through=1",
+            "passthrough=1",
+            "render_pass=shadow",
+        ] {
+            assert_eq!(redact_text(benign), benign, "false positive on {benign}");
+        }
+        assert_eq!(
+            redact_text("\x1b[32mstatus=ok\x1b[0m"),
+            "\x1b[32mstatus=ok\x1b[0m"
+        );
     }
 }

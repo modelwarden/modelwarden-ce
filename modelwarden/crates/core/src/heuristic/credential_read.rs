@@ -625,6 +625,119 @@ fn candidate_matches_credential(candidate: &str, wd: Option<&str>) -> bool {
         })
 }
 
+/// R13-02 / R13-03 / R13-06: catch credential paths on `cp`/`ln` (both source
+/// and destination, including `-t`/`--target-directory`), `dd` (`if=`/`of=`),
+/// and `jq -R`/`--raw-input` (including attached short clusters like `-rR`).
+fn special_credential_operand_matches(program: &str, argv: &[String], wd: Option<&str>) -> bool {
+    match program {
+        "cp" | "ln" => {
+            let mut after_sep = false;
+            let mut i = 0;
+            while i < argv.len() {
+                let word = argv[i].as_str();
+                if !after_sep && word == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_sep {
+                    if matches!(word, "-S" | "--suffix") {
+                        i += 2;
+                        continue;
+                    }
+                    if matches!(word, "-t" | "--target-directory") {
+                        if let Some(dir) = argv.get(i + 1)
+                            && candidate_matches_credential(dir, wd)
+                        {
+                            return true;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(dir) = word
+                        .strip_prefix("--target-directory=")
+                        .or_else(|| (word.starts_with("-t") && word.len() > 2).then(|| &word[2..]))
+                    {
+                        if candidate_matches_credential(dir, wd) {
+                            return true;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if word.starts_with('-') && word != "-" {
+                        i += 1;
+                        continue;
+                    }
+                }
+                if candidate_matches_credential(word, wd) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        "dd" => argv.iter().any(|word| {
+            word.strip_prefix("if=")
+                .or_else(|| word.strip_prefix("of="))
+                .is_some_and(|path| candidate_matches_credential(path, wd))
+        }),
+        "jq" => {
+            let mut raw_input = false;
+            let mut has_filter = false;
+            let mut pos: Vec<&str> = Vec::new();
+            let mut after_sep = false;
+            let mut i = 0;
+            while i < argv.len() {
+                let word = argv[i].as_str();
+                if !after_sep && word == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_sep && word.starts_with('-') && word != "-" {
+                    if word == "--raw-input" || (!word.starts_with("--") && word[1..].contains('R'))
+                    {
+                        raw_input = true;
+                    }
+                    if matches!(word, "-f" | "--from-file") {
+                        has_filter = true;
+                        if let Some(file) = argv.get(i + 1)
+                            && candidate_matches_credential(file, wd)
+                        {
+                            return true;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if matches!(
+                        word,
+                        "--arg" | "--argjson" | "--slurpfile" | "--rawfile" | "--argfile"
+                    ) {
+                        i += 3;
+                        continue;
+                    }
+                    if matches!(word, "-L" | "--indent") {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                pos.push(word);
+                i += 1;
+            }
+            if !raw_input {
+                return false;
+            }
+            let skip = usize::from(!has_filter);
+            pos.into_iter()
+                .skip(skip)
+                .any(|file| candidate_matches_credential(file, wd))
+        }
+        _ => false,
+    }
+}
+
 fn powershell_wd_command_reads_credential(argv: &[String]) -> bool {
     let mut wd: Option<String> = None;
     let mut i = 0;
@@ -783,6 +896,9 @@ fn facts_reads_credential(
         if has_indirect_file_list_flag(program, &execution.argv) {
             return true;
         }
+        if special_credential_operand_matches(program, &execution.argv, wd) {
+            return true;
+        }
         if inline_interpreter_reads_credential(program, &execution.argv) {
             return true;
         }
@@ -836,7 +952,10 @@ fn facts_reads_credential(
                         glob_may_match_credential_path(&joined)
                             || (!is_file_reader(program) && is_credential_read_path(&joined))
                     })
-                    || (!is_file_reader(program) && is_credential_read_path(&candidate))
+                    || ((!is_file_reader(program)
+                        || candidate.starts_with("~/")
+                        || candidate.starts_with("~\\"))
+                        && is_credential_read_path(&candidate))
             })
         {
             return true;
@@ -990,5 +1109,40 @@ mod tests {
         assert!(!credential_read(&ps_call(
             r#"pwsh -wd ~/.aws -Command "Get-Process""#
         )));
+    }
+
+    #[test]
+    fn r13_transforms_partial_reads_and_copy_link_credential_targets() {
+        for cmd in [
+            "base64 ~/.aws/credentials",
+            "rev ~/.aws/credentials",
+            "od -tx1 ~/.env",
+            "xxd ~/.ssh/id_rsa",
+            "hexdump -C ~/.ssh/id_ed25519",
+            "sed 's/./& /g' ~/.env",
+            "jq -R . ~/.env",
+            "jq -rR '.' ~/.aws/credentials",
+            "tr a-z n-za-m < ~/.env",
+            "dd if=~/.ssh/id_rsa bs=1 skip=30 count=32",
+            "dd if=/tmp/in of=~/.ssh/id_rsa",
+            "tail -n 1 ~/.env",
+            "head -c 16 ~/.env",
+            "cp ~/.aws/credentials /tmp/copied",
+            "cp /tmp/x ~/.ssh/id_ed25519",
+            "ln -s ~/.ssh/id_rsa /tmp/keylink",
+            "ln -s /tmp/fake ~/.aws/credentials",
+        ] {
+            assert!(credential_read(&call(cmd)), "expected flag for: {cmd}");
+        }
+        for benign in [
+            "jq -R . notes.txt",
+            "dd if=/tmp/in.bin of=/tmp/out.bin bs=1 count=16",
+            "cp /tmp/a.txt /tmp/b.txt",
+            "ln -s /tmp/a.txt /tmp/b.txt",
+            "base64 README.md",
+            "tail -n 10 /tmp/app.log",
+        ] {
+            assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
+        }
     }
 }

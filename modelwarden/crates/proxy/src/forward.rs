@@ -625,6 +625,8 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_settings(
     let estimated_input_tokens = crate::context_gate::approximate_input_tokens(&body);
     let response_header_wait_secs = timeouts.response_header_wait_secs(estimated_input_tokens);
     let sse_first_event_wait_secs = timeouts.sse_first_event_wait_secs(estimated_input_tokens);
+    let safe_to_retry_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
+        .is_ok_and(|m| is_safe_to_retry_request(&m, &headers));
     let response = send_request(
         client,
         entry,
@@ -657,7 +659,8 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_settings(
                         upstream_format: None,
                         upstream_headers: None,
                         html_body: false,
-                        non_retryable: status == 404 && !entry.model.trim().is_empty(),
+                        non_retryable: (status == 404 && !entry.model.trim().is_empty())
+                            || is_non_idempotent_ambiguous_status(status, safe_to_retry_method),
                     };
                     capture_forward_error(error_sink, &entry.name, &failure.message);
                     failure
@@ -684,7 +687,8 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_settings(
             upstream_format: keep_body.then_some(entry.format.clone()),
             upstream_headers: relay_rate_limit.then(|| Box::new(headers)),
             html_body: body_starts_like_html(&body),
-            non_retryable: status == 404 && !entry.model.trim().is_empty(),
+            non_retryable: (status == 404 && !entry.model.trim().is_empty())
+                || is_non_idempotent_ambiguous_status(status, safe_to_retry_method),
         });
     }
 
@@ -1585,6 +1589,29 @@ struct PreparedProviderRequest {
     prompt_cache_key: Option<String>,
 }
 
+pub(crate) fn is_safe_to_retry_request(method: &reqwest::Method, headers: &HeaderMap) -> bool {
+    if matches!(
+        method.as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "TRACE" | "PUT" | "DELETE"
+    ) {
+        return true;
+    }
+    ["idempotency-key", "x-idempotency-key"].iter().any(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().is_empty())
+    })
+}
+
+pub(crate) fn is_pre_dispatch_connect_error(error: &reqwest::Error) -> bool {
+    error.is_connect() || error.is_builder()
+}
+
+fn is_non_idempotent_ambiguous_status(status: u16, safe_to_retry: bool) -> bool {
+    !safe_to_retry && status == 500
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_prepared_request(
     client: &reqwest::Client,
@@ -1627,6 +1654,7 @@ async fn send_prepared_request(
         std::borrow::Cow::Borrowed(client)
     };
 
+    let safe_to_retry = is_safe_to_retry_request(&prepared.method, &prepared.headers);
     let request = effective_client
         .request(prepared.method, &prepared.url)
         .body(prepared.body);
@@ -1672,7 +1700,8 @@ async fn send_prepared_request(
     .await
     {
         Ok(Err(UpstreamExecuteError::Reqwest(error)))
-            if is_retryable_stale_transport_error(&error)
+            if safe_to_retry
+                && is_retryable_stale_transport_error(&error)
                 && retry_request.is_some()
                 && wait_budget
                     .checked_sub(started.elapsed())
@@ -1718,9 +1747,13 @@ async fn send_prepared_request(
         }
         Ok(Ok(response)) => Ok((response, observed_digest)),
         Ok(Err(UpstreamExecuteError::Reqwest(error))) => {
+            let non_retryable = !safe_to_retry && !is_pre_dispatch_connect_error(&error);
             let msg = format!("request failed: {}", reqwest_error_chain(error));
             capture_forward_error(error_sink, &entry.name, &msg);
-            Err(msg.into())
+            Err(UpstreamFailure {
+                non_retryable,
+                ..UpstreamFailure::from(msg)
+            })
         }
         Ok(Err(UpstreamExecuteError::Disallowed)) => {
             let msg = "upstream endpoint disallowed by egress policy".to_string();
@@ -1737,7 +1770,10 @@ async fn send_prepared_request(
                 )
             );
             capture_forward_error(error_sink, &entry.name, &msg);
-            Err(msg.into())
+            Err(UpstreamFailure {
+                non_retryable: !safe_to_retry,
+                ..UpstreamFailure::from(msg)
+            })
         }
     }
 }
@@ -9642,13 +9678,15 @@ mod tests {
         let timeouts = test_timeouts(5);
         let mut dispatches = 0usize;
         let mut on_dispatch = || dispatches += 1;
+        let mut keyed_headers = HeaderMap::new();
+        keyed_headers.insert("idempotency-key", "req-key-1".parse().unwrap());
         let (response, _) = send_prepared_request(
             &shared,
             &entry,
             PreparedProviderRequest {
                 method: reqwest::Method::POST,
                 url: format!("http://{addr}/v1/messages"),
-                headers: HeaderMap::new(),
+                headers: keyed_headers.clone(),
                 body: br#"{"model":"claude-opus-5-5"}"#.to_vec(),
                 prompt_cache_key: None,
             },
@@ -9658,7 +9696,7 @@ mod tests {
             &mut on_dispatch,
         )
         .await
-        .expect("single fresh-connection retry must recover from pre-headers drop");
+        .expect("single fresh-connection retry must recover keyed POST from pre-headers drop");
 
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         assert_eq!(
@@ -9695,7 +9733,7 @@ mod tests {
             PreparedProviderRequest {
                 method: reqwest::Method::POST,
                 url: format!("http://{addr2}/v1/messages"),
-                headers: HeaderMap::new(),
+                headers: keyed_headers,
                 body: br#"{"model":"claude-opus-5-5"}"#.to_vec(),
                 prompt_cache_key: None,
             },
@@ -9709,7 +9747,7 @@ mod tests {
         assert_eq!(
             accepted2.load(Ordering::SeqCst),
             2,
-            "must retry at most once (2 total attempts)"
+            "must retry keyed POST at most once (2 total attempts)"
         );
         assert_eq!(
             error_store2.lock().unwrap().len(),
@@ -9717,6 +9755,48 @@ mod tests {
             "exhausted stale retry must record one ErrorReport"
         );
         server2.abort();
+
+        // 3. An unkeyed non-idempotent POST must NOT be transparently replayed
+        //    after an ambiguous post-dispatch transport drop (R26-M-1).
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let accepted3 = Arc::new(AtomicUsize::new(0));
+        let accepted3_server = accepted3.clone();
+        let server3 = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener3.accept().await {
+                accepted3_server.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let entry3 = provider_entry(format!("http://{addr3}"), "test-key");
+        let mut on_dispatch3 = || {};
+        let unkeyed_err = send_prepared_request(
+            &shared,
+            &entry3,
+            PreparedProviderRequest {
+                method: reqwest::Method::POST,
+                url: format!("http://{addr3}/v1/messages"),
+                headers: HeaderMap::new(),
+                body: br#"{"model":"claude-opus-5-5"}"#.to_vec(),
+                prompt_cache_key: None,
+            },
+            None,
+            &timeouts,
+            5,
+            &mut on_dispatch3,
+        )
+        .await
+        .expect_err("unkeyed POST drop must return ambiguous failure");
+        assert!(
+            unkeyed_err.non_retryable,
+            "ambiguous post-dispatch POST failure must be marked non_retryable"
+        );
+        assert_eq!(
+            accepted3.load(Ordering::SeqCst),
+            1,
+            "unkeyed POST must not be replayed on ambiguous post-dispatch drop"
+        );
+        server3.abort();
     }
 
     #[test]

@@ -30,6 +30,8 @@ use serde_json::{Map, Value};
 pub(crate) const MAX_BUFFER_BYTES: usize = 8 * 1024;
 /// Sessions remembered by the fallback tracker (least recently used out).
 const MAX_TRACKED_SESSIONS: usize = 1024;
+/// Aggregate byte budget across all remembered session buffers.
+const MAX_TRACKER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Reason codes (audit `heuristic_result`).
 pub(crate) const REMOVE: &str = "computer_use:remove";
@@ -107,6 +109,10 @@ const OPENAI_ACTION_FIELDS: &[(&str, &[&str])] = &[
     ("type", &["type", "text"]),
 ];
 
+fn is_finite_number(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_f64).is_some_and(f64::is_finite)
+}
+
 /// An OpenAI `computer_call` item's action (strict, M1). `Err` makes the
 /// item unparsable (it is removed).
 pub(crate) fn openai_action(item: &Value) -> Result<ComputerAction, String> {
@@ -140,7 +146,31 @@ pub(crate) fn openai_action(item: &Value) -> Result<ComputerAction, String> {
     };
     let mut normalized = match action_type {
         "screenshot" | "wait" | "move" | "scroll" => ComputerAction::of(ActionClass::Passive),
-        "click" | "double_click" | "drag" => ComputerAction::of(ActionClass::Pointer),
+        "click" | "double_click" => {
+            if !is_finite_number(action.get("x")) || !is_finite_number(action.get("y")) {
+                return Err(format!(
+                    "{action_type} requires finite numeric x and y coordinates"
+                ));
+            }
+            ComputerAction::of(ActionClass::Pointer)
+        }
+        "drag" => {
+            let valid_path = action
+                .get("path")
+                .and_then(Value::as_array)
+                .is_some_and(|path| {
+                    !path.is_empty()
+                        && path.iter().all(|point| {
+                            point.as_object().is_some_and(|obj| {
+                                is_finite_number(obj.get("x")) && is_finite_number(obj.get("y"))
+                            })
+                        })
+                });
+            if !valid_path {
+                return Err("drag requires a non-empty path of finite numeric x/y points".into());
+            }
+            ComputerAction::of(ActionClass::Pointer)
+        }
         "type" => {
             let text = action
                 .get("text")
@@ -696,6 +726,12 @@ impl TypedBuffer {
         }
     }
 
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Known(text) | Self::Unknown(text) => text.len(),
+        }
+    }
+
     fn push(&mut self, text: &str) {
         let buffer = self.text_mut();
         buffer.push_str(text);
@@ -737,7 +773,10 @@ impl TypedBuffer {
             ActionClass::Text => {
                 let text = action.text.as_deref().unwrap_or_default();
                 match text.rfind(['\n', '\r']) {
-                    Some(position) => *self = Self::Known(text[position + 1..].to_string()),
+                    Some(position) => {
+                        *self = Self::default();
+                        self.push(&text[position + 1..]);
+                    }
                     None => self.push(text),
                 }
                 if action.press_enter {
@@ -819,6 +858,7 @@ pub(crate) fn buffer_from_request_scoped(
 struct Tracker {
     buffers: HashMap<String, TypedBuffer>,
     order: VecDeque<String>,
+    total_bytes: usize,
 }
 
 fn tracker() -> std::sync::MutexGuard<'static, Tracker> {
@@ -856,12 +896,20 @@ pub(crate) fn remember_scoped(principal: Option<&str>, session: &str, buffer: &T
     }
     let key = scoped_tracker_key(principal, session);
     let mut tracker = tracker();
+    if let Some(prev) = tracker.buffers.remove(&key) {
+        tracker.total_bytes = tracker.total_bytes.saturating_sub(prev.byte_len());
+    }
     tracker.order.retain(|known| known != &key);
     tracker.order.push_back(key.clone());
+    tracker.total_bytes = tracker.total_bytes.saturating_add(buffer.byte_len());
     tracker.buffers.insert(key, buffer.clone());
-    while tracker.order.len() > MAX_TRACKED_SESSIONS {
-        if let Some(oldest) = tracker.order.pop_front() {
-            tracker.buffers.remove(&oldest);
+    while tracker.order.len() > MAX_TRACKED_SESSIONS
+        || (tracker.total_bytes > MAX_TRACKER_BYTES && tracker.order.len() > 1)
+    {
+        if let Some(oldest) = tracker.order.pop_front()
+            && let Some(removed) = tracker.buffers.remove(&oldest)
+        {
+            tracker.total_bytes = tracker.total_bytes.saturating_sub(removed.byte_len());
         }
     }
 }
@@ -1150,6 +1198,67 @@ mod scoped_tracker_tests {
         assert_eq!(remembered_scoped(Some("codex"), &session), Some(buf_a));
         assert_eq!(remembered_scoped(Some("opencode"), &session), Some(buf_b));
         assert_eq!(remembered_scoped(Some("pi"), &session), None);
+    }
+
+    #[test]
+    fn newline_text_enforces_buffer_cap_and_marks_unknown_for_enter() {
+        let mut buf = TypedBuffer::default();
+        let oversized = format!("\n{}", "a".repeat(MAX_BUFFER_BYTES + 1));
+        buf.apply(&ComputerAction {
+            class: ActionClass::Text,
+            text: Some(oversized),
+            press_enter: false,
+            keys: Vec::new(),
+            url: None,
+            safety_checks: false,
+            changes_page: false,
+        });
+        assert!(
+            matches!(&buf, TypedBuffer::Unknown(s) if s.len() == MAX_BUFFER_BYTES),
+            "newline suffix beyond MAX_BUFFER_BYTES must truncate and transition to Unknown"
+        );
+        let enter_input = ComputerInput {
+            action: ComputerAction {
+                class: ActionClass::Keys,
+                text: None,
+                press_enter: false,
+                keys: vec!["enter".into()],
+                url: None,
+                safety_checks: false,
+                changes_page: false,
+            },
+            buffer: buf,
+        };
+        let verdict = directive(&enter_input, ComputerUseStrictness::Middle, &|_| {
+            HeuristicVerdict::Allow
+        });
+        assert_eq!(
+            verdict.verdict,
+            HeuristicVerdict::Flag(ENTER_AFTER_UNKNOWN_TEXT.into())
+        );
+        assert!(!verdict.trusted_audit);
+    }
+
+    #[test]
+    fn openai_pointer_actions_require_finite_coordinates_and_valid_drag_path() {
+        use serde_json::json;
+        assert!(openai_action(&json!({"action": {"type": "click"}})).is_err());
+        assert!(openai_action(&json!({"action": {"type": "click", "x": "1", "y": 2}})).is_err());
+        assert!(openai_action(&json!({"action": {"type": "double_click", "x": 1}})).is_err());
+        assert!(openai_action(&json!({"action": {"type": "drag"}})).is_err());
+        assert!(openai_action(&json!({"action": {"type": "drag", "path": []}})).is_err());
+        assert!(openai_action(&json!({"action": {"type": "drag", "path": [{"x": 1}]}})).is_err());
+
+        assert!(openai_action(&json!({"action": {"type": "click", "x": 10, "y": 20.5}})).is_ok());
+        assert!(
+            openai_action(&json!({"action": {"type": "double_click", "x": 0, "y": 0}})).is_ok()
+        );
+        assert!(
+            openai_action(
+                &json!({"action": {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}]}})
+            )
+            .is_ok()
+        );
     }
 }
 

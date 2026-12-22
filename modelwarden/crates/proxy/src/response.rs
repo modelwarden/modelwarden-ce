@@ -1595,7 +1595,7 @@ async fn provider_response_inner(
     // Passively observe `/goal ...`, `/goal cancel`, and fresh-conversation
     // resets on EVERY proxied turn (including non-tool and heuristic-allowed turns).
     let proxy_goal_scope = pipeline.session_goals().map(|goals| {
-        let (scope, _) = goals.observe_proxy_turn(
+        let scope = match goals.try_observe_proxy_turn(
             session_is_explicit,
             &entry.name,
             &session_id,
@@ -1603,7 +1603,18 @@ async fn provider_response_inner(
             true,
             config,
             current_unix_time().try_into().unwrap_or_default(),
-        );
+        ) {
+            Ok((scope, _)) => scope,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to observe/persist proxy session goal");
+                crate::session_goal::SessionGoalStore::proxy_scope_key(
+                    session_is_explicit,
+                    &entry.name,
+                    &session_id,
+                    request_body,
+                )
+            }
+        };
         (Arc::clone(goals), scope)
     });
     let ForwardedResponse {
@@ -2682,7 +2693,7 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
         // resets on ALL cross-protocol bridged & buffered-SSE turns (including
         // non-tool and heuristic-allowed turns).
         let bridged_goal_scope = pipeline.session_goals().map(|goals| {
-            let (scope, _) = goals.observe_proxy_turn(
+            let scope = match goals.try_observe_proxy_turn(
                 session_is_explicit,
                 &entry.name,
                 &session_id,
@@ -2690,7 +2701,18 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
                 true,
                 config,
                 current_unix_time().try_into().unwrap_or_default(),
-            );
+            ) {
+                Ok((scope, _)) => scope,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to observe/persist bridged session goal");
+                    crate::session_goal::SessionGoalStore::proxy_scope_key(
+                        session_is_explicit,
+                        &entry.name,
+                        &session_id,
+                        request_body,
+                    )
+                }
+            };
             (Arc::clone(goals), scope)
         });
         let ForwardedResponse {

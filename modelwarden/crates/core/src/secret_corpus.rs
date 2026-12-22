@@ -1002,6 +1002,91 @@ pub fn is_excluded_judge_name(name: &str) -> bool {
     lower.ends_with("_page_token") || lower.ends_with("pagetoken")
 }
 
+/// Whether `key` has terminal segment `pass` (`DB_PASS`, `dbPass`, `smtp-pass`,
+/// `pass`) while rejecting non-secret words and telemetry/control names
+/// (`passport`, `passage`, `pass_count`, `bypass`, `compass`, `surpass`,
+/// `trespass`, `pass_rate`, `passed`, `passing`, `pass_through`, `passthrough`,
+/// `by_pass`, `render_pass`, etc.).
+pub fn is_sensitive_pass_key(key: &str) -> bool {
+    if is_telemetry_key(key) {
+        return false;
+    }
+    let folded: String = key.chars().map(fold_confusable_ascii).collect();
+    if folded.trim().is_empty() {
+        return false;
+    }
+    let is_benign_prev = |prev: &str| {
+        matches!(
+            prev,
+            "by" | "boarding"
+                | "bus"
+                | "hall"
+                | "day"
+                | "park"
+                | "render"
+                | "shadow"
+                | "shader"
+                | "depth"
+                | "color"
+                | "light"
+                | "layout"
+                | "compile"
+                | "parse"
+                | "forward"
+                | "backward"
+                | "first"
+                | "second"
+                | "third"
+                | "single"
+                | "multi"
+                | "two"
+                | "one"
+                | "three"
+                | "did"
+                | "is"
+                | "can"
+                | "has"
+                | "should"
+                | "will"
+                | "tests"
+                | "lint"
+                | "ci"
+                | "gate"
+                | "fast"
+                | "full"
+                | "dry"
+                | "quick"
+                | "next"
+                | "prev"
+                | "last"
+                | "no"
+                | "all"
+        )
+    };
+    let matches_tail = |segs: &[String]| -> bool {
+        let Some(last) = segs.last() else {
+            return false;
+        };
+        if last != "pass" {
+            return false;
+        }
+        if segs.len() >= 2 && is_benign_prev(segs[segs.len() - 2].as_str()) {
+            return false;
+        }
+        true
+    };
+    let sep_tokens: Vec<String> = folded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if matches_tail(&sep_tokens) {
+        return true;
+    }
+    let segs = key_segments(&folded);
+    matches_tail(&segs)
+}
+
 /// Canonical built-in sensitive key classifier (Zone 3 Zero-Leak Audit/Replay/IPC).
 ///
 /// Uses whole-segment matching + telemetry allowlist so `access_key`, `api_token`,
@@ -1071,6 +1156,10 @@ pub fn is_built_in_sensitive_key(key: &str) -> bool {
         .iter()
         .any(|word| last == word || last_stem == *word)
     {
+        return true;
+    }
+
+    if is_sensitive_pass_key(key) {
         return true;
     }
 
@@ -1379,5 +1468,47 @@ mod tests {
         assert_eq!(ansi_csi_or_osc_len(b"\x1b]0;title\x07abc", 0), Some(10));
         assert_eq!(ansi_csi_or_osc_len(b"\x1b]0;title\x1b\\abc", 0), Some(11));
         assert_eq!(ansi_csi_or_osc_len(b"\x1bZabc", 0), None);
+    }
+
+    #[test]
+    fn terminal_pass_key_classifier_with_benign_guards() {
+        for sensitive in [
+            "pass",
+            "PASS",
+            "DB_PASS",
+            "db_pass",
+            "dbPass",
+            "DBPass",
+            "dB_pAsS",
+            "smtp-pass",
+            "redis.pass",
+            "userPass",
+            "p\u{0430}ss",
+        ] {
+            assert!(is_sensitive_pass_key(sensitive), "{sensitive}");
+            assert!(is_built_in_sensitive_key(sensitive), "{sensitive}");
+        }
+        for benign in [
+            "passport",
+            "passage",
+            "pass_count",
+            "bypass",
+            "byPass",
+            "by_pass",
+            "compass",
+            "surpass",
+            "trespass",
+            "pass_rate",
+            "passed",
+            "passing",
+            "pass_through",
+            "passthrough",
+            "render_pass",
+            "firstPass",
+            "tests_pass",
+        ] {
+            assert!(!is_sensitive_pass_key(benign), "{benign}");
+            assert!(!is_built_in_sensitive_key(benign), "{benign}");
+        }
     }
 }

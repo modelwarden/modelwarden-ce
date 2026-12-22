@@ -28,12 +28,44 @@ pub struct ModelPrice {
     pub tiers: Vec<PriceTier>,
 }
 
+fn is_valid_price_rate(rate: f64) -> bool {
+    rate.is_finite()
+        && (0.0..=crate::config::MAX_PRICE_PER_1K_TOKENS).contains(&rate)
+        && (rate == 0.0 || ((rate / 1000.0).is_finite() && rate / 1000.0 > 0.0))
+}
+
 impl ModelPrice {
-    /// What is wrong with this price's long-prompt tiers: at most
-    /// [`pricing_tiers::MAX_PRICE_TIERS`], thresholds above 0 and strictly
-    /// ascending, every rate finite and not negative.
-    pub fn tier_errors(&self) -> Vec<String> {
+    /// Validate base input/output rates and optional prompt-cache rates.
+    pub fn rate_errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
+        if !is_valid_price_rate(self.input_per_1k_tokens) {
+            errors.push("input_per_1k_tokens is negative, non-finite, or out of range".to_string());
+        }
+        if !is_valid_price_rate(self.output_per_1k_tokens) {
+            errors
+                .push("output_per_1k_tokens is negative, non-finite, or out of range".to_string());
+        }
+        if let Some(cache) = self.cache {
+            for (field, rate) in [
+                ("cache.read_per_1k_tokens", cache.read_per_1k_tokens),
+                ("cache.write_per_1k_tokens", cache.write_per_1k_tokens),
+                ("cache.write_1h_per_1k_tokens", cache.write_1h_per_1k_tokens),
+            ] {
+                if let Some(value) = rate
+                    && !is_valid_price_rate(value)
+                {
+                    errors.push(format!("{field} is negative, non-finite, or out of range"));
+                }
+            }
+        }
+        errors
+    }
+
+    /// What is wrong with this price's base, cache, and long-prompt tier rates:
+    /// at most [`pricing_tiers::MAX_PRICE_TIERS`] tiers, thresholds above 0 and
+    /// strictly ascending, and every rate finite, non-negative, and in range.
+    pub fn tier_errors(&self) -> Vec<String> {
+        let mut errors = self.rate_errors();
         let thresholds: Vec<u64> = self
             .tiers
             .iter()
@@ -54,11 +86,11 @@ impl ModelPrice {
                 cache.write_per_1k_tokens,
                 cache.write_1h_per_1k_tokens,
             ];
-            if rates.into_iter().flatten().any(|rate| {
-                !rate.is_finite()
-                    || !(0.0..=crate::config::MAX_PRICE_PER_1K_TOKENS).contains(&rate)
-                    || (rate > 0.0 && (!(rate / 1000.0).is_finite() || rate / 1000.0 == 0.0))
-            }) {
+            if rates
+                .into_iter()
+                .flatten()
+                .any(|rate| !is_valid_price_rate(rate))
+            {
                 errors.push(format!(
                     "tiers[{index}] has a negative, non-finite, or out-of-range rate"
                 ));
@@ -172,6 +204,18 @@ pub struct ModelPriceEntry {
     pub price: ModelPrice,
 }
 
+fn sanitize_effective_from_for_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars().take(64) {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Parse an optional historical pricing `effective_from` boundary (`YYYY-MM-DD` UTC midnight
 /// or RFC3339 timestamp) into Unix epoch seconds.
 pub fn parse_effective_from_unix(raw: &str) -> Result<i64, String> {
@@ -179,20 +223,21 @@ pub fn parse_effective_from_unix(raw: &str) -> Result<i64, String> {
     if trimmed.is_empty() {
         return Err("effective_from is empty".to_string());
     }
+    let safe_input = sanitize_effective_from_for_error(trimmed);
     if trimmed.len() == 10
         && trimmed.as_bytes().get(4) == Some(&b'-')
         && trimmed.as_bytes().get(7) == Some(&b'-')
     {
         let date = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
-            .map_err(|err| format!("invalid YYYY-MM-DD date '{trimmed}': {err}"))?;
+            .map_err(|err| format!("invalid YYYY-MM-DD date '{safe_input}': {err}"))?;
         let naive = date
             .and_hms_opt(0, 0, 0)
-            .ok_or_else(|| format!("invalid midnight timestamp for '{trimmed}'"))?;
+            .ok_or_else(|| format!("invalid midnight timestamp for '{safe_input}'"))?;
         return Ok(naive.and_utc().timestamp());
     }
     chrono::DateTime::parse_from_rfc3339(trimmed)
         .map(|dt| dt.timestamp())
-        .map_err(|err| format!("invalid RFC3339 timestamp '{trimmed}': {err}"))
+        .map_err(|err| format!("invalid RFC3339 timestamp '{safe_input}': {err}"))
 }
 
 /// Where a price came from (I042): the operator's pricing table, or the
@@ -525,7 +570,7 @@ fn checked_raw_per_1k_cost(tokens: u64, rate: f64) -> Option<f64> {
         return Some(0.0);
     }
     let per_token = rate / 1000.0;
-    if !per_token.is_finite() {
+    if !per_token.is_finite() || per_token == 0.0 {
         return None;
     }
     let raw = (tokens as f64) * per_token;
@@ -1863,5 +1908,85 @@ mod tests {
         );
         assert!(!free.unpriced);
         assert_eq!(free.total_cost, 0.0);
+    }
+
+    #[test]
+    fn r75_a1_a2_a3_rate_validation_refuses_invalid_costs_clamps_savings_and_sanitizes_errors() {
+        let bad_price = ModelPrice {
+            input_per_1k_tokens: -0.01,
+            output_per_1k_tokens: f64::NAN,
+            currency: "USD".into(),
+            cache: Some(CachePrice {
+                read_per_1k_tokens: Some(f64::INFINITY),
+                write_per_1k_tokens: Some(-1.0),
+                write_1h_per_1k_tokens: None,
+            }),
+            tiers: Vec::new(),
+        };
+        let errs = bad_price.tier_errors();
+        assert!(
+            errs.len() >= 4,
+            "expected base and cache rate errors: {errs:?}"
+        );
+
+        let bad_table = PricingTable {
+            default_unknown_model_price: None,
+            models: vec![ModelPriceEntry {
+                provider: "p".into(),
+                model: "m".into(),
+                effective_from: None,
+                price: bad_price,
+            }],
+        };
+        assert!(
+            bad_table
+                .compute_cost_with_cache_at(
+                    &CatalogPrices::default(),
+                    "p",
+                    "m",
+                    1000,
+                    1000,
+                    CacheTokens::default(),
+                    None,
+                    1_797_200_000,
+                )
+                .unpriced
+        );
+
+        let err =
+            parse_effective_from_unix(&format!("bad\r\n\t\x1b{}", "z".repeat(120))).unwrap_err();
+        assert!(!err.contains('\n') && !err.contains('\r') && !err.contains('\x1b'));
+        assert!(err.len() < 160, "error message too long: {err}");
+
+        // Subnormal positive rate that underflows rate/1000.0 to 0.0 is unpriced.
+        let subnormal_table = PricingTable {
+            default_unknown_model_price: None,
+            models: vec![ModelPriceEntry {
+                provider: "p".into(),
+                model: "m".into(),
+                effective_from: None,
+                price: ModelPrice {
+                    input_per_1k_tokens: f64::from_bits(1),
+                    output_per_1k_tokens: 1.0,
+                    currency: "USD".into(),
+                    cache: None,
+                    tiers: Vec::new(),
+                },
+            }],
+        };
+        assert!(
+            subnormal_table
+                .compute_cost_with_cache_at(
+                    &CatalogPrices::default(),
+                    "p",
+                    "m",
+                    1000,
+                    1000,
+                    CacheTokens::default(),
+                    None,
+                    1_797_200_000,
+                )
+                .unpriced
+        );
     }
 }

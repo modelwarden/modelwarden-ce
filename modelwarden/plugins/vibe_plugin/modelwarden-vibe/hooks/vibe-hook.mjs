@@ -2,7 +2,7 @@
 // ModelWarden plugin for Mistral Vibe 3.0.4: native pre_tool / post_tool hook.
 //
 //   node "$PLUGIN_ROOT/hooks/vibe-hook.mjs" pre_tool    (strict, timeout 3600 s)
-//   node "$PLUGIN_ROOT/hooks/vibe-hook.mjs" post_tool   (not strict, timeout 15 s)
+//   node "$PLUGIN_ROOT/hooks/vibe-hook.mjs" post_tool   (not strict, timeout 15 s; redacts/blocks secret leaks)
 //
 // pre_tool sends the call Vibe is about to run to the local ModelWarden proxy
 // (POST /v1/hooks/tool-call) and maps the verdict onto Vibe's hook protocol
@@ -36,9 +36,10 @@
 //    hook touches no file: a detached writer keeps a changed T.
 // 5. The client key goes only into the Authorization: Bearer header. It is
 //    never printed, logged or put into a reason.
-// 6. post_tool is informational: it never writes to stdout or stderr, always
-//    exits 0, and sends identifiers only (never tool input, tool output or
-//    raw stdin).
+// 6. post_tool reports tool outcomes to /v1/hooks/tool-outcome and, when
+//    configured by the proxy, inspects tool output for secret redaction or
+//    blocking (failing closed on proxy errors under strict redaction policy);
+//    it exits 0 without exposing the client key.
 // 7. Tool names and arguments are mapped to the shape the MODEL used before
 //    they are sent (TOOL_MAP / modelFacingCall below).
 //
@@ -281,6 +282,7 @@ export const TOOL_MAP = Object.freeze({
   "process.write": { name: "process_write" },
   "process.list": { name: "process_list" },
   "process.stop": { name: "process_stop" },
+  "vibe.unified_harness_scratchpad": { name: "unified_harness_scratchpad" },
   "self.wait": { name: "wait" },
   "self.sleep": { name: "sleep" },
   "skill.read": { name: "skill" },

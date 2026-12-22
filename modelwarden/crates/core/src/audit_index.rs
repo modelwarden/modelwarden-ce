@@ -3996,6 +3996,11 @@ fn read_tool_snapshot(
 
 /// The dashboard's built-in Logs redaction keys (`log_search.rs`
 /// `DEFAULT_REDACT_KEYS`): the effective Logs keys when none are configured.
+/// Note: terminal `pass` keys (`DB_PASS`, `dbPass`, etc.) are masked
+/// unconditionally via `secret_corpus::is_built_in_sensitive_key` /
+/// `is_sensitive_pass_key` rather than adding bare `"pass"` here, because
+/// `matches_configured_key` prefix-matches `pass_count`/`pass_rate`/
+/// `pass_through` and extension IPC uses substring matching.
 pub const LOGS_DEFAULT_REDACT_KEYS: [&str; 5] =
     ["api_key", "token", "secret", "password", "authorization"];
 
@@ -6559,5 +6564,34 @@ mod sql_error_tests {
             "custom redact key must mask projection fields: {}",
             projected.provider
         );
+    }
+
+    #[test]
+    fn logs_projection_masks_terminal_pass_keys_without_clobbering_benign_fields() {
+        let keys = super::default_logs_keys();
+        let line = serde_json::json!({
+            "timestamp": "2026-12-22T12:00:00Z",
+            "event_id": "6f1d2c3b-4a5e-4f60-8172-93a4b5c6d7e1",
+            "provider": "DB_PASS=synPassSecret987654 passport=US12345 pass_count=3",
+            "tool_args_redacted": {
+                "DB_PASS": "synEnvPassSecret12345",
+                "dbPass": "synCamelPassSecret6789",
+                "passport": "US12345",
+                "passage": "ok",
+                "pass_count": 3,
+                "bypass": true,
+            }
+        });
+        let redacted = crate::redaction::redact_json(&line, &keys);
+        assert_eq!(redacted["tool_args_redacted"]["DB_PASS"], "<redacted>");
+        assert_eq!(redacted["tool_args_redacted"]["dbPass"], "<redacted>");
+        assert_eq!(redacted["tool_args_redacted"]["passport"], "US12345");
+        assert_eq!(redacted["tool_args_redacted"]["passage"], "ok");
+        assert_eq!(redacted["tool_args_redacted"]["pass_count"], 3);
+        assert_eq!(redacted["tool_args_redacted"]["bypass"], true);
+        let provider = redacted["provider"].as_str().unwrap();
+        assert!(!provider.contains("synPassSecret987654"), "{provider}");
+        assert!(provider.contains("passport=US12345"), "{provider}");
+        assert!(provider.contains("pass_count=3"), "{provider}");
     }
 }

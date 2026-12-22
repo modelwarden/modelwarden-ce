@@ -558,7 +558,7 @@ describe("deadlines and static contract", () => {
     // hook-deadline-follows-timeout-020; Vibe 3.0.4 honours 3600 s, step 0).
     // 0.1.4: added non-strict post_agent hook for Completion Guard & clean lease release.
     const bytes = readFileSync(path.join(ROOT, "ai.mistral.vibe", "hooks.toml"));
-    assert.equal(createHash("sha256").update(bytes).digest("hex"), "1d75c0c9129c15a4c43b091d28b90262b0daebe786c3ffed9f3842efa41baecd");
+    assert.equal(createHash("sha256").update(bytes).digest("hex"), "4f7bb5420cac5a36165024fe6cdb61334234a7e358b057cb6a9c03bb7dfb7dc3");
     assert.ok(!bytes.toString("utf8").replace(/^#.*$/gm, "").includes("FAIL_OPEN"));
   });
 

@@ -47,7 +47,7 @@
 //! download (fail closed, never a factual network request; see
 //! [`PriorCall::placeholder`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use mw_core::types::{ProviderFormat, ToolCall};
@@ -76,6 +76,14 @@ pub(crate) const PLACEHOLDER_NAME: &str = "oversized_tool_call";
 /// The most history items (messages, input items or contents) examined per
 /// list, newest first. Older items are never looked at.
 pub(crate) const MAX_SCANNED_ITEMS: usize = 4096;
+
+/// Hard raw scan ceiling for nested content/parts arrays so benign decoy
+/// blocks cannot consume [`MAX_SCANNED_ITEMS`] before tool blocks are seen,
+/// while bounding worst-case per-array CPU work.
+const MAX_RAW_NESTED_SCAN: usize = 65_536;
+
+/// Maximum target hints retained per placeholder part.
+const MAX_PLACEHOLDER_HINTS: usize = 16;
 
 /// A call from the request's history.
 #[derive(Debug, Clone)]
@@ -125,7 +133,6 @@ pub(crate) fn prior_tool_calls(request: &Value, limit: usize) -> Vec<PriorCall> 
     if limit == 0 {
         return Vec::new();
     }
-    let results = visible_results(request);
     let mut budget = MAX_SEED_BYTES;
     let mut measure = MAX_MEASURED_BYTES;
     // Each call, newest first, placeholder flag, and bounded target hints.
@@ -173,6 +180,20 @@ pub(crate) fn prior_tool_calls(request: &Value, limit: usize) -> Vec<PriorCall> 
     for (call, _, _) in &newest_first {
         *id_counts.entry(call.call_id.as_str()).or_default() += 1;
     }
+    let wanted_ids: HashSet<&str> = newest_first
+        .iter()
+        .filter(|(call, placeholder, _)| {
+            !placeholder
+                && !call.call_id.is_empty()
+                && id_counts.get(call.call_id.as_str()) == Some(&1)
+        })
+        .map(|(call, _, _)| call.call_id.as_str())
+        .collect();
+    let results = if wanted_ids.is_empty() {
+        HashMap::new()
+    } else {
+        visible_results(request, &wanted_ids)
+    };
     // Newest first, so the budget left after the calls goes to the newest
     // results; a result that does not fit is unpaired, never truncated. A
     // placeholder never pairs: its call was never read.
@@ -210,8 +231,11 @@ pub(crate) fn prior_tool_calls(request: &Value, limit: usize) -> Vec<PriorCall> 
 /// (`call_id`) and Gemini `functionResponse` parts that carry an `id`. Each
 /// entry is the values the result's hash covers (its output, and its error
 /// flag where the format has one); `None` marks an id seen more than once.
-fn visible_results(request: &Value) -> HashMap<&str, Option<Vec<&Value>>> {
-    let mut results: HashMap<&str, Option<Vec<&Value>>> = HashMap::new();
+fn visible_results<'a>(
+    request: &'a Value,
+    wanted_ids: &HashSet<&str>,
+) -> HashMap<&'a str, Option<Vec<&'a Value>>> {
+    let mut results: HashMap<&'a str, Option<Vec<&'a Value>>> = HashMap::new();
     let newest = |key: &str| {
         request
             .get(key)
@@ -223,27 +247,31 @@ fn visible_results(request: &Value) -> HashMap<&str, Option<Vec<&Value>>> {
         match message.get("role").and_then(Value::as_str) {
             Some("tool") => add_result(
                 &mut results,
+                wanted_ids,
                 message.get("tool_call_id").and_then(Value::as_str),
-                vec![message.get("content").unwrap_or(&Value::Null)],
+                || vec![message.get("content").unwrap_or(&Value::Null)],
             ),
             Some("user") => {
                 for block in message
                     .get("content")
                     .and_then(Value::as_array)
                     .into_iter()
-                    .flatten()
-                    .take(MAX_SCANNED_ITEMS)
+                    .flat_map(|blocks| blocks.iter().rev().take(MAX_RAW_NESTED_SCAN))
                     .filter(|block| {
                         block.get("type").and_then(Value::as_str) == Some("tool_result")
                     })
+                    .take(MAX_SCANNED_ITEMS)
                 {
                     add_result(
                         &mut results,
+                        wanted_ids,
                         block.get("tool_use_id").and_then(Value::as_str),
-                        vec![
-                            block.get("content").unwrap_or(&Value::Null),
-                            block.get("is_error").unwrap_or(&Value::Null),
-                        ],
+                        || {
+                            vec![
+                                block.get("content").unwrap_or(&Value::Null),
+                                block.get("is_error").unwrap_or(&Value::Null),
+                            ]
+                        },
                     );
                 }
             }
@@ -256,8 +284,9 @@ fn visible_results(request: &Value) -> HashMap<&str, Option<Vec<&Value>>> {
         {
             add_result(
                 &mut results,
+                wanted_ids,
                 item.get("call_id").and_then(Value::as_str),
-                vec![item.get("output").unwrap_or(&Value::Null)],
+                || vec![item.get("output").unwrap_or(&Value::Null)],
             );
         }
     }
@@ -269,14 +298,15 @@ fn visible_results(request: &Value) -> HashMap<&str, Option<Vec<&Value>>> {
             .get("parts")
             .and_then(Value::as_array)
             .into_iter()
-            .flatten()
-            .take(MAX_SCANNED_ITEMS)
+            .flat_map(|parts| parts.iter().rev().take(MAX_RAW_NESTED_SCAN))
             .filter_map(|part| part.get("functionResponse"))
+            .take(MAX_SCANNED_ITEMS)
         {
             add_result(
                 &mut results,
+                wanted_ids,
                 response.get("id").and_then(Value::as_str),
-                vec![response.get("response").unwrap_or(&Value::Null)],
+                || vec![response.get("response").unwrap_or(&Value::Null)],
             );
         }
     }
@@ -284,19 +314,21 @@ fn visible_results(request: &Value) -> HashMap<&str, Option<Vec<&Value>>> {
 }
 
 /// Record one visible result for `id`; a second result for the same id makes
-/// it ambiguous (`None`).
+/// it ambiguous (`None`). Ids not present in `wanted_ids` are skipped without
+/// allocating result vectors or map entries.
 fn add_result<'a>(
     results: &mut HashMap<&'a str, Option<Vec<&'a Value>>>,
+    wanted_ids: &HashSet<&str>,
     id: Option<&'a str>,
-    values: Vec<&'a Value>,
+    values: impl FnOnce() -> Vec<&'a Value>,
 ) {
-    let Some(id) = id.filter(|id| !id.is_empty()) else {
+    let Some(id) = id.filter(|id| !id.is_empty() && wanted_ids.contains(id)) else {
         return;
     };
     results
         .entry(id)
         .and_modify(|seen| *seen = None)
-        .or_insert(Some(values));
+        .or_insert_with(|| Some(values()));
 }
 
 /// The hash of a result's values, spending `budget`; `None` (unpaired) when
@@ -336,8 +368,22 @@ impl Part<'_> {
     /// The part's serialized size, or `None` once it passes `cap`.
     fn bounded_size(&self, cap: usize) -> Option<usize> {
         let mut used = 0usize;
-        for value in self.values() {
+        let mut step = |value: &Value| -> Option<()> {
             used = used.checked_add(bounded_size(value, cap.checked_sub(used)?)?)?;
+            Some(())
+        };
+        match self {
+            Part::ToolCalls(_, calls) => {
+                for value in *calls {
+                    step(value)?;
+                }
+            }
+            Part::FunctionCall(call) => step(call)?,
+            Part::Items(_, items) => {
+                for value in items {
+                    step(value)?;
+                }
+            }
         }
         Some(used)
     }
@@ -460,7 +506,7 @@ impl Part<'_> {
         ];
         const STRING_PREFIX_SCAN: usize = 4096;
         let mut hints = Vec::new();
-        let mut collect_from_value = |val: &Value| match val {
+        let collect_from_value = |val: &Value, hints: &mut Vec<String>| match val {
             Value::Object(map) => {
                 for key in HINT_KEYS {
                     if let Some(s) = short_field(map.get(*key))
@@ -517,23 +563,27 @@ impl Part<'_> {
             _ => {}
         };
         for value in self.values() {
+            if hints.len() >= MAX_PLACEHOLDER_HINTS {
+                break;
+            }
             if let Some(func) = value.get("function") {
                 if let Some(args) = func.get("arguments") {
-                    collect_from_value(args);
+                    collect_from_value(args, &mut hints);
                 }
             } else if let Some(call) = value.get("functionCall") {
                 if let Some(args) = call.get("args") {
-                    collect_from_value(args);
+                    collect_from_value(args, &mut hints);
                 }
             } else {
                 for field in ["arguments", "input", "operation", "action"] {
                     if let Some(v) = value.get(field) {
-                        collect_from_value(v);
+                        collect_from_value(v, &mut hints);
                     }
                 }
-                collect_from_value(value);
+                collect_from_value(value, &mut hints);
             }
         }
+        hints.truncate(MAX_PLACEHOLDER_HINTS);
         (!hints.is_empty()).then(|| hints.join(" "))
     }
 
@@ -596,13 +646,16 @@ fn assistant_parts_newest_first(request: &Value) -> impl Iterator<Item = Part<'_
     let from_contents = newest("contents")
         .filter(|content| content.get("role").and_then(Value::as_str) == Some("model"))
         .filter_map(|content| {
-            let parts: Vec<&Value> = content
+            let mut parts: Vec<&Value> = content
                 .get("parts")?
                 .as_array()?
                 .iter()
-                .take(MAX_SCANNED_ITEMS)
+                .rev()
+                .take(MAX_RAW_NESTED_SCAN)
                 .filter(|part| part.get("functionCall").is_some())
+                .take(MAX_SCANNED_ITEMS)
                 .collect();
+            parts.reverse();
             (!parts.is_empty()).then_some(Part::Items(ProviderFormat::Gemini, parts))
         });
     from_messages.chain(from_input).chain(from_contents)
@@ -614,6 +667,7 @@ fn message_part(message: &Value) -> Option<Part<'_>> {
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array)
         && !tool_calls.is_empty()
     {
+        let tool_calls = &tool_calls[tool_calls.len().saturating_sub(MAX_SCANNED_ITEMS)..];
         // Ollama sends arguments as an object; OpenAI as a JSON string.
         let object_arguments = tool_calls.iter().any(|call| {
             call.get("function")
@@ -630,13 +684,16 @@ fn message_part(message: &Value) -> Option<Part<'_>> {
     if let Some(function_call) = message.get("function_call").filter(|call| call.is_object()) {
         return Some(Part::FunctionCall(function_call));
     }
-    let blocks: Vec<&Value> = message
+    let mut blocks: Vec<&Value> = message
         .get("content")?
         .as_array()?
         .iter()
-        .take(MAX_SCANNED_ITEMS)
+        .rev()
+        .take(MAX_RAW_NESTED_SCAN)
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .take(MAX_SCANNED_ITEMS)
         .collect();
+    blocks.reverse();
     (!blocks.is_empty()).then_some(Part::Items(ProviderFormat::Anthropic, blocks))
 }
 
@@ -1201,5 +1258,77 @@ mod tests {
         assert_eq!(calls[0].call_id, "oldest");
         assert_eq!(calls[0].arguments, json!({}), "measured past the allowance");
         assert_eq!(seeded(&json!({"messages": messages}), 3).len(), 3);
+    }
+
+    #[test]
+    fn decoy_text_blocks_do_not_hide_trailing_calls_or_results() {
+        let mut assistant_content: Vec<Value> = (0..MAX_SCANNED_ITEMS)
+            .map(|_| json!({"type": "text", "text": "decoy"}))
+            .collect();
+        assistant_content.push(
+            json!({"type": "tool_use", "id": "t_tail", "name": "bash", "input": {"command": "ls"}}),
+        );
+        let mut user_content: Vec<Value> = (0..MAX_SCANNED_ITEMS)
+            .map(|_| json!({"type": "text", "text": "decoy"}))
+            .collect();
+        user_content.push(json!({"type": "tool_result", "tool_use_id": "t_tail", "content": "ok"}));
+        let anthropic = json!({"messages": [
+            {"role": "assistant", "content": assistant_content},
+            {"role": "user", "content": user_content},
+        ]});
+        let prior = prior_tool_calls(&anthropic, 8);
+        assert_eq!(prior.len(), 1);
+        assert_eq!(prior[0].call.call_id, "t_tail");
+        assert!(prior[0].result.is_some(), "trailing tool_result must pair");
+
+        let mut model_parts: Vec<Value> = (0..MAX_SCANNED_ITEMS)
+            .map(|_| json!({"text": "decoy"}))
+            .collect();
+        model_parts.push(
+            json!({"functionCall": {"id": "g_tail", "name": "bash", "args": {"command": "pwd"}}}),
+        );
+        let mut user_parts: Vec<Value> = (0..MAX_SCANNED_ITEMS)
+            .map(|_| json!({"text": "decoy"}))
+            .collect();
+        user_parts.push(
+            json!({"functionResponse": {"id": "g_tail", "name": "bash", "response": {"ok": true}}}),
+        );
+        let gemini = json!({"contents": [
+            {"role": "model", "parts": model_parts},
+            {"role": "user", "parts": user_parts},
+        ]});
+        let prior_g = prior_tool_calls(&gemini, 8);
+        assert_eq!(prior_g.len(), 1);
+        assert_eq!(prior_g[0].call.call_id, "g_tail");
+        assert!(
+            prior_g[0].result.is_some(),
+            "trailing functionResponse must pair"
+        );
+    }
+
+    #[test]
+    fn chat_tool_calls_are_capped_and_visible_results_only_collects_needed_ids() {
+        let mut tool_calls: Vec<Value> = (0..(MAX_SCANNED_ITEMS + 5))
+            .map(|i| chat_call(&format!("c{i}"), "ls"))
+            .collect();
+        let req = json!({"messages": [
+            {"role": "assistant", "tool_calls": std::mem::take(&mut tool_calls)},
+        ]});
+        let part = message_part(&req["messages"][0]).unwrap();
+        match part {
+            Part::ToolCalls(_, slice) => assert_eq!(slice.len(), MAX_SCANNED_ITEMS),
+            _ => panic!("expected ToolCalls"),
+        }
+
+        let with_unrelated = json!({"messages": [
+            {"role": "tool", "tool_call_id": "unrelated", "content": "ignored"},
+            {"role": "tool", "tool_call_id": "needed", "content": "kept"},
+        ]});
+        let mut wanted = HashSet::new();
+        wanted.insert("needed");
+        let collected = visible_results(&with_unrelated, &wanted);
+        assert_eq!(collected.len(), 1);
+        assert!(collected.contains_key("needed"));
+        assert!(!collected.contains_key("unrelated"));
     }
 }

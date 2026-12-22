@@ -537,6 +537,15 @@ pub(super) fn matches_paths(
         if program == "ln" && words().any(|word| protected.is_protected_or_ancestor(&word)) {
             return true;
         }
+        // R13-05: canonicalize `tar` create/append/update/delete archive targets
+        // and extract destination/member targets (including ancestor directories).
+        if program == "tar"
+            && crate::file_effects::tar_effects(&execution.argv)
+                .iter()
+                .any(|target| protected.is_protected_or_ancestor(&target.path))
+        {
+            return true;
+        }
         // A word naming the key reads it. A glob that merely can match it
         // counts only for a program that opens its operands: `ls dir/*`
         // lists names, `cat dir/*` reads the key.
@@ -1467,6 +1476,47 @@ mod tests {
             "tar -tzf /tmp/a.tgz",
             "tar -t/dev/null -f /tmp/x.tar",
             "tar -tf /tmp/x.tar",
+        ] {
+            assert!(
+                !modelwarden_protected_file_with_context(&bash(benign), &protected, None, &cache),
+                "unexpected protected_file match for: {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn r13_05_tar_archive_and_extraction_targets_match_protected_files() {
+        let mut protected = ProtectedFiles::default();
+        protected.add_file(Path::new("/tmp/mw-targets/protected.conf"));
+        protected.add_file(Path::new("/tmp/mw-targets/archive.tar"));
+        let cache = FactsCache::new();
+        let bash = |cmd: &str| ToolCall {
+            provider: String::new(),
+            call_id: String::new(),
+            name: "bash".into(),
+            arguments: json!({ "command": cmd }),
+            index: None,
+        };
+        for cmd in [
+            "tar -rf /tmp/mw-targets/archive.tar extra.txt",
+            "tar rfv /tmp/mw-targets/archive.tar extra.txt",
+            "tar --append --file=/tmp/mw-targets/archive.tar extra.txt",
+            "tar --delete -f /tmp/mw-targets/archive.tar entry.txt",
+            "tar -xf /tmp/other.tar -C /tmp/mw-targets",
+            "tar -xf /tmp/other.tar -C /tmp/safe ../mw-targets/protected.conf",
+            "tar -xf /tmp/other.tar -C /tmp/safe ../mw-targets",
+            "tar -xf /tmp/other.tar -C /tmp/mw-targets --strip-components=1 sub/protected.conf",
+        ] {
+            assert!(
+                modelwarden_protected_file_with_context(&bash(cmd), &protected, None, &cache),
+                "expected protected_file match for: {cmd}"
+            );
+        }
+        for benign in [
+            "tar -cf /tmp/safe/backup.tar /tmp/safe/src",
+            "tar -tf /tmp/mw-targets/archive.tar",
+            "tar -xOf /tmp/mw-targets/archive.tar entry.txt",
+            "tar -xf /tmp/other.tar -C /tmp/safe/out",
         ] {
             assert!(
                 !modelwarden_protected_file_with_context(&bash(benign), &protected, None, &cache),

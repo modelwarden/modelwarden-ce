@@ -2346,6 +2346,24 @@ impl Walker {
                 self.derived.file_read(&path);
             }
         }
+        // Unquoted `~/` input redirects (`tr ... < ~/.env`) are non-literal
+        // (`home_tilde = true`), so record them as input/read targets when
+        // HOME is unchanged in this shell; readers expand leading `~/`.
+        if file_target
+            && redirection.heredoc.is_none()
+            && self.home_program(&redirection.target, context)
+            && matches!(
+                redirection.kind,
+                RedirectionKind::Input | RedirectionKind::ReadWrite
+            )
+            && derived::literal_target_path(&redirection.target.raw, &redirection.target.value)
+        {
+            self.derived
+                .redirect(redirection.kind, &redirection.target.value);
+            if redirection.kind == RedirectionKind::Input {
+                self.derived.file_read(&redirection.target.value);
+            }
+        }
         // Landing-2 review L1: bash 5.3 expands a builtin's heredoc in this
         // shell, so a funsub in an unquoted body may move it (any program,
         // on purpose). Before the substitutions are walked, so their restore

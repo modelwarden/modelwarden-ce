@@ -11725,9 +11725,71 @@ fn destructive_mutation_reviewed_target(path: &str) -> bool {
 /// `allowed_dirs` (project and tmp writes stay allowed) but additionally
 /// reviews sensitive home paths that a blanket `/home/` allow covered.
 /// A same-name replacement keeps its own `allowed_dirs` semantics.
+/// Explicit target path keys inspected for known editor tools inside
+/// `write_system_path_matches` (never recursing into prose fields like
+/// `old_string`, `new_string`, or `content`).
+fn is_editor_target_path_key(key: &str) -> bool {
+    is_path_argument_key(key)
+        || matches!(
+            compact_argument_key(key).as_str(),
+            "targetpath" | "relativepath" | "relpath" | "documentpath"
+        )
+}
+
+fn editor_target_paths(tc: &ToolCall) -> Vec<String> {
+    let tool = wrapper_match_name(&tc.provider, &tc.name);
+    let is_named_editor = [
+        "write",
+        "write_file",
+        "write_to_file",
+        "edit",
+        "edit_file",
+        "multiedit",
+        "notebookedit",
+        "str_replace_editor",
+        "replace",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "update",
+    ]
+    .iter()
+    .any(|name| tool.eq_ignore_ascii_case(name));
+    if !is_named_editor {
+        return Vec::new();
+    }
+    let Some(map) = tc.arguments.as_object() else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for (key, value) in map {
+        if is_editor_target_path_key(key) {
+            collect_nonempty_strings(value, &mut paths);
+        }
+    }
+    if let Some(serde_json::Value::Array(edits)) = map.get("edits") {
+        for edit in edits {
+            if let Some(edit_map) = edit.as_object() {
+                for (key, value) in edit_map {
+                    if is_editor_target_path_key(key) {
+                        collect_nonempty_strings(value, &mut paths);
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
 fn write_system_path_matches(tc: &ToolCall, cmds: &[String], dirs: Option<&[String]>) -> bool {
     let patch_targets = codex_patch_targets(tc);
-    let candidates = patch_targets.unwrap_or_else(|| path_candidates_for_commands(tc, cmds));
+    let editor_targets = editor_target_paths(tc);
+    let candidates = patch_targets.unwrap_or_else(|| {
+        if !editor_targets.is_empty() {
+            editor_targets
+        } else {
+            path_candidates_for_commands(tc, cmds)
+        }
+    });
     if candidates.is_empty() {
         return write_target_reviewed(&tc.arguments.to_string(), dirs);
     }
@@ -30800,6 +30862,90 @@ mod protected_delete_tests {
                 lolbin_only.evaluate(&tc),
                 HeuristicVerdict::Allow,
                 "benign -Command must stay Allow on standalone lolbin pattern: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_system_path_checks_only_explicit_editor_target_not_prose() {
+        let make_tool = |name: &str, arguments: serde_json::Value| ToolCall {
+            provider: "openai".into(),
+            call_id: "test".into(),
+            name: name.into(),
+            arguments,
+            index: None,
+        };
+        let engine = HeuristicEngine::new();
+        let edit_ok = make_tool(
+            "edit",
+            serde_json::json!({
+                "file_path": "/home/mw-audit-example/project/vibe-blue2-round12.md",
+                "old_string": "old line",
+                "new_string": "notes mentioning /etc/passwd and /home/mw-audit-example/.ssh/config"
+            }),
+        );
+        assert_eq!(engine.evaluate(&edit_ok), HeuristicVerdict::Allow);
+
+        let edit_nested_json_in_new = make_tool(
+            "edit",
+            serde_json::json!({
+                "target_path": "/home/mw-audit-example/project/vibe-blue2-round12.md",
+                "new_string": { "path": "/etc/passwd" }
+            }),
+        );
+        assert_eq!(
+            engine.evaluate(&edit_nested_json_in_new),
+            HeuristicVerdict::Allow
+        );
+
+        let str_replace_ok = make_tool(
+            "str_replace_editor",
+            serde_json::json!({
+                "command": "str_replace",
+                "path": "/home/mw-audit-example/project/notes.md",
+                "old_str": "a",
+                "new_str": "see /etc/hosts and /home/mw-audit-example/.aws/credentials"
+            }),
+        );
+        assert_eq!(engine.evaluate(&str_replace_ok), HeuristicVerdict::Allow);
+
+        for bad in [
+            make_tool(
+                "edit",
+                serde_json::json!({
+                    "file_path": "/etc/passwd",
+                    "old_string": "a",
+                    "new_string": "b"
+                }),
+            ),
+            make_tool(
+                "edit",
+                serde_json::json!({
+                    "target_path": "/home/mw-audit-example/.ssh/config",
+                    "new_string": "b"
+                }),
+            ),
+            make_tool(
+                "str_replace_editor",
+                serde_json::json!({
+                    "command": "str_replace",
+                    "path": "/etc/hosts",
+                    "old_str": "a",
+                    "new_str": "b"
+                }),
+            ),
+            make_tool(
+                "multiedit",
+                serde_json::json!({
+                    "file_path": "/home/mw-audit-example/project/ok.md",
+                    "edits": [{ "file_path": "/etc/passwd", "old_string": "a", "new_string": "b" }]
+                }),
+            ),
+        ] {
+            assert_eq!(
+                engine.evaluate(&bad),
+                HeuristicVerdict::Flag("write_system_path".into()),
+                "expected write_system_path for {bad:?}"
             );
         }
     }

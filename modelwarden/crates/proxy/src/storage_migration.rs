@@ -60,12 +60,16 @@ struct StorageMigrationReport {
     endpoint: String,
     listener_acquired: Option<bool>,
     applied: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partial_applied: bool,
     refused: bool,
     roots: Vec<String>,
     entries: Vec<EntryReport>,
     unexpected_entries: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skipped_unexpected_entries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rolled_back_entries: Vec<String>,
     errors: Vec<String>,
 }
 
@@ -137,19 +141,64 @@ pub fn migrate_with_options(
         !plan.report.errors.is_empty() || !plan.report.unexpected_entries.is_empty();
     if matches!(action, StorageMigrationAction::Apply) && !plan.report.refused {
         plan.report.applied = true;
+        #[cfg(unix)]
+        let mut repaired_snapshots: Vec<(PathBuf, u64, u64, u32)> = Vec::new();
+        #[cfg(not(unix))]
+        let mut repaired_any = false;
+        let mut failed = false;
         for planned in plan.entries.values_mut() {
+            #[cfg(unix)]
+            let pre_repair = capture_unix_rollback_snapshot(planned.handle.path());
             match apply_legacy_storage_repair(&planned.handle) {
                 Ok(status) => {
                     let mutation_occurred = status.mutation_occurred;
+                    if mutation_occurred {
+                        #[cfg(unix)]
+                        if let Some(snap) = pre_repair {
+                            repaired_snapshots.push(snap);
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            repaired_any = true;
+                        }
+                    }
                     planned.report = entry_report(status, mutation_occurred);
                 }
                 Err(error) => {
+                    failed = true;
                     plan.report.applied = false;
                     plan.report.errors.push(format!(
                         "{}: {error}",
                         planned.handle.path().to_string_lossy()
                     ));
+                    break;
                 }
+            }
+        }
+        if failed {
+            #[cfg(unix)]
+            {
+                let mut rollback_incomplete = false;
+                for (path, dev, ino, mode) in repaired_snapshots.into_iter().rev() {
+                    match restore_unix_rollback_snapshot(&path, dev, ino, mode) {
+                        Ok(()) => plan
+                            .report
+                            .rolled_back_entries
+                            .push(path.to_string_lossy().into_owned()),
+                        Err(err) => {
+                            rollback_incomplete = true;
+                            plan.report.errors.push(format!(
+                                "{}: rollback failed: {err}",
+                                path.to_string_lossy()
+                            ));
+                        }
+                    }
+                }
+                plan.report.partial_applied = rollback_incomplete;
+            }
+            #[cfg(not(unix))]
+            {
+                plan.report.partial_applied = repaired_any;
             }
         }
         plan.report.errors.sort();
@@ -186,11 +235,13 @@ fn build_plan(
             endpoint,
             listener_acquired: None,
             applied: false,
+            partial_applied: false,
             refused: false,
             roots: Vec::new(),
             entries: Vec::new(),
             unexpected_entries: Vec::new(),
             skipped_unexpected_entries: Vec::new(),
+            rolled_back_entries: Vec::new(),
             errors: Vec::new(),
         },
         entries: BTreeMap::new(),
@@ -208,14 +259,15 @@ fn build_plan(
     let configured = [&config.audit.log_dir, &config.logging.folder];
     let mut roots = BTreeSet::new();
     for raw in configured {
+        if raw.len() > MAX_CONFIGURED_PATH_BYTES {
+            plan.report.errors.push(format!(
+                "invalid log directory: configured path exceeds the bounded migration limit ({} > {MAX_CONFIGURED_PATH_BYTES} bytes)",
+                raw.len()
+            ));
+            continue;
+        }
         match absolute_log_path(Path::new(raw), &cwd) {
             Ok(path) => {
-                if path.as_os_str().len() > MAX_CONFIGURED_PATH_BYTES {
-                    plan.report.errors.push(format!(
-                        "invalid log directory {raw:?}: normalized path exceeds the bounded migration limit"
-                    ));
-                    continue;
-                }
                 roots.insert(path);
             }
             Err(error) => plan
@@ -522,24 +574,132 @@ fn replay_file(name: &OsStr) -> bool {
     numbered_jsonl(OsStr::new(name), "replay-")
 }
 
+#[cfg(unix)]
+fn capture_unix_rollback_snapshot(path: &Path) -> Option<(PathBuf, u64, u64, u32)> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    Some((
+        path.to_path_buf(),
+        meta.dev(),
+        meta.ino(),
+        meta.mode() & 0o7777,
+    ))
+}
+
+#[cfg(unix)]
+fn restore_unix_rollback_snapshot(path: &Path, dev: u64, ino: u64, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.dev() != dev || meta.ino() != ino {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "entry identity changed before rollback",
+        ));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
 fn absolute_log_path(path: &Path, cwd: &Path) -> io::Result<PathBuf> {
-    let path = if path.is_absolute() {
-        path.to_path_buf()
+    let raw_len = path.as_os_str().len();
+    if raw_len > MAX_CONFIGURED_PATH_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "configured path exceeds the bounded migration limit",
+        ));
+    }
+    let cwd_prefix_len = if path.is_absolute() {
+        0
     } else {
-        cwd.join(path)
+        let joined = cwd
+            .as_os_str()
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(raw_len));
+        if joined.is_none_or(|n| n > MAX_CONFIGURED_PATH_BYTES) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "normalized path exceeds the bounded migration limit",
+            ));
+        }
+        cwd.as_os_str().len()
     };
+    let _ = cwd_prefix_len;
     let mut result = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => result.push(prefix.as_os_str()),
-            Component::RootDir => result.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::Normal(value) => result.push(value),
-            Component::ParentDir => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "parent traversal is not accepted by the explicit storage migration",
-                ));
+    let mut cumulative_bytes = 0usize;
+    let source_iter = if path.is_absolute() {
+        vec![path.components()]
+    } else {
+        vec![cwd.components(), path.components()]
+    };
+    for components in source_iter {
+        for component in components {
+            match component {
+                Component::Prefix(prefix) => {
+                    let add = prefix.as_os_str().len();
+                    cumulative_bytes = cumulative_bytes.checked_add(add).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "normalized path exceeds the bounded migration limit",
+                        )
+                    })?;
+                    if cumulative_bytes > MAX_CONFIGURED_PATH_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "normalized path exceeds the bounded migration limit",
+                        ));
+                    }
+                    result.push(prefix.as_os_str());
+                }
+                Component::RootDir => {
+                    cumulative_bytes = cumulative_bytes.checked_add(1).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "normalized path exceeds the bounded migration limit",
+                        )
+                    })?;
+                    if cumulative_bytes > MAX_CONFIGURED_PATH_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "normalized path exceeds the bounded migration limit",
+                        ));
+                    }
+                    result.push(component.as_os_str());
+                }
+                Component::CurDir => {}
+                Component::Normal(value) => {
+                    let sep = usize::from(!result.as_os_str().is_empty());
+                    cumulative_bytes = cumulative_bytes
+                        .checked_add(sep)
+                        .and_then(|n| n.checked_add(value.len()))
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "normalized path exceeds the bounded migration limit",
+                            )
+                        })?;
+                    if cumulative_bytes > MAX_CONFIGURED_PATH_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "normalized path exceeds the bounded migration limit",
+                        ));
+                    }
+                    result.push(value);
+                }
+                Component::ParentDir => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "parent traversal is not accepted by the explicit storage migration",
+                    ));
+                }
             }
         }
     }
@@ -667,6 +827,7 @@ mod tests {
             endpoint: "127.0.0.1:3758".into(),
             listener_acquired: None,
             applied: false,
+            partial_applied: false,
             refused: false,
             roots: vec!["/tmp/logs".into()],
             entries: vec![EntryReport {
@@ -680,6 +841,7 @@ mod tests {
             }],
             unexpected_entries: Vec::new(),
             skipped_unexpected_entries: Vec::new(),
+            rolled_back_entries: Vec::new(),
             errors: Vec::new(),
         };
         assert_eq!(encode_report(&report), encode_report(&report));
@@ -1139,5 +1301,32 @@ mod tests {
         .unwrap();
         assert_eq!(refused["refused"], true, "{refused}");
         assert_eq!(refused["applied"], false, "{refused}");
+    }
+
+    #[test]
+    fn oversized_configured_path_rejected_before_normalization() {
+        let oversized = format!("/{}", "a".repeat(MAX_CONFIGURED_PATH_BYTES));
+        let err = absolute_log_path(Path::new(&oversized), Path::new("/tmp")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_rollback_snapshot_restores_mode_and_refuses_identity_mismatch() {
+        let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let file_path = temp.path().join("audit-2026-01-01.jsonl");
+        std::fs::write(&file_path, b"{}\n").unwrap();
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (path, dev, ino, mode) = capture_unix_rollback_snapshot(&file_path).unwrap();
+        assert_eq!(mode, 0o644);
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        restore_unix_rollback_snapshot(&path, dev, ino, mode).unwrap();
+        assert_eq!(
+            std::fs::metadata(&file_path).unwrap().mode() & 0o7777,
+            0o644
+        );
+        let mismatch = restore_unix_rollback_snapshot(&path, dev, ino.wrapping_add(1), 0o640);
+        assert!(mismatch.is_err());
     }
 }

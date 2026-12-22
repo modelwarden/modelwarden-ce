@@ -272,18 +272,29 @@ async fn handle_inner(
             state
                 .session_judge_instructions
                 .set_idle_ttl_secs(config.judge.session_instructions_idle_ttl_secs);
-            let Some(stored) = state.session_judge_instructions.set_explicit(
+            let stored = match state.session_judge_instructions.try_set_explicit(
                 &req.client,
                 &session_id,
                 instructions,
                 &config,
                 now(),
-            ) else {
-                return refused(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "missing_instructions",
-                    "instructions text is required for action=set",
-                );
+            ) {
+                Ok(Some(stored)) => stored,
+                Ok(None) => {
+                    return refused(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "missing_instructions",
+                        "instructions text is required for action=set",
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to persist session judge instructions");
+                    return refused(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "judge_instructions_store_unavailable",
+                        "session judge instructions store could not be updated",
+                    );
+                }
             };
             let preview = preview_text(&stored, 220);
             Json(json!({
@@ -312,18 +323,29 @@ async fn handle_inner(
             state
                 .session_judge_instructions
                 .set_idle_ttl_secs(config.judge.session_instructions_idle_ttl_secs);
-            let Some(stored) = state.session_judge_instructions.append_explicit(
+            let stored = match state.session_judge_instructions.try_append_explicit(
                 &req.client,
                 &session_id,
                 instructions,
                 &config,
                 now(),
-            ) else {
-                return refused(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "missing_instructions",
-                    "instructions text is required for action=add",
-                );
+            ) {
+                Ok(Some(stored)) => stored,
+                Ok(None) => {
+                    return refused(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "missing_instructions",
+                        "instructions text is required for action=add",
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to append session judge instructions");
+                    return refused(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "judge_instructions_store_unavailable",
+                        "session judge instructions store could not be updated",
+                    );
+                }
             };
             let preview = preview_text(&stored, 220);
             Json(json!({
@@ -337,9 +359,21 @@ async fn handle_inner(
             .into_response()
         }
         "clear" => {
-            let cleared = state
-                .session_judge_instructions
-                .clear_explicit(&req.client, &session_id);
+            let scope = crate::session_judge_instructions::SessionJudgeInstructionsStore::scope_key(
+                &req.client,
+                &session_id,
+            );
+            let cleared = match state.session_judge_instructions.try_clear_scope(&scope) {
+                Ok(cleared) => cleared,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to clear session judge instructions");
+                    return refused(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "judge_instructions_store_unavailable",
+                        "session judge instructions store could not be updated",
+                    );
+                }
+            };
             Json(json!({
                 "ok": true,
                 "action": "clear",

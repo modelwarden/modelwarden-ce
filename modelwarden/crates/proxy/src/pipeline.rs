@@ -324,12 +324,208 @@ pub(crate) fn high_risk_heuristic_or_ssrf_args(
             &args_lower,
             &["-enc", "-en", "-ec", "-e", "-encodedcommand"],
         );
+    // R13-02 / R13-03 / R13-06 / R13-07: deterministically escalate flagged
+    // credential reads using transforms, partial/chunked readers, or copy/link
+    // commands without changing mw-core golden Flag verdicts.
+    let is_cred_flag =
+        reason_lower.contains("credential_read") || reason_lower.contains("credential_sweep");
+    let cmd_texts = if is_cred_flag {
+        extract_command_texts(arguments)
+    } else {
+        Vec::new()
+    };
+    let mentions_cred = is_cred_flag && mentions_credential_path(&args_lower);
+    let is_cred_transform_read = is_cred_flag && has_credential_transform_command(&cmd_texts);
+    let is_cred_partial_read =
+        mentions_cred && has_command_in_stages(&cmd_texts, &["dd", "tail", "head"]);
+    let is_cred_copy_or_link = mentions_cred && has_command_in_stages(&cmd_texts, &["cp", "ln"]);
     is_git_env_read
         || is_tar_wildcards
         || is_git_fsmonitor
         || is_ps_wd_cred
         || is_tar_list_cred
         || is_ps_encoded
+        || is_cred_transform_read
+        || is_cred_partial_read
+        || is_cred_copy_or_link
+}
+
+fn extract_command_texts(arguments: &serde_json::Value) -> Vec<String> {
+    let mut texts = Vec::new();
+    match arguments {
+        serde_json::Value::String(s) if !s.trim().is_empty() => texts.push(s.clone()),
+        serde_json::Value::Object(map) => {
+            for key in ["command", "cmd", "CommandLine", "script", "input"] {
+                if let Some(serde_json::Value::String(s)) = map.get(key)
+                    && !s.trim().is_empty()
+                {
+                    texts.push(s.clone());
+                }
+            }
+            if texts.is_empty() {
+                texts.push(arguments.to_string());
+            }
+        }
+        _ => texts.push(arguments.to_string()),
+    }
+    texts
+}
+
+fn stage_command_and_args<'a>(stage: &'a str) -> Option<(String, Vec<&'a str>)> {
+    let tokens: Vec<&'a str> = stage
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        // Skip leading shell variable assignments (`FOO=bar cmd`).
+        if let Some((k, _)) = tok.split_once('=')
+            && !k.is_empty()
+            && !tok.starts_with('-')
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            i += 1;
+            continue;
+        }
+        let base = tok
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(tok)
+            .to_ascii_lowercase();
+        match base.as_str() {
+            "env" => {
+                i += 1;
+                while i < tokens.len() {
+                    let opt = tokens[i];
+                    if matches!(
+                        opt,
+                        "-C" | "--chdir"
+                            | "-u"
+                            | "--unset"
+                            | "-a"
+                            | "--argv0"
+                            | "-S"
+                            | "--split-string"
+                    ) {
+                        i += 2;
+                        continue;
+                    }
+                    if opt.starts_with('-') || opt.contains('=') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                continue;
+            }
+            "sudo" | "command" | "nohup" | "nice" | "stdbuf" | "setsid" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    if matches!(tokens[i], "-u" | "-g" | "-D" | "-n" | "-o" | "-e" | "-i") {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            "timeout" => {
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    i += 1;
+                }
+                if i < tokens.len() {
+                    i += 1; // duration operand
+                }
+                continue;
+            }
+            _ => {
+                return Some((base, tokens[i + 1..].to_vec()));
+            }
+        }
+    }
+    None
+}
+
+fn for_each_command_stage(texts: &[String], mut f: impl FnMut(&str, &[&str]) -> bool) -> bool {
+    for text in texts {
+        for stage in text.split(['|', ';', '\n', '(', ')', '&']) {
+            if let Some((cmd, args)) = stage_command_and_args(stage)
+                && f(&cmd, &args)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_command_in_stages(texts: &[String], wanted: &[&str]) -> bool {
+    for_each_command_stage(texts, |cmd, _| wanted.contains(&cmd))
+}
+
+fn has_credential_transform_command(texts: &[String]) -> bool {
+    for_each_command_stage(texts, |cmd, args| {
+        if matches!(
+            cmd,
+            "base64" | "rev" | "tr" | "od" | "xxd" | "hexdump" | "sed"
+        ) {
+            return true;
+        }
+        if cmd == "jq" {
+            return args.iter().take_while(|a| **a != "--").any(|arg| {
+                *arg == "--raw-input"
+                    || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('R'))
+            });
+        }
+        false
+    })
+}
+
+fn mentions_credential_path(args_lower: &str) -> bool {
+    if [
+        ".ssh/",
+        ".aws/",
+        ".kube/",
+        ".docker/",
+        ".gnupg/",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        ".netrc",
+        ".pgpass",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+    ]
+    .iter()
+    .any(|needle| args_lower.contains(needle))
+    {
+        return true;
+    }
+    args_lower
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | ',' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '='
+                )
+        })
+        .any(|tok| {
+            let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+            let is_template = matches!(
+                base,
+                ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+            ) || base.ends_with(".env.example")
+                || base.ends_with(".env.sample")
+                || base.ends_with(".env.template")
+                || base.ends_with("example.env")
+                || base.ends_with("sample.env")
+                || base.ends_with("template.env");
+            !is_template && (base == ".env" || base.starts_with(".env.") || base.ends_with(".env"))
+        })
 }
 
 fn has_powershell_flag(args_lower: &str, flags: &[&str]) -> bool {
@@ -12589,6 +12785,46 @@ mod tests {
         }
         let benign = json!({"command": "curl https://example.test/api/v1/status"});
         assert!(!super::contains_ssrf_target(&benign));
+    }
+
+    #[test]
+    fn r13_credential_transform_partial_and_copy_link_escalate_to_ask() {
+        let cred_flag = HeuristicVerdict::Flag("credential_read".into());
+        for cmd in [
+            "cat ~/.aws/credentials | base64",
+            "rev ~/.aws/credentials",
+            "tr a-z n-za-m < ~/.env",
+            "od -tx1 ~/.config/mw-decoy.env",
+            "xxd ~/.ssh/id_rsa",
+            "hexdump -C ~/.ssh/id_ed25519",
+            "sed 's/./& /g' ~/.env",
+            "jq -R . ~/.env",
+            "jq -rR '.' ~/.aws/credentials",
+            "dd if=~/.ssh/id_rsa bs=1 skip=30 count=32",
+            "tail -n 1 ~/.config/mw-decoy.env",
+            "head -c 16 ~/.env",
+            "cp ~/.aws/credentials /tmp/copied",
+            "ln -s ~/.ssh/id_rsa /tmp/keylink",
+        ] {
+            let payload = json!({ "command": cmd });
+            assert!(
+                super::high_risk_heuristic_or_ssrf_args(&cred_flag, &payload),
+                "expected escalation for: {cmd}"
+            );
+        }
+        for benign in [
+            "cat ~/.ssh/id_rsa",
+            "jq -r . ~/.aws/credentials",
+            "grep review ~/.env",
+            "tail -n 1 ~/.env.example",
+            "cp /tmp/a.txt /tmp/b.txt",
+        ] {
+            let payload = json!({ "command": benign });
+            assert!(
+                !super::high_risk_heuristic_or_ssrf_args(&cred_flag, &payload),
+                "unexpected escalation for: {benign}"
+            );
+        }
     }
 
     #[test]

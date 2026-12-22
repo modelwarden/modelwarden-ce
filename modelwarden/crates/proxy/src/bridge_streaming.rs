@@ -799,21 +799,21 @@ impl BridgeToolBuffer {
                 let Some(entry) = self.pending.get(&output_index) else {
                     return Err(BufferError::DeltaWithoutStart { output_index });
                 };
+                let incoming_id_empty = call_id.is_some_and(|s| s.is_empty());
+                let incoming_name_empty = name.is_some_and(|s| s.is_empty());
                 let identity_changed = call_id.is_some() && entry.call_id.as_ref() != call_id;
+                if (incoming_id_empty && entry.call_id.as_deref().is_some_and(|s| !s.is_empty()))
+                    || (incoming_name_empty && entry.name.as_deref().is_some_and(|s| !s.is_empty()))
+                    || (identity_changed && entry.thought_signature.is_some())
+                {
+                    return Err(BufferError::DoneArgsMismatch { output_index });
+                }
                 (
-                    call_id.is_some(),
-                    name.is_some(),
-                    entry.args_len().saturating_sub(if identity_changed {
-                        entry.thought_signature.as_ref().map_or(0, String::len)
-                    } else {
-                        0
-                    }),
+                    call_id.is_some_and(|s| !s.is_empty()),
+                    name.is_some_and(|s| !s.is_empty()),
+                    entry.args_len(),
                     entry.args_buffer.is_empty(),
-                    if identity_changed {
-                        entry.thought_signature.as_ref().map_or(0, String::len)
-                    } else {
-                        0
-                    },
+                    0usize,
                 )
             };
 
@@ -1054,7 +1054,18 @@ impl BridgeToolBuffer {
             return Err(BufferError::DoneWithoutIdentity { output_index });
         };
 
-        // Defect #3: fail closed on conflicting call_id/name/kind at .done.
+        // Defect #3 / r29-bridge-1: fail closed on conflicting or empty replacement
+        // call_id/name/kind at .done, and on identity change after signature latching.
+        if (call_id.is_some_and(String::is_empty)
+            && entry.call_id.as_deref().is_some_and(|s| !s.is_empty()))
+            || (name.is_some_and(String::is_empty)
+                && entry.name.as_deref().is_some_and(|s| !s.is_empty()))
+            || (entry.thought_signature.is_some()
+                && call_id.is_some()
+                && entry.call_id.as_ref() != call_id)
+        {
+            return Err(BufferError::DoneArgsMismatch { output_index });
+        }
         if let (Some(existing_id), Some(new_id)) = (
             entry.call_id.as_deref().filter(|s| !s.is_empty()),
             call_id.map(String::as_str).filter(|s| !s.is_empty()),
@@ -1083,45 +1094,56 @@ impl BridgeToolBuffer {
                 return Err(BufferError::DoneArgsMismatch { output_index });
             }
         }
-        if has_call_id {
-            entry.call_id = call_id.cloned();
-        }
-        if has_name {
-            entry.name = name.cloned();
-        }
-        if let Some(kind) = kind_override {
-            entry.kind = kind;
-        }
 
-        // Bug 2 / Defect #3: validate `.done` arguments against accumulated
-        // deltas for BOTH JSON function calls AND freeform `custom_tool_call`s!
-        if let Some(done_args) = arguments
+        // Bug 2 / Defect #3 / r29-bridge-3: validate `.done` arguments against accumulated
+        // deltas BEFORE committing identity mutations so errors leave `entry` untouched!
+        let next_args_buffer: Option<String> = if let Some(done_args) = arguments
             && !done_args.is_empty()
         {
             if is_builtin {
                 // Built-in items carry full authoritative item JSON on `.done`.
-                entry.args_buffer = done_args.to_string();
+                Some(done_args.to_string())
             } else if is_custom {
                 if entry_args_empty {
-                    entry.args_buffer.push_str(done_args);
+                    let mut next = entry.args_buffer.clone();
+                    next.push_str(done_args);
+                    Some(next)
                 } else if entry.args_buffer != done_args {
                     return Err(BufferError::DoneArgsMismatch { output_index });
+                } else {
+                    None
                 }
             } else if entry_args_empty {
-                entry.args_buffer.push_str(done_args);
+                let mut next = entry.args_buffer.clone();
+                next.push_str(done_args);
+                Some(next)
             } else {
                 let delta_parsed = crate::providers::parse_json_strict_value(&entry.args_buffer);
                 let done_parsed = crate::providers::parse_json_strict_value(done_args);
                 match (delta_parsed, done_parsed) {
                     (Ok(dv), Ok(fv)) if dv == fv => {
-                        entry.args_buffer =
-                            serde_json::to_string(&fv).unwrap_or_else(|_| done_args.to_string());
+                        Some(serde_json::to_string(&fv).unwrap_or_else(|_| done_args.to_string()))
                     }
                     _ => {
                         return Err(BufferError::DoneArgsMismatch { output_index });
                     }
                 }
             }
+        } else {
+            None
+        };
+
+        if has_call_id && call_id.is_some_and(|s| !s.is_empty()) {
+            entry.call_id = call_id.cloned();
+        }
+        if has_name && name.is_some_and(|s| !s.is_empty()) {
+            entry.name = name.cloned();
+        }
+        if let Some(kind) = kind_override {
+            entry.kind = kind;
+        }
+        if let Some(next_args) = next_args_buffer {
+            entry.args_buffer = next_args;
         }
 
         if mark_item_done {

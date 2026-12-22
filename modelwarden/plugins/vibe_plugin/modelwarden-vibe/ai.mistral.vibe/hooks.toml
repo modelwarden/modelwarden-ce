@@ -33,11 +33,12 @@ description = "Check this tool call with ModelWarden before it runs"
 name = "modelwarden-post-tool"
 type = "post_tool"
 match = "*"
-# Informational only: never blocks, never alters the tool result.
+# Not strict (Vibe fails open on hook crashes), but inspects tool output for
+# secret redaction/blocking when enabled by the proxy.
 strict = false
 timeout = 15.0
 command = "node \"$PLUGIN_ROOT/hooks/vibe-hook.mjs\" post_tool"
-description = "Report the tool call's outcome to ModelWarden"
+description = "Report the tool call's outcome and redact or block secret leaks via ModelWarden"
 
 [[hooks]]
 name = "modelwarden-post-agent"

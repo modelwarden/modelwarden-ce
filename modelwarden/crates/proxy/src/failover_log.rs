@@ -9,7 +9,7 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -18,6 +18,14 @@ pub const FAILOVER_LOG_CAPACITY: usize = 512;
 
 /// Daily JSONL files older than this many days are pruned on record.
 const RETENTION_DAYS: i64 = 14;
+
+/// Maximum tail window scanned per day file during startup hydration
+/// (512 records * 16 KiB max line length).
+const MAX_HYDRATE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Same-day file byte cap before atomically compacting to the newest
+/// [`FAILOVER_LOG_CAPACITY`] records from the in-memory ring.
+const MAX_SAME_DAY_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The day files hydration reads, newest first: today's and the previous calendar day's. Calendar
 /// days, not "now minus 24 hours": on the day a clock goes back (25 hours long), 24 hours before its
@@ -432,7 +440,17 @@ impl FailoverLog {
                 continue;
             };
             let mut newest = VecDeque::with_capacity(FAILOVER_LOG_CAPACITY);
-            let mut reader = BufReader::new(file.into_file());
+            let mut raw_file = file.into_file();
+            let file_len = raw_file.metadata().map(|m| m.len()).unwrap_or(0);
+            let skip_partial_first = file_len > MAX_HYDRATE_FILE_BYTES;
+            if skip_partial_first {
+                let _ = raw_file.seek(SeekFrom::Start(file_len - MAX_HYDRATE_FILE_BYTES));
+            }
+            let mut reader = BufReader::new(raw_file);
+            if skip_partial_first {
+                let mut discard = Vec::new();
+                let _ = reader.read_until(b'\n', &mut discard);
+            }
             let mut line_buf = Vec::new();
             const MAX_FAILOVER_LINE_BYTES: usize = 16 * 1024;
             loop {
@@ -601,7 +619,11 @@ impl FailoverLog {
             Ok(l) => l,
             Err(_) => return,
         };
-        if let Err(error) = self.persist_line(&format!("{line}\n")) {
+        if state.ring.len() == FAILOVER_LOG_CAPACITY {
+            state.ring.pop_front();
+        }
+        state.ring.push_back(record);
+        if let Err(error) = self.persist_line(&format!("{line}\n"), &state.ring) {
             tracing::warn!(
                 path = %self.day_file(Local::now()).display(),
                 error = %error,
@@ -614,16 +636,26 @@ impl FailoverLog {
             self.prune_old_files();
             state.last_pruned_date = Some(today);
         }
-        if state.ring.len() == FAILOVER_LOG_CAPACITY {
-            state.ring.pop_front();
-        }
-        state.ring.push_back(record);
     }
 
-    /// Append one already-newline-terminated line atomically (O_APPEND).
-    fn persist_line(&self, line: &str) -> std::io::Result<()> {
+    /// Append one already-newline-terminated line atomically (O_APPEND),
+    /// compacting today's file from the bounded ring once it reaches
+    /// [`MAX_SAME_DAY_LOG_BYTES`].
+    fn persist_line(&self, line: &str, ring: &VecDeque<FailoverRecord>) -> std::io::Result<()> {
         let path = self.day_file(Local::now());
         mw_core::sensitive_file::create_private_directory_tree(&self.log_dir)?;
+        let existing_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if existing_len.saturating_add(line.len() as u64) > MAX_SAME_DAY_LOG_BYTES {
+            let mut compacted = Vec::new();
+            for entry in ring {
+                if let Ok(encoded) = serde_json::to_vec(entry) {
+                    compacted.extend_from_slice(&encoded);
+                    compacted.push(b'\n');
+                }
+            }
+            return mw_core::sensitive_file::write_protected_file_sync(&path, &compacted)
+                .map_err(|err| std::io::Error::other(err.to_string()));
+        }
         let mut file = mw_core::sensitive_file::open_protected_file_for_append(&path)?.into_file();
         file.write_all(line.as_bytes())?;
         file.flush()?;
@@ -1620,5 +1652,43 @@ mod tests {
         let recent = log.recent(10);
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].id, 7);
+    }
+
+    #[test]
+    fn hydrate_seeks_tail_for_oversized_same_day_file_and_caps_at_capacity() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let day_file = dir.path().join(format!(
+            "failovers-{}.jsonl",
+            Local::now().format("%Y-%m-%d")
+        ));
+        let mut payload = Vec::new();
+        let count = FAILOVER_LOG_CAPACITY + 200;
+        for id in 1..=count {
+            let rec = FailoverRecord {
+                id: id as u64,
+                timestamp_rfc3339: Local::now().to_rfc3339(),
+                route_model: "r".into(),
+                binding_name: "a".into(),
+                binding_priority: 1,
+                binding_model: "m".into(),
+                outcome: FailoverOutcome::Transport,
+                detail: "timeout".into(),
+                duration_ms: 10,
+                followed_by: FollowedBy::Retried,
+                pass_index: 1,
+                key_index: None,
+            };
+            payload.extend_from_slice(&serde_json::to_vec(&rec).unwrap());
+            payload.push(b'\n');
+        }
+        mw_core::sensitive_file::write_protected_file_sync(&day_file, &payload).unwrap();
+        let log = FailoverLog::new(dir.path().to_path_buf());
+        let recent = log.recent(FAILOVER_LOG_CAPACITY + 50);
+        assert_eq!(recent.len(), FAILOVER_LOG_CAPACITY);
+        assert_eq!(recent[0].id, count as u64);
+        assert_eq!(
+            recent[FAILOVER_LOG_CAPACITY - 1].id,
+            (count - FAILOVER_LOG_CAPACITY + 1) as u64
+        );
     }
 }

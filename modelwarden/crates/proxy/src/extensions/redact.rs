@@ -50,7 +50,7 @@ static IPC_AUTH_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// shell metacharacters (`$`, `|`, `&`, `;`, `(`, `)`) — never exempted!
 static IPC_ASSIGNMENT_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(\b[a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential|signing[_-]?key)[a-z0-9_.-]*\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"',{}\[\]]+)"#,
+        r#"(?i)(\b([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential|signing[_-]?key)[a-z0-9_.-]*|[a-z0-9_.-]*pass\b)\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"',{}\[\]]+)"#,
     )
     .expect("valid ipc assignment secret regex")
 });
@@ -198,6 +198,7 @@ fn is_ipc_sensitive_key(key: &str, redact_keys: &[String]) -> bool {
         "token",
     ];
     SENSITIVE_STEMS.iter().any(|stem| lower.contains(stem))
+        || mw_core::secret_corpus::is_sensitive_pass_key(key.trim())
 }
 
 fn mask_sensitive_value(value: &Value) -> Value {
@@ -249,7 +250,35 @@ pub fn redact_ipc_text(text: &str, redact_keys: &[String], dlp: &DlpEngine) -> S
     let step2 = IPC_URL_QUERY_SECRET_RE.replace_all(&step1, "${1}=[REDACTED]");
     let step3 = IPC_AUTH_SCHEME_RE.replace_all(&step2, "${1}[REDACTED]");
     let step4 = IPC_FLAG_SECRET_RE.replace_all(&step3, "${1}[REDACTED]");
-    let step5 = IPC_ASSIGNMENT_SECRET_RE.replace_all(&step4, "${1}[REDACTED]");
+    let step5 = IPC_ASSIGNMENT_SECRET_RE.replace_all(&step4, |caps: &regex::Captures<'_>| {
+        let prefix = &caps[1];
+        let key = &caps[2];
+        let lower = key.to_ascii_lowercase();
+        if lower.ends_with("pass")
+            && !mw_core::secret_corpus::is_sensitive_pass_key(key)
+            && ![
+                "token",
+                "password",
+                "passwd",
+                "secret",
+                "credential",
+                "api_key",
+                "apikey",
+                "api-key",
+                "access_key",
+                "access-key",
+                "private_key",
+                "private-key",
+                "signing_key",
+                "signing-key",
+            ]
+            .iter()
+            .any(|stem| lower.contains(stem))
+        {
+            return caps[0].to_string();
+        }
+        format!("{prefix}{REDACTED}")
+    });
     let step6 = IPC_KNOWN_TOKEN_RE.replace_all(&step5, REDACTED);
     let step7 = redact_text_with_keys_and_dlp(&step6, redact_keys, dlp, true);
     let step8 = mask_all_dlp_secrets(&step7, dlp);
@@ -569,5 +598,37 @@ mod tests {
         assert_eq!(normalized_audit_decision(""), "unknown");
         assert_eq!(normalized_audit_decision("error"), "unknown");
         assert_eq!(normalized_audit_decision("deferred"), "unknown");
+    }
+
+    #[test]
+    fn r13_01_ipc_redacts_terminal_pass_keys_with_benign_guards() {
+        let dlp = DlpEngine::from_config(&mw_core::config::DlpConfig::default());
+        for sensitive in ["DB_PASS", "dbPass", "smtp-pass", "pass"] {
+            assert!(is_ipc_sensitive_key(sensitive, &[]), "{sensitive}");
+            let sample = format!("{sensitive}=synIpcPassSecret123");
+            let out = redact_ipc_text(&sample, &[], &dlp);
+            assert!(
+                !out.contains("synIpcPassSecret123"),
+                "leaked for {sensitive}: {out}"
+            );
+        }
+        for benign in [
+            "passport",
+            "passage",
+            "pass_count",
+            "bypass",
+            "compass",
+            "surpass",
+            "trespass",
+            "pass_rate",
+            "passed",
+            "passing",
+            "pass_through",
+            "passthrough",
+        ] {
+            assert!(!is_ipc_sensitive_key(benign, &[]), "{benign}");
+            let sample = format!("{benign}=harmless_val");
+            assert_eq!(redact_ipc_text(&sample, &[], &dlp), sample, "{benign}");
+        }
     }
 }

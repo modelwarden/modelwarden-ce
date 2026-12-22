@@ -1727,6 +1727,8 @@ fn unmapped_or_unclassified_reason(hook: &HookToolCall) -> Option<String> {
             | "webrun"
             // Mistral Vibe read-only process stdout/stderr reader (`processId` only; pinned in vibe_tests)
             | "process_output"
+            // Mistral Vibe harness scratchpad notes tool
+            | "unified_harness_scratchpad"
             // Antigravity read-only terminal / command status readers & pure UI checklist/prompt tools
             | "command_status"
             | "read_terminal"

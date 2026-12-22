@@ -1255,15 +1255,57 @@ fn awk_is_inplace(argv: &[String]) -> bool {
     false
 }
 
-/// Write effects of `tar`: archive overwrite for `-c`/`-r`/`-u`/`-A` with
-/// `-f`/`--file`, and extraction destination/members for `-x`/`--extract`.
-fn tar_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+/// Lexically canonicalize a `tar` archive, destination, or member path by
+/// collapsing `.`, repeated `/`, and `..` components without touching disk.
+/// Leading `..` segments are preserved for relative paths and clamped at `/`
+/// for absolute paths.
+fn normalize_tar_path(raw: &str) -> String {
+    let normalized_sep = raw.replace('\\', "/");
+    let is_abs = normalized_sep.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized_sep.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(last) = parts.last()
+                && *last != ".."
+            {
+                parts.pop();
+            } else if !is_abs {
+                parts.push("..");
+            }
+            continue;
+        }
+        parts.push(seg);
+    }
+    if is_abs {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Write effects of `tar`: archive overwrite for `-c`/`-r`/`-u`/`-A`/`--delete`
+/// with `-f`/`--file`, extraction destination/members for `-x`/`--extract`
+/// (including `--one-top-level`, `--strip-components`, sequential `-C`, and
+/// canonicalized traversal members), and `--remove-files` deletions.
+pub(crate) fn tar_effects(argv: &[String]) -> Vec<FileEffectTarget> {
     let mut creating = false;
     let mut extracting = false;
     let mut to_stdout = false;
+    let mut remove_files = false;
+    let mut strip_components = 0usize;
+    let mut one_top_level: Option<&str> = None;
     let mut archive: Option<&str> = None;
     let mut chdir: Option<&str> = None;
-    let mut members: Vec<&str> = Vec::new();
+    let mut member_pairs: Vec<(Option<&str>, &str)> = Vec::new();
     let mut after_sep = false;
     let mut i = 0;
     while i < argv.len() {
@@ -1274,7 +1316,10 @@ fn tar_effects(argv: &[String]) -> Vec<FileEffectTarget> {
             continue;
         }
         if !after_sep {
-            if matches!(word, "--create" | "--append" | "--update" | "--concatenate") {
+            if matches!(
+                word,
+                "--create" | "--append" | "--update" | "--concatenate" | "--delete"
+            ) {
                 creating = true;
                 i += 1;
                 continue;
@@ -1286,6 +1331,52 @@ fn tar_effects(argv: &[String]) -> Vec<FileEffectTarget> {
             }
             if word == "--to-stdout" {
                 to_stdout = true;
+                i += 1;
+                continue;
+            }
+            if word == "--remove-files" {
+                remove_files = true;
+                i += 1;
+                continue;
+            }
+            if word == "--strip-components" {
+                if let Some(val) = argv.get(i + 1)
+                    && let Ok(n) = val.parse::<usize>()
+                {
+                    strip_components = n;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = word.strip_prefix("--strip-components=") {
+                if let Ok(n) = val.parse::<usize>() {
+                    strip_components = n;
+                }
+                i += 1;
+                continue;
+            }
+            if word == "--one-top-level" {
+                if let Some(a) = archive {
+                    let base = a.rsplit('/').next().unwrap_or(a);
+                    let stem = base
+                        .strip_suffix(".tar.gz")
+                        .or_else(|| base.strip_suffix(".tar.bz2"))
+                        .or_else(|| base.strip_suffix(".tar.xz"))
+                        .or_else(|| base.strip_suffix(".tar.zst"))
+                        .or_else(|| base.strip_suffix(".tgz"))
+                        .or_else(|| base.strip_suffix(".tar"))
+                        .unwrap_or(base);
+                    if !stem.is_empty() && stem != "-" {
+                        one_top_level = Some(stem);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(val) = word.strip_prefix("--one-top-level=") {
+                if !val.is_empty() {
+                    one_top_level = Some(val);
+                }
                 i += 1;
                 continue;
             }
@@ -1319,10 +1410,25 @@ fn tar_effects(argv: &[String]) -> Vec<FileEffectTarget> {
                     | "--use-compress-program"
                     | "--transform"
                     | "--xform"
-                    | "--strip-components"
                     | "--owner"
                     | "--group"
                     | "--mode"
+                    | "-b"
+                    | "--blocking-factor"
+                    | "-H"
+                    | "--format"
+                    | "-L"
+                    | "--tape-length"
+                    | "-V"
+                    | "--label"
+                    | "-N"
+                    | "--newer"
+                    | "--after-date"
+                    | "--newer-mtime"
+                    | "-K"
+                    | "--starting-file"
+                    | "-g"
+                    | "--listed-incremental"
             ) {
                 i += 2;
                 continue;
@@ -1354,7 +1460,7 @@ fn tar_effects(argv: &[String]) -> Vec<FileEffectTarget> {
                             }
                             break;
                         }
-                        'T' | 'X' => {
+                        'T' | 'X' | 'b' | 'H' | 'L' | 'V' | 'N' | 'K' | 'g' => {
                             if tail.is_empty() {
                                 consumed_next = true;
                             }
@@ -1372,26 +1478,27 @@ fn tar_effects(argv: &[String]) -> Vec<FileEffectTarget> {
                 continue;
             }
             if i == 0 && !word.starts_with('-') && !word.contains('/') {
-                if word.chars().any(|c| matches!(c, 'c' | 'r' | 'u' | 'A')) {
-                    creating = true;
+                let mut advance = 1usize;
+                for ch in word.chars() {
+                    match ch {
+                        'c' | 'r' | 'u' | 'A' => creating = true,
+                        'x' => extracting = true,
+                        'O' => to_stdout = true,
+                        'f' => {
+                            archive = argv.get(i + advance).map(String::as_str);
+                            advance += 1;
+                        }
+                        'C' => {
+                            chdir = argv.get(i + advance).map(String::as_str);
+                            advance += 1;
+                        }
+                        'T' | 'X' | 'b' | 'H' | 'L' | 'V' | 'N' | 'K' | 'g' => {
+                            advance += 1;
+                        }
+                        _ => {}
+                    }
                 }
-                if word.contains('x') {
-                    extracting = true;
-                }
-                if word.contains('O') {
-                    to_stdout = true;
-                }
-                if word.ends_with('f') {
-                    archive = argv.get(i + 1).map(String::as_str);
-                    i += 2;
-                    continue;
-                }
-                if word.ends_with('C') {
-                    chdir = argv.get(i + 1).map(String::as_str);
-                    i += 2;
-                    continue;
-                }
-                i += 1;
+                i += advance;
                 continue;
             }
             if word.starts_with("--") {
@@ -1399,7 +1506,7 @@ fn tar_effects(argv: &[String]) -> Vec<FileEffectTarget> {
                 continue;
             }
         }
-        members.push(word);
+        member_pairs.push((chdir, word));
         i += 1;
     }
 
@@ -1410,39 +1517,93 @@ fn tar_effects(argv: &[String]) -> Vec<FileEffectTarget> {
         && !path.is_empty()
     {
         targets.push(FileEffectTarget {
-            path: path.to_string(),
+            path: normalize_tar_path(path),
             effect: FileEffect::Overwrite,
             destination: None,
         });
     }
     if extracting && !to_stdout {
-        let dest = chdir.unwrap_or(".");
+        let dest_override = one_top_level.or(chdir);
+        let dest = dest_override.unwrap_or(".");
         let source = archive.unwrap_or("").to_string();
-        if let Some(dir) = chdir {
+        if let Some(dir) = dest_override {
+            let norm_dir = normalize_tar_path(dir);
             targets.push(FileEffectTarget {
-                path: dir.to_string(),
+                path: norm_dir.clone(),
                 effect: FileEffect::CopiedFrom {
                     source: source.clone(),
                 },
-                destination: Some(dir.to_string()),
+                destination: Some(norm_dir),
             });
         }
-        if members.is_empty() && chdir.is_none() {
+        if member_pairs.is_empty() && dest_override.is_none() {
             targets.push(FileEffectTarget {
-                path: dest.to_string(),
+                path: normalize_tar_path(dest),
                 effect: FileEffect::CopiedFrom { source },
                 destination: None,
             });
         } else {
-            for member in members {
-                let path = if member.starts_with('/') {
-                    member.to_string()
+            for (member_dir, member) in &member_pairs {
+                let base = one_top_level.or(*member_dir).unwrap_or(".");
+                let raw_joined = if member.starts_with('/') {
+                    (*member).to_string()
                 } else {
-                    format!("{}/{}", dest.trim_end_matches('/'), member)
+                    format!("{}/{member}", base.trim_end_matches('/'))
                 };
                 targets.push(FileEffectTarget {
-                    path,
+                    path: normalize_tar_path(&raw_joined),
                     effect: FileEffect::Overwrite,
+                    destination: None,
+                });
+                if strip_components > 0 && !member.starts_with('/') {
+                    let stripped_segs: Vec<&str> = member
+                        .split('/')
+                        .filter(|seg| !seg.is_empty() && *seg != ".")
+                        .skip(strip_components)
+                        .collect();
+                    if !stripped_segs.is_empty() {
+                        let stripped_joined =
+                            format!("{}/{}", base.trim_end_matches('/'), stripped_segs.join("/"));
+                        let norm_stripped = normalize_tar_path(&stripped_joined);
+                        if !targets
+                            .iter()
+                            .any(|t| t.path == norm_stripped && t.effect == FileEffect::Overwrite)
+                        {
+                            targets.push(FileEffectTarget {
+                                path: norm_stripped,
+                                effect: FileEffect::Overwrite,
+                                destination: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if remove_files {
+        if extracting
+            && let Some(path) = archive
+            && path != "-"
+            && !path.is_empty()
+        {
+            targets.push(FileEffectTarget {
+                path: normalize_tar_path(path),
+                effect: FileEffect::Delete,
+                destination: None,
+            });
+        }
+        if creating {
+            for (member_dir, member) in &member_pairs {
+                let raw_joined = if member.starts_with('/') {
+                    (*member).to_string()
+                } else if let Some(dir) = member_dir {
+                    format!("{}/{member}", dir.trim_end_matches('/'))
+                } else {
+                    (*member).to_string()
+                };
+                targets.push(FileEffectTarget {
+                    path: normalize_tar_path(&raw_joined),
+                    effect: FileEffect::Delete,
                     destination: None,
                 });
             }
@@ -2807,6 +2968,40 @@ mod tests {
         assert!(effects("tar -tf /t/archive.tar").is_empty());
         assert!(effects("tar -cf - /etc/hostname").is_empty());
         assert!(effects("awk '{print}' /t/config.json").is_empty());
+        // R13-05: append/update/delete, old-style bundled flags, traversal & strip-components.
+        assert_eq!(
+            effects("tar rfv /t/archive.tar safe.txt"),
+            vec![("/t/archive.tar".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("tar --delete -f /t/archive.tar entry.txt"),
+            vec![("/t/archive.tar".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("tar -xf /tmp/in.tar -C /t/safe ../mw-targets/protected.conf"),
+            vec![
+                (
+                    "/t/safe".into(),
+                    FileEffect::CopiedFrom {
+                        source: "/tmp/in.tar".into()
+                    }
+                ),
+                ("/t/mw-targets/protected.conf".into(), FileEffect::Overwrite),
+            ]
+        );
+        assert_eq!(
+            effects("tar -xf /tmp/in.tar -C /t/safe --strip-components=1 sub/protected.conf"),
+            vec![
+                (
+                    "/t/safe".into(),
+                    FileEffect::CopiedFrom {
+                        source: "/tmp/in.tar".into()
+                    }
+                ),
+                ("/t/safe/sub/protected.conf".into(), FileEffect::Overwrite),
+                ("/t/safe/protected.conf".into(), FileEffect::Overwrite),
+            ]
+        );
     }
 
     #[test]

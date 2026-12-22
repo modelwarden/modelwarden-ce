@@ -66,6 +66,13 @@ fn sanitize_alert_text(raw: &str) -> String {
 }
 
 const MAX_ALERT_MAP_ENTRIES: usize = 1024;
+const MAX_ALERT_RULES: usize = 256 + 12;
+
+/// Compare cooldown elapsed time in `i128` so `cooldown_seconds >= 2^63` never
+/// wraps negative via `as i64`.
+fn is_in_cooldown(now_unix: i64, last_fired: i64, cooldown_seconds: u64) -> bool {
+    i128::from(now_unix) - i128::from(last_fired) < i128::from(cooldown_seconds)
+}
 
 // Keep established two-decimal messages when exact, but do not round away
 // a meaningful threshold or a value close to a comparison boundary.
@@ -361,23 +368,47 @@ impl AlertStore {
         for rule in configured {
             if let Some(existing) = rules.iter_mut().find(|existing| existing.id == rule.id) {
                 *existing = rule.clone();
-            } else {
+            } else if rules.len() < MAX_ALERT_RULES {
                 rules.push(rule.clone());
+            } else {
+                tracing::warn!(
+                    rule_id = %sanitize_alert_text(&rule.id),
+                    cap = MAX_ALERT_RULES,
+                    "alert rule cap reached; ignoring additional configured rule"
+                );
             }
         }
         self.last_fired
             .retain(|id, _| rules.iter().any(|rule| &rule.id == id));
         self.last_resolved
             .retain(|id, _| rules.iter().any(|rule| &rule.id == id));
+        self.subject_fired
+            .retain(|(id, _), _| rules.iter().any(|rule| &rule.id == id));
+        self.subject_open
+            .retain(|(id, _), _| rules.iter().any(|rule| &rule.id == id));
         self.rules = rules;
     }
 
     pub fn add_rule(&mut self, rule: AlertRule) {
-        self.rules.push(rule);
+        if let Some(existing) = self.rules.iter_mut().find(|r| r.id == rule.id) {
+            *existing = rule;
+        } else if self.rules.len() < MAX_ALERT_RULES {
+            self.rules.push(rule);
+        } else {
+            tracing::warn!(
+                rule_id = %sanitize_alert_text(&rule.id),
+                cap = MAX_ALERT_RULES,
+                "alert rule cap reached; ignoring additional rule"
+            );
+        }
     }
 
     pub fn remove_rule(&mut self, id: &str) {
         self.rules.retain(|r| r.id != id);
+        self.last_fired.remove(id);
+        self.last_resolved.remove(id);
+        self.subject_fired.retain(|(rule_id, _), _| rule_id != id);
+        self.subject_open.retain(|(rule_id, _), _| rule_id != id);
     }
 
     pub fn set_authored_rules_policy(&mut self, policy: Arc<dyn Fn() -> bool + Send + Sync>) {
@@ -507,7 +538,7 @@ impl AlertStore {
             if rule_id.is_some_and(|id| id != rule.id) || !rule.enabled {
                 continue;
             }
-            if &rule.metric_type != metric_type {
+            if &rule.metric_type != metric_type || !rule.threshold.is_finite() {
                 continue;
             }
 
@@ -525,10 +556,10 @@ impl AlertStore {
             let is_already_resolved =
                 was_previously_resolved || (!was_previously_fired && last_resolved_at.is_some());
 
-            let in_cooldown = self.last_fired.get(&rule.id).is_some_and(|last| {
-                let elapsed = now_unix.saturating_sub(*last);
-                elapsed < rule.cooldown_seconds as i64
-            });
+            let in_cooldown = self
+                .last_fired
+                .get(&rule.id)
+                .is_some_and(|last| is_in_cooldown(now_unix, *last, rule.cooldown_seconds));
 
             if is_active {
                 if in_cooldown {
@@ -804,11 +835,14 @@ impl AlertStore {
                 self.subject_open.remove(&key);
                 continue;
             }
+            if !rule.threshold.is_finite() {
+                continue;
+            }
             let holds = rule.comparison.evaluate(metric_value, rule.threshold);
             let cooling = self
                 .subject_fired
                 .get(&key)
-                .is_some_and(|last| now_unix.saturating_sub(*last) < rule.cooldown_seconds as i64);
+                .is_some_and(|last| is_in_cooldown(now_unix, *last, rule.cooldown_seconds));
             let status = match (holds, self.subject_open.get(&key)) {
                 (true, Some(open)) if open == state => continue,
                 (true, Some(open)) => {
@@ -866,9 +900,17 @@ impl AlertStore {
             self.push_pending_dispatch(event.clone(), channels);
             events.push(event);
         }
-        // Cooldowns are at most a day, so older entries can no longer apply.
+        // Size retain window from the largest active rule cooldown (at least 24h)
+        // so rules with cooldowns > 86_400s keep cooldown memory intact.
+        let retain_window = self
+            .get_rules()
+            .iter()
+            .map(|rule| i128::from(rule.cooldown_seconds))
+            .max()
+            .unwrap_or(0)
+            .max(86_400);
         self.subject_fired
-            .retain(|_, last| now_unix.saturating_sub(*last) < 86_400);
+            .retain(|_, last| i128::from(now_unix) - i128::from(*last) < retain_window);
         events
     }
 
@@ -1727,5 +1769,237 @@ mod tests {
                 .get(&("cron_missed".into(), "job-b".into())),
             Some(&(now - 10))
         );
+    }
+
+    #[test]
+    fn r73_b1_b2_large_cooldown_never_wraps_and_extends_subject_retain_window() {
+        let mut store = AlertStore::new();
+        store.rules.clear();
+        store.add_rule(AlertRule {
+            id: "huge-cooldown".into(),
+            name: "Huge Cooldown".into(),
+            description: None,
+            enabled: true,
+            metric_type: AlertMetricType::BlockRate,
+            comparison: ComparisonOperator::GreaterThan,
+            threshold: 0.5,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 1u64 << 63,
+            channels: vec![AlertChannel::History],
+        });
+        assert!(
+            store
+                .evaluate_rule_metric("huge-cooldown", &AlertMetricType::BlockRate, 0.9, 1_000)
+                .is_some()
+        );
+        // Must remain suppressed instead of wrapping negative via `as i64`.
+        assert!(
+            store
+                .evaluate_rule_metric("huge-cooldown", &AlertMetricType::BlockRate, 0.9, 2_000)
+                .is_none()
+        );
+
+        store.add_rule(AlertRule {
+            id: "long-subject-cooldown".into(),
+            name: "Long Subject Cooldown".into(),
+            description: None,
+            enabled: true,
+            metric_type: AlertMetricType::UptimeEndpointDown,
+            comparison: ComparisonOperator::GreaterThan,
+            threshold: 0.0,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 172_800,
+            channels: vec![AlertChannel::History],
+        });
+        assert_eq!(
+            store
+                .report_subject_state(
+                    &AlertMetricType::UptimeEndpointDown,
+                    "ep-1",
+                    "down",
+                    1.0,
+                    "down",
+                    1_000,
+                )
+                .len(),
+            1
+        );
+        // Past 86_400s but inside 172_800s: cooldown memory must be retained.
+        assert!(
+            store
+                .report_subject_state(
+                    &AlertMetricType::UptimeEndpointDown,
+                    "ep-1",
+                    "degraded",
+                    1.0,
+                    "degraded",
+                    1_000 + 90_000,
+                )
+                .is_empty()
+        );
+        assert!(
+            store
+                .subject_fired
+                .contains_key(&("long-subject-cooldown".into(), "ep-1".into()))
+        );
+        // Past 172_800s: state change may re-fire.
+        assert_eq!(
+            store
+                .report_subject_state(
+                    &AlertMetricType::UptimeEndpointDown,
+                    "ep-1",
+                    "degraded",
+                    1.0,
+                    "degraded",
+                    1_000 + 172_800,
+                )
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn r73_b3_non_finite_values_and_thresholds_never_fire_or_resolve() {
+        let mut store = AlertStore::new();
+        assert!(
+            store
+                .evaluate_metric(&AlertMetricType::BlockRate, 0.9, 1_000)
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .report_subject_state(
+                    &AlertMetricType::UptimeEndpointDown,
+                    "ep",
+                    "down",
+                    1.0,
+                    "down",
+                    1_000,
+                )
+                .len(),
+            1
+        );
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                store
+                    .evaluate_metric(&AlertMetricType::BlockRate, bad, 1_001)
+                    .is_none()
+            );
+            assert!(
+                store
+                    .report_subject_state(
+                        &AlertMetricType::UptimeEndpointDown,
+                        "ep",
+                        "ok",
+                        bad,
+                        "bad",
+                        1_001,
+                    )
+                    .is_empty()
+            );
+        }
+        assert!(
+            store
+                .subject_open
+                .contains_key(&(DEFAULT_UPTIME_ENDPOINT_DOWN_ID.into(), "ep".into()))
+        );
+        // A NaN threshold on an open rule must never resolve the open alert.
+        if let Some(rule) = store
+            .rules
+            .iter_mut()
+            .find(|r| r.id == DEFAULT_UPTIME_ENDPOINT_DOWN_ID)
+        {
+            rule.threshold = f64::NAN;
+        }
+        assert!(
+            store
+                .report_subject_state(
+                    &AlertMetricType::UptimeEndpointDown,
+                    "ep",
+                    "ok",
+                    0.0,
+                    "nan-threshold",
+                    1_002,
+                )
+                .is_empty()
+        );
+        assert!(
+            store
+                .subject_open
+                .contains_key(&(DEFAULT_UPTIME_ENDPOINT_DOWN_ID.into(), "ep".into()))
+        );
+    }
+
+    #[test]
+    fn r73_b4_lifecycle_prunes_all_four_maps_and_caps_add_rule() {
+        let mut store = AlertStore::new();
+        let make = |id: &str| AlertRule {
+            id: id.into(),
+            name: id.into(),
+            description: None,
+            enabled: true,
+            metric_type: AlertMetricType::UptimeEndpointDown,
+            comparison: ComparisonOperator::GreaterThan,
+            threshold: 0.0,
+            evaluation_window_seconds: 60,
+            cooldown_seconds: 300,
+            channels: vec![AlertChannel::History],
+        };
+        store.add_rule(make("custom-rm"));
+        store.add_rule(make("custom-rm"));
+        assert_eq!(
+            store.rules.iter().filter(|r| r.id == "custom-rm").count(),
+            1,
+            "add_rule must deduplicate by id"
+        );
+        store.last_fired.insert("custom-rm".into(), 100);
+        store.last_resolved.insert("custom-rm".into(), 110);
+        store
+            .subject_fired
+            .insert(("custom-rm".into(), "ep".into()), 100);
+        store
+            .subject_open
+            .insert(("custom-rm".into(), "ep".into()), "down".into());
+        store.remove_rule("custom-rm");
+        assert!(!store.last_fired.contains_key("custom-rm"));
+        assert!(!store.last_resolved.contains_key("custom-rm"));
+        assert!(
+            !store
+                .subject_fired
+                .contains_key(&("custom-rm".into(), "ep".into()))
+        );
+        assert!(
+            !store
+                .subject_open
+                .contains_key(&("custom-rm".into(), "ep".into()))
+        );
+
+        store.add_rule(make("custom-cfg"));
+        store.last_fired.insert("custom-cfg".into(), 100);
+        store.last_resolved.insert("custom-cfg".into(), 110);
+        store
+            .subject_fired
+            .insert(("custom-cfg".into(), "ep".into()), 100);
+        store
+            .subject_open
+            .insert(("custom-cfg".into(), "ep".into()), "down".into());
+        store.apply_config_rules(&[]);
+        assert!(!store.last_fired.contains_key("custom-cfg"));
+        assert!(!store.last_resolved.contains_key("custom-cfg"));
+        assert!(
+            !store
+                .subject_fired
+                .contains_key(&("custom-cfg".into(), "ep".into()))
+        );
+        assert!(
+            !store
+                .subject_open
+                .contains_key(&("custom-cfg".into(), "ep".into()))
+        );
+
+        for i in 0..(MAX_ALERT_RULES + 20) {
+            store.add_rule(make(&format!("rule-{i}")));
+        }
+        assert_eq!(store.rules.len(), MAX_ALERT_RULES);
     }
 }

@@ -294,13 +294,13 @@ pub(crate) fn classify_terminal(
 ) -> Option<NativeStreamDisposition> {
     match format {
         ProviderFormat::OpenAI | ProviderFormat::Ollama => {
-            if data == "[DONE]" {
-                return Some(NativeStreamDisposition::Completed);
-            }
             if event == Some("error") {
                 return Some(NativeStreamDisposition::Failed(
                     NativeStreamFailure::classified(NativeStreamFailureKind::ChatError, data),
                 ));
+            }
+            if data == "[DONE]" {
+                return Some(NativeStreamDisposition::Completed);
             }
             let value = value?;
             (explicit_error(value) || value.get("type").and_then(Value::as_str) == Some("error"))
@@ -315,6 +315,11 @@ pub(crate) fn classify_terminal(
                 ));
             }
             let value = value?;
+            if explicit_error(value) {
+                return Some(NativeStreamDisposition::Failed(
+                    NativeStreamFailure::classified(NativeStreamFailureKind::AnthropicError, data),
+                ));
+            }
             // JSON data.type is strictly authoritative; sse.event is fallback only.
             let event_type = value.get("type").and_then(Value::as_str).or(event);
             match event_type {
@@ -2428,5 +2433,55 @@ mod tests {
                 .as_deref(),
             Some("<unlisted>")
         );
+    }
+
+    #[test]
+    fn contradictory_terminal_frames_with_error_fail_usage_accounting() {
+        let mut anthropic = StreamTokenUsage::default();
+        anthropic.observe_sse_chunk(
+            ProviderFormat::Anthropic,
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":2}}}\n\n",
+            8192,
+        );
+        anthropic.observe_sse_chunk(
+            ProviderFormat::Anthropic,
+            b"event: message_stop\ndata: {\"type\":\"message_stop\",\"error\":{\"message\":\"synthetic failure\"}}\n\n",
+            8192,
+        );
+        assert!(matches!(
+            anthropic.terminal_disposition(),
+            Some(NativeStreamDisposition::Failed(_))
+        ));
+        let attr = TokenUsageAttribution::new(None, "alpha", "route", "route");
+        assert!(anthropic.prepare_success_write(&attr).is_none());
+
+        let mut openai = StreamTokenUsage::default();
+        openai.observe_sse_chunk(
+            ProviderFormat::OpenAI,
+            b"data: {\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\n\n",
+            8192,
+        );
+        openai.observe_sse_chunk(
+            ProviderFormat::OpenAI,
+            b"event: error\ndata: [DONE]\n\n",
+            8192,
+        );
+        assert!(matches!(
+            openai.terminal_disposition(),
+            Some(NativeStreamDisposition::Failed(_))
+        ));
+        assert!(openai.prepare_success_write(&attr).is_none());
+
+        let mut responses = StreamTokenUsage::default();
+        responses.observe_sse_chunk(
+            ProviderFormat::OpenAIResponses,
+            b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":{\"message\":\"synthetic failure\"}}}\n\n",
+            8192,
+        );
+        assert!(matches!(
+            responses.terminal_disposition(),
+            Some(NativeStreamDisposition::Failed(_))
+        ));
+        assert!(responses.prepare_success_write(&attr).is_none());
     }
 }
