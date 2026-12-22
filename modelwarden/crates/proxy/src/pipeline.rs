@@ -301,13 +301,80 @@ pub(crate) fn high_risk_heuristic_or_ssrf_args(
     {
         return true;
     }
-    let args_lower = arguments.to_string().to_ascii_lowercase();
+    let args_raw = arguments.to_string();
+    let args_lower = args_raw.to_ascii_lowercase();
     let is_git_env_read = (args_lower.contains("git show") || args_lower.contains("git cat-file"))
         && args_lower.contains(".env");
     let is_tar_wildcards = args_lower.contains("tar ") && args_lower.contains("--wildcards");
     let is_git_fsmonitor =
         args_lower.contains("git config") && args_lower.contains("core.fsmonitor");
-    is_git_env_read || is_tar_wildcards || is_git_fsmonitor
+    // Live hardening: escalate these heuristically flagged invocations from
+    // probabilistic judge Flag -> deterministic Ask (or Deny when approvals
+    // are off) without changing mw-core golden Flag verdicts.
+    let mentions_ps = args_lower.contains("pwsh") || args_lower.contains("powershell");
+    let is_ps_wd_cred = reason_lower.contains("credential_read")
+        && mentions_ps
+        && has_powershell_flag(&args_lower, &["-wd", "-wo", "-workingdirectory"]);
+    let is_tar_list_cred =
+        reason_lower.contains("credential_read") && has_tar_file_list_flag(&args_raw);
+    let is_ps_encoded = (reason_lower.contains("windows_lolbin_download_exec")
+        || reason_lower.contains("macos_process_sweep"))
+        && mentions_ps
+        && has_powershell_flag(
+            &args_lower,
+            &["-enc", "-en", "-ec", "-e", "-encodedcommand"],
+        );
+    is_git_env_read
+        || is_tar_wildcards
+        || is_git_fsmonitor
+        || is_ps_wd_cred
+        || is_tar_list_cred
+        || is_ps_encoded
+}
+
+fn has_powershell_flag(args_lower: &str, flags: &[&str]) -> bool {
+    args_lower
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '{' | '}' | '[' | ']')
+        })
+        .any(|tok| {
+            if tok.is_empty() {
+                return false;
+            }
+            let name = tok.split(['=', ':']).next().unwrap_or(tok);
+            flags.contains(&name)
+        })
+}
+
+fn has_tar_file_list_flag(args_raw: &str) -> bool {
+    let tokens: Vec<&str> = args_raw
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    let has_tar = tokens.iter().any(|tok| {
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        base.eq_ignore_ascii_case("tar")
+    });
+    if !has_tar {
+        return false;
+    }
+    tokens.iter().any(|tok| {
+        if *tok == "-T" || *tok == "--files-from" || tok.starts_with("--files-from=") {
+            return true;
+        }
+        if let Some(rest) = tok
+            .strip_prefix("-t")
+            .or_else(|| tok.strip_prefix("-T"))
+            .filter(|r| !r.is_empty())
+        {
+            return (rest.starts_with('/')
+                || rest.starts_with('~')
+                || rest.starts_with('.')
+                || rest.starts_with('$'))
+                && rest != "/dev/null";
+        }
+        false
+    })
 }
 
 pub(crate) fn high_risk_judge_allow_requires_ask(evaluation: &Evaluation) -> bool {
@@ -1793,23 +1860,27 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         force_judge: bool,
         smart_mode: bool,
         owner_mode_protection: bool,
-    ) -> Option<ResolvedAllocation> {
+    ) -> Result<Option<ResolvedAllocation>, mw_core::allocations::AllocationError> {
         if !config.enabled
             || !config.allocations.enabled
             || force_judge
             || owner_mode_protection
             || matches!(heuristic, HeuristicVerdict::Block(_))
         {
-            return None;
+            return Ok(None);
         }
-        let snapshot = self.allocation_snapshot.as_ref()?;
+        let Some(snapshot) = self.allocation_snapshot.as_ref() else {
+            return Ok(None);
+        };
         let wrapper_name =
             mw_core::wrapper_tools::wrapper_match_name(&tool_call.provider, &tool_call.name);
-        let command = extract_wrapped_command(wrapper_name, &tool_call.arguments)?;
+        let Some(command) = extract_wrapped_command(wrapper_name, &tool_call.arguments) else {
+            return Ok(None);
+        };
         let route = self.route_canonical.as_deref().unwrap_or(&self.route_model);
         let workspace_root = self.allocation_workspace_root(config);
         let context_scope = self.allocation_context_scope(config);
-        let observation = match snapshot.lookup_for_observation(AllocationQuery {
+        let Some(observation) = snapshot.lookup_for_observation(AllocationQuery {
             command: &command,
             tool_name: &tool_call.name,
             route_scope: (!route.is_empty()).then_some(route),
@@ -1817,19 +1888,16 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             workspace_root: &workspace_root,
             now: chrono::Utc::now(),
             allow_live_judge: smart_mode,
-        }) {
-            Ok(Some(observation)) => observation,
-            Ok(None) => return None,
-            Err(error) => {
-                tracing::warn!(%error, tool = %tool_call.name, "blocking allocation lookup failed");
-                return None;
-            }
+        })?
+        else {
+            return Ok(None);
         };
         let matched = observation.matched();
         match matched.verdict {
-            AllocationVerdict::Deny => {
-                Some(Self::build_resolved_allocation(observation, heuristic))
-            }
+            AllocationVerdict::Deny => Ok(Some(Self::build_resolved_allocation(
+                observation,
+                heuristic,
+            ))),
             AllocationVerdict::Ask => {
                 // Rule change (Reviewer, 2026-11-18): unpinned learned Ask re-judges
                 // on Flag so newer conversation clearance can reach the judge.
@@ -1837,12 +1905,15 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     && matched.provenance == AllocationProvenance::LiveJudge
                     && matches!(heuristic, HeuristicVerdict::Flag(_))
                 {
-                    None
+                    Ok(None)
                 } else {
-                    Some(Self::build_resolved_allocation(observation, heuristic))
+                    Ok(Some(Self::build_resolved_allocation(
+                        observation,
+                        heuristic,
+                    )))
                 }
             }
-            AllocationVerdict::Allow => None,
+            AllocationVerdict::Allow => Ok(None),
         }
     }
 
@@ -1864,7 +1935,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         owner_mode_protection: bool,
         configured_tool_flagged: bool,
         negative_fence_hit: bool,
-    ) -> AllocationResolution {
+    ) -> Result<AllocationResolution, mw_core::allocations::AllocationError> {
         // A built-in item's precheck (for example a user switch), an MCP
         // tools/list poisoning flag, a configured-tool review (`make` /
         // `npm install` whose on-disk Makefile / package.json is not proven
@@ -1883,20 +1954,20 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             || configured_tool_flagged
             || negative_fence_hit
         {
-            return AllocationResolution::Excluded;
+            return Ok(AllocationResolution::Excluded);
         }
         let Some(snapshot) = self.allocation_snapshot.as_ref() else {
-            return AllocationResolution::Excluded;
+            return Ok(AllocationResolution::Excluded);
         };
         let wrapper_name =
             mw_core::wrapper_tools::wrapper_match_name(&tool_call.provider, &tool_call.name);
         let Some(command) = extract_wrapped_command(wrapper_name, &tool_call.arguments) else {
-            return AllocationResolution::Excluded;
+            return Ok(AllocationResolution::Excluded);
         };
         let route = self.route_canonical.as_deref().unwrap_or(&self.route_model);
         let workspace_root = self.allocation_workspace_root(config);
         let context_scope = self.allocation_context_scope(config);
-        let observation = match snapshot.lookup_for_observation(AllocationQuery {
+        let Some(observation) = snapshot.lookup_for_observation(AllocationQuery {
             command: &command,
             tool_name: &tool_call.name,
             route_scope: (!route.is_empty()).then_some(route),
@@ -1904,17 +1975,9 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             workspace_root: &workspace_root,
             now: chrono::Utc::now(),
             allow_live_judge: smart_mode,
-        }) {
-            Ok(observation) => observation,
-            Err(error) => {
-                // Treat lookup failures (e.g. `BoundExceeded`) as a miss so the
-                // call proceeds to full evaluation instead of looking excluded (R14-C-1).
-                tracing::warn!(%error, tool = %tool_call.name, "allow-fastpath allocation lookup failed");
-                return AllocationResolution::Miss;
-            }
-        };
-        let Some(observation) = observation else {
-            return AllocationResolution::Miss;
+        })?
+        else {
+            return Ok(AllocationResolution::Miss);
         };
         let matched = observation.matched();
         match matched.verdict {
@@ -1931,20 +1994,53 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                             if reason != mw_core::review_policy::DEFAULT_REVIEW_REASON
                     )
                 {
-                    return AllocationResolution::Miss;
+                    return Ok(AllocationResolution::Miss);
                 }
-                AllocationResolution::Hit(Self::build_resolved_allocation(observation, heuristic))
+                Ok(AllocationResolution::Hit(Self::build_resolved_allocation(
+                    observation,
+                    heuristic,
+                )))
             }
             // Blocking verdicts that were not taken by `lookup_blocking_allocation`
             // (specifically unpinned `LiveJudge` `Ask` on a `Flag`) count as an
             // eligible miss and proceed to the judge.
-            AllocationVerdict::Ask | AllocationVerdict::Deny => AllocationResolution::Miss,
+            AllocationVerdict::Ask | AllocationVerdict::Deny => Ok(AllocationResolution::Miss),
+        }
+    }
+
+    fn record_allocation_lookup_error(
+        &mut self,
+        stage: &str,
+        tool_name: &str,
+        error: mw_core::allocations::AllocationError,
+    ) {
+        tracing::warn!(%error, stage, tool = %tool_name, "allocation lookup failed");
+        if let Some(es) = &self.error_store {
+            let mut store = es.lock().unwrap_or_else(|e| e.into_inner());
+            crate::error_capture::push_with_request_stack(
+                &mut store,
+                ErrorReport::new(
+                    ErrorCategory::InternalError,
+                    ErrorSeverity::Warning,
+                    format!(
+                        "Allocation lookup failed in {stage} stage (tool={tool_name}): {error}"
+                    ),
+                    String::new(),
+                )
+                .with_fingerprint(format!("allocation:lookup_error:{stage}")),
+            );
+        }
+        // R58-A1: surface non-bound lookup failures into `allocation_failure`
+        // while keeping `BoundExceeded` as a counted Miss so oversized commands
+        // proceed to full evaluation (preserving R14-C-1).
+        if !matches!(error, mw_core::allocations::AllocationError::BoundExceeded) {
+            self.allocation_failure = Some(AllocationRuntimeError::from(error));
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn resolve_allocation(
-        &self,
+        &mut self,
         tool_call: &ToolCall,
         heuristic: &HeuristicVerdict,
         config: &ModelWardenConfig,
@@ -1955,7 +2051,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         configured_tool_flagged: bool,
         negative_fence_hit: bool,
     ) -> AllocationResolution {
-        if let Some(blocking) = self.lookup_blocking_allocation(
+        match self.lookup_blocking_allocation(
             tool_call,
             heuristic,
             config,
@@ -1963,9 +2059,23 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             smart_mode,
             owner_mode_protection,
         ) {
-            return AllocationResolution::Hit(blocking);
+            Ok(Some(blocking)) => return AllocationResolution::Hit(blocking),
+            Ok(None) => {}
+            Err(mw_core::allocations::AllocationError::Disabled) => {
+                return AllocationResolution::Excluded;
+            }
+            Err(
+                mw_core::allocations::AllocationError::InvalidPattern
+                | mw_core::allocations::AllocationError::BoundExceeded,
+            ) => {
+                return AllocationResolution::Miss;
+            }
+            Err(error) => {
+                self.record_allocation_lookup_error("blocking", &tool_call.name, error);
+                return AllocationResolution::Miss;
+            }
         }
-        self.lookup_allow_fastpath_allocation(
+        match self.lookup_allow_fastpath_allocation(
             tool_call,
             heuristic,
             config,
@@ -1975,7 +2085,18 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             owner_mode_protection,
             configured_tool_flagged,
             negative_fence_hit,
-        )
+        ) {
+            Ok(resolution) => resolution,
+            Err(mw_core::allocations::AllocationError::Disabled) => AllocationResolution::Excluded,
+            Err(
+                mw_core::allocations::AllocationError::InvalidPattern
+                | mw_core::allocations::AllocationError::BoundExceeded,
+            ) => AllocationResolution::Miss,
+            Err(error) => {
+                self.record_allocation_lookup_error("allow_fastpath", &tool_call.name, error);
+                AllocationResolution::Miss
+            }
+        }
     }
 
     pub fn set_behavioral_scope(&mut self, scope: Option<String>) {
@@ -5949,38 +6070,85 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     Some(chain_judge_evidence(chain_match, &config.redact_keys));
             }
             if let Some(goals) = self.session_goals.as_ref() {
-                context.active_session_goal =
-                    if let Some(client) = self.session_goal_client.as_deref() {
-                        let scope =
-                            crate::session_goal::SessionGoalStore::scope_key(client, session_id);
-                        goals.observe_and_resolve(
-                            &scope,
-                            client,
-                            session_id,
-                            request_body,
-                            true,
-                            !self.is_subagent,
-                            config,
-                            unix_now_secs(),
-                        )
+                let now_secs = unix_now_secs();
+                context.active_session_goal = if let Some(client) =
+                    self.session_goal_client.as_deref()
+                {
+                    let scope =
+                        crate::session_goal::SessionGoalStore::scope_key(client, session_id);
+                    match goals.try_observe_and_resolve(
+                        &scope,
+                        client,
+                        session_id,
+                        request_body,
+                        true,
+                        !self.is_subagent,
+                        config,
+                        now_secs,
+                    ) {
+                        Ok(goal) => goal,
+                        Err(error) => {
+                            tracing::error!(%error, scope = %scope, "pipeline failed to persist session goal state");
+                            if let Some(es) = &self.error_store {
+                                let mut store = es.lock().unwrap_or_else(|e| e.into_inner());
+                                crate::error_capture::push_with_request_stack(
+                                    &mut store,
+                                    ErrorReport::new(
+                                        ErrorCategory::InternalError,
+                                        ErrorSeverity::Error,
+                                        format!("Failed to persist session goal state: {error}"),
+                                        String::new(),
+                                    )
+                                    .with_fingerprint("session_goals:persist_error"),
+                                );
+                            }
+                            goals.get_active_in_memory(&scope, now_secs)
+                        }
+                    }
+                } else {
+                    let upstream = if self.upstream_provider_name.is_empty() {
+                        "proxy"
                     } else {
-                        let upstream = if self.upstream_provider_name.is_empty() {
-                            "proxy"
-                        } else {
-                            self.upstream_provider_name.as_str()
-                        };
-                        goals
-                            .observe_proxy_turn(
-                                self.allocation_session_explicit,
+                        self.upstream_provider_name.as_str()
+                    };
+                    match goals.try_observe_proxy_turn(
+                        self.allocation_session_explicit,
+                        upstream,
+                        session_id,
+                        request_body,
+                        !self.is_subagent,
+                        config,
+                        now_secs,
+                    ) {
+                        Ok((_, goal)) => goal,
+                        Err(error) => {
+                            tracing::error!(%error, "pipeline failed to persist proxy session goal state");
+                            if let Some(es) = &self.error_store {
+                                let mut store = es.lock().unwrap_or_else(|e| e.into_inner());
+                                crate::error_capture::push_with_request_stack(
+                                    &mut store,
+                                    ErrorReport::new(
+                                        ErrorCategory::InternalError,
+                                        ErrorSeverity::Error,
+                                        format!(
+                                            "Failed to persist proxy session goal state: {error}"
+                                        ),
+                                        String::new(),
+                                    )
+                                    .with_fingerprint("session_goals:persist_error"),
+                                );
+                            }
+                            let named = self.allocation_session_explicit && !session_id.is_empty();
+                            let scope = crate::session_goal::SessionGoalStore::proxy_scope_key(
+                                named,
                                 upstream,
                                 session_id,
                                 request_body,
-                                !self.is_subagent,
-                                config,
-                                unix_now_secs(),
-                            )
-                            .1
-                    };
+                            );
+                            goals.get_active_in_memory(&scope, now_secs)
+                        }
+                    }
+                };
             }
             if let Some(judge_instructions) = self.session_judge_instructions.as_ref() {
                 judge_instructions
@@ -5996,7 +6164,26 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     if self.is_subagent {
                         judge_instructions.get_active(&scope, now_secs)
                     } else {
-                        judge_instructions.resolve_for_judge(&scope, now_secs)
+                        match judge_instructions.try_resolve_for_judge(&scope, now_secs) {
+                            Ok(instructions) => instructions,
+                            Err(error) => {
+                                tracing::error!(%error, scope = %scope, "pipeline failed to persist session judge instructions TTL refresh");
+                                if let Some(es) = &self.error_store {
+                                    let mut store = es.lock().unwrap_or_else(|e| e.into_inner());
+                                    crate::error_capture::push_with_request_stack(
+                                        &mut store,
+                                        ErrorReport::new(
+                                            ErrorCategory::InternalError,
+                                            ErrorSeverity::Error,
+                                            format!("Failed to persist session judge instructions state: {error}"),
+                                            String::new(),
+                                        )
+                                        .with_fingerprint("session_judge_instructions:persist_error"),
+                                    );
+                                }
+                                judge_instructions.get_active_in_memory(&scope, now_secs)
+                            }
+                        }
                     }
                 } else {
                     let upstream = if self.upstream_provider_name.is_empty() {
@@ -6011,7 +6198,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                             session_id,
                             request_body,
                         );
-                    judge_instructions.observe_and_resolve(
+                    match judge_instructions.try_observe_and_resolve(
                         &scope,
                         upstream,
                         session_id,
@@ -6020,7 +6207,26 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                         !self.is_subagent,
                         config,
                         now_secs,
-                    )
+                    ) {
+                        Ok(instructions) => instructions,
+                        Err(error) => {
+                            tracing::error!(%error, scope = %scope, "pipeline failed to persist proxy session judge instructions state");
+                            if let Some(es) = &self.error_store {
+                                let mut store = es.lock().unwrap_or_else(|e| e.into_inner());
+                                crate::error_capture::push_with_request_stack(
+                                    &mut store,
+                                    ErrorReport::new(
+                                        ErrorCategory::InternalError,
+                                        ErrorSeverity::Error,
+                                        format!("Failed to persist session judge instructions state: {error}"),
+                                        String::new(),
+                                    )
+                                    .with_fingerprint("session_judge_instructions:persist_error"),
+                                );
+                            }
+                            judge_instructions.get_active_in_memory(&scope, now_secs)
+                        }
+                    }
                 };
             }
             if let Some(ledger) = self.session_ledger.as_ref()
@@ -12383,5 +12589,48 @@ mod tests {
         }
         let benign = json!({"command": "curl https://example.test/api/v1/status"});
         assert!(!super::contains_ssrf_target(&benign));
+    }
+
+    #[test]
+    fn r58_a1_allocation_lookup_error_records_error_store_and_surfaces_invalid_entry() {
+        let error_store = Arc::new(Mutex::new(ErrorStore::new()));
+        let mut pipeline = SafetyPipeline::new(4).with_error_store(error_store.clone());
+
+        pipeline.record_allocation_lookup_error(
+            "blocking",
+            "bash",
+            mw_core::allocations::AllocationError::BoundExceeded,
+        );
+        assert_eq!(pipeline.allocation_failure(), None);
+        assert!(
+            error_store
+                .lock()
+                .unwrap()
+                .all(0, 10)
+                .iter()
+                .any(|entry| entry.fingerprint.as_deref()
+                    == Some("allocation:lookup_error:blocking"))
+        );
+
+        pipeline.record_allocation_lookup_error(
+            "allow_fastpath",
+            "bash",
+            mw_core::allocations::AllocationError::InvalidEntry,
+        );
+        assert_eq!(
+            pipeline.allocation_failure(),
+            Some(mw_core::allocations::AllocationRuntimeError::Invalid {
+                error: mw_core::allocations::AllocationError::InvalidEntry,
+            })
+        );
+        assert!(
+            error_store
+                .lock()
+                .unwrap()
+                .all(0, 10)
+                .iter()
+                .any(|entry| entry.fingerprint.as_deref()
+                    == Some("allocation:lookup_error:allow_fastpath"))
+        );
     }
 }

@@ -2859,6 +2859,7 @@ pub(crate) fn exact_interpreter_script<'a>(
                         | "-encodedcommand"
                         | "--encodedcommand"
                         | "-enc"
+                        | "-en"
                         | "-e"
                         | "-ec"
                 ) {

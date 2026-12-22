@@ -891,11 +891,28 @@ impl AllocationStore {
         }
         if !migrating {
             let mut candidate_ids = BTreeSet::new();
-            for candidate in learning_candidates {
+            for row in learning_candidates {
+                let candidate: AllocationLearningCandidate =
+                    match serde_json::from_value(row.clone()) {
+                        Ok(candidate) => candidate,
+                        Err(_) => {
+                            quarantine_row(
+                                &mut document,
+                                row.clone(),
+                                QuarantineReason::InvalidEntry,
+                            );
+                            continue;
+                        }
+                    };
                 match validate_learning_candidate(candidate, state.config.ttl_days) {
                     Ok(mut candidate) => {
                         if !candidate_ids.insert(candidate.id.clone()) {
-                            return Err(AllocationError::InvalidDocument);
+                            quarantine_row(
+                                &mut document,
+                                row.clone(),
+                                QuarantineReason::MergeConflict,
+                            );
+                            continue;
                         }
                         if candidate.expires_at <= now {
                             candidate.dual_gate.distinct_sessions = 0;
@@ -910,7 +927,17 @@ impl AllocationStore {
                             document.learning_candidates.push(candidate);
                         }
                     }
-                    Err(_) => return Err(AllocationError::InvalidDocument),
+                    Err(error) => {
+                        quarantine_row(
+                            &mut document,
+                            row.clone(),
+                            if error == AllocationError::HardSafetyFloor {
+                                QuarantineReason::HardSafetyFloor
+                            } else {
+                                QuarantineReason::InvalidEntry
+                            },
+                        );
+                    }
                 }
             }
         } else {
@@ -1864,7 +1891,7 @@ struct DecodedEnvelope<'a> {
     normalizer: u32,
     entries: &'a Vec<serde_json::Value>,
     quarantine: Vec<QuarantinedAllocation>,
-    learning_candidates: Vec<AllocationLearningCandidate>,
+    learning_candidates: &'a [serde_json::Value],
 }
 
 fn envelope(value: &serde_json::Value) -> Result<DecodedEnvelope<'_>, AllocationError> {
@@ -1903,12 +1930,13 @@ fn envelope(value: &serde_json::Value) -> Result<DecodedEnvelope<'_>, Allocation
         .transpose()
         .map_err(|_| AllocationError::InvalidDocument)?
         .unwrap_or_default();
-    let learning_candidates = object
-        .get("learning_candidates")
-        .map(|value| serde_json::from_value(value.clone()))
-        .transpose()
-        .map_err(|_| AllocationError::InvalidDocument)?
-        .unwrap_or_default();
+    let learning_candidates: &[serde_json::Value] = match object.get("learning_candidates") {
+        Some(value) => value
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or(AllocationError::InvalidDocument)?,
+        None => &[],
+    };
     Ok(DecodedEnvelope {
         schema_version,
         normalizer,
@@ -2208,5 +2236,46 @@ mod tests {
             );
         }
         assert!(validate_learning_input(&atomic_learning_input("sess-ok_1.2:a")).is_ok());
+    }
+
+    #[test]
+    fn r56_a1_load_quarantines_invalid_learning_candidate_rows_losslessly() {
+        let store = AllocationStore::new(AllocationsConfig {
+            enabled: true,
+            ..AllocationsConfig::default()
+        })
+        .unwrap();
+        let now = Utc::now();
+        let snap = store.lookup_snapshot();
+        store
+            .learn_from_judge(&snap, atomic_learning_input("sess-valid-1"), now)
+            .unwrap();
+        let valid_candidate = store.snapshot().document.learning_candidates[0].clone();
+        let raw = serde_json::json!({
+            "schema_version": ALLOCATION_SCHEMA_VERSION,
+            "normalizer_version": ALLOCATION_NORMALIZER_VERSION,
+            "entries": [],
+            "quarantine": [],
+            "learning_candidates": [
+                valid_candidate.clone(),
+                {"corrupt": "schema-mismatch"},
+                valid_candidate,
+            ]
+        });
+        let fresh = AllocationStore::new(AllocationsConfig {
+            enabled: true,
+            ..AllocationsConfig::default()
+        })
+        .unwrap();
+        let report = fresh
+            .load(0, &serde_json::to_vec(&raw).unwrap(), now)
+            .expect("invalid learning candidate must quarantine instead of aborting load");
+        assert_eq!(report.quarantined, 2);
+        assert!(report.needs_rewrite);
+        let loaded = fresh.snapshot().document;
+        assert_eq!(loaded.learning_candidates.len(), 1);
+        assert_eq!(loaded.quarantine.len(), 2);
+        assert_eq!(loaded.quarantine[0].reason, QuarantineReason::InvalidEntry);
+        assert_eq!(loaded.quarantine[1].reason, QuarantineReason::MergeConflict);
     }
 }

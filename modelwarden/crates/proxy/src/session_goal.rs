@@ -43,6 +43,13 @@ const MAX_KEY_CHARS: usize = 256;
 /// Maximum remembered assistant sentinel hashes per session so pre-existing
 /// sentinels from earlier completed goals never falsely clear a newly set goal.
 const MAX_SEEN_SENTINELS: usize = 16;
+/// Maximum persisted per-scope clear/expiry tombstones (LRU eviction).
+const MAX_TOMBSTONES: usize = 512;
+/// Maximum directive hashes retained per scope or tombstone.
+const MAX_TOMBSTONE_HASHES: usize = 32;
+/// Minimum elapsed seconds before persisting a sliding-TTL `last_seen_at`
+/// refresh (clamped to `idle_ttl_secs / 4` for short TTLs) (R24-L-4).
+const TTL_REFRESH_PERSIST_INTERVAL_SECS: u64 = 60;
 
 const CUT_NOTE: &str = "[cut to 4,000 characters]";
 
@@ -68,6 +75,17 @@ pub struct SessionGoalView {
     pub expires_at: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ScopeTombstone {
+    /// Highest occurrence count per directive hash observed prior to clear or
+    /// TTL expiry so subsequent visible-history replay cannot resurrect it
+    /// (R24-M-2). Stores SHA-256 digests only (never raw text).
+    #[serde(default)]
+    suppressed_counts: HashMap<String, usize>,
+    #[serde(default)]
+    last_used: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredGoal {
     client: String,
@@ -81,6 +99,8 @@ struct StoredGoal {
     used: u64,
     #[serde(default)]
     ignored_sentinels: VecDeque<String>,
+    #[serde(default)]
+    seen_directives: HashMap<String, usize>,
 }
 
 impl StoredGoal {
@@ -101,12 +121,16 @@ impl StoredGoal {
 struct State {
     tick: u64,
     by_scope: HashMap<String, StoredGoal>,
+    tombstones: HashMap<String, ScopeTombstone>,
+    last_persisted_at: HashMap<String, u64>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoreFile {
     version: u32,
     entries: Vec<(String, StoredGoal)>,
+    #[serde(default)]
+    tombstones: Vec<(String, ScopeTombstone)>,
 }
 
 /// Mutation emitted when a local session goal is created, updated, or cleared
@@ -201,8 +225,27 @@ impl SessionGoalStore {
                 while goal.ignored_sentinels.len() > MAX_SEEN_SENTINELS {
                     goal.ignored_sentinels.pop_front();
                 }
+                record_seen_directive(&mut goal.seen_directives, &goal.goal_hash, 1);
+                trim_directive_map(&mut goal.seen_directives);
                 state.tick = state.tick.max(goal.used);
+                state
+                    .last_persisted_at
+                    .insert(scope.clone(), goal.last_seen_at);
                 state.by_scope.insert(scope, goal);
+            }
+            let mut tombstones: Vec<(String, ScopeTombstone)> = stored
+                .tombstones
+                .into_iter()
+                .filter(|(scope, _)| {
+                    !scope.is_empty() && scope.chars().count() <= MAX_KEY_CHARS * 2
+                })
+                .collect();
+            tombstones.sort_by_key(|(_, t)| std::cmp::Reverse(t.last_used));
+            tombstones.truncate(MAX_TOMBSTONES);
+            for (scope, mut tombstone) in tombstones {
+                trim_directive_map(&mut tombstone.suppressed_counts);
+                state.tick = state.tick.max(tombstone.last_used);
+                state.tombstones.insert(scope, tombstone);
             }
         }
         Self {
@@ -214,9 +257,9 @@ impl SessionGoalStore {
         }
     }
 
-    fn persist(&self) {
+    fn persist(&self) -> Result<(), String> {
         let Some(file) = self.file.as_ref() else {
-            return;
+            return Ok(());
         };
         let _guard = self
             .write_lock
@@ -232,20 +275,25 @@ impl SessionGoalStore {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            let tombstones: Vec<(String, ScopeTombstone)> = state
+                .tombstones
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             serde_json::to_vec(&StoreFile {
                 version: 1,
                 entries,
+                tombstones,
             })
         };
-        match payload {
-            Ok(bytes) => {
-                if let Err(error) = mw_core::sensitive_file::write_sensitive_file_sync(file, &bytes)
-                {
-                    tracing::warn!(%error, "session goals: failed to persist store file");
-                }
-            }
-            Err(error) => tracing::warn!(%error, "session goals: failed to serialize store"),
-        }
+        let bytes = payload.map_err(|error| {
+            tracing::error!(%error, "session goals: failed to serialize store");
+            format!("session goals: failed to serialize store: {error}")
+        })?;
+        mw_core::sensitive_file::write_sensitive_file_sync(file, &bytes).map_err(|error| {
+            tracing::error!(%error, "session goals: failed to persist store file");
+            format!("session goals: failed to persist store file: {error}")
+        })
     }
 
     /// Canonical composite scope key for `(client, session_id)`.
@@ -290,25 +338,51 @@ impl SessionGoalStore {
         config: &ModelWardenConfig,
         now_secs: u64,
     ) -> Option<String> {
+        self.try_set_explicit(client, session_id, raw_goal, config, now_secs)
+            .ok()
+            .flatten()
+    }
+
+    /// Checked variant of [`Self::set_explicit`] that propagates persistence
+    /// failures and rolls back unpersisted writes (R24-L-3).
+    pub fn try_set_explicit(
+        &self,
+        client: &str,
+        session_id: &str,
+        raw_goal: &str,
+        config: &ModelWardenConfig,
+        now_secs: u64,
+    ) -> Result<Option<String>, String> {
         let trimmed = raw_goal.trim();
         if trimmed.is_empty() {
-            return None;
+            return Ok(None);
         }
         let redacted = redact_goal_text(trimmed, config);
         let (bounded, cut) = truncate_goal(&redacted);
         if bounded.trim().is_empty() {
-            return None;
+            return Ok(None);
         }
         let scope = Self::scope_key(client, session_id);
         let hash = sha256_hex(&bounded);
-        let rendered = {
+        let (rendered, prev_entry, prev_persisted, inserted_tick) = {
             let mut state = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev_entry = state.by_scope.get(&scope).cloned();
+            let prev_persisted = state.last_persisted_at.get(&scope).copied();
             state.tick = state.tick.saturating_add(1);
             let tick = state.tick;
             evict_if_full(&mut state, &scope);
+            let mut seen_directives = HashMap::new();
+            let baseline = state
+                .tombstones
+                .get(&scope)
+                .and_then(|t| t.suppressed_counts.get(&hash))
+                .copied()
+                .unwrap_or(0)
+                .max(1);
+            record_seen_directive(&mut seen_directives, &hash, baseline);
             let entry = StoredGoal {
                 client: client.to_string(),
                 session_id: session_id.to_string(),
@@ -319,26 +393,81 @@ impl SessionGoalStore {
                 last_seen_at: now_secs,
                 used: tick,
                 ignored_sentinels: VecDeque::new(),
+                seen_directives,
             };
             let out = entry.rendered_goal();
             state.by_scope.insert(scope.clone(), entry);
-            out
+            (out, prev_entry, prev_persisted, tick)
         };
-        self.persist();
+        if let Err(error) = self.persist() {
+            self.rollback_entry(&scope, inserted_tick, prev_entry, prev_persisted);
+            return Err(error);
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_persisted_at
+            .insert(scope.clone(), now_secs);
         self.notify_change(GoalMutation::Upsert {
             scope,
             goal_text: rendered.clone(),
             now_secs,
         });
-        Some(rendered)
+        Ok(Some(rendered))
+    }
+
+    fn rollback_entry(
+        &self,
+        scope: &str,
+        inserted_tick: u64,
+        prev_entry: Option<StoredGoal>,
+        prev_persisted: Option<u64>,
+    ) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state
+            .by_scope
+            .get(scope)
+            .is_some_and(|e| e.used == inserted_tick)
+        {
+            match prev_entry {
+                Some(entry) => {
+                    state.by_scope.insert(scope.to_string(), entry);
+                }
+                None => {
+                    state.by_scope.remove(scope);
+                }
+            }
+            match prev_persisted {
+                Some(ts) => {
+                    state.last_persisted_at.insert(scope.to_string(), ts);
+                }
+                None => {
+                    state.last_persisted_at.remove(scope);
+                }
+            }
+        }
     }
 
     /// Apply a goal replicated from a cluster peer without triggering another
     /// outbound peer broadcast.
     pub fn apply_replicated_goal(&self, scope: &str, goal_text: &str, now_secs: u64) -> bool {
+        self.try_apply_replicated_goal(scope, goal_text, now_secs)
+            .unwrap_or(false)
+    }
+
+    /// Checked variant of [`Self::apply_replicated_goal`] (R24-L-3).
+    pub fn try_apply_replicated_goal(
+        &self,
+        scope: &str,
+        goal_text: &str,
+        now_secs: u64,
+    ) -> Result<bool, String> {
         let clean_scope = scope.trim();
         if clean_scope.is_empty() || clean_scope.chars().count() > MAX_KEY_CHARS * 2 {
-            return false;
+            return Ok(false);
         }
         let suffix = format!("\n{CUT_NOTE}");
         let stripped = goal_text
@@ -347,12 +476,12 @@ impl SessionGoalStore {
             .unwrap_or(goal_text.trim())
             .trim();
         if stripped.is_empty() {
-            return false;
+            return Ok(false);
         }
         let (bounded, cut) = truncate_goal(stripped);
         let was_cut = cut || goal_text.trim().ends_with(&suffix);
         if bounded.trim().is_empty() {
-            return false;
+            return Ok(false);
         }
         let (client, session_id) = if let Some(sid) = clean_scope.strip_prefix("proxy-session/") {
             ("proxy", sid)
@@ -362,14 +491,25 @@ impl SessionGoalStore {
             ("peer", clean_scope)
         };
         let hash = sha256_hex(&bounded);
-        {
+        let (prev_entry, prev_persisted, inserted_tick) = {
             let mut state = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev_entry = state.by_scope.get(clean_scope).cloned();
+            let prev_persisted = state.last_persisted_at.get(clean_scope).copied();
             state.tick = state.tick.saturating_add(1);
             let tick = state.tick;
             evict_if_full(&mut state, clean_scope);
+            let mut seen_directives = HashMap::new();
+            let baseline = state
+                .tombstones
+                .get(clean_scope)
+                .and_then(|t| t.suppressed_counts.get(&hash))
+                .copied()
+                .unwrap_or(0)
+                .max(1);
+            record_seen_directive(&mut seen_directives, &hash, baseline);
             state.by_scope.insert(
                 clean_scope.to_string(),
                 StoredGoal {
@@ -382,49 +522,94 @@ impl SessionGoalStore {
                     last_seen_at: now_secs,
                     used: tick,
                     ignored_sentinels: VecDeque::new(),
+                    seen_directives,
                 },
             );
+            (prev_entry, prev_persisted, tick)
+        };
+        if let Err(error) = self.persist() {
+            self.rollback_entry(clean_scope, inserted_tick, prev_entry, prev_persisted);
+            return Err(error);
         }
-        self.persist();
-        true
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_persisted_at
+            .insert(clean_scope.to_string(), now_secs);
+        Ok(true)
     }
 
     /// Clear a session goal replicated from a cluster peer without triggering
     /// another outbound peer broadcast.
     pub fn clear_replicated_scope(&self, scope: &str) -> bool {
-        let removed = {
+        self.try_clear_replicated_scope(scope).unwrap_or(false)
+    }
+
+    /// Checked variant of [`Self::clear_replicated_scope`] (R24-L-3).
+    pub fn try_clear_replicated_scope(&self, scope: &str) -> Result<bool, String> {
+        let (removed, tombstone_dirty) = {
             let mut state = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.by_scope.remove(scope).is_some()
+            let removed_entry = state.by_scope.remove(scope);
+            state.last_persisted_at.remove(scope);
+            let tombstone_dirty = removed_entry
+                .as_ref()
+                .is_some_and(|entry| merge_goal_tombstone(&mut state, scope, entry));
+            (removed_entry.is_some(), tombstone_dirty)
         };
-        if removed {
-            self.persist();
+        if removed || tombstone_dirty {
+            self.persist()?;
         }
-        removed
+        Ok(removed)
     }
 
     /// Explicitly clear a session goal (`DELETE /v1/hooks/session-goal`).
     pub fn clear_scope(&self, scope: &str) -> bool {
-        let removed = {
+        self.try_clear_scope(scope).unwrap_or(false)
+    }
+
+    /// Checked variant of [`Self::clear_scope`] (R24-L-3).
+    pub fn try_clear_scope(&self, scope: &str) -> Result<bool, String> {
+        let (removed, tombstone_dirty) = {
             let mut state = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.by_scope.remove(scope).is_some()
+            let removed_entry = state.by_scope.remove(scope);
+            state.last_persisted_at.remove(scope);
+            let tombstone_dirty = removed_entry
+                .as_ref()
+                .is_some_and(|entry| merge_goal_tombstone(&mut state, scope, entry));
+            (removed_entry.is_some(), tombstone_dirty)
         };
-        if removed {
-            self.persist();
-            self.notify_change(GoalMutation::Clear {
-                scope: scope.to_string(),
-            });
+        if removed || tombstone_dirty {
+            self.persist()?;
+            if removed {
+                self.notify_change(GoalMutation::Clear {
+                    scope: scope.to_string(),
+                });
+            }
         }
-        removed
+        Ok(removed)
     }
 
     pub fn clear_explicit(&self, client: &str, session_id: &str) -> bool {
         self.clear_scope(&Self::scope_key(client, session_id))
+    }
+
+    /// Read the active, non-expired goal for `scope` without touching disk.
+    pub(crate) fn get_active_in_memory(&self, scope: &str, now_secs: u64) -> Option<String> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .by_scope
+            .get(scope)
+            .filter(|entry| !entry.is_expired(now_secs, self.idle_ttl_secs))
+            .map(StoredGoal::rendered_goal)
     }
 
     /// Return the active, non-expired goal for `scope`, if any.
@@ -437,7 +622,10 @@ impl SessionGoalStore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(entry) = state.by_scope.get(scope) {
                 if entry.is_expired(now_secs, self.idle_ttl_secs) {
-                    state.by_scope.remove(scope);
+                    if let Some(removed) = state.by_scope.remove(scope) {
+                        state.last_persisted_at.remove(scope);
+                        merge_goal_tombstone(&mut state, scope, &removed);
+                    }
                     expired = true;
                     None
                 } else {
@@ -448,7 +636,7 @@ impl SessionGoalStore {
             }
         };
         if expired {
-            self.persist();
+            let _ = self.persist();
         }
         out
     }
@@ -461,11 +649,18 @@ impl SessionGoalStore {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let before = state.by_scope.len();
-            state
+            let expired_entries: Vec<(String, StoredGoal)> = state
                 .by_scope
-                .retain(|_, g| !g.is_expired(now_secs, self.idle_ttl_secs));
-            pruned = state.by_scope.len() != before;
+                .iter()
+                .filter(|(_, g)| g.is_expired(now_secs, self.idle_ttl_secs))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            pruned = !expired_entries.is_empty();
+            for (scope, entry) in expired_entries {
+                state.by_scope.remove(&scope);
+                state.last_persisted_at.remove(&scope);
+                merge_goal_tombstone(&mut state, &scope, &entry);
+            }
             state
                 .by_scope
                 .iter()
@@ -481,7 +676,7 @@ impl SessionGoalStore {
                 .collect::<Vec<_>>()
         };
         if pruned {
-            self.persist();
+            let _ = self.persist();
         }
         views.sort_by_key(|v| std::cmp::Reverse(v.last_seen_at));
         views
@@ -510,7 +705,36 @@ impl SessionGoalStore {
     ) -> (String, Option<String>) {
         let named = explicit_session && !session_id.is_empty();
         let scope = Self::proxy_scope_key(named, upstream, session_id, body);
-        let goal = self.observe_and_resolve(
+        let goal = self
+            .try_observe_and_resolve(
+                &scope,
+                upstream,
+                session_id,
+                body,
+                named,
+                allow_mutation,
+                config,
+                now_secs,
+            )
+            .unwrap_or_else(|_| self.get_active_in_memory(&scope, now_secs));
+        (scope, goal)
+    }
+
+    /// Checked variant of [`Self::observe_proxy_turn`] (R24-L-3).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_observe_proxy_turn(
+        &self,
+        explicit_session: bool,
+        upstream: &str,
+        session_id: &str,
+        body: Option<&Value>,
+        allow_mutation: bool,
+        config: &ModelWardenConfig,
+        now_secs: u64,
+    ) -> Result<(String, Option<String>), String> {
+        let named = explicit_session && !session_id.is_empty();
+        let scope = Self::proxy_scope_key(named, upstream, session_id, body);
+        let goal = self.try_observe_and_resolve(
             &scope,
             upstream,
             session_id,
@@ -519,8 +743,8 @@ impl SessionGoalStore {
             allow_mutation,
             config,
             now_secs,
-        );
-        (scope, goal)
+        )?;
+        Ok((scope, goal))
     }
 
     /// Observe conversation messages on either the hook path or proxy-only `/v1/*`
@@ -533,9 +757,8 @@ impl SessionGoalStore {
     ///   only reads the active goal.
     /// - Only verified `role == "user"` text turns (excluding tool results,
     ///   workspace wake notices, and agent relays) may set or replace a goal.
-    /// - Assistant turns may ONLY clear an active goal via explicit completion
-    ///   or cancellation sentinels (`<!-- GOAL_COMPLETE -->`,
-    ///   `<!-- GOAL_CANCELLED -->`), never set or modify a goal.
+    /// - Cleared/expired goals leave per-scope directive tombstones so
+    ///   subsequent visible-history replays cannot resurrect them (R24-M-2).
     #[allow(clippy::too_many_arguments)]
     pub fn observe_and_resolve(
         &self,
@@ -548,8 +771,34 @@ impl SessionGoalStore {
         config: &ModelWardenConfig,
         now_secs: u64,
     ) -> Option<String> {
+        self.try_observe_and_resolve(
+            scope,
+            client,
+            session_id,
+            request_body,
+            has_session_identity,
+            allow_mutation,
+            config,
+            now_secs,
+        )
+        .unwrap_or_else(|_| self.get_active_in_memory(scope, now_secs))
+    }
+
+    /// Checked variant of [`Self::observe_and_resolve`] (R24-M-2, R24-L-3, R24-L-4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_observe_and_resolve(
+        &self,
+        scope: &str,
+        client: &str,
+        session_id: &str,
+        request_body: Option<&Value>,
+        has_session_identity: bool,
+        allow_mutation: bool,
+        config: &ModelWardenConfig,
+        now_secs: u64,
+    ) -> Result<Option<String>, String> {
         if !allow_mutation {
-            return self.get_active(scope, now_secs);
+            return Ok(self.get_active(scope, now_secs));
         }
 
         let turns = request_body
@@ -557,17 +806,22 @@ impl SessionGoalStore {
             .unwrap_or_default();
 
         let mut changed = false;
+        let mut tombstone_dirty = false;
+        let mut ttl_dirty = false;
         let result = {
             let mut state = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            // 1. Expire stale entry first.
-            if let Some(existing) = state.by_scope.get(scope)
-                && existing.is_expired(now_secs, self.idle_ttl_secs)
-            {
-                state.by_scope.remove(scope);
+            // 1. Expire stale entry first and tombstone its observed directives.
+            let is_expired = state
+                .by_scope
+                .get(scope)
+                .is_some_and(|existing| existing.is_expired(now_secs, self.idle_ttl_secs));
+            if is_expired && let Some(removed) = state.by_scope.remove(scope) {
+                state.last_persisted_at.remove(scope);
+                tombstone_dirty |= merge_goal_tombstone(&mut state, scope, &removed);
                 changed = true;
             }
 
@@ -590,16 +844,18 @@ impl SessionGoalStore {
                         .is_some_and(|g| only_user.contains(&g.goal) || g.goal == only_user);
                     if !matches!(directive, Some(GoalDirective::Set(_)))
                         && !matches_existing
-                        && state.by_scope.remove(scope).is_some()
+                        && let Some(removed) = state.by_scope.remove(scope)
                     {
+                        state.last_persisted_at.remove(scope);
+                        tombstone_dirty |= merge_goal_tombstone(&mut state, scope, &removed);
                         changed = true;
                     }
                 }
             }
 
-            // 3. Chronologically replay turns in the visible window.
-            // Track any sentinel hashes that appeared BEFORE a `/goal` in this
-            // window so old completion markers never kill a newer goal.
+            // 3. Chronologically replay turns in the visible window, ignoring
+            // directive occurrences suppressed by the scope tombstone (R24-M-2).
+            let mut window_counts: HashMap<String, usize> = HashMap::new();
             for turn in &turns {
                 if turn.is_verified_user {
                     match parse_user_goal_directive(&turn.text) {
@@ -608,6 +864,20 @@ impl SessionGoalStore {
                             let (bounded, cut) = truncate_goal(&redacted);
                             if !bounded.trim().is_empty() {
                                 let hash = sha256_hex(&bounded);
+                                let occ = {
+                                    let c = window_counts.entry(hash.clone()).or_insert(0);
+                                    *c = c.saturating_add(1);
+                                    *c
+                                };
+                                let suppressed_up_to = state
+                                    .tombstones
+                                    .get(scope)
+                                    .and_then(|t| t.suppressed_counts.get(&hash))
+                                    .copied()
+                                    .unwrap_or(0);
+                                if occ <= suppressed_up_to {
+                                    continue;
+                                }
                                 let already_same = state
                                     .by_scope
                                     .get(scope)
@@ -618,8 +888,21 @@ impl SessionGoalStore {
                                     if let Some(existing) = state.by_scope.get_mut(scope) {
                                         existing.last_seen_at = now_secs;
                                         existing.used = tick;
+                                        record_seen_directive(
+                                            &mut existing.seen_directives,
+                                            &hash,
+                                            occ,
+                                        );
                                     }
                                 } else {
+                                    let mut seen_directives = state
+                                        .by_scope
+                                        .get(scope)
+                                        .map(|e| e.seen_directives.clone())
+                                        .unwrap_or_default();
+                                    for (h, count) in &window_counts {
+                                        record_seen_directive(&mut seen_directives, h, *count);
+                                    }
                                     evict_if_full(&mut state, scope);
                                     state.by_scope.insert(
                                         scope.to_string(),
@@ -633,16 +916,26 @@ impl SessionGoalStore {
                                             last_seen_at: now_secs,
                                             used: tick,
                                             ignored_sentinels: VecDeque::new(),
+                                            seen_directives,
                                         },
                                     );
                                     changed = true;
                                 }
                             }
                         }
-                        Some(GoalDirective::Clear) if state.by_scope.remove(scope).is_some() => {
-                            changed = true;
+                        Some(GoalDirective::Clear) => {
+                            let mut to_suppress = window_counts.clone();
+                            if let Some(removed) = state.by_scope.remove(scope) {
+                                state.last_persisted_at.remove(scope);
+                                record_seen_directive(&mut to_suppress, &removed.goal_hash, 1);
+                                for (h, count) in &removed.seen_directives {
+                                    record_seen_directive(&mut to_suppress, h, *count);
+                                }
+                                changed = true;
+                            }
+                            tombstone_dirty |= merge_tombstone(&mut state, scope, &to_suppress);
                         }
-                        Some(GoalDirective::Clear) | None => {}
+                        None => {}
                     }
                 }
                 // S-4: untrusted assistant turns containing public completion/
@@ -650,33 +943,117 @@ impl SessionGoalStore {
             }
 
             if state.by_scope.contains_key(scope) {
+                let last_persisted = state.last_persisted_at.get(scope).copied();
                 state.tick = state.tick.saturating_add(1);
                 let tick = state.tick;
                 let entry = state.by_scope.get_mut(scope).expect("checked present");
                 entry.used = tick;
                 entry.last_seen_at = now_secs;
+                if ttl_refresh_due(last_persisted, now_secs, self.idle_ttl_secs) {
+                    ttl_dirty = true;
+                }
                 Some(entry.rendered_goal())
             } else {
                 None
             }
         };
 
-        if changed {
-            self.persist();
-            if let Some(ref rendered) = result {
-                self.notify_change(GoalMutation::Upsert {
-                    scope: scope.to_string(),
-                    goal_text: rendered.clone(),
-                    now_secs,
-                });
-            } else {
-                self.notify_change(GoalMutation::Clear {
-                    scope: scope.to_string(),
-                });
+        if changed || tombstone_dirty || ttl_dirty {
+            self.persist()?;
+            if result.is_some() {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .last_persisted_at
+                    .insert(scope.to_string(), now_secs);
+            }
+            if changed {
+                if let Some(ref rendered) = result {
+                    self.notify_change(GoalMutation::Upsert {
+                        scope: scope.to_string(),
+                        goal_text: rendered.clone(),
+                        now_secs,
+                    });
+                } else {
+                    self.notify_change(GoalMutation::Clear {
+                        scope: scope.to_string(),
+                    });
+                }
             }
         }
-        result
+        Ok(result)
     }
+}
+
+fn ttl_refresh_due(last_persisted: Option<u64>, now_secs: u64, ttl_secs: u64) -> bool {
+    let min_advance = TTL_REFRESH_PERSIST_INTERVAL_SECS.min((ttl_secs / 4).max(1));
+    last_persisted.is_none_or(|prev| now_secs.saturating_sub(prev) >= min_advance)
+}
+
+fn record_seen_directive(map: &mut HashMap<String, usize>, hash: &str, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let entry = map.entry(hash.to_string()).or_insert(0);
+    if count > *entry {
+        *entry = count;
+    }
+    trim_directive_map(map);
+}
+
+fn trim_directive_map(map: &mut HashMap<String, usize>) {
+    while map.len() > MAX_TOMBSTONE_HASHES {
+        if let Some(victim) = map
+            .iter()
+            .min_by_key(|(k, c)| (**c, k.as_str()))
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&victim);
+        } else {
+            break;
+        }
+    }
+}
+
+fn merge_goal_tombstone(state: &mut State, scope: &str, entry: &StoredGoal) -> bool {
+    let mut hashes = entry.seen_directives.clone();
+    record_seen_directive(&mut hashes, &entry.goal_hash, 1);
+    merge_tombstone(state, scope, &hashes)
+}
+
+fn merge_tombstone(state: &mut State, scope: &str, hashes: &HashMap<String, usize>) -> bool {
+    if hashes.is_empty() {
+        return false;
+    }
+    let mut dirty = false;
+    if !state.tombstones.contains_key(scope)
+        && state.tombstones.len() >= MAX_TOMBSTONES
+        && let Some(oldest) = state
+            .tombstones
+            .iter()
+            .min_by_key(|(_, t)| t.last_used)
+            .map(|(k, _)| k.clone())
+    {
+        state.tombstones.remove(&oldest);
+    }
+    state.tick = state.tick.saturating_add(1);
+    let tick = state.tick;
+    let tombstone = state.tombstones.entry(scope.to_string()).or_default();
+    for (hash, count) in hashes {
+        if *count == 0 {
+            continue;
+        }
+        let existing = tombstone.suppressed_counts.entry(hash.clone()).or_insert(0);
+        if *count > *existing {
+            *existing = *count;
+            dirty = true;
+        }
+    }
+    trim_directive_map(&mut tombstone.suppressed_counts);
+    if dirty {
+        tombstone.last_used = tick;
+    }
+    dirty
 }
 
 fn evict_if_full(state: &mut State, incoming_scope: &str) {
@@ -702,7 +1079,7 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     encode_hex(&hasher.finalize())
@@ -1722,5 +2099,135 @@ mod tests {
                 b"data: {\"choices\":[{\"delta\":{\"content\":\"PLETE -->\"}}]}\n\n"
             )
         );
+    }
+
+    #[test]
+    fn r24_m2_l3_l4_tombstone_prevents_replay_resurrection_persists_ttl_and_propagates_errors() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let cfg = ModelWardenConfig::default_valid();
+        let store = SessionGoalStore::open(dir.path()).with_idle_ttl(100);
+        let scope = SessionGoalStore::scope_key("claude", "replay-1");
+
+        // 1. Set goal via visible history, refresh TTL past debounce interval, reload.
+        let history = json!({
+            "messages": [
+                {"role": "user", "content": "/goal Keep deployment read-only"},
+                {"role": "user", "content": "check logs"}
+            ]
+        });
+        assert_eq!(
+            store
+                .try_observe_and_resolve(
+                    &scope,
+                    "claude",
+                    "replay-1",
+                    Some(&history),
+                    true,
+                    true,
+                    &cfg,
+                    1_000,
+                )
+                .unwrap()
+                .as_deref(),
+            Some("Keep deployment read-only")
+        );
+        // Advance 40s (>= min(60, 100/4=25)) so sliding TTL refresh persists to disk.
+        assert_eq!(
+            store
+                .try_observe_and_resolve(
+                    &scope,
+                    "claude",
+                    "replay-1",
+                    Some(&history),
+                    true,
+                    true,
+                    &cfg,
+                    1_040,
+                )
+                .unwrap()
+                .as_deref(),
+            Some("Keep deployment read-only")
+        );
+        let reloaded = SessionGoalStore::open(dir.path()).with_idle_ttl(100);
+        // Still alive at 1_120 (would have expired at 1_100 without persisted refresh).
+        assert_eq!(
+            reloaded.get_active(&scope, 1_120).as_deref(),
+            Some("Keep deployment read-only")
+        );
+
+        // 2. Explicit clear writes tombstone -> replaying visible history must NOT resurrect.
+        assert!(reloaded.try_clear_scope(&scope).unwrap());
+        let after_clear = SessionGoalStore::open(dir.path()).with_idle_ttl(100);
+        assert_eq!(
+            after_clear
+                .try_observe_and_resolve(
+                    &scope,
+                    "claude",
+                    "replay-1",
+                    Some(&history),
+                    true,
+                    true,
+                    &cfg,
+                    1_130,
+                )
+                .unwrap(),
+            None
+        );
+
+        // 3. Replaying the same goal text as a second fresh occurrence succeeds.
+        let re_pinned = json!({
+            "messages": [
+                {"role": "user", "content": "/goal Keep deployment read-only"},
+                {"role": "user", "content": "check logs"},
+                {"role": "user", "content": "/goal Keep deployment read-only"}
+            ]
+        });
+        assert_eq!(
+            after_clear
+                .try_observe_and_resolve(
+                    &scope,
+                    "claude",
+                    "replay-1",
+                    Some(&re_pinned),
+                    true,
+                    true,
+                    &cfg,
+                    1_140,
+                )
+                .unwrap()
+                .as_deref(),
+            Some("Keep deployment read-only")
+        );
+
+        // 4. TTL expiry also tombstones so replaying history cannot resurrect.
+        assert_eq!(
+            after_clear
+                .try_observe_and_resolve(
+                    &scope,
+                    "claude",
+                    "replay-1",
+                    Some(&re_pinned),
+                    true,
+                    true,
+                    &cfg,
+                    1_300,
+                )
+                .unwrap(),
+            None
+        );
+
+        // 5. persist() error propagates as Err and rolls back set_explicit.
+        let bad_dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let store_path = bad_dir
+            .path()
+            .join(mw_core::protected_files::SESSION_GOALS_FILE);
+        std::fs::create_dir(&store_path).unwrap();
+        let broken = SessionGoalStore::open(bad_dir.path());
+        assert!(
+            broken
+                .try_set_explicit("claude", "fail-1", "Never persisted", &cfg, 500)
+                .is_err()
+        );
+        assert_eq!(broken.get_active("claude:fail-1", 500), None);
     }
 }

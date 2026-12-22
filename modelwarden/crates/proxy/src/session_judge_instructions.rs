@@ -17,7 +17,7 @@
 //!    [`MAX_INSTRUCTION_CHARS`] characters, with Judge secret masking applied
 //!    before storage.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -36,6 +36,13 @@ pub const DEFAULT_IDLE_TTL_SECS: u64 = mw_core::config::DEFAULT_SESSION_INSTRUCT
 const MAX_FILE_BYTES: usize = 4 << 20;
 /// Maximum length of a scope/session key stored on disk.
 const MAX_KEY_CHARS: usize = 256;
+/// Maximum persisted per-scope clear/expiry tombstones (LRU eviction).
+const MAX_TOMBSTONES: usize = 512;
+/// Maximum directive hashes retained per scope or tombstone.
+const MAX_TOMBSTONE_HASHES: usize = 32;
+/// Minimum elapsed seconds before persisting a sliding-TTL `last_seen_at`
+/// refresh (clamped to `idle_ttl_secs / 4` for short TTLs) (R24-L-4).
+const TTL_REFRESH_PERSIST_INTERVAL_SECS: u64 = 60;
 
 const CUT_NOTE: &str = "[cut to 4,000 characters]";
 
@@ -60,6 +67,17 @@ pub struct SessionJudgeInstructionView {
     pub expires_at: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ScopeTombstone {
+    /// Highest occurrence count per directive hash observed prior to clear or
+    /// TTL expiry so subsequent visible-history replay cannot resurrect it
+    /// (R24-M-2). Stores SHA-256 digests only.
+    #[serde(default)]
+    suppressed_counts: HashMap<String, usize>,
+    #[serde(default)]
+    last_used: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredJudgeInstructions {
     client: String,
@@ -70,6 +88,10 @@ struct StoredJudgeInstructions {
     set_at: u64,
     last_seen_at: u64,
     used: u64,
+    #[serde(default)]
+    seen_directives: HashMap<String, usize>,
+    #[serde(default)]
+    applied_add_hashes: VecDeque<String>,
 }
 
 impl StoredJudgeInstructions {
@@ -90,12 +112,16 @@ impl StoredJudgeInstructions {
 struct State {
     tick: u64,
     by_scope: HashMap<String, StoredJudgeInstructions>,
+    tombstones: HashMap<String, ScopeTombstone>,
+    last_persisted_at: HashMap<String, u64>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoreFile {
     version: u32,
     entries: Vec<(String, StoredJudgeInstructions)>,
+    #[serde(default)]
+    tombstones: Vec<(String, ScopeTombstone)>,
 }
 
 /// Mutation emitted when a local session's judge instructions change (used by
@@ -198,9 +224,32 @@ impl SessionJudgeInstructionsStore {
                 .collect();
             entries.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.used));
             entries.truncate(MAX_SESSIONS);
-            for (scope, entry) in entries {
+            for (scope, mut entry) in entries {
+                let norm = normalize_newlines(&entry.instructions);
+                record_seen_directive(&mut entry.seen_directives, &set_directive_hash(&norm), 1);
+                trim_directive_map(&mut entry.seen_directives);
+                while entry.applied_add_hashes.len() > MAX_TOMBSTONE_HASHES {
+                    entry.applied_add_hashes.pop_front();
+                }
                 state.tick = state.tick.max(entry.used);
+                state
+                    .last_persisted_at
+                    .insert(scope.clone(), entry.last_seen_at);
                 state.by_scope.insert(scope, entry);
+            }
+            let mut tombstones: Vec<(String, ScopeTombstone)> = stored
+                .tombstones
+                .into_iter()
+                .filter(|(scope, _)| {
+                    !scope.is_empty() && scope.chars().count() <= MAX_KEY_CHARS * 2
+                })
+                .collect();
+            tombstones.sort_by_key(|(_, t)| std::cmp::Reverse(t.last_used));
+            tombstones.truncate(MAX_TOMBSTONES);
+            for (scope, mut tombstone) in tombstones {
+                trim_directive_map(&mut tombstone.suppressed_counts);
+                state.tick = state.tick.max(tombstone.last_used);
+                state.tombstones.insert(scope, tombstone);
             }
         }
         Self {
@@ -212,9 +261,9 @@ impl SessionJudgeInstructionsStore {
         }
     }
 
-    fn persist(&self) {
+    fn persist(&self) -> Result<(), String> {
         let Some(file) = self.file.as_ref() else {
-            return;
+            return Ok(());
         };
         let _guard = self
             .write_lock
@@ -230,22 +279,25 @@ impl SessionJudgeInstructionsStore {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            let tombstones: Vec<(String, ScopeTombstone)> = state
+                .tombstones
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             serde_json::to_vec(&StoreFile {
                 version: 1,
                 entries,
+                tombstones,
             })
         };
-        match payload {
-            Ok(bytes) => {
-                if let Err(error) = mw_core::sensitive_file::write_sensitive_file_sync(file, &bytes)
-                {
-                    tracing::warn!(%error, "session judge instructions: failed to persist store file");
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "session judge instructions: failed to serialize store");
-            }
-        }
+        let bytes = payload.map_err(|error| {
+            tracing::error!(%error, "session judge instructions: failed to serialize store");
+            format!("session judge instructions: failed to serialize store: {error}")
+        })?;
+        mw_core::sensitive_file::write_sensitive_file_sync(file, &bytes).map_err(|error| {
+            tracing::error!(%error, "session judge instructions: failed to persist store file");
+            format!("session judge instructions: failed to persist store file: {error}")
+        })
     }
 
     /// Canonical composite scope key for `(client, session_id)`.
@@ -277,24 +329,50 @@ impl SessionJudgeInstructionsStore {
         config: &ModelWardenConfig,
         now_secs: u64,
     ) -> Option<String> {
+        self.try_set_explicit(client, session_id, raw_instructions, config, now_secs)
+            .ok()
+            .flatten()
+    }
+
+    /// Checked variant of [`Self::set_explicit`] (R24-L-3).
+    pub fn try_set_explicit(
+        &self,
+        client: &str,
+        session_id: &str,
+        raw_instructions: &str,
+        config: &ModelWardenConfig,
+        now_secs: u64,
+    ) -> Result<Option<String>, String> {
         let trimmed = raw_instructions.trim();
         if trimmed.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let redacted = redact_instructions(trimmed, config);
+        let redacted = normalize_newlines(&redact_instructions(trimmed, config));
         let (bounded, cut) = truncate_instructions(&redacted);
         if bounded.trim().is_empty() {
-            return None;
+            return Ok(None);
         }
         let scope = Self::scope_key(client, session_id);
-        let rendered = {
+        let hash = set_directive_hash(&bounded);
+        let (rendered, prev_entry, prev_persisted, inserted_tick) = {
             let mut state = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev_entry = state.by_scope.get(&scope).cloned();
+            let prev_persisted = state.last_persisted_at.get(&scope).copied();
             state.tick = state.tick.saturating_add(1);
             let tick = state.tick;
             evict_if_full(&mut state, &scope);
+            let mut seen_directives = HashMap::new();
+            let baseline = state
+                .tombstones
+                .get(&scope)
+                .and_then(|t| t.suppressed_counts.get(&hash))
+                .copied()
+                .unwrap_or(0)
+                .max(1);
+            record_seen_directive(&mut seen_directives, &hash, baseline);
             let entry = StoredJudgeInstructions {
                 client: client.to_string(),
                 session_id: session_id.to_string(),
@@ -303,18 +381,63 @@ impl SessionJudgeInstructionsStore {
                 set_at: now_secs,
                 last_seen_at: now_secs,
                 used: tick,
+                seen_directives,
+                applied_add_hashes: VecDeque::new(),
             };
             let out = entry.rendered();
             state.by_scope.insert(scope.clone(), entry);
-            out
+            (out, prev_entry, prev_persisted, tick)
         };
-        self.persist();
+        if let Err(error) = self.persist() {
+            self.rollback_entry(&scope, inserted_tick, prev_entry, prev_persisted);
+            return Err(error);
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_persisted_at
+            .insert(scope.clone(), now_secs);
         self.notify_change(JudgeInstructionsMutation::Upsert {
             scope,
             instructions: rendered.clone(),
             now_secs,
         });
-        Some(rendered)
+        Ok(Some(rendered))
+    }
+
+    fn rollback_entry(
+        &self,
+        scope: &str,
+        inserted_tick: u64,
+        prev_entry: Option<StoredJudgeInstructions>,
+        prev_persisted: Option<u64>,
+    ) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state
+            .by_scope
+            .get(scope)
+            .is_some_and(|e| e.used == inserted_tick)
+        {
+            match prev_entry {
+                Some(entry) => {
+                    state.by_scope.insert(scope.to_string(), entry);
+                }
+                None => {
+                    state.by_scope.remove(scope);
+                }
+            }
+            match prev_persisted {
+                Some(ts) => {
+                    state.last_persisted_at.insert(scope.to_string(), ts);
+                }
+                None => {
+                    state.last_persisted_at.remove(scope);
+                }
+            }
+        }
     }
 
     /// Append a line to existing active session judge instructions (`action: "add"`).
@@ -327,37 +450,66 @@ impl SessionJudgeInstructionsStore {
         config: &ModelWardenConfig,
         now_secs: u64,
     ) -> Option<String> {
+        self.try_append_explicit(client, session_id, raw_addition, config, now_secs)
+            .ok()
+            .flatten()
+    }
+
+    /// Checked variant of [`Self::append_explicit`] (R24-L-3).
+    pub fn try_append_explicit(
+        &self,
+        client: &str,
+        session_id: &str,
+        raw_addition: &str,
+        config: &ModelWardenConfig,
+        now_secs: u64,
+    ) -> Result<Option<String>, String> {
         let trimmed = raw_addition.trim();
         if trimmed.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let redacted = redact_instructions(trimmed, config);
+        let redacted = normalize_newlines(&redact_instructions(trimmed, config));
         if redacted.trim().is_empty() {
-            return None;
+            return Ok(None);
         }
+        let add_hash = add_directive_hash(&redacted);
         let scope = Self::scope_key(client, session_id);
-        let rendered = {
+        let (rendered, prev_entry, prev_persisted, inserted_tick) = {
             let mut state = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev_entry = state.by_scope.get(&scope).cloned();
+            let prev_persisted = state.last_persisted_at.get(&scope).copied();
             let ttl_secs = self.idle_ttl_secs();
-            let (base, base_cut, set_at) = match state.by_scope.get(&scope) {
-                Some(existing) if !existing.is_expired(now_secs, ttl_secs) => (
-                    Some(existing.instructions.as_str()),
-                    existing.cut,
-                    existing.set_at,
-                ),
-                _ => (None, false, now_secs),
-            };
+            let (base, base_cut, set_at, mut seen_directives, mut applied_add_hashes) =
+                match state.by_scope.get(&scope) {
+                    Some(existing) if !existing.is_expired(now_secs, ttl_secs) => (
+                        Some(existing.instructions.as_str()),
+                        existing.cut,
+                        existing.set_at,
+                        existing.seen_directives.clone(),
+                        existing.applied_add_hashes.clone(),
+                    ),
+                    _ => (None, false, now_secs, HashMap::new(), VecDeque::new()),
+                };
             let combined = match base {
                 Some(existing) => format!("{existing}\n{redacted}"),
                 None => redacted,
             };
             let (bounded, cut) = truncate_instructions(&combined);
             if bounded.trim().is_empty() {
-                return None;
+                return Ok(None);
             }
+            let baseline = state
+                .tombstones
+                .get(&scope)
+                .and_then(|t| t.suppressed_counts.get(&add_hash))
+                .copied()
+                .unwrap_or(0)
+                .max(1);
+            record_seen_directive(&mut seen_directives, &add_hash, baseline);
+            push_applied_add_hash(&mut applied_add_hashes, add_hash);
             state.tick = state.tick.saturating_add(1);
             let tick = state.tick;
             evict_if_full(&mut state, &scope);
@@ -369,18 +521,42 @@ impl SessionJudgeInstructionsStore {
                 set_at,
                 last_seen_at: now_secs,
                 used: tick,
+                seen_directives,
+                applied_add_hashes,
             };
             let out = entry.rendered();
             state.by_scope.insert(scope.clone(), entry);
-            out
+            (out, prev_entry, prev_persisted, tick)
         };
-        self.persist();
+        if let Err(error) = self.persist() {
+            self.rollback_entry(&scope, inserted_tick, prev_entry, prev_persisted);
+            return Err(error);
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_persisted_at
+            .insert(scope.clone(), now_secs);
         self.notify_change(JudgeInstructionsMutation::Upsert {
             scope,
             instructions: rendered.clone(),
             now_secs,
         });
-        Some(rendered)
+        Ok(Some(rendered))
+    }
+
+    /// Read the active, non-expired instructions for `scope` without touching disk.
+    pub(crate) fn get_active_in_memory(&self, scope: &str, now_secs: u64) -> Option<String> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ttl_secs = self.idle_ttl_secs();
+        state
+            .by_scope
+            .get(scope)
+            .filter(|entry| !entry.is_expired(now_secs, ttl_secs))
+            .map(StoredJudgeInstructions::rendered)
     }
 
     /// Return the active, non-expired instructions for `(client, session_id)` without
@@ -398,28 +574,47 @@ impl SessionJudgeInstructionsStore {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = state.by_scope.get(scope) {
-                if entry.is_expired(now_secs, self.idle_ttl_secs()) {
-                    state.by_scope.remove(scope);
-                    expired = true;
-                    None
-                } else {
-                    Some(entry.rendered())
+            let ttl_secs = self.idle_ttl_secs();
+            let is_expired = state
+                .by_scope
+                .get(scope)
+                .is_some_and(|entry| entry.is_expired(now_secs, ttl_secs));
+            if is_expired {
+                if let Some(removed) = state.by_scope.remove(scope) {
+                    state.last_persisted_at.remove(scope);
+                    merge_entry_tombstone(&mut state, scope, &removed);
                 }
-            } else {
+                expired = true;
                 None
+            } else {
+                state
+                    .by_scope
+                    .get(scope)
+                    .map(StoredJudgeInstructions::rendered)
             }
         };
         if expired {
-            self.persist();
+            let _ = self.persist();
         }
         out
     }
 
     /// Return the active, non-expired instructions for `scope` and refresh
-    /// `last_seen_at` and LRU tick so active sessions stay alive.
+    /// `last_seen_at` and LRU tick so active sessions stay alive (debounced
+    /// persistence per R24-L-4).
     pub fn resolve_for_judge(&self, scope: &str, now_secs: u64) -> Option<String> {
+        self.try_resolve_for_judge(scope, now_secs)
+            .unwrap_or_else(|_| self.get_active_in_memory(scope, now_secs))
+    }
+
+    /// Checked variant of [`Self::resolve_for_judge`] (R24-M-2, R24-L-3, R24-L-4).
+    pub fn try_resolve_for_judge(
+        &self,
+        scope: &str,
+        now_secs: u64,
+    ) -> Result<Option<String>, String> {
         let mut expired = false;
+        let mut ttl_dirty = false;
         let out = {
             let mut state = self
                 .inner
@@ -431,43 +626,69 @@ impl SessionJudgeInstructionsStore {
                 .get(scope)
                 .is_some_and(|entry| entry.is_expired(now_secs, ttl_secs));
             if is_expired {
-                state.by_scope.remove(scope);
+                if let Some(removed) = state.by_scope.remove(scope) {
+                    state.last_persisted_at.remove(scope);
+                    merge_entry_tombstone(&mut state, scope, &removed);
+                }
                 expired = true;
                 None
             } else if state.by_scope.contains_key(scope) {
+                let last_persisted = state.last_persisted_at.get(scope).copied();
                 state.tick = state.tick.saturating_add(1);
                 let tick = state.tick;
                 let entry = state.by_scope.get_mut(scope).expect("checked present");
                 entry.used = tick;
                 entry.last_seen_at = now_secs;
+                if ttl_refresh_due(last_persisted, now_secs, ttl_secs) {
+                    ttl_dirty = true;
+                }
                 Some(entry.rendered())
             } else {
                 None
             }
         };
-        if expired {
-            self.persist();
+        if expired || ttl_dirty {
+            self.persist()?;
+            if out.is_some() {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .last_persisted_at
+                    .insert(scope.to_string(), now_secs);
+            }
         }
-        out
+        Ok(out)
     }
 
     /// Explicitly clear session judge instructions (`DELETE /v1/hooks/session-judge-instructions`
     /// or Dashboard operator clear).
     pub fn clear_scope(&self, scope: &str) -> bool {
-        let removed = {
+        self.try_clear_scope(scope).unwrap_or(false)
+    }
+
+    /// Checked variant of [`Self::clear_scope`] (R24-L-3).
+    pub fn try_clear_scope(&self, scope: &str) -> Result<bool, String> {
+        let (removed, tombstone_dirty) = {
             let mut state = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.by_scope.remove(scope).is_some()
+            let removed_entry = state.by_scope.remove(scope);
+            state.last_persisted_at.remove(scope);
+            let tombstone_dirty = removed_entry
+                .as_ref()
+                .is_some_and(|entry| merge_entry_tombstone(&mut state, scope, entry));
+            (removed_entry.is_some(), tombstone_dirty)
         };
-        if removed {
-            self.persist();
-            self.notify_change(JudgeInstructionsMutation::Clear {
-                scope: scope.to_string(),
-            });
+        if removed || tombstone_dirty {
+            self.persist()?;
+            if removed {
+                self.notify_change(JudgeInstructionsMutation::Clear {
+                    scope: scope.to_string(),
+                });
+            }
         }
-        removed
+        Ok(removed)
     }
 
     pub fn clear_explicit(&self, client: &str, session_id: &str) -> bool {
@@ -476,13 +697,6 @@ impl SessionJudgeInstructionsStore {
 
     /// Observe verified user-only turns on proxy-only `/v1/*` requests (where no
     /// host plugin hook exists) and return the active instructions.
-    ///
-    /// Security invariants:
-    /// - When `allow_mutation` is `false` (subagent), NEVER creates, appends,
-    ///   replaces, or clears instructions; only reads parent scope.
-    /// - ONLY verified `role == "user"` text turns (excluding assistant, system,
-    ///   developer, tool, `tool_result`, workspace wakes, agent relays, and
-    ///   `mw_restored` entries) are inspected.
     #[allow(clippy::too_many_arguments)]
     pub fn observe_and_resolve(
         &self,
@@ -495,8 +709,34 @@ impl SessionJudgeInstructionsStore {
         config: &ModelWardenConfig,
         now_secs: u64,
     ) -> Option<String> {
+        self.try_observe_and_resolve(
+            scope,
+            client,
+            session_id,
+            request_body,
+            has_session_identity,
+            allow_mutation,
+            config,
+            now_secs,
+        )
+        .unwrap_or_else(|_| self.get_active_in_memory(scope, now_secs))
+    }
+
+    /// Checked variant of [`Self::observe_and_resolve`] (R24-M-2, R24-L-2, R24-L-3, R24-L-4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_observe_and_resolve(
+        &self,
+        scope: &str,
+        client: &str,
+        session_id: &str,
+        request_body: Option<&Value>,
+        has_session_identity: bool,
+        allow_mutation: bool,
+        config: &ModelWardenConfig,
+        now_secs: u64,
+    ) -> Result<Option<String>, String> {
         if !allow_mutation {
-            return self.get_active(scope, now_secs);
+            return Ok(self.get_active(scope, now_secs));
         }
         if scope.is_empty()
             || scope.chars().count() > MAX_KEY_CHARS * 2
@@ -505,7 +745,7 @@ impl SessionJudgeInstructionsStore {
             || session_id.is_empty()
             || session_id.chars().count() > MAX_KEY_CHARS
         {
-            return None;
+            return Ok(None);
         }
 
         let turns = request_body
@@ -513,18 +753,23 @@ impl SessionJudgeInstructionsStore {
             .unwrap_or_default();
 
         let mut changed = false;
+        let mut tombstone_dirty = false;
+        let mut ttl_dirty = false;
         let result = {
             let mut state = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            // 1. Expire stale entry first.
+            // 1. Expire stale entry first and tombstone its observed directives.
             let ttl_secs = self.idle_ttl_secs();
-            if let Some(existing) = state.by_scope.get(scope)
-                && existing.is_expired(now_secs, ttl_secs)
-            {
-                state.by_scope.remove(scope);
+            let is_expired = state
+                .by_scope
+                .get(scope)
+                .is_some_and(|existing| existing.is_expired(now_secs, ttl_secs));
+            if is_expired && let Some(removed) = state.by_scope.remove(scope) {
+                state.last_persisted_at.remove(scope);
+                tombstone_dirty |= merge_entry_tombstone(&mut state, scope, &removed);
                 changed = true;
             }
 
@@ -544,23 +789,42 @@ impl SessionJudgeInstructionsStore {
                         Some(
                             JudgeInstructionsDirective::Set(_) | JudgeInstructionsDirective::Add(_)
                         )
-                    ) && state.by_scope.remove(scope).is_some()
+                    ) && let Some(removed) = state.by_scope.remove(scope)
                     {
+                        state.last_persisted_at.remove(scope);
+                        tombstone_dirty |= merge_entry_tombstone(&mut state, scope, &removed);
                         changed = true;
                     }
                 }
             }
 
-            // 3. Replay only verified user-authored turns in order.
+            // 3. Replay only verified user-authored turns in order, honoring
+            // per-scope tombstones (R24-M-2) and whole-block add dedup (R24-L-2).
+            let mut window_counts: HashMap<String, usize> = HashMap::new();
             for turn in &turns {
                 if !turn.is_verified_user {
                     continue;
                 }
                 match parse_user_judge_directive(&turn.text) {
                     Some(JudgeInstructionsDirective::Set(raw)) => {
-                        let redacted = redact_instructions(&raw, config);
+                        let redacted = normalize_newlines(&redact_instructions(&raw, config));
                         let (bounded, cut) = truncate_instructions(&redacted);
                         if !bounded.trim().is_empty() {
+                            let hash = set_directive_hash(&bounded);
+                            let occ = {
+                                let c = window_counts.entry(hash.clone()).or_insert(0);
+                                *c = c.saturating_add(1);
+                                *c
+                            };
+                            let suppressed_up_to = state
+                                .tombstones
+                                .get(scope)
+                                .and_then(|t| t.suppressed_counts.get(&hash))
+                                .copied()
+                                .unwrap_or(0);
+                            if occ <= suppressed_up_to {
+                                continue;
+                            }
                             let same = state
                                 .by_scope
                                 .get(scope)
@@ -571,8 +835,21 @@ impl SessionJudgeInstructionsStore {
                                 if let Some(existing) = state.by_scope.get_mut(scope) {
                                     existing.last_seen_at = now_secs;
                                     existing.used = tick;
+                                    record_seen_directive(
+                                        &mut existing.seen_directives,
+                                        &hash,
+                                        occ,
+                                    );
                                 }
                             } else {
+                                let mut seen_directives = state
+                                    .by_scope
+                                    .get(scope)
+                                    .map(|e| e.seen_directives.clone())
+                                    .unwrap_or_default();
+                                for (h, count) in &window_counts {
+                                    record_seen_directive(&mut seen_directives, h, *count);
+                                }
                                 evict_if_full(&mut state, scope);
                                 state.by_scope.insert(
                                     scope.to_string(),
@@ -584,6 +861,8 @@ impl SessionJudgeInstructionsStore {
                                         set_at: now_secs,
                                         last_seen_at: now_secs,
                                         used: tick,
+                                        seen_directives,
+                                        applied_add_hashes: VecDeque::new(),
                                     },
                                 );
                                 changed = true;
@@ -591,97 +870,150 @@ impl SessionJudgeInstructionsStore {
                         }
                     }
                     Some(JudgeInstructionsDirective::Add(raw)) => {
-                        let redacted = redact_instructions(&raw, config);
+                        let redacted = normalize_newlines(&redact_instructions(&raw, config));
                         if !redacted.trim().is_empty() {
-                            let (base, base_cut, set_at) = match state.by_scope.get(scope) {
+                            let hash = add_directive_hash(&redacted);
+                            let occ = {
+                                let c = window_counts.entry(hash.clone()).or_insert(0);
+                                *c = c.saturating_add(1);
+                                *c
+                            };
+                            let suppressed_up_to = state
+                                .tombstones
+                                .get(scope)
+                                .and_then(|t| t.suppressed_counts.get(&hash))
+                                .copied()
+                                .unwrap_or(0);
+                            if occ <= suppressed_up_to {
+                                continue;
+                            }
+                            let (
+                                base,
+                                base_cut,
+                                set_at,
+                                mut seen_directives,
+                                mut applied_add_hashes,
+                            ) = match state.by_scope.get(scope) {
                                 Some(existing) => (
                                     Some(existing.instructions.as_str()),
                                     existing.cut,
                                     existing.set_at,
+                                    existing.seen_directives.clone(),
+                                    existing.applied_add_hashes.clone(),
                                 ),
-                                None => (None, false, now_secs),
+                                None => (None, false, now_secs, HashMap::new(), VecDeque::new()),
                             };
-                            let combined = match base {
-                                Some(existing) => {
-                                    if format!("\n{existing}\n")
-                                        .contains(&format!("\n{redacted}\n"))
-                                    {
-                                        existing.to_string()
-                                    } else {
-                                        format!("{existing}\n{redacted}")
-                                    }
+                            let already_present = applied_add_hashes
+                                .iter()
+                                .any(|existing_hash| existing_hash == &hash)
+                                || base.is_some_and(|existing| {
+                                    contains_whole_block(existing, &redacted)
+                                });
+                            if already_present {
+                                state.tick = state.tick.saturating_add(1);
+                                let tick = state.tick;
+                                if let Some(existing) = state.by_scope.get_mut(scope) {
+                                    existing.last_seen_at = now_secs;
+                                    existing.used = tick;
+                                    record_seen_directive(
+                                        &mut existing.seen_directives,
+                                        &hash,
+                                        occ,
+                                    );
+                                    push_applied_add_hash(&mut existing.applied_add_hashes, hash);
                                 }
+                                continue;
+                            }
+                            let combined = match base {
+                                Some(existing) => format!("{existing}\n{redacted}"),
                                 None => redacted,
                             };
                             let (bounded, cut) = truncate_instructions(&combined);
                             let new_cut = base_cut || cut;
-                            let same = state
-                                .by_scope
-                                .get(scope)
-                                .is_some_and(|e| e.instructions == bounded && e.cut == new_cut);
+                            for (h, count) in &window_counts {
+                                record_seen_directive(&mut seen_directives, h, *count);
+                            }
+                            push_applied_add_hash(&mut applied_add_hashes, hash);
                             state.tick = state.tick.saturating_add(1);
                             let tick = state.tick;
-                            if same {
-                                if let Some(existing) = state.by_scope.get_mut(scope) {
-                                    existing.last_seen_at = now_secs;
-                                    existing.used = tick;
-                                }
-                            } else {
-                                evict_if_full(&mut state, scope);
-                                state.by_scope.insert(
-                                    scope.to_string(),
-                                    StoredJudgeInstructions {
-                                        client: client.to_string(),
-                                        session_id: session_id.to_string(),
-                                        instructions: bounded,
-                                        cut: new_cut,
-                                        set_at,
-                                        last_seen_at: now_secs,
-                                        used: tick,
-                                    },
-                                );
-                                changed = true;
-                            }
+                            evict_if_full(&mut state, scope);
+                            state.by_scope.insert(
+                                scope.to_string(),
+                                StoredJudgeInstructions {
+                                    client: client.to_string(),
+                                    session_id: session_id.to_string(),
+                                    instructions: bounded,
+                                    cut: new_cut,
+                                    set_at,
+                                    last_seen_at: now_secs,
+                                    used: tick,
+                                    seen_directives,
+                                    applied_add_hashes,
+                                },
+                            );
+                            changed = true;
                         }
                     }
-                    Some(JudgeInstructionsDirective::Clear)
-                        if state.by_scope.remove(scope).is_some() =>
-                    {
-                        changed = true;
+                    Some(JudgeInstructionsDirective::Clear) => {
+                        let mut to_suppress = window_counts.clone();
+                        if let Some(removed) = state.by_scope.remove(scope) {
+                            state.last_persisted_at.remove(scope);
+                            record_seen_directive(
+                                &mut to_suppress,
+                                &set_directive_hash(&normalize_newlines(&removed.instructions)),
+                                1,
+                            );
+                            for (h, count) in &removed.seen_directives {
+                                record_seen_directive(&mut to_suppress, h, *count);
+                            }
+                            changed = true;
+                        }
+                        tombstone_dirty |= merge_tombstone(&mut state, scope, &to_suppress);
                     }
-                    Some(JudgeInstructionsDirective::Clear)
-                    | Some(JudgeInstructionsDirective::Get)
-                    | None => {}
+                    Some(JudgeInstructionsDirective::Get) | None => {}
                 }
             }
 
             if state.by_scope.contains_key(scope) {
+                let last_persisted = state.last_persisted_at.get(scope).copied();
                 state.tick = state.tick.saturating_add(1);
                 let tick = state.tick;
                 let entry = state.by_scope.get_mut(scope).expect("checked present");
                 entry.used = tick;
                 entry.last_seen_at = now_secs;
+                if ttl_refresh_due(last_persisted, now_secs, ttl_secs) {
+                    ttl_dirty = true;
+                }
                 Some(entry.rendered())
             } else {
                 None
             }
         };
 
-        if changed {
-            self.persist();
-            if let Some(ref rendered) = result {
-                self.notify_change(JudgeInstructionsMutation::Upsert {
-                    scope: scope.to_string(),
-                    instructions: rendered.clone(),
-                    now_secs,
-                });
-            } else {
-                self.notify_change(JudgeInstructionsMutation::Clear {
-                    scope: scope.to_string(),
-                });
+        if changed || tombstone_dirty || ttl_dirty {
+            self.persist()?;
+            if result.is_some() {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .last_persisted_at
+                    .insert(scope.to_string(), now_secs);
+            }
+            if changed {
+                if let Some(ref rendered) = result {
+                    self.notify_change(JudgeInstructionsMutation::Upsert {
+                        scope: scope.to_string(),
+                        instructions: rendered.clone(),
+                        now_secs,
+                    });
+                } else {
+                    self.notify_change(JudgeInstructionsMutation::Clear {
+                        scope: scope.to_string(),
+                    });
+                }
             }
         }
-        result
+        Ok(result)
     }
 
     /// List all non-expired active session judge instructions for Dashboard display.
@@ -692,12 +1024,19 @@ impl SessionJudgeInstructionsStore {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let before = state.by_scope.len();
             let ttl_secs = self.idle_ttl_secs();
-            state
+            let expired_entries: Vec<(String, StoredJudgeInstructions)> = state
                 .by_scope
-                .retain(|_, entry| !entry.is_expired(now_secs, ttl_secs));
-            pruned = state.by_scope.len() != before;
+                .iter()
+                .filter(|(_, entry)| entry.is_expired(now_secs, ttl_secs))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            pruned = !expired_entries.is_empty();
+            for (scope, entry) in expired_entries {
+                state.by_scope.remove(&scope);
+                state.last_persisted_at.remove(&scope);
+                merge_entry_tombstone(&mut state, &scope, &entry);
+            }
             state
                 .by_scope
                 .iter()
@@ -713,7 +1052,7 @@ impl SessionJudgeInstructionsStore {
                 .collect::<Vec<_>>()
         };
         if pruned {
-            self.persist();
+            let _ = self.persist();
         }
         views.sort_by_key(|v| std::cmp::Reverse(v.last_seen_at));
         views
@@ -722,23 +1061,36 @@ impl SessionJudgeInstructionsStore {
     /// Apply judge instructions replicated from a cluster peer without triggering
     /// another outbound peer broadcast.
     pub fn apply_replicated(&self, scope: &str, instructions: &str, now_secs: u64) -> bool {
+        self.try_apply_replicated(scope, instructions, now_secs)
+            .unwrap_or(false)
+    }
+
+    /// Checked variant of [`Self::apply_replicated`] (R24-L-3).
+    pub fn try_apply_replicated(
+        &self,
+        scope: &str,
+        instructions: &str,
+        now_secs: u64,
+    ) -> Result<bool, String> {
         let clean_scope = scope.trim();
         if clean_scope.is_empty() || clean_scope.chars().count() > MAX_KEY_CHARS * 2 {
-            return false;
+            return Ok(false);
         }
         let suffix = format!("\n{CUT_NOTE}");
-        let stripped = instructions
-            .trim()
-            .strip_suffix(&suffix)
-            .unwrap_or(instructions.trim())
-            .trim();
+        let stripped = normalize_newlines(
+            instructions
+                .trim()
+                .strip_suffix(&suffix)
+                .unwrap_or(instructions.trim())
+                .trim(),
+        );
         if stripped.is_empty() {
-            return false;
+            return Ok(false);
         }
-        let (bounded, cut) = truncate_instructions(stripped);
+        let (bounded, cut) = truncate_instructions(&stripped);
         let was_cut = cut || instructions.trim().ends_with(&suffix);
         if bounded.trim().is_empty() {
-            return false;
+            return Ok(false);
         }
         let (client, session_id) = if let Some(sid) = clean_scope.strip_prefix("proxy-session/") {
             ("proxy", sid)
@@ -747,14 +1099,26 @@ impl SessionJudgeInstructionsStore {
         } else {
             ("peer", clean_scope)
         };
-        {
+        let hash = set_directive_hash(&bounded);
+        let (prev_entry, prev_persisted, inserted_tick) = {
             let mut state = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev_entry = state.by_scope.get(clean_scope).cloned();
+            let prev_persisted = state.last_persisted_at.get(clean_scope).copied();
             state.tick = state.tick.saturating_add(1);
             let tick = state.tick;
             evict_if_full(&mut state, clean_scope);
+            let mut seen_directives = HashMap::new();
+            let baseline = state
+                .tombstones
+                .get(clean_scope)
+                .and_then(|t| t.suppressed_counts.get(&hash))
+                .copied()
+                .unwrap_or(0)
+                .max(1);
+            record_seen_directive(&mut seen_directives, &hash, baseline);
             state.by_scope.insert(
                 clean_scope.to_string(),
                 StoredJudgeInstructions {
@@ -765,28 +1129,160 @@ impl SessionJudgeInstructionsStore {
                     set_at: now_secs,
                     last_seen_at: now_secs,
                     used: tick,
+                    seen_directives,
+                    applied_add_hashes: VecDeque::new(),
                 },
             );
+            (prev_entry, prev_persisted, tick)
+        };
+        if let Err(error) = self.persist() {
+            self.rollback_entry(clean_scope, inserted_tick, prev_entry, prev_persisted);
+            return Err(error);
         }
-        self.persist();
-        true
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_persisted_at
+            .insert(clean_scope.to_string(), now_secs);
+        Ok(true)
     }
 
     /// Clear session judge instructions replicated from a cluster peer without
     /// triggering another outbound peer broadcast.
     pub fn clear_replicated_scope(&self, scope: &str) -> bool {
-        let removed = {
+        self.try_clear_replicated_scope(scope).unwrap_or(false)
+    }
+
+    /// Checked variant of [`Self::clear_replicated_scope`] (R24-L-3).
+    pub fn try_clear_replicated_scope(&self, scope: &str) -> Result<bool, String> {
+        let (removed, tombstone_dirty) = {
             let mut state = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.by_scope.remove(scope).is_some()
+            let removed_entry = state.by_scope.remove(scope);
+            state.last_persisted_at.remove(scope);
+            let tombstone_dirty = removed_entry
+                .as_ref()
+                .is_some_and(|entry| merge_entry_tombstone(&mut state, scope, entry));
+            (removed_entry.is_some(), tombstone_dirty)
         };
-        if removed {
-            self.persist();
+        if removed || tombstone_dirty {
+            self.persist()?;
         }
-        removed
+        Ok(removed)
     }
+}
+
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn contains_whole_block(existing: &str, block: &str) -> bool {
+    let existing_lines: Vec<&str> = existing.lines().collect();
+    let needle_lines: Vec<&str> = block.lines().collect();
+    if needle_lines.is_empty() {
+        return true;
+    }
+    if needle_lines.len() > existing_lines.len() {
+        return false;
+    }
+    existing_lines
+        .windows(needle_lines.len())
+        .any(|window| window == needle_lines.as_slice())
+}
+
+fn set_directive_hash(text: &str) -> String {
+    crate::session_goal::sha256_hex(&format!("set\0{text}"))
+}
+
+fn add_directive_hash(text: &str) -> String {
+    crate::session_goal::sha256_hex(&format!("add\0{text}"))
+}
+
+fn push_applied_add_hash(list: &mut VecDeque<String>, hash: String) {
+    if list.iter().any(|existing| existing == &hash) {
+        return;
+    }
+    list.push_back(hash);
+    while list.len() > MAX_TOMBSTONE_HASHES {
+        list.pop_front();
+    }
+}
+
+fn ttl_refresh_due(last_persisted: Option<u64>, now_secs: u64, ttl_secs: u64) -> bool {
+    let min_advance = TTL_REFRESH_PERSIST_INTERVAL_SECS.min((ttl_secs / 4).max(1));
+    last_persisted.is_none_or(|prev| now_secs.saturating_sub(prev) >= min_advance)
+}
+
+fn record_seen_directive(map: &mut HashMap<String, usize>, hash: &str, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let entry = map.entry(hash.to_string()).or_insert(0);
+    if count > *entry {
+        *entry = count;
+    }
+    trim_directive_map(map);
+}
+
+fn trim_directive_map(map: &mut HashMap<String, usize>) {
+    while map.len() > MAX_TOMBSTONE_HASHES {
+        if let Some(victim) = map
+            .iter()
+            .min_by_key(|(k, c)| (**c, k.as_str()))
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&victim);
+        } else {
+            break;
+        }
+    }
+}
+
+fn merge_entry_tombstone(state: &mut State, scope: &str, entry: &StoredJudgeInstructions) -> bool {
+    let mut hashes = entry.seen_directives.clone();
+    record_seen_directive(
+        &mut hashes,
+        &set_directive_hash(&normalize_newlines(&entry.instructions)),
+        1,
+    );
+    merge_tombstone(state, scope, &hashes)
+}
+
+fn merge_tombstone(state: &mut State, scope: &str, hashes: &HashMap<String, usize>) -> bool {
+    if hashes.is_empty() {
+        return false;
+    }
+    let mut dirty = false;
+    if !state.tombstones.contains_key(scope)
+        && state.tombstones.len() >= MAX_TOMBSTONES
+        && let Some(oldest) = state
+            .tombstones
+            .iter()
+            .min_by_key(|(_, t)| t.last_used)
+            .map(|(k, _)| k.clone())
+    {
+        state.tombstones.remove(&oldest);
+    }
+    state.tick = state.tick.saturating_add(1);
+    let tick = state.tick;
+    let tombstone = state.tombstones.entry(scope.to_string()).or_default();
+    for (hash, count) in hashes {
+        if *count == 0 {
+            continue;
+        }
+        let existing = tombstone.suppressed_counts.entry(hash.clone()).or_insert(0);
+        if *count > *existing {
+            *existing = *count;
+            dirty = true;
+        }
+    }
+    trim_directive_map(&mut tombstone.suppressed_counts);
+    if dirty {
+        tombstone.last_used = tick;
+    }
+    dirty
 }
 
 fn evict_if_full(state: &mut State, incoming_scope: &str) {
@@ -1250,5 +1746,159 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn r24_m2_l2_l3_l4_tombstone_block_dedup_ttl_persist_and_errors() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let cfg = test_config();
+        let store = SessionJudgeInstructionsStore::open(dir.path()).with_idle_ttl(100);
+
+        // 1. Whole-block multiline add dedup handles CRLF and truncated entries without duplication.
+        let filler = "x".repeat(MAX_INSTRUCTION_CHARS - 8);
+        let multi = json!({
+            "messages": [
+                { "role": "user", "content": format!("/modelwarden-append-extra-judge-instructions add {filler}") },
+                { "role": "user", "content": "/modelwarden-append-extra-judge-instructions add rule-a\r\nrule-b" },
+                { "role": "user", "content": "/modelwarden-append-extra-judge-instructions add rule-a\nrule-b" }
+            ]
+        });
+        let first = store
+            .try_observe_and_resolve(
+                "proxy:b1",
+                "proxy",
+                "b1",
+                Some(&multi),
+                true,
+                true,
+                &cfg,
+                100,
+            )
+            .unwrap()
+            .unwrap();
+        let replayed = store
+            .try_observe_and_resolve(
+                "proxy:b1",
+                "proxy",
+                "b1",
+                Some(&multi),
+                true,
+                true,
+                &cfg,
+                110,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, replayed);
+        assert!(replayed.matches("rule-a").count() <= 1);
+
+        // 2. Clean CRLF vs LF whole-block dedup.
+        let crlf_body = json!({
+            "messages": [
+                { "role": "user", "content": "/modelwarden-append-extra-judge-instructions add first line\r\nsecond line" },
+                { "role": "user", "content": "/modelwarden-append-extra-judge-instructions add first line\nsecond line" }
+            ]
+        });
+        assert_eq!(
+            store
+                .try_observe_and_resolve(
+                    "proxy:b2",
+                    "proxy",
+                    "b2",
+                    Some(&crlf_body),
+                    true,
+                    true,
+                    &cfg,
+                    1_000,
+                )
+                .unwrap()
+                .as_deref(),
+            Some("first line\nsecond line")
+        );
+
+        // 3. Sliding TTL refresh persists across reload after debounce interval.
+        assert_eq!(
+            store
+                .try_resolve_for_judge("proxy:b2", 1_040)
+                .unwrap()
+                .as_deref(),
+            Some("first line\nsecond line")
+        );
+        let reloaded = SessionJudgeInstructionsStore::open(dir.path()).with_idle_ttl(100);
+        assert_eq!(
+            reloaded.get_active("proxy:b2", 1_120).as_deref(),
+            Some("first line\nsecond line")
+        );
+
+        // 4. Clear tombstones block replay resurrection across restart.
+        assert!(reloaded.try_clear_scope("proxy:b2").unwrap());
+        let after_clear = SessionJudgeInstructionsStore::open(dir.path()).with_idle_ttl(100);
+        assert_eq!(
+            after_clear
+                .try_observe_and_resolve(
+                    "proxy:b2",
+                    "proxy",
+                    "b2",
+                    Some(&crlf_body),
+                    true,
+                    true,
+                    &cfg,
+                    1_130,
+                )
+                .unwrap(),
+            None
+        );
+
+        // 5. TTL expiry tombstones block replay resurrection.
+        let ttl_body = json!({
+            "messages": [
+                { "role": "user", "content": "/modelwarden-append-extra-judge-instructions stay strict" }
+            ]
+        });
+        assert_eq!(
+            after_clear
+                .try_observe_and_resolve(
+                    "proxy:ttl-r",
+                    "proxy",
+                    "ttl-r",
+                    Some(&ttl_body),
+                    true,
+                    true,
+                    &cfg,
+                    2_000,
+                )
+                .unwrap()
+                .as_deref(),
+            Some("stay strict")
+        );
+        assert_eq!(
+            after_clear
+                .try_observe_and_resolve(
+                    "proxy:ttl-r",
+                    "proxy",
+                    "ttl-r",
+                    Some(&ttl_body),
+                    true,
+                    true,
+                    &cfg,
+                    2_200,
+                )
+                .unwrap(),
+            None
+        );
+
+        // 6. persist() failure returns Err and rolls back set_explicit.
+        let bad_dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let store_path = bad_dir
+            .path()
+            .join(mw_core::protected_files::SESSION_JUDGE_INSTRUCTIONS_FILE);
+        std::fs::create_dir(&store_path).unwrap();
+        let broken = SessionJudgeInstructionsStore::open(bad_dir.path());
+        assert!(
+            broken
+                .try_set_explicit("claude", "fail-1", "Never persisted", &cfg, 500)
+                .is_err()
+        );
+        assert_eq!(broken.get_active("claude:fail-1", 500), None);
     }
 }

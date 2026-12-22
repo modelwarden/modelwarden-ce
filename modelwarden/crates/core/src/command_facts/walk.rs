@@ -5478,6 +5478,7 @@ fn explicit_wrapper_dir(wrapper: &str, options: &[&FactsWord]) -> Option<String>
                         | "-encodedcommand"
                         | "--encodedcommand"
                         | "-enc"
+                        | "-en"
                         | "-e"
                         | "-ec"
                 ) {

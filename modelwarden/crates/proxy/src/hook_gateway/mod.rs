@@ -2224,7 +2224,7 @@ async fn admit(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let _ = state.session_goals.observe_and_resolve(
+            if let Err(error) = state.session_goals.try_observe_and_resolve(
                 &scope,
                 &hook.client,
                 &hook.session_id,
@@ -2233,7 +2233,23 @@ async fn admit(
                 hook.agent_id.is_none(),
                 &config,
                 now,
-            );
+            ) {
+                tracing::error!(%error, scope = %scope, "hook gateway failed to persist session goal update");
+                let mut store = state
+                    .error_store
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                crate::error_capture::push_with_request_stack(
+                    &mut store,
+                    mw_core::observability::error_monitoring::ErrorReport::new(
+                        mw_core::observability::error_monitoring::ErrorCategory::InternalError,
+                        mw_core::observability::error_monitoring::ErrorSeverity::Error,
+                        format!("Failed to persist session goal state: {error}"),
+                        String::new(),
+                    )
+                    .with_fingerprint("session_goals:persist_error"),
+                );
+            }
             // Observe verified parent-session user prompts in the server-side
             // SessionLedgerStore so completed-task constraints retire cleanly
             // when a new assignment begins, while genuine ongoing owner stops

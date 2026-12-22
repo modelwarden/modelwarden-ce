@@ -407,8 +407,10 @@ fn normalized_audit_decision(final_action: &str) -> &'static str {
         "ask"
     } else if lower.starts_with("flag") || lower.starts_with("warn") {
         "flag"
-    } else {
+    } else if lower.starts_with("allow") || lower == "approved" || lower == "pass" {
         "allow"
+    } else {
+        "unknown"
     }
 }
 
@@ -553,5 +555,19 @@ mod tests {
         assert!(!is_ipc_sensitive_key("author", &[]));
         assert!(!is_ipc_sensitive_key("keyword", &[]));
         assert!(!is_ipc_sensitive_key("input_tokens", &[]));
+    }
+
+    #[test]
+    fn normalized_audit_decision_defaults_unrecognized_to_unknown() {
+        assert_eq!(normalized_audit_decision("Allow"), "allow");
+        assert_eq!(normalized_audit_decision("allow_with_audit"), "allow");
+        assert_eq!(normalized_audit_decision("approved"), "allow");
+        assert_eq!(normalized_audit_decision("Deny (policy)"), "deny");
+        assert_eq!(normalized_audit_decision("Ask"), "ask");
+        assert_eq!(normalized_audit_decision("Flag"), "flag");
+        assert_eq!(normalized_audit_decision("warn"), "flag");
+        assert_eq!(normalized_audit_decision(""), "unknown");
+        assert_eq!(normalized_audit_decision("error"), "unknown");
+        assert_eq!(normalized_audit_decision("deferred"), "unknown");
     }
 }

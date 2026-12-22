@@ -5,6 +5,8 @@
 //! once from `DlpConfig`, scanned against subject text. The engine is a pure
 //! leaf — no proxy/wrapper/license dependencies.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
@@ -349,6 +351,7 @@ impl DlpEngine {
             .contains('\x08')
             .then(|| crate::redaction::backspace_resolved_view(subject));
         let mut matches: Vec<(DlpMatch, usize)> = Vec::new();
+        let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
         let mut push_match = |rule_name: &str,
                               category: DlpCategory,
                               orig_start: usize,
@@ -358,22 +361,28 @@ impl DlpEngine {
                 return;
             }
             let full_start = orig_full_start.min(orig_start);
-            if let Some((_, existing_full)) = matches.iter_mut().find(|(existing, _)| {
-                existing.start == orig_start
-                    && existing.end == orig_end
-                    && existing.category == category
-            }) {
-                *existing_full = (*existing_full).min(full_start);
-            } else {
-                matches.push((
-                    DlpMatch {
-                        rule_name: rule_name.to_string(),
-                        category,
-                        start: orig_start,
-                        end: orig_end,
-                    },
-                    full_start,
-                ));
+            let category_key = match category {
+                DlpCategory::Secret => 0,
+                DlpCategory::PromptInjection => 1,
+                DlpCategory::Pii => 2,
+            };
+            match seen.entry((orig_start, orig_end, category_key)) {
+                Entry::Occupied(entry) => {
+                    let existing_full = &mut matches[*entry.get()].1;
+                    *existing_full = (*existing_full).min(full_start);
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(matches.len());
+                    matches.push((
+                        DlpMatch {
+                            rule_name: rule_name.to_string(),
+                            category,
+                            start: orig_start,
+                            end: orig_end,
+                        },
+                        full_start,
+                    ));
+                }
             }
         };
 
@@ -1367,6 +1376,25 @@ mod tests {
                 engine.scan(benign).is_empty(),
                 "unexpected match on benign input {benign:?}"
             );
+        }
+    }
+
+    #[test]
+    fn r60_b1_dedup_preserves_order_and_min_full_start_linearly() {
+        let engine = default_engine();
+        let unit = "AKIAIOSFODNN7EXAMPLE ";
+        let input = unit.repeat(500);
+        let hits = engine.scan_with_match_starts(&input);
+        assert_eq!(hits.len(), 500);
+        let mut prev_start = 0usize;
+        for (idx, (m, full_start)) in hits.iter().enumerate() {
+            assert_eq!(m.rule_name, "aws_access_key");
+            assert_eq!(m.category, DlpCategory::Secret);
+            assert_eq!(*full_start, m.start);
+            if idx > 0 {
+                assert!(m.start > prev_start);
+            }
+            prev_start = m.start;
         }
     }
 }

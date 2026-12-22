@@ -19069,6 +19069,7 @@ fn powershell_argv_is_ep_bypass_file(argv: &[String]) -> bool {
                 | "-encodedcommand"
                 | "--encodedcommand"
                 | "-enc"
+                | "-en"
                 | "-e"
                 | "-ec"
         ) {

@@ -356,8 +356,9 @@ mod tests {
         )
         .await;
 
+        let err_count = errors.lock().unwrap().len();
         assert_eq!(
-            errors.lock().unwrap().len(),
+            err_count,
             0,
             "unsupported shell syntax and out-of-bounds metadata must never emit allocations.learn_failed: {:?}",
             errors.lock().unwrap().all(0, 20)

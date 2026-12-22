@@ -133,7 +133,7 @@ static QUERY_SECRET_RULE: LazyLock<Regex> = LazyLock::new(|| {
 const COOKIE_LINE: &str = concat!(
     r"(?im)(",
     credential_start!(),
-    r"(?:cookie|set-cookie)(?:[ \t]|(?-i:\\t))*:(?:[ \t]|(?-i:\\t))*)(?:[^\r\n\\]|\\(?:[^rn]|$))+"
+    r"(?:cookie|set-cookie)(?:[ \t]|(?-i:\\t))*:(?:[ \t]|(?-i:\\t))*)(?:[^\r\n\\]|\\(?:(?-i:[^rn\r\n])|$))+"
 );
 
 static COOKIE_LINE_RULE: LazyLock<Regex> =
@@ -545,8 +545,31 @@ fn is_cookie_name_byte(b: u8) -> bool {
         )
 }
 
-fn is_cookie_bare_stop(c: char) -> bool {
-    c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '"' | '\'' | '\\' | ')')
+fn cookie_bare_end(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            match bytes.get(i + 1) {
+                // Stop before JSON-escaped newline/tab/quote delimiters so Judge
+                // surfaces never swallow adjacent commands or JSON structure.
+                Some(b'n' | b'r' | b't' | b'"' | b'\'') => return i,
+                Some(b'\\') => i += 2,
+                _ => i += 1,
+            }
+            continue;
+        }
+        if matches!(b, b';' | b'|' | b'&' | b'<' | b'>' | b'"' | b'\'' | b')') {
+            return i;
+        }
+        let ch = s[i..].chars().next().expect("valid char boundary");
+        if ch.is_whitespace() {
+            return i;
+        }
+        i += ch.len_utf8();
+    }
+    s.len()
 }
 
 /// Judge-surface per-pair cookie masking (`Operators::Keep`, BUG-014-07):
@@ -605,10 +628,7 @@ fn mask_cookie_pairs_keep<'t>(text: &'t str) -> Cow<'t, str> {
                     pos = val_end;
                 } else {
                     // Bare cookie value up to first stop character.
-                    let rel_end = text[val_start..]
-                        .char_indices()
-                        .find(|&(_, c)| is_cookie_bare_stop(c))
-                        .map_or(text.len() - val_start, |(i, _)| i);
+                    let rel_end = cookie_bare_end(&text[val_start..]);
                     let val_end = val_start + rel_end;
                     let val = &text[val_start..val_end];
                     if crate::judge_mask::contains_shell_expression(val, false) {
@@ -666,10 +686,7 @@ fn mask_cookie_pairs_keep<'t>(text: &'t str) -> Cow<'t, str> {
             // No `name=value` pair right after `Cookie: `; mask a single opaque
             // bare token (e.g. `Cookie: tok123`, `cookie: dGhpc2lzYWZpeHR1cmU=`)
             // without crossing whitespace, quotes, or shell operators.
-            let rel_end = text[pos..]
-                .char_indices()
-                .find(|&(_, c)| is_cookie_bare_stop(c))
-                .map_or(text.len() - pos, |(i, _)| i);
+            let rel_end = cookie_bare_end(&text[pos..]);
             let tok_end = pos + rel_end;
             let tok = &text[pos..tok_end];
             if !tok.is_empty()
@@ -5337,6 +5354,37 @@ mod tests {
         let escaped_nl = "Cookie: session=abc\\nrm -rf /";
         let escaped_out = redact_text(escaped_nl);
         assert!(escaped_out.contains("rm -rf /"), "{escaped_out}");
+        // R62-C3: uppercase \N / \R and escaped \\n must not truncate Zero-Leak
+        // or Judge cookie masking, while raw newlines and JSON \n still stop.
+        for case in [
+            format!("Cookie: session=abc\\N{secret}; rm -rf /"),
+            format!("Cookie: session=abc\\R{secret}; rm -rf /"),
+            format!("Cookie: session=abc\\\\n{secret}; rm -rf /"),
+            format!("Cookie: session=abc\\{secret}; rm -rf /"),
+            format!("Cookie: tok123\\{secret}"),
+        ] {
+            let zero = redact_text(&case);
+            assert!(
+                !zero.contains(secret),
+                "zero-leak truncated on {case:?}: {zero}"
+            );
+            let judge = redact_text_inner(&case, Operators::Keep);
+            assert!(
+                !judge.contains(secret),
+                "judge cookie masking truncated on {case:?}: {judge}"
+            );
+            if case.contains("; rm -rf /") {
+                assert!(
+                    judge.contains("; rm -rf /"),
+                    "judge hid trailer on {case:?}: {judge}"
+                );
+            }
+        }
+        let judge_nl = redact_text_inner(escaped_nl, Operators::Keep);
+        assert!(judge_nl.contains("rm -rf /"), "{judge_nl}");
+        let raw_trailing_bs = "Cookie: session=abc\\\nrm -rf /";
+        let raw_trailing_out = redact_text(raw_trailing_bs);
+        assert!(raw_trailing_out.contains("rm -rf /"), "{raw_trailing_out}");
         // R2-5: Short standalone Basic base64(`u:p`).
         let basic_out = redact_text("Basic dTpw");
         assert_eq!(basic_out, "Basic <redacted>");

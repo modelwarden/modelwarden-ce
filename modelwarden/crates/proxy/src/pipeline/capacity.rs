@@ -407,11 +407,18 @@ impl CapacitySkip {
     }
 
     /// The client-visible Deny reason (owner Q2, D-Q3 texts).
+    ///
+    /// Heuristic `Flag` reason details stay in internal logs and are never
+    /// echoed to untrusted clients.
     pub(crate) fn deny_reason(self, heuristic_verdict: &HeuristicVerdict) -> String {
-        let flagged = match heuristic_verdict {
-            HeuristicVerdict::Flag(reason) => reason.as_str(),
-            _ => "flagged_call",
-        };
+        if let HeuristicVerdict::Flag(reason) = heuristic_verdict {
+            tracing::debug!(
+                skip = self.label(),
+                flag_reason = %reason,
+                "capacity skip denied flagged call"
+            );
+        }
+        let flagged = "flagged_call";
         // A one-slot licence (Free) names its only slot (C1, 2026-10-12).
         let slots = |max: u32| {
             if max == 1 {
@@ -520,12 +527,13 @@ mod tests {
         .deny_reason(&flagged);
         assert_eq!(
             full,
-            "[Judge capacity full] Not judged: all 3 judge slots of this licence stayed busy for 30 s (flagged: network_exfil)."
+            "[Judge capacity full] Not judged: all 3 judge slots of this licence stayed busy for 30 s (flagged: flagged_call)."
         );
+        assert!(!full.contains("network_exfil"));
         // Fail-fast refusals never claim a wait (C1, 2026-10-11).
         assert_eq!(
             CapacitySkip::Exhausted { max: 3 }.deny_reason(&flagged),
-            "[Judge capacity full] Not judged: all 3 judge slots of this licence were busy (flagged: network_exfil)."
+            "[Judge capacity full] Not judged: all 3 judge slots of this licence were busy (flagged: flagged_call)."
         );
         // A one-slot licence (Free) names its only slot, not "all 1 judge
         // slots" (C1 review of the S7 live proof, 2026-10-12).
@@ -535,7 +543,7 @@ mod tests {
                 waited: Duration::from_millis(20_100),
             }
             .deny_reason(&flagged),
-            "[Judge capacity full] Not judged: this licence's only judge slot stayed busy for 20 s (flagged: network_exfil)."
+            "[Judge capacity full] Not judged: this licence's only judge slot stayed busy for 20 s (flagged: flagged_call)."
         );
         // The wait is rounded, not truncated: a 75 s window that ended a few
         // milliseconds early reads 75 s, not 74 s (§8 proof finding 1).
@@ -545,11 +553,11 @@ mod tests {
                 waited: Duration::from_millis(74_957),
             }
             .deny_reason(&flagged),
-            "[Judge capacity full] Not judged: all 3 judge slots of this licence stayed busy for 75 s (flagged: network_exfil)."
+            "[Judge capacity full] Not judged: all 3 judge slots of this licence stayed busy for 75 s (flagged: flagged_call)."
         );
         assert_eq!(
             CapacitySkip::Exhausted { max: 1 }.deny_reason(&flagged),
-            "[Judge capacity full] Not judged: this licence's only judge slot was busy (flagged: network_exfil)."
+            "[Judge capacity full] Not judged: this licence's only judge slot was busy (flagged: flagged_call)."
         );
         assert_eq!(
             CapacitySkip::Locked.deny_reason(&flagged),
@@ -560,7 +568,7 @@ mod tests {
                 budget: HOOK_END_TO_END_BUDGET
             }
             .deny_reason(&flagged),
-            "[Judge deadline] Not judged within this tool call's 240 s budget (flagged: network_exfil)."
+            "[Judge deadline] Not judged within this tool call's 240 s budget (flagged: flagged_call)."
         );
         for skip in [
             CapacitySkip::Timeout {
@@ -574,7 +582,9 @@ mod tests {
                 budget: Duration::from_secs(1),
             },
         ] {
-            assert!(!skip.deny_reason(&flagged).contains("Judge unavailable"));
+            let msg = skip.deny_reason(&flagged);
+            assert!(!msg.contains("Judge unavailable"));
+            assert!(!msg.contains("network_exfil"));
             assert!(mw_core::types::CAPACITY_GUARD_SKIP_REASONS.contains(&skip.label()));
         }
     }

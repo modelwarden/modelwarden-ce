@@ -543,14 +543,23 @@ struct PemReplacement {
 }
 
 /// Maximum number of lines to scan forward from a BEGIN marker looking for its
-/// matching END (bounds CPU on malicious unclosed inputs).
+/// matching END when blank or non-PEM lines are present (R20-M-03).
 const MAX_PEM_SCAN_LINES: usize = 512;
+/// Maximum number of contiguous header/base64 lines scanned for a single valid
+/// closed PEM block exceeding 512 lines (R62-A1).
+const MAX_PEM_CLOSED_LINES: usize = 4096;
+/// Aggregate line scan budget across all BEGIN markers in a single call (R62-A4).
+const MAX_TOTAL_PEM_SCAN_LINES: usize = 8192;
+/// Aggregate `END`-marker lookahead byte budget across all BEGIN markers (R62-A4).
+const MAX_TOTAL_PEM_LOOKAHEAD_BYTES: usize = 64 * 1024;
 
 fn analyze_pem_at(
     text: &str,
     begin_start: usize,
     begin_end: usize,
     kind: ArmorKind,
+    remaining_lines: &mut usize,
+    remaining_lookahead: &mut usize,
 ) -> (Vec<PemReplacement>, usize) {
     let end_re = end_re_for(kind);
     // 1. Check inline same-line closed block: `-----BEGIN ...-----<b64>-----END ...-----`
@@ -625,12 +634,25 @@ fn analyze_pem_at(
     let mut in_headers = !inline_first;
     let mut found_end: Option<usize> = None;
     let mut broke_early = false;
+    let mut blank_count = 0usize;
+    let mut seen_non_pem = false;
+    let mut lines_scanned = 0usize;
 
-    for _ in 0..MAX_PEM_SCAN_LINES {
+    loop {
+        let line_cap = if blank_count == 0 && !seen_non_pem {
+            MAX_PEM_CLOSED_LINES
+        } else {
+            MAX_PEM_SCAN_LINES
+        };
+        if lines_scanned >= line_cap || *remaining_lines == 0 {
+            break;
+        }
         if cur >= text.len() {
             broke_early = true;
             break;
         }
+        lines_scanned += 1;
+        *remaining_lines -= 1;
         let (ls, le, next, has_break, _) = next_pem_line(text, cur);
         let raw_line = &text[ls..le];
         let trimmed = raw_line.trim_matches([' ', '\t']);
@@ -677,6 +699,7 @@ fn analyze_pem_at(
         }
 
         if trimmed.is_empty() {
+            blank_count += 1;
             lines.push(ScannedLine {
                 start: ls,
                 content_end: le,
@@ -732,15 +755,23 @@ fn analyze_pem_at(
                 },
             });
             // A closing quote terminates an inline quoted PEM fragment unless an END follows later.
+            seen_non_pem = true;
+            let lookahead_start = ls + b64_len;
+            let lookahead_budget = 4096usize.min(*remaining_lookahead);
             let lookahead_end = text.floor_char_boundary(
                 text.len()
-                    .min(ls.saturating_add(b64_len).saturating_add(4096)),
+                    .min(lookahead_start.saturating_add(lookahead_budget)),
             );
-            if !end_re.is_match(&text[ls + b64_len..lookahead_end]) {
+            *remaining_lookahead =
+                remaining_lookahead.saturating_sub(lookahead_end - lookahead_start);
+            if lookahead_end == lookahead_start
+                || !end_re.is_match(&text[lookahead_start..lookahead_end])
+            {
                 broke_early = true;
                 break;
             }
         } else {
+            seen_non_pem = true;
             lines.push(ScannedLine {
                 start: ls,
                 content_end: le,
@@ -749,9 +780,11 @@ fn analyze_pem_at(
             });
             // If no END exists ahead at all, stop at the first non-PEM line so
             // open-BEGIN scanning is linear and never eats trailing commands.
+            let lookahead_budget = 16_384usize.min(*remaining_lookahead);
             let lookahead_end =
-                text.floor_char_boundary(text.len().min(next.saturating_add(16_384)));
-            if !end_re.is_match(&text[next..lookahead_end]) {
+                text.floor_char_boundary(text.len().min(next.saturating_add(lookahead_budget)));
+            *remaining_lookahead = remaining_lookahead.saturating_sub(lookahead_end - next);
+            if lookahead_end == next || !end_re.is_match(&text[next..lookahead_end]) {
                 broke_early = true;
                 break;
             }
@@ -982,11 +1015,20 @@ pub(crate) fn mask_private_key_blocks(text: &str, style: PemMaskStyle) -> String
         return text.to_owned();
     }
     let mut replacements: Vec<PemReplacement> = Vec::new();
+    let mut remaining_lines = MAX_TOTAL_PEM_SCAN_LINES;
+    let mut remaining_lookahead = MAX_TOTAL_PEM_LOOKAHEAD_BYTES;
     let mut search = 0;
     while search < text.len()
         && let Some((begin, kind)) = find_next_begin(text, search)
     {
-        let (found, next_pos) = analyze_pem_at(text, begin.start(), begin.end(), kind);
+        let (found, next_pos) = analyze_pem_at(
+            text,
+            begin.start(),
+            begin.end(),
+            kind,
+            &mut remaining_lines,
+            &mut remaining_lookahead,
+        );
         replacements.extend(found);
         search = next_pos.max(begin.end());
     }
@@ -1019,11 +1061,20 @@ pub(crate) fn find_pem_spans(text: &str) -> Vec<(usize, usize)> {
         return Vec::new();
     }
     let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut remaining_lines = MAX_TOTAL_PEM_SCAN_LINES;
+    let mut remaining_lookahead = MAX_TOTAL_PEM_LOOKAHEAD_BYTES;
     let mut search = 0;
     while search < text.len()
         && let Some((begin, kind)) = find_next_begin(text, search)
     {
-        let (found, next_pos) = analyze_pem_at(text, begin.start(), begin.end(), kind);
+        let (found, next_pos) = analyze_pem_at(
+            text,
+            begin.start(),
+            begin.end(),
+            kind,
+            &mut remaining_lines,
+            &mut remaining_lookahead,
+        );
         if found.is_empty() {
             // Bare BEGIN header without a valid body still fires DLP `private_key_pem`.
             spans.push((begin.start(), begin.end()));
@@ -1307,5 +1358,35 @@ mod tests {
                 "span must cover entire tail for {blanks} blanks"
             );
         }
+    }
+
+    #[test]
+    fn r62_a1_a4_closed_pem_over_512_lines_and_aggregate_budget() {
+        let dash = "-----";
+        let head_line = "MIIBVQIBADANBgkqhkiG9w0BAQEFAASC";
+        let tail_secret = "AT8wggE7AgEAAkEAq7BFUpkGp3XQTail";
+        let mut body_lines = vec![head_line];
+        body_lines.extend(std::iter::repeat_n("QUJDREVGR0hJSktMTU5PUFFSU1RVVldY", 598));
+        body_lines.push(tail_secret);
+        let pem = format!(
+            "{dash}BEGIN RSA PRIVATE KEY{dash}\n{}\n{dash}END RSA PRIVATE KEY{dash}\nbenign-tail",
+            body_lines.join("\n")
+        );
+        let zero = mask_private_key_blocks(&pem, PemMaskStyle::ZeroLeak);
+        assert_eq!(zero, "<redacted>\nbenign-tail");
+        let judge = mask_private_key_blocks(&pem, PemMaskStyle::TypedJudge);
+        assert_eq!(judge, "<redacted:pem-block lines=600>\nbenign-tail");
+        let end_idx = pem.find("\nbenign-tail").expect("tail boundary");
+        assert_eq!(find_pem_spans(&pem), vec![(0, end_idx)]);
+
+        // Aggregate line budget (R62-A4) fails closed without leaving tail key material visible.
+        let single = format!(
+            "{dash}BEGIN RSA PRIVATE KEY{dash}\n{head_line}\n{}\n{dash}END RSA PRIVATE KEY{dash}\n",
+            vec!["QUJDREVGR0hJSktMTU5PUFFSU1RVVldY"; 399].join("\n")
+        );
+        let many = single.repeat(25);
+        let masked_many = mask_private_key_blocks(&many, PemMaskStyle::ZeroLeak);
+        assert!(!masked_many.contains(head_line));
+        assert!(!masked_many.contains("QUJDREVGR0hJSktMTU5PUFFSU1RVVldY"));
     }
 }

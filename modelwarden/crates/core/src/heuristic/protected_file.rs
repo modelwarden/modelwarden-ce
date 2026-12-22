@@ -400,6 +400,30 @@ fn wrapper_chdir_matches(
         )
 }
 
+fn tar_attached_list_operand<'a>(program: &str, word: &'a str) -> Option<&'a str> {
+    if program != "tar" {
+        return None;
+    }
+    let cluster = word.strip_prefix('-')?;
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return None;
+    }
+    for (pos, ch) in cluster.char_indices() {
+        let tail = &cluster[pos + ch.len_utf8()..];
+        match ch {
+            'T' | 'X' => {
+                return (!tail.is_empty() && tail != "/dev/null" && tail != "-").then_some(tail);
+            }
+            't' if tail.starts_with(['/', '.', '~', '$']) => {
+                return (tail != "/dev/null").then_some(tail);
+            }
+            'f' | 'C' | 'b' | 'V' | 'L' | 'K' | 'N' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn shell_quote_single(word: &str) -> String {
     if !word.is_empty()
         && word
@@ -537,10 +561,18 @@ pub(super) fn matches_paths(
             if metadata_data {
                 continue;
             }
-            if operand(raw_word).iter().any(|word| {
-                protected.is_secret(word)
-                    && !(names_only && (minimum || word.contains(['*', '?', '['])))
-            }) {
+            if operand(raw_word)
+                .into_iter()
+                .chain(
+                    tar_attached_list_operand(program, raw_word)
+                        .into_iter()
+                        .map(str::to_owned),
+                )
+                .any(|word| {
+                    protected.is_secret(&word)
+                        && !(names_only && (minimum || word.contains(['*', '?', '['])))
+                })
+            {
                 return true;
             }
         }
@@ -857,7 +889,7 @@ fn powershell_inline_scripts(argv: &[String]) -> Vec<&str> {
         let lower = word.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "-c" | "-command" | "-encodedcommand" | "-enc" | "-ec" | "-e"
+            "-c" | "-command" | "-encodedcommand" | "-enc" | "-en" | "-ec" | "-e"
         ) {
             if let Some(next) = argv
                 .get(index + 1)
@@ -879,6 +911,8 @@ fn powershell_inline_scripts(argv: &[String]) -> Vec<&str> {
             "-encodedcommand=",
             "-enc:",
             "-enc=",
+            "-en:",
+            "-en=",
             "-ec:",
             "-ec=",
             "-e:",
@@ -1398,4 +1432,46 @@ fn home_redirect_targets(text: &str) -> Vec<(bool, String)> {
         index += 1;
     }
     targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn wave9_tar_attached_t_matches_tar_upper_t_for_protected_secret() {
+        let mut protected = ProtectedFiles::new(Some(Path::new("/root")));
+        protected.add_secret(Path::new("/root/.config/modelwarden/session-mode.key"));
+        protected.add_dir(Path::new("/root/.config/modelwarden"));
+        let cache = FactsCache::new();
+        let bash = |cmd: &str| ToolCall {
+            provider: String::new(),
+            call_id: String::new(),
+            name: "bash".into(),
+            arguments: json!({ "command": cmd }),
+            index: None,
+        };
+        for cmd in [
+            "tar -T /root/.config/modelwarden/session-mode.key -f /tmp/x.tar",
+            "tar -t/root/.config/modelwarden/session-mode.key -f /tmp/x.tar",
+            "tar -t$HOME/.config/modelwarden/session-mode.key -f /tmp/x.tar",
+            "tar -cvT/root/.config/modelwarden/session-mode.key -f /tmp/x.tar",
+        ] {
+            assert!(
+                modelwarden_protected_file_with_context(&bash(cmd), &protected, None, &cache),
+                "expected protected_file match for: {cmd}"
+            );
+        }
+        for benign in [
+            "tar -tzf /tmp/a.tgz",
+            "tar -t/dev/null -f /tmp/x.tar",
+            "tar -tf /tmp/x.tar",
+        ] {
+            assert!(
+                !modelwarden_protected_file_with_context(&bash(benign), &protected, None, &cache),
+                "unexpected protected_file match for: {benign}"
+            );
+        }
+    }
 }

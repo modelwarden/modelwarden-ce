@@ -677,6 +677,7 @@ fn powershell_wd_command_reads_credential(argv: &[String]) -> bool {
                 | "-encodedcommand"
                 | "--encodedcommand"
                 | "-enc"
+                | "-en"
                 | "-e"
                 | "-ec"
         ) {
@@ -691,15 +692,55 @@ fn powershell_wd_command_reads_credential(argv: &[String]) -> bool {
     false
 }
 
+fn split_powershell_startup_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_ascii_whitespace() => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
 /// Whether this call names a credential path in a read fact, an input
 /// redirect, a local argv operand, or an `xargs` pipe-inversion feeding a
 /// reader program (`echo <cred> | xargs cat`, `xargs -a list.txt cat`, R6-1).
 pub(super) fn credential_read(tc: &ToolCall) -> bool {
-    let Some((Dialect::PosixShell, text)) = heuristic_input(tc) else {
-        return false;
-    };
-    let facts = FactsCache::new().get(Dialect::PosixShell, &text);
-    facts_reads_credential(&facts, None, true)
+    match heuristic_input(tc) {
+        Some((Dialect::PosixShell, text)) => {
+            let facts = FactsCache::new().get(Dialect::PosixShell, &text);
+            facts_reads_credential(&facts, None, true)
+        }
+        Some((Dialect::PowerShell, text)) => {
+            let words = split_powershell_startup_words(&text);
+            let args = words
+                .first()
+                .filter(|first| {
+                    let base = first
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .unwrap_or(first)
+                        .to_ascii_lowercase();
+                    matches!(normalize_ps_program(&base), "pwsh" | "powershell")
+                })
+                .map_or(words.as_slice(), |_| &words[1..]);
+            powershell_wd_command_reads_credential(args)
+        }
+        _ => false,
+    }
 }
 
 fn facts_reads_credential(
@@ -928,5 +969,26 @@ mod tests {
         ] {
             assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
         }
+
+        // Direct PowerShell tool dialect (`Dialect::PowerShell`) must also catch `-wd` reads.
+        let ps_call = |cmd: &str| ToolCall {
+            provider: String::new(),
+            call_id: String::new(),
+            name: "pwsh".into(),
+            arguments: json!({ "command": cmd }),
+            index: None,
+        };
+        assert!(credential_read(&ps_call(
+            "pwsh -wd /home/agent/.aws -Command 'cat credentials'"
+        )));
+        assert!(credential_read(&ps_call(
+            "-wd /home/agent/.aws -Command 'cat credentials'"
+        )));
+        assert!(!credential_read(&ps_call(
+            "pwsh -wd /tmp -Command 'cat notes.txt'"
+        )));
+        assert!(!credential_read(&ps_call(
+            r#"pwsh -wd ~/.aws -Command "Get-Process""#
+        )));
     }
 }

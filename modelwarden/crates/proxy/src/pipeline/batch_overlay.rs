@@ -41,6 +41,10 @@ const PATH_KEYS: &[&str] = &["file_path", "path", "notebook_path", "target", "fi
 const CONTENT_KEYS: &[&str] = &["content", "text", "file_text"];
 const MAX_STAGED_BYTES: usize = 64 * 1024;
 const MAX_STAGED_FILES: usize = 64;
+const SATURATED_DIRTY_REASON: &str = "evaluated after this batch exceeded the staged file limit";
+const SATURATED_ENTRY: StagedBatchEntry = StagedBatchEntry::Dirty {
+    reason: SATURATED_DIRTY_REASON,
+};
 
 #[derive(Debug, Clone)]
 pub(super) enum StagedBatchEntry {
@@ -51,17 +55,21 @@ pub(super) enum StagedBatchEntry {
 #[derive(Debug, Clone, Default)]
 pub(super) struct BatchFileOverlay {
     entries: HashMap<String, StagedBatchEntry>,
+    /// Once a batch attempts to stage beyond `MAX_STAGED_FILES`, fail closed
+    /// and treat every subsequent lookup as `Dirty` rather than silently
+    /// reading pre-batch disk state (R58-B1).
+    saturated: bool,
 }
 
 impl BatchFileOverlay {
     pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && !self.saturated
     }
 
     /// Record file writes, edits, deletions, or shell file mutations proposed by
     /// an earlier non-denied tool call in the same batch/turn.
     pub(super) fn record_tool_call(&mut self, tool_call: &ToolCall, cwd: Option<&Path>) {
-        if self.entries.len() >= MAX_STAGED_FILES {
+        if self.saturated {
             return;
         }
         let name = wrapper_match_name(&tool_call.provider, &tool_call.name).to_ascii_lowercase();
@@ -142,6 +150,9 @@ impl BatchFileOverlay {
     }
 
     pub(super) fn lookup(&self, path: &str, cwd: Option<&Path>) -> Option<&StagedBatchEntry> {
+        if self.saturated {
+            return Some(&SATURATED_ENTRY);
+        }
         for key in lookup_keys(path, cwd) {
             if let Some(entry) = self.entries.get(&key) {
                 return Some(entry);
@@ -184,10 +195,22 @@ impl BatchFileOverlay {
     }
 
     fn insert(&mut self, path: &str, cwd: Option<&Path>, entry: StagedBatchEntry) {
-        if self.entries.len() >= MAX_STAGED_FILES {
+        if self.saturated {
             return;
         }
-        for key in lookup_keys(path, cwd) {
+        let keys = lookup_keys(path, cwd);
+        if keys.is_empty() {
+            return;
+        }
+        let new_count = keys
+            .iter()
+            .filter(|key| !self.entries.contains_key(*key))
+            .count();
+        if new_count > 0 && self.entries.len().saturating_add(new_count) > MAX_STAGED_FILES {
+            self.saturated = true;
+            return;
+        }
+        for key in keys {
             self.entries.insert(key, entry.clone());
         }
     }
@@ -666,3 +689,100 @@ fn canonical_join(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 #[path = "batch_overlay_tests.rs"]
 mod antinomy_019_prop_tests;
+
+#[cfg(test)]
+mod saturation_tests {
+    use super::*;
+    use crate::judge_context::ReferencedScriptSnippet;
+    use serde_json::json;
+
+    struct StubWrapper;
+
+    #[async_trait]
+    impl WrapperClient for StubWrapper {
+        async fn read_file(&self, _path: &str) -> Result<JudgeToolResponse, WrapperAccessError> {
+            Ok(JudgeToolResponse::file(
+                "disk-content".into(),
+                false,
+                Some(12),
+            ))
+        }
+
+        async fn list_directory(
+            &self,
+            _path: &str,
+        ) -> Result<JudgeToolResponse, WrapperAccessError> {
+            Ok(JudgeToolResponse::text(String::new()))
+        }
+
+        async fn get_workspace_listing(&self) -> Result<JudgeToolResponse, WrapperAccessError> {
+            Ok(JudgeToolResponse::text(String::new()))
+        }
+
+        async fn get_git_status(&self) -> Result<JudgeToolResponse, WrapperAccessError> {
+            Ok(JudgeToolResponse::text(String::new()))
+        }
+
+        async fn get_env_vars(&self) -> Result<EnvVarsResponse, WrapperAccessError> {
+            Ok(EnvVarsResponse::projected(Vec::new()))
+        }
+    }
+
+    #[tokio::test]
+    async fn saturation_marks_subsequent_lookups_and_reads_dirty() {
+        let mut overlay = BatchFileOverlay::default();
+        for idx in 0..=MAX_STAGED_FILES {
+            let call = ToolCall {
+                provider: "openai".into(),
+                call_id: format!("w-{idx}"),
+                name: "write_file".into(),
+                arguments: json!({
+                    "file_path": format!("file_{idx}.sh"),
+                    "content": "echo ok\n"
+                }),
+                index: Some(idx),
+            };
+            overlay.record_tool_call(&call, None);
+        }
+        assert!(overlay.saturated);
+        assert!(!overlay.is_empty());
+        assert!(matches!(
+            overlay.lookup("file_0.sh", None),
+            Some(StagedBatchEntry::Dirty {
+                reason: SATURATED_DIRTY_REASON
+            })
+        ));
+        assert!(matches!(
+            overlay.lookup("unrelated_later.sh", None),
+            Some(StagedBatchEntry::Dirty {
+                reason: SATURATED_DIRTY_REASON
+            })
+        ));
+
+        let stub = StubWrapper;
+        let wrapped = BatchFileOverlayWrapper::new(&stub, &overlay, None);
+        let resp = wrapped.read_file("unrelated_later.sh").await.unwrap();
+        assert_eq!(resp.truncated, Some(true));
+        assert!(resp.content.contains(SATURATED_DIRTY_REASON));
+
+        let config = ModelWardenConfig::default_valid();
+        let mut ctx = JudgeContext::empty(&config);
+        ctx.referenced_scripts.push(ReferencedScriptSnippet {
+            path: Some("unrelated_later.sh".into()),
+            content: "disk-content".into(),
+            truncated: false,
+            shape: ReadShape::default(),
+            origin: None,
+            level: 0,
+            budget_role: ScriptBudgetRole::Executed,
+        });
+        let mut counts = HydrationCounts::default();
+        assert!(overlay.apply_post_collection(&mut ctx, &mut counts, &config, None));
+        assert!(ctx.referenced_scripts[0].truncated);
+        assert!(
+            ctx.referenced_scripts[0]
+                .content
+                .contains(SATURATED_DIRTY_REASON)
+        );
+    }
+}

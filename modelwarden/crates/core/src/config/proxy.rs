@@ -83,7 +83,8 @@ pub fn dashboard_allowed_host_error(entry: &str) -> Option<&'static str> {
     if entry.starts_with('[') || entry.ends_with(']') {
         return Some("is bracketed; write an IPv6 address without brackets");
     }
-    if let Ok(address) = entry.parse::<std::net::IpAddr>() {
+    let candidate = entry.strip_suffix('.').unwrap_or(entry);
+    if let Ok(address) = candidate.parse::<std::net::IpAddr>() {
         if address.is_unspecified() {
             // Not spelled out: the message never repeats the entry.
             return Some("is an unspecified (all-interfaces) address, which names no host");
@@ -93,7 +94,7 @@ pub fn dashboard_allowed_host_error(entry: &str) -> Option<&'static str> {
     if entry.contains(':') {
         return Some("has a port or is not a valid IP address; list the host only");
     }
-    let name = entry.strip_suffix('.').unwrap_or(entry);
+    let name = candidate;
     let valid = !name.is_empty()
         && name.len() <= 253
         && name.split('.').all(|label| {
@@ -889,6 +890,29 @@ mod tests {
             .is_err(),
             "an unknown session_modes field is refused"
         );
+    }
+
+    #[test]
+    fn r23_c01_allowed_host_rejects_unspecified_ip_with_trailing_dot() {
+        use super::dashboard_allowed_host_error;
+
+        for bad in [
+            "0.0.0.0",
+            "0.0.0.0.",
+            "0.0.0.0..",
+            "::",
+            "::.",
+            "::..",
+            "0:0:0:0:0:0:0:0.",
+        ] {
+            assert!(
+                dashboard_allowed_host_error(bad).is_some(),
+                "expected unspecified/invalid host rejection for {bad:?}"
+            );
+        }
+        assert_eq!(dashboard_allowed_host_error("127.0.0.1"), None);
+        assert_eq!(dashboard_allowed_host_error("127.0.0.1."), None);
+        assert_eq!(dashboard_allowed_host_error("example.test."), None);
     }
 }
 

@@ -402,7 +402,19 @@ impl QuotedField<'_> {
     /// any other value.
     pub fn inner(&self) -> &str {
         match self.escapes {
-            Some(k) => &self.raw[k + 1..self.raw.len() - 1 - k],
+            Some(k) => {
+                let start = k + 1;
+                let before_close = self.raw.len() - 1;
+                if start >= before_close {
+                    return "";
+                }
+                let r = self.raw.as_bytes()[start..before_close]
+                    .iter()
+                    .rev()
+                    .take_while(|&&b| b == b'\\')
+                    .count();
+                &self.raw[start..before_close - r]
+            }
             None => self.raw,
         }
     }
@@ -1019,5 +1031,56 @@ mod tests {
             let out = crate::redaction::redact_text(telemetry);
             assert_eq!(out, telemetry, "clobbered telemetry/ref {telemetry}: {out}");
         }
+    }
+
+    #[test]
+    fn r57_b1_quoted_field_inner_strips_asymmetric_closing_backslash_run() {
+        let field_k1_r5 = QuotedField {
+            name: "token",
+            name_escapes: 1,
+            name_quote: '"',
+            kind: ValueKind::Text,
+            raw: r#"\"abc\\\\\""#,
+            at: 0,
+            limit: 11,
+            escapes: Some(1),
+        };
+        assert_eq!(field_k1_r5.inner(), "abc");
+
+        let field_k0_r2 = QuotedField {
+            name: "token",
+            name_escapes: 0,
+            name_quote: '"',
+            kind: ValueKind::Text,
+            raw: r#""abc\\""#,
+            at: 0,
+            limit: 7,
+            escapes: Some(0),
+        };
+        assert_eq!(field_k0_r2.inner(), "abc");
+
+        let symmetric = QuotedField {
+            name: "token",
+            name_escapes: 1,
+            name_quote: '"',
+            kind: ValueKind::Text,
+            raw: r#"\"abc\""#,
+            at: 0,
+            limit: 7,
+            escapes: Some(1),
+        };
+        assert_eq!(symmetric.inner(), "abc");
+
+        let empty_escaped = QuotedField {
+            name: "token",
+            name_escapes: 0,
+            name_quote: '"',
+            kind: ValueKind::Text,
+            raw: r#""\\""#,
+            at: 0,
+            limit: 4,
+            escapes: Some(0),
+        };
+        assert_eq!(empty_escaped.inner(), "");
     }
 }

@@ -132,8 +132,9 @@ impl<'a> JudgeResponseRedactor<'a> {
     pub fn redact_response_text(&self, text: &str) -> String {
         let redacted = self.redact_text(text);
         if let Ok(mut value) = serde_json::from_str::<Value>(&redacted) {
-            self.redact_json_strings(&mut value, 0, false);
-            return serde_json::to_string(&value).unwrap_or(redacted);
+            self.redact_json_strings(&mut value, 0, true);
+            return serde_json::to_string(&value)
+                .unwrap_or_else(|_| crate::redaction::redact_text(&redacted));
         }
         if redacted
             .lines()
@@ -196,8 +197,9 @@ impl<'a> JudgeResponseRedactor<'a> {
             return raw.to_owned();
         }
         if let Ok(mut value) = serde_json::from_str::<Value>(trimmed) {
-            self.redact_json_strings(&mut value, 0, false);
-            let serialized = serde_json::to_string(&value).unwrap_or(joined);
+            self.redact_json_strings(&mut value, 0, true);
+            let serialized = serde_json::to_string(&value)
+                .unwrap_or_else(|_| crate::redaction::redact_text(&joined));
             let mut out = String::with_capacity(raw.len());
             for line in other_lines {
                 out.push_str(&line);
@@ -224,8 +226,9 @@ impl<'a> JudgeResponseRedactor<'a> {
                     None => ("", rest),
                 };
                 let cleaned = if let Ok(mut value) = serde_json::from_str::<Value>(payload.trim()) {
-                    self.redact_json_strings(&mut value, 0, false);
-                    serde_json::to_string(&value).unwrap_or_else(|_| payload.to_owned())
+                    self.redact_json_strings(&mut value, 0, true);
+                    serde_json::to_string(&value)
+                        .unwrap_or_else(|_| crate::redaction::redact_text(payload))
                 } else {
                     self.redact_escaped_unicode_fallback(payload)
                 };
@@ -249,8 +252,11 @@ impl<'a> JudgeResponseRedactor<'a> {
             if (trimmed.starts_with('{') || trimmed.starts_with('['))
                 && let Ok(mut value) = serde_json::from_str::<Value>(trimmed)
             {
-                self.redact_json_strings(&mut value, 0, false);
-                out.push_str(&serde_json::to_string(&value).unwrap_or_else(|_| content.to_owned()));
+                self.redact_json_strings(&mut value, 0, true);
+                out.push_str(
+                    &serde_json::to_string(&value)
+                        .unwrap_or_else(|_| crate::redaction::redact_text(content)),
+                );
             } else {
                 out.push_str(&self.redact_escaped_unicode_fallback(content));
             }
@@ -264,14 +270,14 @@ impl<'a> JudgeResponseRedactor<'a> {
     /// cuts mid-JSON.
     fn redact_escaped_unicode_fallback(&self, text: &str) -> String {
         if !text.contains("\\u") {
-            return self.redact_text(text);
+            return self.redact_text_and_canonical(text);
         }
         let decoded = decode_json_unicode_escapes(text);
-        let after = self.redact_text(&decoded);
+        let after = self.redact_text_and_canonical(&decoded);
         if after != decoded {
             after
         } else {
-            self.redact_text(text)
+            self.redact_text_and_canonical(text)
         }
     }
 
@@ -297,27 +303,7 @@ impl<'a> JudgeResponseRedactor<'a> {
                     *judge_model = self.redact_verdict_field(judge_model);
                 }
 
-                let Ok(verdict_json) = serde_json::to_string(&verdict) else {
-                    return response;
-                };
-                let message = if salvaged {
-                    serde_json::json!({
-                        "role": "assistant",
-                        "content": "",
-                        "reasoning_content": verdict_json,
-                    })
-                } else {
-                    serde_json::json!({
-                        "role": "assistant",
-                        "content": verdict_json,
-                    })
-                };
-                serde_json::json!({
-                    "choices": [{
-                        "finish_reason": "stop",
-                        "message": message,
-                    }]
-                })
+                format_redacted_verdict_response(serde_json::to_string(&verdict), salvaged)
             }
             // BUG-014-12: Sanitize ToolCall and Unusable (`NoContentReasoning`,
             // `EmptyContent`, `Failed`) branches as well, preserving protocol
@@ -445,6 +431,42 @@ impl<'a> JudgeResponseRedactor<'a> {
         self.redact_json_strings(&mut response, 0, true);
         response
     }
+}
+
+fn format_redacted_verdict_response(
+    verdict_json: Result<String, serde_json::Error>,
+    salvaged: bool,
+) -> Value {
+    let Ok(verdict_json) = verdict_json else {
+        // Fail closed (R56-B2): never return the original unsanitized verdict response.
+        return serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                }
+            }]
+        });
+    };
+    let message = if salvaged {
+        serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": verdict_json,
+        })
+    } else {
+        serde_json::json!({
+            "role": "assistant",
+            "content": verdict_json,
+        })
+    };
+    serde_json::json!({
+        "choices": [{
+            "finish_reason": "stop",
+            "message": message,
+        }]
+    })
 }
 
 fn split_line_ending(line: &str) -> (&str, &str) {
@@ -587,5 +609,35 @@ mod tests {
         assert!(!safe_ndjson.contains(secret), "{safe_ndjson}");
         assert!(!safe_ndjson.contains("\\u0073"), "{safe_ndjson}");
         assert!(safe_ndjson.contains("[REDACTED]"), "{safe_ndjson}");
+    }
+
+    #[test]
+    fn r56_b1_b2_response_text_redacts_canonical_shapes_and_verdict_error_fails_closed() {
+        let canonical = "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWX";
+        let escaped_canonical = format!(r"\u0073{}", &canonical[1..]);
+        let redactor = JudgeResponseRedactor::new(["unrelated-attempt-key"]);
+
+        for body in [
+            json!({"error": {"message": format!("bad key {canonical}")}}).to_string(),
+            format!("event: error\ndata: {{\"error\":{{\"message\":\"{canonical}\"}}}}\n\n"),
+            format!("{{\"ok\":true}}\n{{\"error\":{{\"message\":\"{canonical}\"}}}}\n"),
+            format!("upstream error: {canonical}"),
+            format!("upstream escaped error: {escaped_canonical}"),
+        ] {
+            let safe = redactor.redact_response_text(&body);
+            assert!(
+                !safe.contains(canonical) && !safe.contains("ABCDEFGHIJKLMNOPQRSTUVWX"),
+                "canonical secret leaked in {body:?} -> {safe:?}"
+            );
+        }
+
+        let err = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let fallback = super::format_redacted_verdict_response(Err(err), true);
+        assert_eq!(fallback["choices"][0]["message"]["content"], "");
+        assert!(
+            fallback["choices"][0]["message"]
+                .get("reasoning_content")
+                .is_none()
+        );
     }
 }

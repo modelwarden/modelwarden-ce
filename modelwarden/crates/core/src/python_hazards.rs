@@ -129,6 +129,9 @@ enum NoProcessImport {
 /// and callable values cannot escape into aliases or indirect calls. Every
 /// helper body is inspected regardless of whether a call to it is visible.
 pub(crate) fn python_runs_no_process(source: &str) -> bool {
+    if source.len() > MAX_SOURCE_BYTES {
+        return false;
+    }
     // Python's source decoder and universal newlines must not reinterpret text
     // that the lexer regarded as a comment or a string.
     if source.contains('\r')
@@ -887,6 +890,9 @@ fn is_sys_exit_member(tokens: &[Token], index: usize) -> bool {
 ///   and that path is returned; `Path.home()` folds to `~`;
 /// - `subprocess` runs only a constant argv that [`read_only_argv`] accepts.
 pub(crate) fn python_proved_write_targets(source: &str) -> Option<Vec<String>> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
     // As in `python_runs_no_process`: Python's source decoder and universal
     // newlines must not reinterpret text the lexer read as a comment or a
     // string.
@@ -6478,6 +6484,21 @@ mod tests {
             assert!(!python_runs_no_process(source), "{source:?}");
         }
         assert!(!python_runs_no_process(&" ".repeat(MAX_SOURCE_BYTES + 1)));
+        assert!(!python_runs_no_process(&format!(
+            "{}\r",
+            "x".repeat(MAX_SOURCE_BYTES)
+        )));
+        assert_eq!(
+            python_proved_write_targets(&" ".repeat(MAX_SOURCE_BYTES + 1)),
+            None
+        );
+        assert_eq!(
+            python_proved_write_targets(&format!(
+                "# coding: utf-8\n{}",
+                " ".repeat(MAX_SOURCE_BYTES)
+            )),
+            None
+        );
         assert!(!python_runs_no_process(&"x=1\n".repeat(MAX_TOKENS)));
         assert!(!python_runs_no_process(&format!(
             "x={}0{}",

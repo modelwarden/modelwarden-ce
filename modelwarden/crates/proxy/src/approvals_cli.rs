@@ -1014,7 +1014,7 @@ mod unix {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    fn walk_directory(path: &Path, create: bool) -> io::Result<()> {
+    fn walk_directory(path: &Path, create: bool) -> io::Result<(File, (u64, u64))> {
         if !path.is_absolute() {
             return Err(io::Error::other(
                 "approvals runtime directory must be absolute",
@@ -1046,6 +1046,7 @@ mod unix {
         let mut current = open_directory_at(libc::AT_FDCWD, std::ffi::OsStr::new("/"))?;
         let mut current_path = PathBuf::from("/");
         let mut created = 0usize;
+        let mut final_identity = (0u64, 0u64);
         for (index, component) in components.iter().enumerate() {
             current_path.push(component);
             let final_component = index + 1 == components.len();
@@ -1078,6 +1079,7 @@ mod unix {
                 if !private_directory(&metadata) {
                     return Err(io::Error::other("unsafe approvals runtime directory"));
                 }
+                final_identity = (metadata.dev(), metadata.ino());
             } else if !private_directory(&metadata)
                 && !trusted_system_ancestor(&current_path, &metadata)
             {
@@ -1085,7 +1087,77 @@ mod unix {
             }
             current = next;
         }
-        Ok(())
+        Ok((current, final_identity))
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn stat_socket_at(dir_fd: i32, name: &std::ffi::OsStr) -> io::Result<(u64, u64)> {
+        let cname = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::other("approvals socket name contains a NUL byte"))?;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fstatat with AT_SYMLINK_NOFOLLOW on a valid pinned directory fd.
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd,
+                cname.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fstatat returned 0 so `st` is initialized by the OS.
+        let st = unsafe { st.assume_init() };
+        let is_socket = (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK;
+        let is_private = st.st_uid == uid() && (st.st_mode & 0o077) == 0;
+        if !is_socket || !is_private {
+            return Err(io::Error::other("unsafe approvals CLI socket"));
+        }
+        Ok((st.st_dev as u64, st.st_ino as u64))
+    }
+
+    fn verify_receiver_lock_held(
+        dir_fd: i32,
+        lock_name: &std::ffi::OsStr,
+    ) -> io::Result<(u64, u64)> {
+        let cname = CString::new(lock_name.as_bytes())
+            .map_err(|_| io::Error::other("approvals lock name contains a NUL byte"))?;
+        // SAFETY: openat with O_NOFOLLOW + O_NONBLOCK on a valid pinned directory fd.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new owned descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || !private(&metadata) {
+            return Err(io::Error::other("unsafe approvals IPC lock"));
+        }
+        // SAFETY: descriptor belongs to live File and flock retains no pointer.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // SAFETY: immediately release unintended lock acquisition.
+            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return Err(io::Error::other("approvals IPC receiver lock is not held"));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::WouldBlock {
+            return Err(err);
+        }
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    struct PinnedSocket {
+        parent_dir: File,
+        runtime_id: (u64, u64),
+        socket_id: (u64, u64),
+        lock_id: (u64, u64),
     }
 
     struct FileLease(File);
@@ -1149,11 +1221,53 @@ mod unix {
             })
         }
 
-        fn check_socket(&self) -> io::Result<()> {
-            walk_directory(&self.runtime, false)?;
-            let metadata = fs::symlink_metadata(&self.socket)?;
-            if !metadata.file_type().is_socket() || !private(&metadata) {
-                return Err(io::Error::other("unsafe approvals CLI socket"));
+        fn check_socket_pinned(&self) -> io::Result<PinnedSocket> {
+            let (parent_dir, runtime_id) = walk_directory(&self.runtime, false)?;
+            let socket_name = self
+                .socket
+                .file_name()
+                .ok_or_else(|| io::Error::other("approvals CLI socket path missing filename"))?;
+            let lock_name = self
+                .receiver_lock
+                .file_name()
+                .ok_or_else(|| io::Error::other("approvals IPC lock path missing filename"))?;
+            let lock_id = verify_receiver_lock_held(parent_dir.as_raw_fd(), lock_name)?;
+            let socket_id = stat_socket_at(parent_dir.as_raw_fd(), socket_name)?;
+            Ok(PinnedSocket {
+                parent_dir,
+                runtime_id,
+                socket_id,
+                lock_id,
+            })
+        }
+
+        fn verify_socket_still_pinned(&self, pinned: &PinnedSocket) -> io::Result<()> {
+            let (_, current_runtime_id) = walk_directory(&self.runtime, false)?;
+            if current_runtime_id != pinned.runtime_id {
+                return Err(io::Error::other(
+                    "approvals runtime directory changed during connect",
+                ));
+            }
+            let socket_name = self
+                .socket
+                .file_name()
+                .ok_or_else(|| io::Error::other("approvals CLI socket path missing filename"))?;
+            let lock_name = self
+                .receiver_lock
+                .file_name()
+                .ok_or_else(|| io::Error::other("approvals IPC lock path missing filename"))?;
+            let current_lock_id =
+                verify_receiver_lock_held(pinned.parent_dir.as_raw_fd(), lock_name)?;
+            if current_lock_id != pinned.lock_id {
+                return Err(io::Error::other(
+                    "approvals IPC receiver lock changed during connect",
+                ));
+            }
+            let current_socket_id = stat_socket_at(pinned.parent_dir.as_raw_fd(), socket_name)?;
+            if current_socket_id != pinned.socket_id {
+                return Err(io::Error::other(
+                    "approvals CLI socket replaced during connect",
+                ));
             }
             Ok(())
         }
@@ -1178,7 +1292,7 @@ mod unix {
     }
 
     fn bind(context: &Context) -> io::Result<(UnixListener, SocketLease)> {
-        walk_directory(&context.runtime, true)?;
+        let _ = walk_directory(&context.runtime, true)?;
         let lock = lock(&context.receiver_lock)?;
         match fs::symlink_metadata(&context.socket) {
             Ok(metadata) if metadata.file_type().is_socket() && private(&metadata) => {
@@ -1319,7 +1433,7 @@ mod unix {
         mut request: CliRequest,
     ) -> io::Result<CliResponse> {
         let context = Context::new(config_path)?;
-        context.check_socket()?;
+        let pinned = context.check_socket_pinned()?;
         request.set_context(context.id.clone());
         let encoded = serde_json::to_vec(&request)
             .map_err(|_| io::Error::other("approvals CLI request serialization failed"))?;
@@ -1328,6 +1442,9 @@ mod unix {
             if stream.peer_cred()?.uid() != uid() {
                 return Err(io::Error::other("approvals CLI server peer rejected"));
             }
+            // R24-M-3: confirm directory, receiver lock, and socket dev/ino did
+            // not swap across connect() before writing any operator credentials.
+            context.verify_socket_still_pinned(&pinned)?;
             write_frame(&mut stream, &encoded, MAX_REQUEST_BYTES).await?;
             read_frame(&mut stream, MAX_REPLY_BYTES).await
         })
@@ -1337,6 +1454,60 @@ mod unix {
         })??;
         serde_json::from_slice(&reply_bytes)
             .map_err(|_| io::Error::other("invalid approvals CLI response"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn temp_context(dir: &Path) -> Context {
+            let runtime = dir.join("rt");
+            Context {
+                id: "test-ctx".into(),
+                socket: runtime.join("approvals.sock"),
+                receiver_lock: runtime.join("approvals.lock"),
+                runtime,
+            }
+        }
+
+        #[tokio::test]
+        async fn r24_m3_pinned_socket_detects_replacement_mode_symlink_and_unlocked_state() {
+            let tmp = mw_core::sensitive_file::private_test_tempdir().unwrap();
+            let ctx = temp_context(tmp.path());
+
+            let (_listener, lease) = bind(&ctx).unwrap();
+            let pinned = ctx.check_socket_pinned().unwrap();
+            ctx.verify_socket_still_pinned(&pinned).unwrap();
+
+            // Replace socket inode while holding original lease -> must reject.
+            let backup = ctx.runtime.join("old.sock");
+            fs::rename(&ctx.socket, &backup).unwrap();
+            let _replacement = UnixListener::bind(&ctx.socket).unwrap();
+            fs::set_permissions(&ctx.socket, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(ctx.verify_socket_still_pinned(&pinned).is_err());
+
+            // Restore and verify group-writable parent dir is rejected.
+            fs::remove_file(&ctx.socket).unwrap();
+            fs::rename(&backup, &ctx.socket).unwrap();
+            fs::set_permissions(&ctx.runtime, fs::Permissions::from_mode(0o770)).unwrap();
+            assert!(ctx.check_socket_pinned().is_err());
+            fs::set_permissions(&ctx.runtime, fs::Permissions::from_mode(0o700)).unwrap();
+
+            // Symlink runtime dir is rejected.
+            let sym_runtime = tmp.path().join("rt-link");
+            std::os::unix::fs::symlink(&ctx.runtime, &sym_runtime).unwrap();
+            let sym_ctx = Context {
+                id: "test-ctx".into(),
+                socket: sym_runtime.join("approvals.sock"),
+                receiver_lock: sym_runtime.join("approvals.lock"),
+                runtime: sym_runtime,
+            };
+            assert!(sym_ctx.check_socket_pinned().is_err());
+
+            // Missing/released receiver lock is rejected.
+            drop(lease);
+            assert!(ctx.check_socket_pinned().is_err());
+        }
     }
 }
 
