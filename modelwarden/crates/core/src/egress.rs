@@ -577,6 +577,9 @@ pub fn validate_egress_proxy_url_with_listener(
     if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") {
         return Err(EgressError::DisallowedScheme(url.scheme().to_string()));
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(EgressError::UserInfoNotAllowed);
+    }
     let port = url
         .port_or_known_default()
         .or_else(|| matches!(url.scheme(), "socks5" | "socks5h").then_some(1080));
@@ -1786,6 +1789,10 @@ mod tests {
             "http://168.63.129.16:3128",
             "http://100.100.100.200:3128",
             "http://metadata.google.internal.:3128",
+            "http://user:CANARY@proxy.example.test:3128",
+            "http://user@proxy.example.test:3128",
+            "http://:secret@proxy.example.test:3128",
+            "socks5://user:pass@proxy.example.test:1080",
         ] {
             assert!(
                 validate_egress_proxy_url_with_listener(bad, Some(loopback_self)).is_err(),

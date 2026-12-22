@@ -528,11 +528,11 @@ impl StreamTokenUsage {
             let cached = meta
                 .get("cachedContentTokenCount")
                 .and_then(|v| parse_counter(v).ok());
-            merge_counter(&mut self.counters.input, input);
-            merge_counter(&mut self.counters.output, output);
-            merge_counter(&mut self.counters.total, total);
-            merge_counter(&mut self.counters.reasoning, thoughts);
-            merge_counter(&mut self.counters.cache_read_input, cached);
+            merge_counter_max(&mut self.counters.input, input);
+            merge_counter_max(&mut self.counters.output, output);
+            merge_counter_max(&mut self.counters.total, total);
+            merge_counter_max(&mut self.counters.reasoning, thoughts);
+            merge_counter_max(&mut self.counters.cache_read_input, cached);
             merge_counter(&mut self.counters.cache_in_prompt, cached.map(|_| true));
         }
     }
@@ -826,10 +826,8 @@ impl StreamTokenUsage {
         let store = attribution.store.as_ref()?;
         let prompt_tokens = self.counters.input.unwrap_or(0);
         let completion_tokens = self.counters.output.unwrap_or(0);
-        let total_tokens = match self.counters.total {
-            Some(total) => total,
-            None => prompt_tokens.checked_add(completion_tokens)?,
-        };
+        let computed_total = prompt_tokens.saturating_add(completion_tokens);
+        let total_tokens = self.counters.total.unwrap_or(0).max(computed_total);
         if total_tokens == 0 {
             return None;
         }
@@ -887,16 +885,19 @@ impl StreamTokenUsage {
         }
         match parse_usage(usage) {
             Ok(parsed) => {
-                merge_counter(&mut self.counters.input, parsed.input);
-                merge_counter(&mut self.counters.output, parsed.output);
-                merge_counter(&mut self.counters.total, parsed.total);
-                merge_counter(&mut self.counters.reasoning, parsed.reasoning);
-                merge_counter(
+                // B-1: accumulate token counters monotonically so a late
+                // poisoned chunk (e.g. `prompt_tokens: 1`) cannot erase an
+                // earlier higher usage report.
+                merge_counter_max(&mut self.counters.input, parsed.input);
+                merge_counter_max(&mut self.counters.output, parsed.output);
+                merge_counter_max(&mut self.counters.total, parsed.total);
+                merge_counter_max(&mut self.counters.reasoning, parsed.reasoning);
+                merge_counter_max(
                     &mut self.counters.cache_creation_input,
                     parsed.cache_creation_input,
                 );
-                merge_counter(&mut self.counters.cache_read_input, parsed.cache_read_input);
-                merge_counter(
+                merge_counter_max(&mut self.counters.cache_read_input, parsed.cache_read_input);
+                merge_counter_max(
                     &mut self.counters.cache_creation_1h_input,
                     parsed.cache_creation_1h_input,
                 );
@@ -904,6 +905,12 @@ impl StreamTokenUsage {
             }
             Err(()) => self.invalid = true,
         }
+    }
+}
+
+fn merge_counter_max(current: &mut Option<u32>, update: Option<u32>) {
+    if let Some(new_val) = update {
+        *current = Some(current.map_or(new_val, |prev| prev.max(new_val)));
     }
 }
 
@@ -1905,6 +1912,46 @@ mod tests {
         truncated.observe_sse_chunk(ProviderFormat::OpenAI, b"data: {xxxxxxxx", 4);
         truncated.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
         assert!(rows(&mut truncated).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_counters_are_monotonic_and_ignore_poisoned_zero_total() {
+        let mut capture = StreamTokenUsage::default();
+        capture.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(
+                None,
+                r#"{"usage":{"prompt_tokens":1000,"completion_tokens":200,"total_tokens":1200}}"#,
+            ),
+        );
+        // Late poisoned chunk attempts to shrink prompt/completion/total.
+        capture.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(
+                None,
+                r#"{"usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":0}}"#,
+            ),
+        );
+        capture.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        let recorded = rows(&mut capture).await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].prompt_tokens, 1000);
+        assert_eq!(recorded[0].completion_tokens, 200);
+        assert_eq!(recorded[0].total_tokens, 1200);
+
+        // Explicit `total_tokens: 0` with non-zero prompt/completion is computed.
+        let mut zero_total = StreamTokenUsage::default();
+        zero_total.observe_sse_event(
+            ProviderFormat::OpenAI,
+            &event(
+                None,
+                r#"{"usage":{"prompt_tokens":40,"completion_tokens":10,"total_tokens":0}}"#,
+            ),
+        );
+        zero_total.observe_sse_event(ProviderFormat::OpenAI, &event(None, "[DONE]"));
+        let computed = rows(&mut zero_total).await;
+        assert_eq!(computed.len(), 1);
+        assert_eq!(computed[0].total_tokens, 50);
     }
 
     /// A catalogue with one priced model for the journaling tests.

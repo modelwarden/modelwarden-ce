@@ -172,7 +172,9 @@ impl HeldCallPlan {
         Self {
             ends_turn,
             parks_stream: approvals.mode == ApprovalsMode::Hold && !ends_turn,
-            retry_takes_grant: approvals.mode == ApprovalsMode::Queue || ends_turn,
+            retry_takes_grant: (approvals.mode == ApprovalsMode::Queue
+                && !matches!(scope, mw_core::approvals::ApprovalScope::Unbound))
+                || ends_turn,
         }
     }
 }
@@ -498,6 +500,7 @@ pub fn spawn_sweep_watchers(
     config: Arc<RwLock<ModelWardenConfig>>,
     initial_approvals: ApprovalsConfig,
 ) -> ApprovalsConfigObserver {
+    registry.attach_kill_switch(kill_switch.clone());
     let config_observer = ApprovalsConfigObserver::new(registry.clone(), initial_approvals);
     spawn_kill_switch_watcher(registry.clone(), kill_switch);
     spawn_config_reload_watcher(config_observer.clone(), config);
@@ -893,7 +896,7 @@ mod tests {
                 "queue",
                 "end_turn",
                 ApprovalScope::Unbound,
-                (false, false, true),
+                (false, false, false),
             ),
             ("queue", "continue", bound, (false, false, true)),
             (

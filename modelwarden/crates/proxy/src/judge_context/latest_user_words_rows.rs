@@ -204,10 +204,16 @@ fn assert_words_carried(case: &str, prompt: &str, words: &str, task: &str) {
         prompt.contains(words),
         "{case}: the user's newest words were dropped behind a notice: {prompt}"
     );
-    assert!(
-        !prompt.contains("mw-notice-text"),
-        "{case}: the notice is never shown: {prompt}"
-    );
+    // Routed path keeps `[ModelWarden]`-prefixed text visible to the judge when
+    // it sits inside the context window (J-2), while demoting it from
+    // `user_request`/`user_words` so it cannot displace the real task marker or
+    // stop carry of earlier user words.
+    if case != "before" {
+        assert!(
+            prompt.contains("mw-notice-text"),
+            "{case}: routed path must keep in-window notice text visible to the judge: {prompt}"
+        );
+    }
     let marked = marked_line(prompt).expect("the task keeps the marker");
     assert!(marked.contains(task), "{case}: {marked}");
 }
@@ -325,4 +331,28 @@ fn a_notice_shed_from_a_tool_result_never_promotes_the_text_beside_it() {
         marked.contains("mw-anth-task"),
         "a reminder beside a shed notice took the newest-request marker: {marked}\n{prompt}"
     );
+}
+
+#[test]
+fn hook_gateway_provenance_still_sheds_bare_and_mixed_notices() {
+    let bare = json!({"messages": [notice_row()]});
+    assert!(recent_messages_from_request_with_restored(&bare, 8, true).is_empty());
+    let routed_bare = recent_messages_from_request(&bare, 8);
+    assert_eq!(routed_bare.len(), 1);
+    assert!(!routed_bare[0].user_request);
+    assert!(!routed_bare[0].user_words);
+
+    let mixed = json!({"messages": [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": NOTICE},
+            {"type": "text", "text": "mw-anth-real: keep going"}
+        ]
+    }]});
+    let shed = recent_messages_from_request_with_restored(&mixed, 8, true);
+    assert_eq!(shed.len(), 1);
+    assert!(!shed[0].content.contains("mw-notice-text"));
+    assert!(shed[0].content.contains("mw-anth-real: keep going"));
+    assert!(shed[0].user_request);
+    assert!(shed[0].user_words);
 }

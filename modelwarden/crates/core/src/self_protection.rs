@@ -47,6 +47,13 @@ pub const SELF_PROTECTION_KEY_FILE: &str = ".self-protection-state.key";
 /// migration, and monotonic high-water updates across `mw-proxy` / `mw-proxy mcp`.
 pub const SELF_PROTECTION_LOCK_FILE: &str = ".self-protection-state.lock";
 
+/// Authenticated crash-recovery staging file holding a MACed v2 record while
+/// its companion key is being linked into place.
+const SELF_PROTECTION_PENDING_FILE: &str = ".self-protection-state.pending";
+
+/// Maximum accepted byte size for `self-protection-state.json` (and pending file).
+const MAX_STATE_BYTES: usize = 4096;
+
 /// Elapsed seconds before `Auto` transitions from Day-0 setup grace (`Off`) to
 /// `Judge` review (24 hours).
 pub const AUTO_JUDGE_AFTER_SECS: u64 = 24 * 3600;
@@ -347,8 +354,52 @@ pub fn resolve_stage_with_anchor(
         None
     };
     let first_started_at = anchor.map(|rec| rec.first_started_at).filter(|&ts| ts > 0);
-    let effective_now = anchor.map_or(now_secs, |rec| now_secs.max(rec.max_seen_unix));
+    let external_floor = EXTERNAL_HIGH_WATER_UNIX.load(Ordering::Acquire);
+    let effective_now = anchor
+        .map_or(now_secs, |rec| now_secs.max(rec.max_seen_unix))
+        .max(external_floor);
     let elapsed_secs = first_started_at.map(|ts| effective_now.saturating_sub(ts));
+
+    // Anchor integrity faults (symlink/non-regular/corrupt/tampered) must fail
+    // closed to hard Block regardless of unauthenticated config pins (S-4).
+    if matches!(
+        anchor_status,
+        AnchorStatus::SymlinkedOrNonRegular | AnchorStatus::CorruptOrTampered
+    ) {
+        return StageResolution {
+            mode,
+            stage: EffectiveStage::Block,
+            first_started_at,
+            elapsed_secs,
+            next_stage: None,
+            next_transition_in_secs: None,
+            auto_hardened: true,
+            anchor_status,
+            anchor_error,
+        };
+    }
+
+    // Unwritable anchor must never silently drop to Off via config pin (S-4).
+    if anchor_status == AnchorStatus::Unwritable && mode == SelfProtectionMode::Off {
+        let latched = anchor.is_some_and(|rec| rec.hardened_block)
+            || elapsed_secs.is_some_and(|e| e >= AUTO_BLOCK_AFTER_SECS);
+        return StageResolution {
+            mode,
+            stage: if latched {
+                EffectiveStage::Block
+            } else {
+                EffectiveStage::Judge
+            },
+            first_started_at,
+            elapsed_secs,
+            next_stage: (!latched).then_some(EffectiveStage::Block),
+            next_transition_in_secs: (!latched)
+                .then(|| AUTO_BLOCK_AFTER_SECS.saturating_sub(elapsed_secs.unwrap_or(0))),
+            auto_hardened: latched,
+            anchor_status,
+            anchor_error,
+        };
+    }
 
     match mode {
         SelfProtectionMode::Off => StageResolution {
@@ -585,12 +636,14 @@ pub fn status_badge_text(res: &StageResolution) -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PersistedStateV1 {
     version: u32,
     first_started_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PersistedStateV2 {
     version: u32,
     first_started_at: u64,
@@ -704,21 +757,121 @@ enum KeyRead {
 }
 
 fn read_key_file(path: &Path) -> KeyRead {
-    match std::fs::symlink_metadata(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => KeyRead::Missing,
-        Err(_) => KeyRead::Corrupt,
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return KeyRead::SymlinkOrNonRegular;
-            }
-            match std::fs::read(path) {
-                Ok(bytes) if bytes.len() == KEY_BYTES => {
-                    let mut key = [0u8; KEY_BYTES];
-                    key.copy_from_slice(&bytes);
-                    KeyRead::Loaded(key)
-                }
-                _ => KeyRead::Corrupt,
-            }
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const NOFOLLOW: i32 = libc::O_NOFOLLOW_ANY;
+        #[cfg(not(target_os = "macos"))]
+        const NOFOLLOW: i32 = libc::O_NOFOLLOW;
+        opts.custom_flags(NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return KeyRead::Missing,
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return KeyRead::SymlinkOrNonRegular;
+        }
+        Err(_) => return KeyRead::Corrupt,
+    };
+    let Ok(meta) = file.metadata() else {
+        return KeyRead::Corrupt;
+    };
+    if !meta.file_type().is_file() {
+        return KeyRead::SymlinkOrNonRegular;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Reject files owned by another user or readable/writable by group/other.
+        // SAFETY: `geteuid` is always safe to call and takes no pointers.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+            return KeyRead::Corrupt;
+        }
+    }
+    if meta.len() != KEY_BYTES as u64 {
+        return KeyRead::Corrupt;
+    }
+    let mut bytes = Vec::with_capacity(KEY_BYTES + 1);
+    match file.take(KEY_BYTES as u64 + 1).read_to_end(&mut bytes) {
+        Ok(_) if bytes.len() == KEY_BYTES => {
+            let mut key = [0u8; KEY_BYTES];
+            key.copy_from_slice(&bytes);
+            KeyRead::Loaded(key)
+        }
+        _ => KeyRead::Corrupt,
+    }
+}
+
+fn read_state_file_bounded(path: &Path) -> Result<Option<String>, AnchorStatus> {
+    match crate::sensitive_file::read_regular_non_symlink_bounded_sync(path, MAX_STATE_BYTES) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| AnchorStatus::CorruptOrTampered),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+            Err(AnchorStatus::SymlinkedOrNonRegular)
+        }
+        Err(_) => Err(AnchorStatus::CorruptOrTampered),
+    }
+}
+
+fn parse_verified_v2_state(raw: &str, key: &[u8; KEY_BYTES]) -> Option<PersistedStateV2> {
+    let parsed = serde_json::from_str::<PersistedStateV2>(raw).ok()?;
+    if parsed.version != STATE_VERSION_V2 || parsed.first_started_at == 0 {
+        return None;
+    }
+    let expected = state_mac_hex(
+        key,
+        parsed.version,
+        parsed.first_started_at,
+        parsed.max_seen_unix,
+        parsed.hardened_stage,
+    );
+    constant_time_eq(expected.as_bytes(), parsed.mac.as_bytes()).then_some(parsed)
+}
+
+fn encode_v2_state(key: &[u8; KEY_BYTES], record: &AnchorRecord) -> std::io::Result<Vec<u8>> {
+    let hardened_stage = if record.hardened_block {
+        Some(EffectiveStage::Block)
+    } else if record.first_started_at > 0
+        && record.max_seen_unix.saturating_sub(record.first_started_at) >= AUTO_JUDGE_AFTER_SECS
+    {
+        Some(EffectiveStage::Judge)
+    } else {
+        None
+    };
+    let mac = state_mac_hex(
+        key,
+        STATE_VERSION_V2,
+        record.first_started_at,
+        record.max_seen_unix,
+        hardened_stage,
+    );
+    serde_json::to_vec_pretty(&PersistedStateV2 {
+        version: STATE_VERSION_V2,
+        first_started_at: record.first_started_at,
+        max_seen_unix: record.max_seen_unix,
+        hardened_stage,
+        mac,
+    })
+    .map_err(std::io::Error::other)
+}
+
+fn cleanup_stale_key_tmps(config_dir: &Path) {
+    let prefix = format!(".{SELF_PROTECTION_KEY_FILE}.tmp.");
+    let Ok(entries) = std::fs::read_dir(config_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -759,25 +912,36 @@ fn acquire_anchor_lock(config_dir: &Path) -> AnchorLock {
     {
         return AnchorLock::SymlinkOrNonRegular;
     }
-    match file.lock() {
-        Ok(()) => AnchorLock::Acquired(file),
-        Err(_) => AnchorLock::Unavailable,
+    for attempt in 0..3 {
+        match file.lock() {
+            Ok(()) => return AnchorLock::Acquired(file),
+            Err(_) if attempt < 2 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return AnchorLock::Unavailable,
+        }
     }
+    AnchorLock::Unavailable
 }
 
 enum KeyCreateResult {
-    Created([u8; KEY_BYTES]),
+    Created,
     AlreadyExists,
 }
 
-/// Atomically create a 32-byte private MAC key file ONLY if `path` does not
-/// already exist. Uses `hard_link` from a synced private temp file (falling
-/// back to `create_new(true)` only when hard links are unsupported) so two
-/// concurrent cold-start processes can never overwrite a sibling's key.
-fn create_key_file_if_absent(path: &Path) -> Result<KeyCreateResult, std::io::Error> {
+fn generate_key_bytes() -> Result<[u8; KEY_BYTES], std::io::Error> {
     let mut key = [0u8; KEY_BYTES];
     getrandom::fill(&mut key).map_err(|_| std::io::Error::other("randomness unavailable"))?;
+    Ok(key)
+}
 
+/// Atomically publish a caller-generated 32-byte private MAC key file ONLY if
+/// `path` does not already exist. Propagates cleanup failure if a temporary
+/// sidecar carrying the active key cannot be removed (S-7).
+fn link_key_file_if_absent(
+    path: &Path,
+    key: &[u8; KEY_BYTES],
+) -> Result<KeyCreateResult, std::io::Error> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -798,7 +962,7 @@ fn create_key_file_if_absent(path: &Path) -> Result<KeyCreateResult, std::io::Er
     }
     let mut file = opts.open(&tmp)?;
     use std::io::Write;
-    if let Err(err) = file.write_all(&key).and_then(|()| file.sync_all()) {
+    if let Err(err) = file.write_all(key).and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
@@ -806,8 +970,8 @@ fn create_key_file_if_absent(path: &Path) -> Result<KeyCreateResult, std::io::Er
 
     match std::fs::hard_link(&tmp, path) {
         Ok(()) => {
-            let _ = std::fs::remove_file(&tmp);
-            Ok(KeyCreateResult::Created(key))
+            std::fs::remove_file(&tmp)?;
+            Ok(KeyCreateResult::Created)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = std::fs::remove_file(&tmp);
@@ -824,8 +988,8 @@ fn create_key_file_if_absent(path: &Path) -> Result<KeyCreateResult, std::io::Er
             }
             match direct.open(path) {
                 Ok(mut f) => {
-                    f.write_all(&key).and_then(|()| f.sync_all())?;
-                    Ok(KeyCreateResult::Created(key))
+                    f.write_all(key).and_then(|()| f.sync_all())?;
+                    Ok(KeyCreateResult::Created)
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     Ok(KeyCreateResult::AlreadyExists)
@@ -845,31 +1009,8 @@ fn persist_v2_state(
     key: &[u8; KEY_BYTES],
     record: &AnchorRecord,
 ) -> std::io::Result<()> {
-    let hardened_stage = if record.hardened_block {
-        Some(EffectiveStage::Block)
-    } else if record.first_started_at > 0
-        && record.max_seen_unix.saturating_sub(record.first_started_at) >= AUTO_JUDGE_AFTER_SECS
-    {
-        Some(EffectiveStage::Judge)
-    } else {
-        None
-    };
-    let mac = state_mac_hex(
-        key,
-        STATE_VERSION_V2,
-        record.first_started_at,
-        record.max_seen_unix,
-        hardened_stage,
-    );
-    let payload = serde_json::to_string_pretty(&PersistedStateV2 {
-        version: STATE_VERSION_V2,
-        first_started_at: record.first_started_at,
-        max_seen_unix: record.max_seen_unix,
-        hardened_stage,
-        mac,
-    })
-    .map_err(std::io::Error::other)?;
-    write_atomic_private(state_path, payload.as_bytes())
+    let payload = encode_v2_state(key, record)?;
+    write_atomic_private(state_path, &payload)
 }
 
 fn config_file_is_aged(config_path: Option<&Path>, now_secs: u64) -> bool {
@@ -885,7 +1026,8 @@ fn config_file_is_aged(config_path: Option<&Path>, now_secs: u64) -> bool {
     let Ok(secs) = modified.duration_since(UNIX_EPOCH).map(|d| d.as_secs()) else {
         return false;
     };
-    now_secs.saturating_sub(secs) >= AUTO_BLOCK_AFTER_SECS
+    // Future mtime relative to `now_secs` must not downgrade fail-closed escalation (S-8).
+    secs > now_secs || now_secs.saturating_sub(secs) >= AUTO_BLOCK_AFTER_SECS
 }
 
 /// Current Unix wall-clock seconds (`0` only if system clock precedes 1970).
@@ -905,7 +1047,27 @@ struct RegisteredAnchorState {
 }
 
 static FIRST_STARTED_AT: AtomicU64 = AtomicU64::new(0);
+static EXTERNAL_HIGH_WATER_UNIX: AtomicU64 = AtomicU64::new(0);
 static REGISTERED_ANCHOR: RwLock<Option<RegisteredAnchorState>> = RwLock::new(None);
+
+/// Record an externally authenticated monotonic Unix timestamp (for example,
+/// a verified portal-signed receipt `activated_at`) outside the anchor file's
+/// MAC envelope (S-3) so restoring an older `(state, key)` pair cannot roll
+/// back past it in-process.
+pub fn observe_external_monotonic_unix(unix_secs: u64) {
+    if unix_secs == 0 {
+        return;
+    }
+    EXTERNAL_HIGH_WATER_UNIX.fetch_max(unix_secs, Ordering::AcqRel);
+    let mut slot = REGISTERED_ANCHOR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(state) = slot.as_mut()
+        && state.outcome.record.status == AnchorStatus::Valid
+    {
+        state.outcome.record.advance(unix_secs);
+    }
+}
 
 /// Register a loaded [`AnchorLoadOutcome`] (and optional config directory for
 /// monotonic high-water & Day-8 latch persistence) for the active process.
@@ -913,35 +1075,39 @@ pub fn register_anchor(outcome: AnchorLoadOutcome, config_dir: Option<PathBuf>) 
     FIRST_STARTED_AT.store(outcome.record.first_started_at, Ordering::Release);
     let persisted_max = outcome.record.max_seen_unix;
     let persisted_hardened = outcome.record.hardened_block;
-    if let Ok(mut slot) = REGISTERED_ANCHOR.write() {
-        *slot = Some(RegisteredAnchorState {
-            outcome,
-            config_dir,
-            last_persisted_max_seen: persisted_max,
-            last_persisted_hardened: persisted_hardened,
-        });
-    }
+    let mut slot = REGISTERED_ANCHOR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some(RegisteredAnchorState {
+        outcome,
+        config_dir,
+        last_persisted_max_seen: persisted_max,
+        last_persisted_hardened: persisted_hardened,
+    });
 }
 
 /// Register the active install's persisted `first_started_at` timestamp.
 pub fn register_first_started_at(ts: u64) {
     FIRST_STARTED_AT.store(ts, Ordering::Release);
-    if let Ok(mut slot) = REGISTERED_ANCHOR.write() {
-        if ts == 0 {
-            *slot = None;
-        } else {
-            let now = current_unix_secs().max(ts);
-            let record = AnchorRecord::valid(ts, now);
-            *slot = Some(RegisteredAnchorState {
-                last_persisted_max_seen: record.max_seen_unix,
-                last_persisted_hardened: record.hardened_block,
-                outcome: AnchorLoadOutcome {
-                    record,
-                    detail: None,
-                },
-                config_dir: None,
-            });
-        }
+    let mut slot = REGISTERED_ANCHOR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if ts == 0 {
+        *slot = None;
+    } else {
+        let now = current_unix_secs()
+            .max(ts)
+            .max(EXTERNAL_HIGH_WATER_UNIX.load(Ordering::Acquire));
+        let record = AnchorRecord::valid(ts, now);
+        *slot = Some(RegisteredAnchorState {
+            last_persisted_max_seen: record.max_seen_unix,
+            last_persisted_hardened: record.hardened_block,
+            outcome: AnchorLoadOutcome {
+                record,
+                detail: None,
+            },
+            config_dir: None,
+        });
     }
 }
 
@@ -949,9 +1115,11 @@ pub fn register_first_started_at(ts: u64) {
 #[cfg(any(test, feature = "test-helpers"))]
 pub fn clear_registered_first_started_at() {
     FIRST_STARTED_AT.store(0, Ordering::Release);
-    if let Ok(mut slot) = REGISTERED_ANCHOR.write() {
-        *slot = None;
-    }
+    EXTERNAL_HIGH_WATER_UNIX.store(0, Ordering::Release);
+    let mut slot = REGISTERED_ANCHOR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = None;
 }
 
 /// Currently registered install `first_started_at`, if any.
@@ -964,41 +1132,71 @@ pub fn registered_first_started_at() -> Option<u64> {
 pub fn registered_anchor() -> Option<AnchorLoadOutcome> {
     REGISTERED_ANCHOR
         .read()
-        .ok()
-        .and_then(|slot| slot.as_ref().map(|s| s.outcome.clone()))
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|s| s.outcome.clone())
 }
 
 /// Resolve the effective self-protection stage against the active process's
 /// registered anchor, updating the in-memory monotonic high-water mark and
-/// Day-8 hardening latch as `now_secs` advances.
+/// Day-8 hardening latch as `now_secs` advances (and persisting stage
+/// transitions immediately so standalone `mw-proxy mcp` retains them — S-11).
 pub fn resolve_registered_stage(mode: SelfProtectionMode, now_secs: u64) -> StageResolution {
-    if let Ok(mut slot) = REGISTERED_ANCHOR.write()
-        && let Some(state) = slot.as_mut()
-    {
-        if state.outcome.record.status == AnchorStatus::Valid {
-            state.outcome.record.advance(now_secs);
+    let external = EXTERNAL_HIGH_WATER_UNIX.load(Ordering::Acquire);
+    let effective = now_secs.max(external);
+    let (resolution, crossed_stage) = {
+        let mut slot = REGISTERED_ANCHOR
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = slot.as_mut() {
+            let mut crossed = false;
+            if state.outcome.record.status == AnchorStatus::Valid {
+                state.outcome.record.advance(effective);
+                let prev_elapsed = state
+                    .last_persisted_max_seen
+                    .saturating_sub(state.outcome.record.first_started_at);
+                let cur_elapsed = state
+                    .outcome
+                    .record
+                    .max_seen_unix
+                    .saturating_sub(state.outcome.record.first_started_at);
+                crossed = state.config_dir.is_some()
+                    && ((state.outcome.record.first_started_at > 0
+                        && prev_elapsed < AUTO_JUDGE_AFTER_SECS
+                        && cur_elapsed >= AUTO_JUDGE_AFTER_SECS)
+                        || (state.outcome.record.hardened_block && !state.last_persisted_hardened));
+            }
+            let res = resolve_stage_with_anchor(
+                mode,
+                Some(&state.outcome.record),
+                state.outcome.detail.as_deref(),
+                effective,
+            );
+            (res, crossed)
+        } else {
+            return resolve_stage(mode, registered_first_started_at(), effective);
         }
-        return resolve_stage_with_anchor(
-            mode,
-            Some(&state.outcome.record),
-            state.outcome.detail.as_deref(),
-            now_secs,
-        );
+    };
+    if crossed_stage {
+        let _ = advance_registered_anchor(effective);
     }
-    resolve_stage(mode, registered_first_started_at(), now_secs)
+    resolution
 }
 
 /// Advance the registered anchor's monotonic high-water timestamp & Day-8
 /// hardening latch and persist the updated authenticated state file when the
 /// latch trips or the high-water mark moves forward significantly.
 pub fn advance_registered_anchor(now_secs: u64) -> Option<AnchorRecord> {
+    let effective = now_secs.max(EXTERNAL_HIGH_WATER_UNIX.load(Ordering::Acquire));
     let (record, config_dir, should_persist) = {
-        let mut slot = REGISTERED_ANCHOR.write().ok()?;
+        let mut slot = REGISTERED_ANCHOR
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = slot.as_mut()?;
         if state.outcome.record.status != AnchorStatus::Valid {
             return Some(state.outcome.record.clone());
         }
-        state.outcome.record.advance(now_secs);
+        state.outcome.record.advance(effective);
         let prev_elapsed = state
             .last_persisted_max_seen
             .saturating_sub(state.outcome.record.first_started_at);
@@ -1028,16 +1226,21 @@ pub fn advance_registered_anchor(now_secs: u64) -> Option<AnchorRecord> {
 
     if should_persist && let Some(dir) = config_dir {
         let lock = acquire_anchor_lock(&dir);
-        if !matches!(lock, AnchorLock::SymlinkOrNonRegular) {
+        // S-5: never write anchor state without holding the exclusive OS lock.
+        if matches!(lock, AnchorLock::Acquired(_)) {
+            cleanup_stale_key_tmps(&dir);
             let key_path = dir.join(SELF_PROTECTION_KEY_FILE);
             let state_path = dir.join(SELF_PROTECTION_STATE_FILE);
             if let KeyRead::Loaded(key) = read_key_file(&key_path)
                 && persist_v2_state(&state_path, &key, &record).is_ok()
-                && let Ok(mut slot) = REGISTERED_ANCHOR.write()
-                && let Some(state) = slot.as_mut()
             {
-                state.last_persisted_max_seen = record.max_seen_unix;
-                state.last_persisted_hardened = record.hardened_block;
+                let mut slot = REGISTERED_ANCHOR
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(state) = slot.as_mut() {
+                    state.last_persisted_max_seen = record.max_seen_unix;
+                    state.last_persisted_hardened = record.hardened_block;
+                }
             }
         }
         drop(lock);
@@ -1079,6 +1282,9 @@ pub fn load_or_create_anchor_in_dir(
 
     let state_path = config_dir.join(SELF_PROTECTION_STATE_FILE);
     let key_path = config_dir.join(SELF_PROTECTION_KEY_FILE);
+    let pending_path = config_dir.join(SELF_PROTECTION_PENDING_FILE);
+    let external_floor = EXTERNAL_HIGH_WATER_UNIX.load(Ordering::Acquire);
+    let now_with_external = now_secs.max(external_floor);
 
     // Ensure `config_dir` exists when possible before taking the exclusive
     // lockfile so simultaneous cold starts (`mw-proxy` + `mw-proxy mcp`)
@@ -1087,21 +1293,39 @@ pub fn load_or_create_anchor_in_dir(
         let _ = std::fs::create_dir_all(config_dir);
     }
     let anchor_lock = acquire_anchor_lock(config_dir);
-    if matches!(anchor_lock, AnchorLock::SymlinkOrNonRegular) {
-        return AnchorLoadOutcome {
-            record: AnchorRecord {
-                first_started_at: 0,
-                max_seen_unix: now_secs,
-                hardened_block: true,
-                status: AnchorStatus::SymlinkedOrNonRegular,
-            },
-            detail: Some(
-                "Self-protection lock file is a symlink or non-regular file; failing closed to hard Block."
-                    .into(),
-            ),
-        };
+    match anchor_lock {
+        AnchorLock::SymlinkOrNonRegular => {
+            return AnchorLoadOutcome {
+                record: AnchorRecord {
+                    first_started_at: 0,
+                    max_seen_unix: now_with_external,
+                    hardened_block: true,
+                    status: AnchorStatus::SymlinkedOrNonRegular,
+                },
+                detail: Some(
+                    "Self-protection lock file is a symlink or non-regular file; failing closed to hard Block."
+                        .into(),
+                ),
+            };
+        }
+        AnchorLock::Unavailable => {
+            // S-5: lock acquisition failure fails closed instead of running unlocked.
+            let hardened = config_file_is_aged(config_path, now_with_external);
+            return AnchorLoadOutcome {
+                record: AnchorRecord {
+                    first_started_at: 0,
+                    max_seen_unix: now_with_external,
+                    hardened_block: hardened,
+                    status: AnchorStatus::Unwritable,
+                },
+                detail: Some(
+                    "Self-protection lock file could not be acquired; running fail-closed.".into(),
+                ),
+            };
+        }
+        AnchorLock::Acquired(_) => {}
     }
-    let lock_held = matches!(anchor_lock, AnchorLock::Acquired(_));
+    cleanup_stale_key_tmps(config_dir);
 
     for attempt in 0..3 {
         let key_read = read_key_file(&key_path);
@@ -1109,7 +1333,7 @@ pub fn load_or_create_anchor_in_dir(
             return AnchorLoadOutcome {
                 record: AnchorRecord {
                     first_started_at: 0,
-                    max_seen_unix: now_secs,
+                    max_seen_unix: now_with_external,
                     hardened_block: true,
                     status: AnchorStatus::SymlinkedOrNonRegular,
                 },
@@ -1123,7 +1347,7 @@ pub fn load_or_create_anchor_in_dir(
             return AnchorLoadOutcome {
                 record: AnchorRecord {
                     first_started_at: 0,
-                    max_seen_unix: now_secs,
+                    max_seen_unix: now_with_external,
                     hardened_block: true,
                     status: AnchorStatus::CorruptOrTampered,
                 },
@@ -1134,37 +1358,8 @@ pub fn load_or_create_anchor_in_dir(
             };
         }
 
-        match std::fs::symlink_metadata(&state_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return AnchorLoadOutcome {
-                        record: AnchorRecord {
-                            first_started_at: 0,
-                            max_seen_unix: now_secs,
-                            hardened_block: true,
-                            status: AnchorStatus::SymlinkedOrNonRegular,
-                        },
-                        detail: Some(
-                            "self-protection-state.json is a symlink or non-regular file; failing closed to hard Block."
-                                .into(),
-                        ),
-                    };
-                }
-                let Ok(raw) = std::fs::read_to_string(&state_path) else {
-                    return AnchorLoadOutcome {
-                        record: AnchorRecord {
-                            first_started_at: 0,
-                            max_seen_unix: now_secs,
-                            hardened_block: true,
-                            status: AnchorStatus::CorruptOrTampered,
-                        },
-                        detail: Some(
-                            "self-protection-state.json could not be read; failing closed to hard Block."
-                                .into(),
-                        ),
-                    };
-                };
-
+        match read_state_file_bounded(&state_path) {
+            Ok(Some(raw)) => {
                 // Try authenticated v2 first.
                 if let Ok(parsed) = serde_json::from_str::<PersistedStateV2>(&raw)
                     && parsed.version == STATE_VERSION_V2
@@ -1174,7 +1369,7 @@ pub fn load_or_create_anchor_in_dir(
                         return AnchorLoadOutcome {
                             record: AnchorRecord {
                                 first_started_at: 0,
-                                max_seen_unix: now_secs,
+                                max_seen_unix: now_with_external,
                                 hardened_block: true,
                                 status: AnchorStatus::CorruptOrTampered,
                             },
@@ -1195,7 +1390,7 @@ pub fn load_or_create_anchor_in_dir(
                         return AnchorLoadOutcome {
                             record: AnchorRecord {
                                 first_started_at: 0,
-                                max_seen_unix: now_secs,
+                                max_seen_unix: now_with_external,
                                 hardened_block: true,
                                 status: AnchorStatus::CorruptOrTampered,
                             },
@@ -1207,7 +1402,7 @@ pub fn load_or_create_anchor_in_dir(
                     }
                     let mut max_seen = parsed
                         .max_seen_unix
-                        .max(now_secs)
+                        .max(now_with_external)
                         .max(parsed.first_started_at);
                     if parsed.hardened_stage == Some(EffectiveStage::Judge) {
                         max_seen = max_seen.max(
@@ -1237,37 +1432,175 @@ pub fn load_or_create_anchor_in_dir(
                     if max_seen > parsed.max_seen_unix || expected_stage != parsed.hardened_stage {
                         let _ = persist_v2_state(&state_path, &key, &record);
                     }
+                    let _ = std::fs::remove_file(&pending_path);
                     return AnchorLoadOutcome {
                         record,
                         detail: None,
                     };
                 }
 
-                // One-time migration from legacy unsigned v1 ONLY when no MAC key
-                // has ever been created (prevents v2 -> v1 downgrade attacks).
+                // One-time migration from legacy unsigned v1.
                 if let Ok(legacy) = serde_json::from_str::<PersistedStateV1>(&raw)
                     && legacy.version == STATE_VERSION_V1
                     && legacy.first_started_at > 0
-                    && matches!(key_read, KeyRead::Missing)
                 {
-                    let record = AnchorRecord::valid(legacy.first_started_at, now_secs);
-                    match create_key_file_if_absent(&key_path) {
-                        Ok(KeyCreateResult::Created(key)) => {
-                            let _ = persist_v2_state(&state_path, &key, &record);
+                    // S-6: crash recovery after key creation during v1 migration
+                    // succeeds only when a matching MACed pending state exists.
+                    if let KeyRead::Loaded(key) = key_read {
+                        if let Ok(Some(pending_raw)) = read_state_file_bounded(&pending_path)
+                            && let Some(parsed) = parse_verified_v2_state(&pending_raw, &key)
+                            && parsed.first_started_at == legacy.first_started_at
+                            && std::fs::rename(&pending_path, &state_path).is_ok()
+                        {
+                            let record = AnchorRecord::valid(
+                                parsed.first_started_at,
+                                now_with_external.max(parsed.max_seen_unix),
+                            );
+                            return AnchorLoadOutcome {
+                                record,
+                                detail: None,
+                            };
+                        }
+                        return AnchorLoadOutcome {
+                            record: AnchorRecord {
+                                first_started_at: 0,
+                                max_seen_unix: now_with_external,
+                                hardened_block: true,
+                                status: AnchorStatus::CorruptOrTampered,
+                            },
+                            detail: Some(
+                                "self-protection-state.json is corrupt or tampered; failing closed to hard Block."
+                                    .into(),
+                            ),
+                        };
+                    }
+
+                    // S-1: reject attacker-chosen future v1 timestamps or fresh
+                    // v1 claims beside an already-aged config.json.
+                    if legacy.first_started_at > now_secs
+                        || (now_secs.saturating_sub(legacy.first_started_at)
+                            < AUTO_BLOCK_AFTER_SECS
+                            && config_file_is_aged(config_path, now_secs))
+                    {
+                        return AnchorLoadOutcome {
+                            record: AnchorRecord {
+                                first_started_at: 0,
+                                max_seen_unix: now_with_external,
+                                hardened_block: true,
+                                status: AnchorStatus::CorruptOrTampered,
+                            },
+                            detail: Some(
+                                "Legacy self-protection v1 anchor timestamp is invalid; failing closed to hard Block."
+                                    .into(),
+                            ),
+                        };
+                    }
+
+                    let record = AnchorRecord::valid(legacy.first_started_at, now_with_external);
+                    let Ok(key) = generate_key_bytes() else {
+                        let hardened = config_file_is_aged(config_path, now_with_external);
+                        return AnchorLoadOutcome {
+                            record: AnchorRecord {
+                                first_started_at: 0,
+                                max_seen_unix: now_with_external,
+                                hardened_block: hardened,
+                                status: AnchorStatus::Unwritable,
+                            },
+                            detail: Some(
+                                "Could not generate MAC key for self-protection v1 migration; running fail-closed."
+                                    .into(),
+                            ),
+                        };
+                    };
+                    let Ok(pending_bytes) = encode_v2_state(&key, &record) else {
+                        let hardened = config_file_is_aged(config_path, now_with_external);
+                        return AnchorLoadOutcome {
+                            record: AnchorRecord {
+                                first_started_at: 0,
+                                max_seen_unix: now_with_external,
+                                hardened_block: hardened,
+                                status: AnchorStatus::Unwritable,
+                            },
+                            detail: Some(
+                                "Could not encode self-protection v2 state; running fail-closed."
+                                    .into(),
+                            ),
+                        };
+                    };
+                    if write_atomic_private(&pending_path, &pending_bytes).is_err() {
+                        let hardened = config_file_is_aged(config_path, now_with_external);
+                        return AnchorLoadOutcome {
+                            record: AnchorRecord {
+                                first_started_at: 0,
+                                max_seen_unix: now_with_external,
+                                hardened_block: hardened,
+                                status: AnchorStatus::Unwritable,
+                            },
+                            detail: Some(
+                                "Could not stage self-protection v2 state; running fail-closed."
+                                    .into(),
+                            ),
+                        };
+                    }
+                    match link_key_file_if_absent(&key_path, &key) {
+                        Ok(KeyCreateResult::Created) => {
+                            if std::fs::rename(&pending_path, &state_path).is_err() {
+                                let _ = std::fs::remove_file(&pending_path);
+                                let _ = std::fs::remove_file(&key_path);
+                                let hardened = config_file_is_aged(config_path, now_with_external);
+                                return AnchorLoadOutcome {
+                                    record: AnchorRecord {
+                                        first_started_at: 0,
+                                        max_seen_unix: now_with_external,
+                                        hardened_block: hardened,
+                                        status: AnchorStatus::Unwritable,
+                                    },
+                                    detail: Some(
+                                        "Could not commit migrated self-protection-state.json; running fail-closed."
+                                            .into(),
+                                    ),
+                                };
+                            }
                             return AnchorLoadOutcome {
                                 record,
                                 detail: None,
                             };
                         }
                         Ok(KeyCreateResult::AlreadyExists) if attempt < 2 => {
-                            // A concurrent sibling won key creation on an unlocked
-                            // filesystem; re-read its freshly migrated key + state.
+                            let _ = std::fs::remove_file(&pending_path);
                             continue;
                         }
-                        _ => {
+                        Ok(KeyCreateResult::AlreadyExists) => {
+                            // S-2: key exists while guard expected missing -> fail closed!
+                            let _ = std::fs::remove_file(&pending_path);
                             return AnchorLoadOutcome {
-                                record,
-                                detail: None,
+                                record: AnchorRecord {
+                                    first_started_at: 0,
+                                    max_seen_unix: now_with_external,
+                                    hardened_block: true,
+                                    status: AnchorStatus::CorruptOrTampered,
+                                },
+                                detail: Some(
+                                    "Self-protection MAC key appeared during v1 migration; failing closed to hard Block."
+                                        .into(),
+                                ),
+                            };
+                        }
+                        Err(_) => {
+                            // S-2: key-creation error fails closed to Unwritable (never Valid)!
+                            let _ = std::fs::remove_file(&pending_path);
+                            let hardened = config_file_is_aged(config_path, now_with_external);
+                            return AnchorLoadOutcome {
+                                record: AnchorRecord {
+                                    first_started_at: 0,
+                                    max_seen_unix: now_with_external,
+                                    hardened_block: hardened,
+                                    status: AnchorStatus::Unwritable,
+                                },
+                                detail: Some(
+                                    "Could not persist MAC key during self-protection v1 migration; running fail-closed."
+                                        .into(),
+                                ),
                             };
                         }
                     }
@@ -1277,7 +1610,7 @@ pub fn load_or_create_anchor_in_dir(
                 return AnchorLoadOutcome {
                     record: AnchorRecord {
                         first_started_at: 0,
-                        max_seen_unix: now_secs,
+                        max_seen_unix: now_with_external,
                         hardened_block: true,
                         status: AnchorStatus::CorruptOrTampered,
                     },
@@ -1287,14 +1620,31 @@ pub fn load_or_create_anchor_in_dir(
                     ),
                 };
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None) => {
                 // If the MAC key ALREADY exists while the state file vanished,
-                // someone deleted the state file to try to reset the 8-day clock!
-                if matches!(key_read, KeyRead::Loaded(_)) {
+                // recover ONLY if a cryptographically valid pending crash-staging
+                // record matches the key (S-6); otherwise fail closed!
+                if let KeyRead::Loaded(key) = key_read {
+                    if let Ok(Some(pending_raw)) = read_state_file_bounded(&pending_path)
+                        && let Some(parsed) = parse_verified_v2_state(&pending_raw, &key)
+                        && std::fs::rename(&pending_path, &state_path).is_ok()
+                    {
+                        let mut record = AnchorRecord::valid(
+                            parsed.first_started_at,
+                            now_with_external.max(parsed.max_seen_unix),
+                        );
+                        if parsed.hardened_stage == Some(EffectiveStage::Block) {
+                            record.hardened_block = true;
+                        }
+                        return AnchorLoadOutcome {
+                            record,
+                            detail: None,
+                        };
+                    }
                     return AnchorLoadOutcome {
                         record: AnchorRecord {
                             first_started_at: 0,
-                            max_seen_unix: now_secs,
+                            max_seen_unix: now_with_external,
                             hardened_block: true,
                             status: AnchorStatus::CorruptOrTampered,
                         },
@@ -1306,11 +1656,11 @@ pub fn load_or_create_anchor_in_dir(
                 }
 
                 if std::fs::create_dir_all(config_dir).is_err() {
-                    let hardened = config_file_is_aged(config_path, now_secs);
+                    let hardened = config_file_is_aged(config_path, now_with_external);
                     return AnchorLoadOutcome {
                         record: AnchorRecord {
                             first_started_at: 0,
-                            max_seen_unix: now_secs,
+                            max_seen_unix: now_with_external,
                             hardened_block: hardened,
                             status: AnchorStatus::Unwritable,
                         },
@@ -1321,10 +1671,55 @@ pub fn load_or_create_anchor_in_dir(
                     };
                 }
 
-                let record = AnchorRecord::valid(now_secs, now_secs);
-                match create_key_file_if_absent(&key_path) {
-                    Ok(KeyCreateResult::Created(key)) => {
-                        match persist_v2_state(&state_path, &key, &record) {
+                let record = AnchorRecord::valid(now_secs, now_with_external);
+                let Ok(key) = generate_key_bytes() else {
+                    let hardened = config_file_is_aged(config_path, now_with_external);
+                    return AnchorLoadOutcome {
+                        record: AnchorRecord {
+                            first_started_at: 0,
+                            max_seen_unix: now_with_external,
+                            hardened_block: hardened,
+                            status: AnchorStatus::Unwritable,
+                        },
+                        detail: Some(
+                            "Could not generate MAC key for self-protection-state.json; running fail-closed."
+                                .into(),
+                        ),
+                    };
+                };
+                let Ok(pending_bytes) = encode_v2_state(&key, &record) else {
+                    let hardened = config_file_is_aged(config_path, now_with_external);
+                    return AnchorLoadOutcome {
+                        record: AnchorRecord {
+                            first_started_at: 0,
+                            max_seen_unix: now_with_external,
+                            hardened_block: hardened,
+                            status: AnchorStatus::Unwritable,
+                        },
+                        detail: Some(
+                            "Could not encode self-protection-state.json; running fail-closed."
+                                .into(),
+                        ),
+                    };
+                };
+                if write_atomic_private(&pending_path, &pending_bytes).is_err() {
+                    let hardened = config_file_is_aged(config_path, now_with_external);
+                    return AnchorLoadOutcome {
+                        record: AnchorRecord {
+                            first_started_at: 0,
+                            max_seen_unix: now_with_external,
+                            hardened_block: hardened,
+                            status: AnchorStatus::Unwritable,
+                        },
+                        detail: Some(
+                            "Could not stage self-protection-state.json; running fail-closed."
+                                .into(),
+                        ),
+                    };
+                }
+                match link_key_file_if_absent(&key_path, &key) {
+                    Ok(KeyCreateResult::Created) => {
+                        match std::fs::rename(&pending_path, &state_path) {
                             Ok(()) => {
                                 return AnchorLoadOutcome {
                                     record,
@@ -1332,38 +1727,37 @@ pub fn load_or_create_anchor_in_dir(
                                 };
                             }
                             Err(_) => {
-                                // Only remove the key we just created when holding the
-                                // exclusive lock (guaranteeing no sibling owns it).
-                                if lock_held && !state_path.exists() {
+                                let _ = std::fs::remove_file(&pending_path);
+                                if !state_path.exists() {
                                     let _ = std::fs::remove_file(&key_path);
                                 }
-                                let hardened = config_file_is_aged(config_path, now_secs);
+                                let hardened = config_file_is_aged(config_path, now_with_external);
                                 return AnchorLoadOutcome {
-                                    record: AnchorRecord {
-                                        first_started_at: 0,
-                                        max_seen_unix: now_secs,
-                                        hardened_block: hardened,
-                                        status: AnchorStatus::Unwritable,
-                                    },
-                                    detail: Some(
-                                        "Could not write self-protection-state.json; running fail-closed."
-                                            .into(),
-                                    ),
-                                };
+                                record: AnchorRecord {
+                                    first_started_at: 0,
+                                    max_seen_unix: now_with_external,
+                                    hardened_block: hardened,
+                                    status: AnchorStatus::Unwritable,
+                                },
+                                detail: Some(
+                                    "Could not write self-protection-state.json; running fail-closed."
+                                        .into(),
+                                ),
+                            };
                             }
                         }
                     }
                     Ok(KeyCreateResult::AlreadyExists) if attempt < 2 => {
-                        // A concurrent cold-start sibling created the key first;
-                        // re-read the winning sibling's key + state cleanly.
+                        let _ = std::fs::remove_file(&pending_path);
                         continue;
                     }
                     _ => {
-                        let hardened = config_file_is_aged(config_path, now_secs);
+                        let _ = std::fs::remove_file(&pending_path);
+                        let hardened = config_file_is_aged(config_path, now_with_external);
                         return AnchorLoadOutcome {
                             record: AnchorRecord {
                                 first_started_at: 0,
-                                max_seen_unix: now_secs,
+                                max_seen_unix: now_with_external,
                                 hardened_block: hardened,
                                 status: AnchorStatus::Unwritable,
                             },
@@ -1375,17 +1769,31 @@ pub fn load_or_create_anchor_in_dir(
                     }
                 }
             }
-            Err(_) => {
-                let hardened = config_file_is_aged(config_path, now_secs);
+            Err(AnchorStatus::SymlinkedOrNonRegular) => {
                 return AnchorLoadOutcome {
                     record: AnchorRecord {
                         first_started_at: 0,
-                        max_seen_unix: now_secs,
-                        hardened_block: hardened,
-                        status: AnchorStatus::Unwritable,
+                        max_seen_unix: now_with_external,
+                        hardened_block: true,
+                        status: AnchorStatus::SymlinkedOrNonRegular,
                     },
                     detail: Some(
-                        "Could not inspect self-protection-state.json; running fail-closed.".into(),
+                        "self-protection-state.json is a symlink or non-regular file; failing closed to hard Block."
+                            .into(),
+                    ),
+                };
+            }
+            Err(_) => {
+                return AnchorLoadOutcome {
+                    record: AnchorRecord {
+                        first_started_at: 0,
+                        max_seen_unix: now_with_external,
+                        hardened_block: true,
+                        status: AnchorStatus::CorruptOrTampered,
+                    },
+                    detail: Some(
+                        "self-protection-state.json could not be read; failing closed to hard Block."
+                            .into(),
                     ),
                 };
             }
@@ -1549,8 +1957,13 @@ mod tests {
         }
     }
 
+    static GLOBAL_ANCHOR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn anchor_is_hmac_authenticated_monotonic_and_fails_closed() {
+        let _guard = GLOBAL_ANCHOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = crate::sensitive_file::private_test_tempdir().unwrap();
         let t0 = 1_800_000_123u64;
         let first = load_or_create_anchor_in_dir(dir.path(), None, t0);
@@ -1661,6 +2074,9 @@ mod tests {
 
     #[test]
     fn legacy_v1_migrates_once_without_key_but_rejects_downgrade_with_key() {
+        let _guard = GLOBAL_ANCHOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = crate::sensitive_file::private_test_tempdir().unwrap();
         let t0 = 1_800_000_000u64;
         let state_path = dir.path().join(SELF_PROTECTION_STATE_FILE);
@@ -1712,5 +2128,115 @@ mod tests {
         assert!(ro_reason.starts_with("modelwarden_protected_file:"));
         assert!(ro_reason.contains("read-only"));
         assert!(ro_reason.contains("mw-proxy --init"));
+    }
+
+    #[test]
+    fn s1_v1_migration_rejects_future_timestamp() {
+        let _guard = GLOBAL_ANCHOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let t0 = 1_800_000_000u64;
+        std::fs::write(
+            dir.path().join(SELF_PROTECTION_STATE_FILE),
+            format!(r#"{{"version":1,"first_started_at":{}}}"#, t0 + 86_400),
+        )
+        .unwrap();
+        let outcome = load_or_create_anchor_in_dir(dir.path(), None, t0);
+        assert_eq!(outcome.record.status, AnchorStatus::CorruptOrTampered);
+        assert!(!dir.path().join(SELF_PROTECTION_KEY_FILE).exists());
+    }
+
+    #[test]
+    fn s4_corrupt_or_symlinked_anchor_overrides_off_and_judge_pins() {
+        let _guard = GLOBAL_ANCHOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bad = AnchorRecord {
+            first_started_at: 0,
+            max_seen_unix: 1_800_000_000,
+            hardened_block: false,
+            status: AnchorStatus::CorruptOrTampered,
+        };
+        for mode in [
+            SelfProtectionMode::Auto,
+            SelfProtectionMode::Off,
+            SelfProtectionMode::Judge,
+            SelfProtectionMode::Block,
+        ] {
+            let res = resolve_stage_with_anchor(mode, Some(&bad), None, 1_800_000_000);
+            assert_eq!(res.stage, EffectiveStage::Block);
+            assert!(res.auto_hardened);
+        }
+        let unwritable = AnchorRecord {
+            first_started_at: 0,
+            max_seen_unix: 1_800_000_000,
+            hardened_block: false,
+            status: AnchorStatus::Unwritable,
+        };
+        let off_unwritable = resolve_stage_with_anchor(
+            SelfProtectionMode::Off,
+            Some(&unwritable),
+            None,
+            1_800_000_000,
+        );
+        assert_eq!(off_unwritable.stage, EffectiveStage::Judge);
+    }
+
+    #[test]
+    fn s6_pending_authenticated_state_recovers_after_crash_without_bricking() {
+        let _guard = GLOBAL_ANCHOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let t0 = 1_800_000_000u64;
+        let key = generate_key_bytes().unwrap();
+        let rec = AnchorRecord::valid(t0, t0);
+        let pending = encode_v2_state(&key, &rec).unwrap();
+        write_atomic_private(&dir.path().join(SELF_PROTECTION_PENDING_FILE), &pending).unwrap();
+        assert!(matches!(
+            link_key_file_if_absent(&dir.path().join(SELF_PROTECTION_KEY_FILE), &key).unwrap(),
+            KeyCreateResult::Created
+        ));
+
+        let recovered = load_or_create_anchor_in_dir(dir.path(), None, t0 + 60);
+        assert_eq!(recovered.record.status, AnchorStatus::Valid);
+        assert_eq!(recovered.record.first_started_at, t0);
+        assert!(dir.path().join(SELF_PROTECTION_STATE_FILE).is_file());
+        assert!(!dir.path().join(SELF_PROTECTION_PENDING_FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s9_key_file_rejects_oversized_or_group_readable_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let key_path = dir.path().join(SELF_PROTECTION_KEY_FILE);
+        std::fs::write(&key_path, vec![0x42u8; KEY_BYTES]).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(read_key_file(&key_path), KeyRead::Corrupt));
+
+        std::fs::write(&key_path, vec![0x42u8; KEY_BYTES + 1]).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(read_key_file(&key_path), KeyRead::Corrupt));
+    }
+
+    #[test]
+    fn s3_external_monotonic_hint_prevents_in_process_pair_rollback() {
+        let _guard = GLOBAL_ANCHOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let t0 = 1_800_000_000u64;
+        clear_registered_first_started_at();
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let loaded = load_or_create_anchor_in_dir(dir.path(), None, t0);
+        assert_eq!(loaded.record.status, AnchorStatus::Valid);
+        register_anchor(loaded, Some(dir.path().to_path_buf()));
+
+        observe_external_monotonic_unix(t0 + AUTO_BLOCK_AFTER_SECS + 10);
+        let res = resolve_registered_stage(SelfProtectionMode::Auto, t0 + 10);
+        assert_eq!(res.stage, EffectiveStage::Block);
+        assert!(res.auto_hardened);
+        clear_registered_first_started_at();
     }
 }

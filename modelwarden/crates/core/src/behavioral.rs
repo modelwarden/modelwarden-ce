@@ -16,6 +16,8 @@ use std::{
 };
 
 const DEFAULT_SESSION_IDLE_SECS: u64 = 300;
+const GC_INTERVAL_SECS: u64 = 30;
+const MAX_TRACKED_BEHAVIORAL_SESSIONS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +46,7 @@ pub struct BehavioralDetector {
     config: BehavioralConfig,
     sessions: HashMap<(String, BehavioralConfig), SessionState>,
     session_idle_secs: u64,
+    last_gc: Option<Instant>,
 }
 
 impl BehavioralDetector {
@@ -66,6 +69,7 @@ impl BehavioralDetector {
             config: config.clone(),
             sessions: HashMap::new(),
             session_idle_secs: DEFAULT_SESSION_IDLE_SECS,
+            last_gc: None,
         }
     }
 
@@ -117,12 +121,37 @@ impl BehavioralDetector {
         category: ToolCallCategory,
         read_only_exempt: bool,
     ) -> Option<BehavioralVerdict> {
-        if read_only_exempt
-            && (Self::is_read_only_category(category) || category == ToolCallCategory::Unknown)
-        {
+        if read_only_exempt && Self::is_read_only_category(category) {
             return None;
         }
         self.check_at(config, session_id, tool_name, category, Instant::now())
+    }
+
+    fn gc_if_due(&mut self, now: Instant, incoming_key: &(String, BehavioralConfig)) {
+        let should_gc = self.sessions.len() >= MAX_TRACKED_BEHAVIORAL_SESSIONS
+            || self.last_gc.is_none_or(|last| {
+                now.saturating_duration_since(last) >= Duration::from_secs(GC_INTERVAL_SECS)
+            });
+        if should_gc {
+            self.last_gc = Some(now);
+            let idle_base = self.session_idle_secs;
+            self.sessions.retain(|(_, profile), state| {
+                let idle = Duration::from_secs(idle_base.max(profile.window_secs));
+                state
+                    .last_seen
+                    .is_some_and(|last| now.saturating_duration_since(last) < idle)
+            });
+        }
+        if self.sessions.len() >= MAX_TRACKED_BEHAVIORAL_SESSIONS
+            && !self.sessions.contains_key(incoming_key)
+            && let Some(oldest) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, state)| state.last_seen)
+                .map(|(key, _)| key.clone())
+        {
+            self.sessions.remove(&oldest);
+        }
     }
 
     fn check_at(
@@ -136,16 +165,17 @@ impl BehavioralDetector {
         if !config.enabled {
             return None;
         }
-        self.sessions.retain(|(_, profile), state| {
-            let idle = Duration::from_secs(self.session_idle_secs.max(profile.window_secs));
-            state
-                .last_seen
-                .is_some_and(|last| now.saturating_duration_since(last) < idle)
-        });
-        let state = self
-            .sessions
-            .entry((session_id.into(), config.clone()))
-            .or_default();
+        let key = (session_id.into(), config.clone());
+        self.gc_if_due(now, &key);
+        let idle = Duration::from_secs(self.session_idle_secs.max(config.window_secs));
+        let state = self.sessions.entry(key).or_default();
+        if state
+            .last_seen
+            .is_some_and(|last| now.saturating_duration_since(last) >= idle)
+        {
+            state.tools.clear();
+            state.categories.clear();
+        }
         state.last_seen = Some(now);
         let window = Duration::from_secs(config.window_secs);
         state.tools.retain(|_, times| trim(times, now, window));

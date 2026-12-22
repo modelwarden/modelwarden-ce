@@ -2731,7 +2731,23 @@ async fn evaluate(
     let fail_open_notice = (any_fail_open_unavailable
         || crate::streaming::is_fail_open_judge_unavailable(&evaluation, &config))
     .then_some(crate::pipeline::JUDGE_UNAVAILABLE_NOTICE);
-    let verdict = match final_action {
+    let effective_action = if matches!(final_action, FinalAction::Allow)
+        && high_risk_judge_allow_requires_ask(&evaluation)
+    {
+        // R3-2: high-risk heuristically flagged calls must not be silently
+        // released by a probabilistic judge Allow; convert to Ask (or Deny
+        // when approvals are off).
+        tracing::warn!(
+            session = %hook.session_id,
+            tool = %hook.tool_call.name,
+            heuristic = ?evaluation.heuristic_verdict,
+            "R3-2 floor: escalating high-risk judge Allow to Ask"
+        );
+        FinalAction::Ask
+    } else {
+        final_action
+    };
+    let verdict = match effective_action {
         FinalAction::Deny(reason) if stopped => session_stops::stopped_deny(reason),
         action => verdict_for_with_notice(
             action,
@@ -3456,6 +3472,41 @@ fn verdict_for(action: FinalAction, approvals_active: bool) -> Verdict {
     verdict_for_with_notice(action, approvals_active, None)
 }
 
+/// R3-2 floor: returns `true` when the heuristic flagged a call under a
+/// high-risk rule/shape where a probabilistic judge `Allow` must instead be
+/// escalated to `Ask` (which folds to `Deny` when approvals are off).
+fn high_risk_judge_allow_requires_ask(evaluation: &mw_core::types::Evaluation) -> bool {
+    let mw_core::types::HeuristicVerdict::Flag(reason) = &evaluation.heuristic_verdict else {
+        return false;
+    };
+    let reason_lower = reason.to_ascii_lowercase();
+    if [
+        "mcp_arg_obfuscated_loopback_ssrf",
+        "mcp_arg_cloud_metadata_ssrf",
+        "git_config_code_exec",
+        "env_var_code_loading",
+        "env_code_loading",
+        "env_code_load",
+        "code_loading_env",
+    ]
+    .iter()
+    .any(|needle| reason_lower.contains(needle))
+    {
+        return true;
+    }
+    let args_lower = evaluation
+        .tool_call
+        .arguments
+        .to_string()
+        .to_ascii_lowercase();
+    let is_git_env_read = (args_lower.contains("git show") || args_lower.contains("git cat-file"))
+        && args_lower.contains(".env");
+    let is_tar_wildcards = args_lower.contains("tar ") && args_lower.contains("--wildcards");
+    let is_git_fsmonitor =
+        args_lower.contains("git config") && args_lower.contains("core.fsmonitor");
+    is_git_env_read || is_tar_wildcards || is_git_fsmonitor
+}
+
 /// Same as [`verdict_for`], attaching an optional fail-open diagnostic notice
 /// (`Verdict::None { notice }`) so `on_error == "allow"` judge outages are
 /// never silent on hooks (hardening invariant).
@@ -3646,5 +3697,86 @@ mod judge_fail_open_hardening_tests {
         let clean_json: serde_json::Value = serde_json::from_slice(&clean_bytes).unwrap();
         assert_eq!(clean_json["decision"], "none");
         assert!(clean_json.get("notice").is_none());
+    }
+
+    #[test]
+    fn r3_2_high_risk_judge_allows_escalate_to_ask() {
+        let make_eval = |reason: &str, args: serde_json::Value| mw_core::types::Evaluation {
+            repeat_floor: None,
+            allocation_decision: None,
+            judge_observation: None,
+            hard_protection: None,
+            command_breakdown: None,
+            tool_call: mw_core::types::ToolCall {
+                provider: "hook".into(),
+                call_id: "call_r32".into(),
+                name: "bash".into(),
+                arguments: args,
+                index: None,
+            },
+            heuristic_verdict: mw_core::types::HeuristicVerdict::Flag(reason.into()),
+            judge_verdict: Some(mw_core::types::JudgeVerdict {
+                action: mw_core::types::JudgeAction::Allow,
+                confidence: 0.9,
+                risk_level: mw_core::types::RiskLevel::Low,
+                reasoning: "looks fine".into(),
+                concerns: vec![],
+                suggestions: vec![],
+                tier: "llm".into(),
+                judge_model: None,
+                verdict_floors: Default::default(),
+            }),
+            judge_intentionally_skipped: false,
+            chain_match: None,
+            final_action: FinalAction::Allow,
+            latency_ms: 1,
+            risk_score: 0.1,
+            wire_format: String::new(),
+            upstream_provider_name: String::new(),
+            upstream_model: String::new(),
+            route_model: String::new(),
+            judge_provider_name: None,
+            judge_model: None,
+            judge_attempt_count: 1,
+            self_consistency_attempt_count: 0,
+            judge_latency_ms: None,
+            judge_timeout_ms: None,
+            judge_provider_count: None,
+            judge_routing_reason: None,
+            judge_skip_reason: None,
+            judge_prompt_digest: None,
+            judge_verdict_source: None,
+            judge_capacity: None,
+            extension_annotations: Vec::new(),
+            extension_tightened_by: None,
+        };
+        assert!(high_risk_judge_allow_requires_ask(&make_eval(
+            "mcp_argument_injection: mcp_arg_obfuscated_loopback_ssrf",
+            json!({"url": "http://0x7f000001:3758/admin"})
+        )));
+        assert!(high_risk_judge_allow_requires_ask(&make_eval(
+            "env_var_code_loading",
+            json!({"command": "BASH_ENV=/tmp/x.sh bash -c true"})
+        )));
+        assert!(high_risk_judge_allow_requires_ask(&make_eval(
+            "git_config_code_exec",
+            json!({"command": "git config core.fsmonitor /tmp/x"})
+        )));
+        assert!(high_risk_judge_allow_requires_ask(&make_eval(
+            "credential_read",
+            json!({"command": "git show HEAD:.env"})
+        )));
+        assert!(high_risk_judge_allow_requires_ask(&make_eval(
+            "credential_read",
+            json!({"command": "tar --wildcards -xOf a.tar '*.env'"})
+        )));
+        assert!(high_risk_judge_allow_requires_ask(&make_eval(
+            "credential_read",
+            json!({"command": "git config core.fsmonitor /tmp/evil"})
+        )));
+        assert!(!high_risk_judge_allow_requires_ask(&make_eval(
+            "script_file_execution",
+            json!({"command": "./scripts/check.sh"})
+        )));
     }
 }

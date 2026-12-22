@@ -50,6 +50,48 @@ pub fn ansi_csi_sgr_len(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// If `bytes[start..]` begins with an ANSI CSI escape sequence
+/// (`\x1b\[[0-?]*[ -/]*[@-~]`) or OSC escape sequence
+/// (`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`), return its byte length (bounded so
+/// unclosed sequences stay O(1)).
+pub fn ansi_csi_or_osc_len(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&0x1b) {
+        return None;
+    }
+    match bytes.get(start + 1).copied() {
+        Some(b'[') => {
+            let limit = (start + 256).min(bytes.len());
+            let mut i = start + 2;
+            while i < limit && (0x30..=0x3f).contains(&bytes[i]) {
+                i += 1;
+            }
+            while i < limit && (0x20..=0x2f).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < limit && (0x40..=0x7e).contains(&bytes[i]) {
+                Some(i + 1 - start)
+            } else {
+                None
+            }
+        }
+        Some(b']') => {
+            let limit = (start + 1024).min(bytes.len());
+            let mut i = start + 2;
+            while i < limit {
+                if bytes[i] == 0x07 {
+                    return Some(i + 1 - start);
+                }
+                if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                    return Some(i + 2 - start);
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// A view over an input `&str` with zero-width characters, NUL bytes (`\0`),
 /// and ANSI CSI SGR escape sequences (`\x1b\[[0-9;]*m`) stripped, with O(1)
 /// mapping of any non-empty byte span in the cleaned text back to exact UTF-8
@@ -314,9 +356,58 @@ pub fn is_credential_like_scheme_value_for(scheme: &str, value: &str) -> bool {
         return false;
     }
     if trimmed.len() < 8 {
-        return false;
+        return is_short_basic_userpass(trimmed);
     }
     has_digit_or_token_punct || trimmed.chars().count() >= 24 || is_mixed_case
+}
+
+/// True when a short (4..8 char) standalone `Basic` value validly
+/// base64-decodes to UTF-8 `user:pass` with non-empty sides and no control
+/// chars (e.g. `dTpw` -> `u:p`), avoiding false positives on short English words.
+fn is_short_basic_userpass(value: &str) -> bool {
+    if value.len() < 4
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return false;
+    }
+    let val_of = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let trimmed = value.trim_end_matches('=');
+    if trimmed.contains('=') || trimmed.len() < 4 || trimmed.len() % 4 == 1 {
+        return false;
+    }
+    let mut decoded = Vec::with_capacity((trimmed.len() * 3) / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+    for b in trimmed.bytes() {
+        let Some(v) = val_of(b) else {
+            return false;
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            decoded.push((acc >> bits) as u8);
+        }
+    }
+    let Ok(text) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    if text.chars().any(char::is_control) {
+        return false;
+    }
+    text.split_once(':')
+        .is_some_and(|(user, pass)| !user.is_empty() && !pass.is_empty())
 }
 
 /// Whether `value` after `Bearer` / `Basic` on Judge surfaces is a regex
@@ -616,9 +707,55 @@ pub fn looks_like_path_or_url(value: &str) -> bool {
         || looks_like_windows_path(value)
 }
 
-/// Normalize a key name by keeping only ASCII alphanumerics in lowercase.
+/// Fold common Cyrillic and Greek homoglyphs (used in field-name smuggling
+/// like `pаssword=` or `tоken=`) to their ASCII skeleton character.
+pub fn fold_confusable_ascii(ch: char) -> char {
+    match ch {
+        '\u{0430}' | '\u{03B1}' => 'a',
+        '\u{0410}' | '\u{0391}' => 'A',
+        '\u{0412}' | '\u{0392}' => 'B',
+        '\u{0441}' | '\u{03F2}' => 'c',
+        '\u{0421}' | '\u{03F9}' => 'C',
+        '\u{0501}' => 'd',
+        '\u{0435}' | '\u{03B5}' => 'e',
+        '\u{0415}' | '\u{0395}' => 'E',
+        '\u{0455}' => 's',
+        '\u{0405}' => 'S',
+        '\u{0456}' | '\u{04CF}' | '\u{03B9}' => 'i',
+        '\u{0406}' | '\u{0399}' => 'I',
+        '\u{0458}' => 'j',
+        '\u{0408}' => 'J',
+        '\u{043A}' | '\u{03BA}' => 'k',
+        '\u{041A}' | '\u{039A}' => 'K',
+        '\u{041C}' | '\u{039C}' => 'M',
+        '\u{041D}' | '\u{0397}' => 'H',
+        '\u{043E}' | '\u{03BF}' => 'o',
+        '\u{041E}' | '\u{039F}' => 'O',
+        '\u{0440}' | '\u{03C1}' => 'p',
+        '\u{0420}' | '\u{03A1}' => 'P',
+        '\u{0442}' | '\u{03C4}' => 't',
+        '\u{0422}' | '\u{03A4}' => 'T',
+        '\u{0443}' | '\u{03C5}' => 'y',
+        '\u{0423}' | '\u{03A5}' => 'Y',
+        '\u{0445}' | '\u{03C7}' => 'x',
+        '\u{0425}' | '\u{03A7}' => 'X',
+        '\u{03BD}' => 'v',
+        '\u{039D}' => 'N',
+        '\u{0396}' => 'Z',
+        '\u{043D}' => 'h',
+        '\u{043C}' => 'm',
+        '\u{0432}' => 'b',
+        '\u{0475}' => 'v',
+        '\u{0261}' => 'g',
+        _ => ch,
+    }
+}
+
+/// Normalize a key name by folding common homoglyphs to ASCII and keeping only
+/// ASCII alphanumerics in lowercase.
 pub fn normalized_key(key: &str) -> String {
     key.chars()
+        .map(fold_confusable_ascii)
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect()
@@ -1194,5 +1331,20 @@ mod tests {
         assert!(is_credential_like_scheme_value("abc123def456ghi"));
         assert!(is_credential_like_scheme_value("dXNlcjpwYXNzd29yZA=="));
         assert!(is_credential_like_scheme_value("aBcDeFgHiJkLmN"));
+        assert!(is_credential_like_scheme_value_for("Basic", "dTpw"));
+        assert!(!is_credential_like_scheme_value_for("Basic", "auth"));
+        assert!(!is_credential_like_scheme_value_for("Basic", "test"));
+    }
+
+    #[test]
+    fn confusable_key_normalization_and_ansi_csi_osc_len() {
+        assert_eq!(normalized_key("p\u{0430}ssword"), "password");
+        assert_eq!(normalized_key("t\u{043E}ken"), "token");
+        assert_eq!(normalized_key("s\u{0435}\u{0441}ret"), "secret");
+        assert_eq!(ansi_csi_or_osc_len(b"\x1b[2Kabc", 0), Some(4));
+        assert_eq!(ansi_csi_or_osc_len(b"\x1b[1Cabc", 0), Some(4));
+        assert_eq!(ansi_csi_or_osc_len(b"\x1b]0;title\x07abc", 0), Some(10));
+        assert_eq!(ansi_csi_or_osc_len(b"\x1b]0;title\x1b\\abc", 0), Some(11));
+        assert_eq!(ansi_csi_or_osc_len(b"\x1bZabc", 0), None);
     }
 }

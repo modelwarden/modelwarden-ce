@@ -114,11 +114,13 @@ static QUERY_SECRET_RULE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// The cookie rule: the rest of the header line on Zero-Leak sinks; per-pair
 /// masking on Judge surfaces (`Operators::Keep`) so trailing commands like
-/// `Cookie: s=1; rm -rf /` stay visible (BUG-014-07).
+/// `Cookie: s=1; rm -rf /` stay visible (BUG-014-07). Allows literal
+/// backslashes inside cookie values (R2-4) while still stopping at JSON
+/// line-break escapes (`\r`, `\n`).
 const COOKIE_LINE: &str = concat!(
     r"(?im)(",
     credential_start!(),
-    r"(?:cookie|set-cookie)(?:[ \t]|(?-i:\\t))*:(?:[ \t]|(?-i:\\t))*)[^\r\n\\]+"
+    r"(?:cookie|set-cookie)(?:[ \t]|(?-i:\\t))*:(?:[ \t]|(?-i:\\t))*)(?:[^\r\n\\]|\\(?:[^rn]|$))+"
 );
 
 static COOKIE_LINE_RULE: LazyLock<Regex> =
@@ -184,8 +186,14 @@ static FAST_REPLAY_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
 pub fn may_contain_sensitive_content(text: &str, keys: &[String]) -> bool {
     if text.contains("\\u")
         || text.contains('\0')
+        || text.contains('\x08')
         || text.contains("\x1b[")
-        || (!text.is_ascii() && text.chars().any(crate::secret_corpus::is_zero_width))
+        || text.contains("\x1b]")
+        || (!text.is_ascii()
+            && text.chars().any(|c| {
+                crate::secret_corpus::is_zero_width(c)
+                    || crate::secret_corpus::fold_confusable_ascii(c) != c
+            }))
     {
         return true;
     }
@@ -742,11 +750,15 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
     } else {
         Cow::Borrowed(input)
     };
-    // Fast path when no content rule can match and no zero-width/NUL/ANSI obfuscation exists.
+    // Fast path when no content rule can match and no zero-width/NUL/ANSI/confusable obfuscation exists.
     let has_zw = text.contains('\0')
         || text.contains("\x1b[")
         || (!text.is_ascii() && text.chars().any(crate::secret_corpus::is_zero_width));
-    if !has_zw && !FAST_CONTENT_PRECHECK.is_match(&text) {
+    let has_confusable = !text.is_ascii()
+        && text
+            .chars()
+            .any(|c| crate::secret_corpus::fold_confusable_ascii(c) != c);
+    if !has_zw && !has_confusable && !FAST_CONTENT_PRECHECK.is_match(&text) {
         return text.into_owned();
     }
 
@@ -918,6 +930,14 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
             })
             .into_owned()
     };
+    // 5b. Homoglyph-obfuscated secret field names (`pаssword=`, `tоken=`, R2-2).
+    let text = if has_confusable {
+        mask_homoglyph_secret_fields(&text, operators)
+    } else {
+        text
+    };
+    // 5c. YAML block scalars (`password: |\n  ...` and `>`, R2-1).
+    let text = mask_yaml_block_scalars(&text, operators);
     // 6. Built-in secret-named CLI flags (`--password ...`, `--token ...`).
     let text = {
         let mut scan = QuoteScan::default();
@@ -1009,6 +1029,198 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
             .replace_all(&text, "${1}<redacted>")
             .into_owned(),
         Operators::Keep => mask_cookie_pairs_keep(&text).into_owned(),
+    }
+}
+
+/// Build a confusable-folded string mapped back to original UTF-8 byte spans.
+/// Returns `None` when no character changes under [`crate::secret_corpus::fold_confusable_ascii`].
+fn fold_confusables_view(text: &str) -> Option<(String, Vec<usize>, Vec<usize>)> {
+    if text.is_ascii() {
+        return None;
+    }
+    let mut folded = String::with_capacity(text.len());
+    let mut starts = Vec::with_capacity(text.len());
+    let mut ends = Vec::with_capacity(text.len());
+    let mut changed = false;
+    for (orig_start, ch) in text.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        let mapped = crate::secret_corpus::fold_confusable_ascii(ch);
+        if mapped != ch {
+            changed = true;
+        }
+        let mut buf = [0u8; 4];
+        let encoded = mapped.encode_utf8(&mut buf);
+        folded.push_str(encoded);
+        for _ in 0..encoded.len() {
+            starts.push(orig_start);
+            ends.push(orig_end);
+        }
+    }
+    changed.then_some((folded, starts, ends))
+}
+
+/// Mask secret-named fields whose names contain Cyrillic/Greek homoglyphs
+/// (`pаssword=secret`, `tоken: secret`, R2-2).
+fn mask_homoglyph_secret_fields(text: &str, operators: Operators) -> String {
+    let Some((folded, starts, ends)) = fold_confusables_view(text) else {
+        return text.to_owned();
+    };
+    let rule = match operators {
+        Operators::Mask => &*SECRET_FIELD_RULE,
+        Operators::Keep => &*SECRET_FIELD_RULE_KEEP,
+    };
+    let mut spans = Vec::new();
+    for caps in rule.captures_iter(&folded) {
+        let (Some(key_m), Some(val_m)) = (caps.get(2), caps.get(3)) else {
+            continue;
+        };
+        let key = key_m.as_str();
+        if crate::secret_corpus::is_telemetry_key(key) {
+            continue;
+        }
+        let orig_k_start = starts[key_m.start()];
+        let orig_k_end = ends[key_m.end() - 1];
+        if &text[orig_k_start..orig_k_end] == key {
+            continue;
+        }
+        let orig_v_start = starts[val_m.start()];
+        let orig_v_end = ends[val_m.end() - 1];
+        let raw_val = &text[orig_v_start..orig_v_end];
+        let (open, inner, _, single_quoted) = split_value_quotes(raw_val);
+        let effective_inner = if open.is_empty() {
+            crate::judge_mask::trim_unbalanced_trailing_parens(inner).0
+        } else {
+            inner
+        };
+        if effective_inner.is_empty() || crate::secret_corpus::is_redaction_marker(effective_inner)
+        {
+            continue;
+        }
+        if operators == Operators::Keep
+            && (blank_quoted(raw_val)
+                || crate::secret_corpus::is_excluded_judge_name(key)
+                || crate::secret_corpus::looks_like_path_or_url(effective_inner)
+                || crate::judge_mask::contains_shell_expression(effective_inner, single_quoted))
+        {
+            continue;
+        }
+        spans.push((orig_v_start, orig_v_end));
+    }
+    if spans.is_empty() {
+        text.to_owned()
+    } else {
+        replace_sorted_spans(text, spans, MASK)
+    }
+}
+
+/// Mask indented lines following YAML block-scalar secret headers
+/// (`password: |\n  secret`, `password: >-\n  secret`, R2-1) in both raw and
+/// JSON-escaped (`\n`) text.
+fn mask_yaml_block_scalars(text: &str, operators: Operators) -> String {
+    if !(text.contains(':')
+        && (text.contains('|') || text.contains('>'))
+        && (text.contains('\n') || text.contains("\\n")))
+    {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let next_line = |pos: usize| -> (usize, usize, usize) {
+        let mut i = pos;
+        let mut backslashes = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' {
+                let next = if bytes.get(i + 1) == Some(&b'\n') {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                return (pos, i, next);
+            }
+            if bytes[i] == b'\n' {
+                return (pos, i, i + 1);
+            }
+            if bytes[i] == b'\\' {
+                if backslashes.is_multiple_of(2) {
+                    if bytes.get(i + 1..i + 4) == Some(b"r\\n") {
+                        return (pos, i, i + 4);
+                    }
+                    if bytes.get(i + 1) == Some(&b'n') {
+                        return (pos, i, i + 2);
+                    }
+                }
+                backslashes += 1;
+            } else {
+                backslashes = 0;
+            }
+            i += 1;
+        }
+        (pos, bytes.len(), bytes.len())
+    };
+    let line_indent =
+        |s: &str| -> usize { s.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count() };
+    let is_block_indicator = |s: &str| -> bool {
+        let s = s.trim_matches([' ', '\t']);
+        let Some(rest) = s.strip_prefix(['|', '>']) else {
+            return false;
+        };
+        rest.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))
+    };
+    let mut spans = Vec::new();
+    let mut pos = 0usize;
+    let mut active_indent: Option<usize> = None;
+    while pos < bytes.len() {
+        let (start, content_end, next_pos) = next_line(pos);
+        let line = &text[start..content_end];
+        let indent = line_indent(line);
+        let trimmed = line[indent..].trim_end_matches([' ', '\t']);
+        if let Some(key_indent) = active_indent {
+            if trimmed.is_empty() {
+                pos = next_pos;
+                continue;
+            }
+            if indent > key_indent {
+                let val_start = start + indent;
+                let val_end = val_start + trimmed.len();
+                let val = &text[val_start..val_end];
+                if !crate::secret_corpus::is_redaction_marker(val)
+                    && (operators == Operators::Mask
+                        || !crate::judge_mask::contains_shell_expression(val, false))
+                {
+                    spans.push((val_start, val_end));
+                }
+                pos = next_pos;
+                continue;
+            }
+            active_indent = None;
+        }
+        if let Some((raw_key, rhs)) = trimmed.split_once(':')
+            && is_block_indicator(rhs)
+        {
+            let key = raw_key
+                .trim_matches([' ', '\t'])
+                .trim_matches(|c| matches!(c, '"' | '\''))
+                .trim_start_matches("- ");
+            let key_ok = !key.is_empty()
+                && key.len() <= 128
+                && !key.chars().any(char::is_whitespace)
+                && crate::secret_corpus::is_built_in_sensitive_key(key)
+                && !crate::secret_corpus::is_telemetry_key(key)
+                && (operators == Operators::Mask
+                    || !crate::secret_corpus::is_excluded_judge_name(key));
+            if key_ok {
+                active_indent = Some(indent);
+            }
+        }
+        if next_pos == pos {
+            break;
+        }
+        pos = next_pos;
+    }
+    if spans.is_empty() {
+        text.to_owned()
+    } else {
+        replace_sorted_spans(text, spans, MASK)
     }
 }
 
@@ -4214,5 +4426,38 @@ mod tests {
                 "replay_mask::mask_stream leaked separator-normalized key in {payload}: {masked_str}"
             );
         }
+    }
+
+    #[test]
+    fn redacts_yaml_block_scalars_homoglyphs_cookie_backslash_and_short_basic() {
+        let secret = "SynthMarker_9xQ2";
+        // R2-1: YAML literal and folded block scalars.
+        for style in ["|", ">", "|-", ">+"] {
+            let input = format!("password: {style}\n  {secret}\nusername: alice");
+            let out = redact_text(&input);
+            assert!(!out.contains(secret), "style {style}: {out}");
+            assert!(out.contains("<redacted>"), "style {style}: {out}");
+            assert!(out.contains("username: alice"), "style {style}: {out}");
+        }
+        // R2-2: Cyrillic homoglyph field names.
+        for key in ["p\u{0430}ssword", "t\u{043E}ken"] {
+            let input = format!("{key}={secret}");
+            let out = redact_text(&input);
+            assert!(!out.contains(secret), "{key}: {out}");
+            assert!(out.contains("<redacted>"), "{key}: {out}");
+        }
+        // R2-4: Cookie value with literal backslash must not truncate before secret.
+        let cookie = format!("Cookie: session=abc\\{secret}; Path=/");
+        let cookie_out = redact_text(&cookie);
+        assert!(!cookie_out.contains(secret), "{cookie_out}");
+        assert!(cookie_out.starts_with("Cookie: <redacted>"), "{cookie_out}");
+        // JSON-escaped newline still terminates the cookie line.
+        let escaped_nl = "Cookie: session=abc\\nrm -rf /";
+        let escaped_out = redact_text(escaped_nl);
+        assert!(escaped_out.contains("rm -rf /"), "{escaped_out}");
+        // R2-5: Short standalone Basic base64(`u:p`).
+        let basic_out = redact_text("Basic dTpw");
+        assert_eq!(basic_out, "Basic <redacted>");
+        assert_eq!(redact_text("basic concepts"), "basic concepts");
     }
 }

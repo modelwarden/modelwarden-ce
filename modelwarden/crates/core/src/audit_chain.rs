@@ -443,6 +443,7 @@ pub const MAX_BASELINE_RETAINED_ENTRIES: usize = DEFAULT_BASELINE_MAX_ENTRIES * 
 /// prefix (`1..N-1`) and suffix (`k..N`) truncation are detected by
 /// [`ChainVerifier::verify`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ChainHighWaterTip {
     pub chain_id: String,
     pub min_seq: u64,
@@ -502,7 +503,7 @@ fn read_verified_tip(
     let tip_path = chain_tip_path(chain_path);
     match crate::sensitive_file::read_sensitive_file_sync(&tip_path, 4096) {
         Ok(bytes) => {
-            let tip: ChainHighWaterTip = serde_json::from_slice(bytes.as_slice())
+            let tip = parse_tip_strict(bytes.as_slice())
                 .map_err(|_| invalid_data("audit chain high-water tip is malformed"))?;
             if tip.chain_id.is_empty()
                 || tip.min_seq == 0
@@ -540,6 +541,7 @@ pub enum AuditChainRecordMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ChainedAuditEntry {
     pub seq: u64,
     pub chain_id: String,
@@ -905,7 +907,6 @@ impl AuditChainWriter {
         events: &[Value],
     ) -> io::Result<Vec<ChainedAuditEntry>> {
         // Size-based signed segment rotation for unbounded `FullEvent` chains.
-        let mut rotated_new_segment = false;
         if state.mode == AuditChainRecordMode::FullEvent
             && state.max_entries.is_none()
             && state.next_seq > 1
@@ -915,14 +916,13 @@ impl AuditChainWriter {
             rotate_full_event_segment(&state.path, state.first_seq, last_seq)?;
             state.synced_len = 0;
             state.first_seq = state.next_seq;
-            rotated_new_segment = true;
         }
 
         let mut next_seq = state.next_seq;
         let mut prev_hash = state.prev_hash.clone();
         let mut built = Vec::with_capacity(events.len());
         let mut serialized_lines: Vec<u8> = Vec::new();
-        for (idx, event) in events.iter().enumerate() {
+        for event in events {
             let (stored_event, event_id, event_hash) = match state.mode {
                 AuditChainRecordMode::FullEvent => {
                     let bounded = bound_full_event_for_chain(event, MAX_CHAIN_LINE_BYTES);
@@ -947,13 +947,9 @@ impl AuditChainWriter {
                 checkpoint_sig: None,
             };
             entry.entry_hash = hash_string(&entry.canonical_entry_string());
-            if entry.seq == 1
-                || (rotated_new_segment && idx == 0)
-                || state.mode == AuditChainRecordMode::DigestOnly
-                || entry.seq.is_multiple_of(u64::from(state.checkpoint_every))
-            {
-                entry.set_checkpoint_signature(&state.signing_key);
-            }
+            // Sign every record (FullEvent and DigestOnly) so unkeyed writers
+            // can never append forged suffixes that a later tip would cover.
+            entry.set_checkpoint_signature(&state.signing_key);
             let line = serde_json::to_vec(&entry).map_err(io::Error::other)?;
             if line.len().saturating_add(1) > MAX_CHAIN_LINE_BYTES {
                 return Err(invalid_data(
@@ -1330,8 +1326,10 @@ fn tip_allows_rotated_continuation(
 fn tip_allows_digest_single_step_compaction(
     summary: &StreamChainSummary,
     tip: &ChainHighWaterTip,
+    max_entries: Option<usize>,
 ) -> bool {
-    summary.digest_only
+    max_entries == Some(1)
+        && summary.digest_only
         && summary.chain_id.as_deref() == Some(tip.chain_id.as_str())
         && summary.first_seq == Some(tip.seq.saturating_add(1))
         && summary.first_prev_hash.as_deref() == Some(tip.entry_hash.as_str())
@@ -1399,7 +1397,7 @@ fn load_state(
                     valid_bytes = valid_bytes.saturating_add(raw_len as u64);
                     continue;
                 }
-                match serde_json::from_str::<ChainedAuditEntry>(&line) {
+                match parse_chain_entry_strict(&line) {
                     Ok(entry) => {
                         validator
                             .push(&entry)
@@ -1535,14 +1533,23 @@ fn load_state(
                 "audit chain suffix truncation or fork detected relative to signed high-water tip",
             ));
         }
+        if summary.last_unsigned_seq.is_some_and(|u| u > tip.seq) {
+            return Err(invalid_data(
+                "unsigned audit chain suffix cannot be adopted or re-tipped",
+            ));
+        }
         let prefix_authorized = first_seq <= tip.min_seq
             || tip_allows_rotated_continuation(&path, &summary, tip, &public_key)
-            || tip_allows_digest_single_step_compaction(&summary, tip);
+            || tip_allows_digest_single_step_compaction(&summary, tip, max_entries);
         if !prefix_authorized {
             return Err(invalid_data(
                 "audit chain prefix truncation detected relative to signed high-water tip",
             ));
         }
+    } else if summary.last_unsigned_seq.is_some() {
+        return Err(invalid_data(
+            "unsigned audit chain entries lack a signed high-water tip and cannot be re-tipped",
+        ));
     }
 
     let mut retained_entries = retained_ring.map(Vec::from);
@@ -1815,7 +1822,7 @@ fn read_appended_entries(
         if entries.len() >= max_adopt {
             return Ok(None);
         }
-        match serde_json::from_str::<ChainedAuditEntry>(&line) {
+        match parse_chain_entry_strict(&line) {
             Ok(entry) => entries.push(entry),
             Err(_) => return Ok(None),
         }
@@ -1836,7 +1843,7 @@ fn continues_chain(state: &AuditChainWriterState, appended: &[ChainedAuditEntry]
             || entry.seq != expected_seq
             || entry.prev_hash != expected_prev
             || entry.event.is_null() != digest_only
-            || (digest_only && entry.checkpoint_sig.is_none())
+            || entry.checkpoint_sig.is_none()
             || !entry_is_valid(entry)
             || entry
                 .checkpoint_sig
@@ -1895,6 +1902,7 @@ struct VerifiedStreamOutcome {
     last_entry: Option<ChainedAuditEntry>,
     matched_checkpoint: Option<ChainedAuditEntry>,
     collected: Vec<ChainedAuditEntry>,
+    verified_tip_anchor: bool,
 }
 
 impl ChainVerifier {
@@ -1915,6 +1923,18 @@ impl ChainVerifier {
                 });
         if !trusted {
             outcome.report.valid = false;
+            return outcome.report;
+        }
+        let genesis_anchored = outcome.summary.as_ref().is_some_and(|summary| {
+            summary.first_seq == Some(1) && summary.first_prev_hash.as_deref() == Some("genesis")
+        });
+        if !genesis_anchored && !outcome.verified_tip_anchor {
+            outcome.report.valid = false;
+            outcome.report.first_invalid_seq = outcome
+                .summary
+                .as_ref()
+                .and_then(|summary| summary.first_seq)
+                .or(Some(checkpoint.seq));
             return outcome.report;
         }
         let Some(path_checkpoint) = outcome.matched_checkpoint.as_ref() else {
@@ -2013,6 +2033,7 @@ impl ChainVerifier {
                     last_entry: None,
                     matched_checkpoint: None,
                     collected: Vec::new(),
+                    verified_tip_anchor: false,
                 }
             }
         };
@@ -2050,7 +2071,7 @@ impl ChainVerifier {
                 });
                 let prefix_intact = summary.first_seq.is_some_and(|first| first <= tip.min_seq)
                     || tip_allows_rotated_continuation(path, summary, tip, &verifying_key)
-                    || tip_allows_digest_single_step_compaction(summary, tip);
+                    || tip_allows_digest_single_step_compaction(summary, tip, None);
                 if !chain_matches || !suffix_intact || !prefix_intact {
                     outcome.report.valid = false;
                     if outcome.report.first_invalid_seq.is_none() {
@@ -2060,13 +2081,16 @@ impl ChainVerifier {
                             Some(tip.seq)
                         };
                     }
+                } else {
+                    outcome.verified_tip_anchor = true;
                 }
             }
         } else if let Some(tip) = tip.as_ref() {
             if path_missing
-                && let Some(rotated_outcome) =
+                && let Some(mut rotated_outcome) =
                     find_verified_rotated_segment(path, tip, &verifying_key)
             {
+                rotated_outcome.verified_tip_anchor = true;
                 return rotated_outcome;
             }
             outcome.report.valid = false;
@@ -2109,7 +2133,7 @@ impl ChainVerifier {
                     if line.trim().is_empty() {
                         continue;
                     }
-                    match serde_json::from_str::<ChainedAuditEntry>(&line) {
+                    match parse_chain_entry_strict(&line) {
                         Ok(entry) => {
                             if corrupt_seen {
                                 corrupt_before_chain = true;
@@ -2183,6 +2207,7 @@ impl ChainVerifier {
             last_entry,
             matched_checkpoint,
             collected,
+            verified_tip_anchor: false,
         }
     }
 }
@@ -2197,6 +2222,7 @@ struct StreamChainSummary {
     checkpoints_verified: u64,
     records_checked: u64,
     full_event_non_genesis_anchor: bool,
+    last_unsigned_seq: Option<u64>,
 }
 
 /// O(1)-RAM streaming validator for audit chain entries. Preserves exact
@@ -2212,6 +2238,7 @@ struct StreamChainValidator {
     checkpoints_verified: u64,
     records_checked: u64,
     full_event_non_genesis_anchor: bool,
+    last_unsigned_seq: Option<u64>,
     /// Set when the anchor carries a signature that did not verify under
     /// `verifying_key`; resolved once the first later signed entry is seen
     /// (or at EOF in `finish`).
@@ -2231,6 +2258,7 @@ impl StreamChainValidator {
             checkpoints_verified: 0,
             records_checked: 0,
             full_event_non_genesis_anchor: false,
+            last_unsigned_seq: None,
             anchor_sig_failure: None,
         }
     }
@@ -2341,6 +2369,8 @@ impl StreamChainValidator {
                 return Err((entry.seq, "checkpoint signature mismatch".into()));
             }
             self.checkpoints_verified = self.checkpoints_verified.saturating_add(1);
+        } else {
+            self.last_unsigned_seq = Some(entry.seq);
         }
         self.last_seq = Some(entry.seq);
         self.last_entry_hash = Some(entry.entry_hash.clone());
@@ -2362,6 +2392,7 @@ impl StreamChainValidator {
             checkpoints_verified: self.checkpoints_verified,
             records_checked: self.records_checked,
             full_event_non_genesis_anchor: self.full_event_non_genesis_anchor,
+            last_unsigned_seq: self.last_unsigned_seq,
         })
     }
 }
@@ -2492,6 +2523,18 @@ pub struct RawEventDigest {
     pub event_id: Option<Uuid>,
     /// [`canonical_event_digest`] of the parsed row.
     pub digest: String,
+}
+
+fn parse_chain_entry_strict(line: &str) -> Result<ChainedAuditEntry, serde_json::Error> {
+    let entry: ChainedAuditEntry = serde_json::from_str(line)?;
+    let _: NoDuplicateKeys = serde_json::from_str(line)?;
+    Ok(entry)
+}
+
+fn parse_tip_strict(bytes: &[u8]) -> Result<ChainHighWaterTip, serde_json::Error> {
+    let tip: ChainHighWaterTip = serde_json::from_slice(bytes)?;
+    let _: NoDuplicateKeys = serde_json::from_slice(bytes)?;
+    Ok(tip)
 }
 
 /// Parse one stored JSON row strictly and return the parsed value with its
@@ -3962,6 +4005,141 @@ mod chain_key_tests {
         assert!(
             report.valid && report.records_checked == 3,
             "writer must recover cleanly after .tip write failure: {report:?}"
+        );
+    }
+
+    #[test]
+    fn w7_1_limit_4_stale_tip_prefix_deletion_is_rejected() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("limit4.jsonl");
+        let signing = key(44);
+        let public = signing.verifying_key().to_bytes();
+
+        let writer = AuditChainWriter::new_bounded_digest_only(&path, signing.clone(), 4).unwrap();
+        let mut stale_tip = None;
+        let mut last = None;
+        for n in 1..=7 {
+            let entry = writer.append(&serde_json::json!({"n": n})).unwrap();
+            if n == 6 {
+                stale_tip = Some(fs::read(chain_tip_path(&path)).unwrap());
+            }
+            last = Some(entry);
+        }
+        drop(writer);
+
+        let last_entry = last.unwrap();
+        let line7 = format!("{}\n", serde_json::to_string(&last_entry).unwrap());
+        crate::sensitive_file::write_sensitive_file_sync(&path, line7.as_bytes()).unwrap();
+        crate::sensitive_file::write_sensitive_file_sync(
+            &chain_tip_path(&path),
+            &stale_tip.unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            !ChainVerifier::verify(&path, &public).valid,
+            "stale tip must not authorize prefix deletion for limit-4 digest chain"
+        );
+        assert!(
+            AuditChainWriter::new_bounded_digest_only(&path, signing, 4).is_err(),
+            "load_state must reject stale tip prefix deletion when max_entries > 1"
+        );
+    }
+
+    #[test]
+    fn w7_2_verify_against_checkpoint_rejects_deleted_prefix_without_tip() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("pin-prefix.jsonl");
+        let signing = key(45);
+        let public = signing.verifying_key().to_bytes();
+
+        let writer = AuditChainWriter::new_digest_only(&path, signing).unwrap();
+        writer.append(&serde_json::json!({"n": 1})).unwrap();
+        writer.append(&serde_json::json!({"n": 2})).unwrap();
+        let pin3 = writer.append(&serde_json::json!({"n": 3})).unwrap();
+        drop(writer);
+
+        assert!(ChainVerifier::verify_against_checkpoint(&path, &public, &pin3).valid);
+
+        let line3 = format!("{}\n", serde_json::to_string(&pin3).unwrap());
+        crate::sensitive_file::write_sensitive_file_sync(&path, line3.as_bytes()).unwrap();
+        fs::remove_file(chain_tip_path(&path)).unwrap();
+
+        assert!(
+            !ChainVerifier::verify_against_checkpoint(&path, &public, &pin3).valid,
+            "deleting prefix and .tip must fail verify_against_checkpoint"
+        );
+    }
+
+    #[test]
+    fn w7_3_unsigned_full_event_suffix_is_rejected_by_writer_and_continues_chain() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("unsigned-suffix.jsonl");
+        let signing = key(46);
+
+        let writer = AuditChainWriter::new(&path, 100, signing.clone()).unwrap();
+        let e1 = writer.append(&serde_json::json!({"n": 1})).unwrap();
+        assert!(e1.checkpoint_sig.is_some());
+        let e2 = writer.append(&serde_json::json!({"n": 2})).unwrap();
+        assert!(
+            e2.checkpoint_sig.is_some(),
+            "FullEvent writer must sign every entry"
+        );
+
+        let forged = ChainedAuditEntry::from_parts(
+            3,
+            e2.chain_id.clone(),
+            e2.entry_hash.clone(),
+            unix_timestamp_string(),
+            serde_json::json!({"n": 3, "forged": true}),
+            None,
+        );
+        {
+            let state = writer.state.lock().unwrap();
+            assert!(!continues_chain(&state, std::slice::from_ref(&forged)));
+        }
+        drop(writer);
+
+        let line = format!("{}\n", serde_json::to_string(&forged).unwrap());
+        append_raw_bytes(&path, line.as_bytes()).unwrap();
+        assert!(
+            AuditChainWriter::new(&path, 100, signing).is_err(),
+            "load_state must refuse to adopt or re-tip unsigned FullEvent suffix"
+        );
+    }
+
+    #[test]
+    fn w7_4_unknown_fields_and_duplicate_keys_fail_chain_verification() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("strict-parse.jsonl");
+        let signing = key(47);
+        let public = signing.verifying_key().to_bytes();
+
+        let writer = AuditChainWriter::new(&path, 10, signing).unwrap();
+        writer
+            .append(&serde_json::json!({"tool_name": "safe"}))
+            .unwrap();
+        drop(writer);
+
+        let original = fs::read_to_string(&path).unwrap();
+        let unknown_line = original.trim_end().strip_suffix('}').unwrap().to_string()
+            + r#","extra_uncommitted":1}"#
+            + "\n";
+        crate::sensitive_file::write_sensitive_file_sync(&path, unknown_line.as_bytes()).unwrap();
+        assert!(
+            !ChainVerifier::verify(&path, &public).valid,
+            "unknown top-level field must fail chain verification"
+        );
+
+        let dup_line = original.replace(
+            r#""tool_name":"safe""#,
+            r#""tool_name":"evil","tool_name":"safe""#,
+        );
+        assert_ne!(dup_line, original);
+        crate::sensitive_file::write_sensitive_file_sync(&path, dup_line.as_bytes()).unwrap();
+        assert!(
+            !ChainVerifier::verify(&path, &public).valid,
+            "duplicate key inside event must fail chain verification"
         );
     }
 }

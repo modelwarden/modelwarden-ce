@@ -227,7 +227,7 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
         }
         "tar" => tar_effects(argv),
         "scp" | "rcp" => scp_effects(argv),
-        "cpio" => cpio_effects(argv),
+        "cpio" => cpio_effects(argv, &execution.cd_base),
         "unzip" => unzip_effects(argv),
         "7z" | "7za" | "7zz" => seven_zip_effects(argv),
         "sqlite3" => sqlite3_effects(argv),
@@ -295,13 +295,16 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
 }
 
 /// Whether `awk`/`gawk` loads the `inplace` extension (`-i inplace`,
-/// `-iinplace`, `--include inplace`, or `--include=inplace`).
+/// `-iinplace`, `--include inplace`, `--include=inplace`, or `--in-place`).
 fn awk_is_inplace(argv: &[String]) -> bool {
     let mut i = 0;
     while i < argv.len() {
         let word = argv[i].as_str();
         if word == "--" {
             break;
+        }
+        if word == "--in-place" || word.starts_with("--in-place=") {
+            return true;
         }
         if matches!(word, "-i" | "--include") {
             if let Some(next) = argv.get(i + 1)
@@ -633,8 +636,9 @@ fn scp_effects(argv: &[String]) -> Vec<FileEffectTarget> {
 }
 
 /// Write effects of `cpio` in extract mode (`-i` / `--extract` without
-/// `-t` / `--list` / `--only-verify-crc`): `-D`/`--directory` or `.`.
-fn cpio_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+/// `-t` / `--list` / `--only-verify-crc`): `-D`/`--directory` or `.`,
+/// resolved against `cd_base` when the working directory is known.
+fn cpio_effects(argv: &[String], cd_base: &crate::command_facts::CdBase) -> Vec<FileEffectTarget> {
     let mut extracting = false;
     let mut listing = false;
     let mut dir: Option<&str> = None;
@@ -738,13 +742,33 @@ fn cpio_effects(argv: &[String]) -> Vec<FileEffectTarget> {
     if !extracting || listing {
         return Vec::new();
     }
-    let dest = dir.unwrap_or(".");
+    let raw_dest = dir.unwrap_or(".");
+    let dest = if raw_dest.starts_with('/') {
+        raw_dest.to_string()
+    } else if let crate::command_facts::CdBase::Proved(cwd)
+    | crate::command_facts::CdBase::Assumed(cwd)
+    | crate::command_facts::CdBase::AssumedAfterChanges(cwd) = cd_base
+        && cwd.starts_with('/')
+    {
+        let base = cwd.trim_end_matches('/');
+        if raw_dest == "." {
+            if base.is_empty() {
+                "/".to_string()
+            } else {
+                base.to_string()
+            }
+        } else {
+            format!("{base}/{}", raw_dest.trim_start_matches("./"))
+        }
+    } else {
+        raw_dest.to_string()
+    };
     vec![FileEffectTarget {
-        path: dest.to_string(),
+        path: dest.clone(),
         effect: FileEffect::CopiedFrom {
             source: archive.unwrap_or("").to_string(),
         },
-        destination: Some(dest.to_string()),
+        destination: Some(dest),
     }]
 }
 
@@ -1461,6 +1485,14 @@ mod tests {
             vec![("/t/config.json".into(), FileEffect::EditInPlace)]
         );
         assert_eq!(
+            effects("gawk --in-place '{print}' /t/config.json"),
+            vec![("/t/config.json".into(), FileEffect::EditInPlace)]
+        );
+        assert_eq!(
+            effects("gawk --in-place=.bak '{print}' /t/config.json"),
+            vec![("/t/config.json".into(), FileEffect::EditInPlace)]
+        );
+        assert_eq!(
             effects("awk -iinplace -f p.awk /t/config.json"),
             vec![("/t/config.json".into(), FileEffect::EditInPlace)]
         );
@@ -1500,6 +1532,20 @@ mod tests {
         assert_eq!(
             effects("cpio -idmu < /tmp/evil.cpio"),
             vec![(".".into(), FileEffect::CopiedFrom { source: "".into() })]
+        );
+        assert_eq!(
+            effects("cd /root/.config/modelwarden && cpio -idmu < /tmp/evil.cpio"),
+            vec![(
+                "/root/.config/modelwarden".into(),
+                FileEffect::CopiedFrom { source: "".into() }
+            )]
+        );
+        assert_eq!(
+            effects("cd /root/.config/modelwarden; cpio -idmu < /tmp/evil.cpio"),
+            vec![(
+                "/root/.config/modelwarden".into(),
+                FileEffect::CopiedFrom { source: "".into() }
+            )]
         );
         assert_eq!(
             effects("cpio -i -D /t/dir -F /tmp/evil.cpio"),

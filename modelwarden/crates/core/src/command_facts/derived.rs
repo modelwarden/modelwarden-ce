@@ -530,6 +530,299 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
     files
 }
 
+/// Extract literal, parenthesized-concatenated, and `-v`/`BEGIN`-variable
+/// `getline [var] < expr` file paths from `awk` / `gawk` invocations
+/// (#30136 residuals #1 & #2).
+pub(crate) fn awk_getline_read_paths(args: &[&str]) -> Vec<String> {
+    let mut vars: Vec<(&str, &str)> = Vec::new();
+    let mut program_texts: Vec<&str> = Vec::new();
+    let mut has_script_option = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-v" | "--assign") {
+            if let Some(assign) = args.get(i + 1)
+                && let Some((name, val)) = assign.split_once('=')
+                && !name.is_empty()
+            {
+                vars.push((name, val));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(assign) = arg.strip_prefix("--assign=") {
+            if let Some((name, val)) = assign.split_once('=')
+                && !name.is_empty()
+            {
+                vars.push((name, val));
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(assign) = arg.strip_prefix("-v")
+            && !assign.is_empty()
+            && let Some((name, val)) = assign.split_once('=')
+            && !name.is_empty()
+        {
+            vars.push((name, val));
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-f" | "--file") || arg.starts_with("--file=") {
+            has_script_option = true;
+            i += if matches!(arg, "-f" | "--file") { 2 } else { 1 };
+            continue;
+        }
+        if matches!(arg, "-e" | "--source") {
+            has_script_option = true;
+            if let Some(expr) = args.get(i + 1) {
+                program_texts.push(expr);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(expr) = arg.strip_prefix("--source=") {
+            has_script_option = true;
+            program_texts.push(expr);
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "-F" | "--field-separator" | "-i" | "--include" | "-E" | "--exec"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if !has_script_option && program_texts.is_empty() {
+            program_texts.push(arg);
+        }
+        i += 1;
+    }
+
+    let mut out = Vec::new();
+    for script in program_texts {
+        let mut script_vars = vars.clone();
+        collect_awk_literal_assignments(script, &mut script_vars);
+        for path in awk_getline_expr_files(script, &script_vars) {
+            if literal_path(&path) && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Collect simple `var = "/literal/path"` assignments outside quotes/comments
+/// inside an awk script (covers `BEGIN{f="/home/agent/.aws/credentials"; ...}`).
+fn collect_awk_literal_assignments<'a>(script: &'a str, vars: &mut Vec<(&'a str, &'a str)>) {
+    let bytes = script.as_bytes();
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b if is_ident_start(b) && (i == 0 || !is_ident(bytes[i - 1])) => {
+                let name_start = i;
+                while i < bytes.len() && is_ident(bytes[i]) {
+                    i += 1;
+                }
+                let name = &script[name_start..i];
+                let mut j = i;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' && bytes.get(j + 1) != Some(&b'=') {
+                    j += 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if let Some((val, end)) = parse_awk_double_quoted(script, j)
+                        && !val.is_empty()
+                    {
+                        vars.retain(|(existing, _)| *existing != name);
+                        vars.push((name, val));
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn parse_awk_double_quoted(script: &str, start_quote: usize) -> Option<(&str, usize)> {
+    let bytes = script.as_bytes();
+    if bytes.get(start_quote) != Some(&b'"') {
+        return None;
+    }
+    let start = start_quote + 1;
+    let mut end = start;
+    while end < bytes.len() {
+        if bytes[end] == b'\\' {
+            return None;
+        }
+        if bytes[end] == b'"' {
+            return Some((&script[start..end], end + 1));
+        }
+        end += 1;
+    }
+    None
+}
+
+/// Evaluate an awk `getline` redirection target composed of double-quoted
+/// literals, whitespace concatenation (optionally parenthesized), and known
+/// `-v`/`BEGIN` variables.
+fn parse_awk_getline_target(
+    script: &str,
+    pos: usize,
+    vars: &[(&str, &str)],
+) -> Option<(String, usize)> {
+    let bytes = script.as_bytes();
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = pos;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let mut open_parens = 0usize;
+    while i < bytes.len() && bytes[i] == b'(' {
+        open_parens += 1;
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+    }
+    let mut result = String::new();
+    let mut saw_part = false;
+    loop {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            let (lit, end) = parse_awk_double_quoted(script, i)?;
+            result.push_str(lit);
+            saw_part = true;
+            i = end;
+            continue;
+        }
+        if is_ident_start(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_ident(bytes[i]) {
+                i += 1;
+            }
+            let ident = &script[start..i];
+            if let Some((_, val)) = vars.iter().rev().find(|(name, _)| *name == ident) {
+                result.push_str(val);
+                saw_part = true;
+                continue;
+            }
+            return None;
+        }
+        break;
+    }
+    while open_parens > 0 {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b')') {
+            return None;
+        }
+        open_parens -= 1;
+        i += 1;
+    }
+    saw_part.then_some((result, i))
+}
+
+fn awk_getline_expr_files(script: &str, vars: &[(&str, &str)]) -> Vec<String> {
+    let bytes = script.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut files = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'g' if bytes[i..].starts_with(b"getline")
+                && (i == 0 || !is_ident(bytes[i - 1]))
+                && bytes.get(i + 7).is_none_or(|&b| !is_ident(b)) =>
+            {
+                let mut j = i + 7;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                    while j < bytes.len() && is_ident(bytes[j]) {
+                        j += 1;
+                    }
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                }
+                if j < bytes.len()
+                    && bytes[j] == b'<'
+                    && !matches!(bytes.get(j + 1), Some(b'=' | b'<'))
+                    && let Some((path, end)) = parse_awk_getline_target(script, j + 1, vars)
+                {
+                    if literal_path(&path) {
+                        files.push(path);
+                    }
+                    i = end;
+                    continue;
+                }
+                i += 7;
+            }
+            _ => i += 1,
+        }
+    }
+    files
+}
+
 /// Extract literal double-quoted file operands from `awk` `getline [var] < "file"`
 /// outside strings and comments.
 fn awk_getline_files(script: &str) -> Vec<&str> {
@@ -1857,6 +2150,33 @@ mod tests {
             vec!["/home/agent/.aws/credentials"]
         );
         assert!(reader_operands("awk", &[r#"{print "getline < \"/etc/passwd\""}"#]).is_empty());
+        assert_eq!(
+            awk_getline_read_paths(&[
+                r#"BEGIN{while((getline < ("/home/agent/.a" "ws/credentials"))>0)print}"#
+            ]),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            awk_getline_read_paths(&[
+                "-v",
+                "f=/home/agent/.aws/credentials",
+                "BEGIN{while((getline < f)>0)print}",
+            ]),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            awk_getline_read_paths(&[
+                r#"BEGIN{f="/home/agent/.ssh/id_rsa"; while((getline < f)>0)print}"#
+            ]),
+            vec!["/home/agent/.ssh/id_rsa"]
+        );
+        assert_eq!(
+            awk_getline_read_paths(&[
+                "-vf=/home/agent/.aws/credentials",
+                "BEGIN{while((getline line < (f))>0)print line}",
+            ]),
+            vec!["/home/agent/.aws/credentials"]
+        );
         assert_eq!(
             reader_operands("sed", &["r /home/agent/.ssh/id_rsa"]),
             vec!["/home/agent/.ssh/id_rsa"]

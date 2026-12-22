@@ -4538,7 +4538,12 @@ async fn provider_buffered_body_with_file_lease(
                         client_identity.as_deref(),
                     );
                     context.client_context = client_context.clone();
-                    if approvals_runtime.approval_admitted()
+                    let held_plan =
+                        crate::approvals::HeldCallPlan::new(&config.approvals, &approval_scope);
+                    // W7-17: honor `held_plan.retry_takes_grant` before
+                    // consuming any approval grant, matching streaming retry.
+                    if held_plan.retry_takes_grant
+                        && approvals_runtime.approval_admitted()
                         && approvals_runtime.registry.take_pre_approval_for(
                             session_id,
                             call_digest,
@@ -4568,8 +4573,6 @@ async fn provider_buffered_body_with_file_lease(
                             &config.redact_keys,
                             "Flagged; requires operator confirmation",
                         );
-                    let held_plan =
-                        crate::approvals::HeldCallPlan::new(&config.approvals, &approval_scope);
                     let want_buffered_hold =
                         config.approvals.buffered_hold_enabled && held_plan.parks_stream;
                     let effective_ttl = if want_buffered_hold {
@@ -7649,12 +7652,16 @@ pub(crate) fn valid_native_session_id(value: &serde_json::Value) -> Option<&str>
 }
 
 fn valid_native_session_str(value: &str) -> Option<&str> {
+    // S-1 / B-2 / C-1: enforce bounded ASCII safe charset (`[A-Za-z0-9_.:-]`)
+    // and reject traversal (`..`), slashes, percent-encoding, control, and
+    // whitespace characters across all session headers and client metadata.
     if value.is_empty()
         || !value.is_ascii()
         || value.len() > MAX_NATIVE_SESSION_ID_BYTES
-        || value
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        || value.contains("..")
+        || value.bytes().any(|byte| {
+            !(byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+        })
     {
         return None;
     }
@@ -7765,7 +7772,7 @@ fn session_identity_from_headers(
         if let Some(session_id) = headers
             .get(name)
             .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty())
+            .and_then(valid_native_session_str)
         {
             return SessionScope {
                 session_id: session_id.to_owned(),
@@ -15974,5 +15981,45 @@ mod legacy_function_call_tests {
             pending[0].judge_reasoning
         );
         assert!(pending[0].judge_reasoning.contains("<redacted>"));
+    }
+}
+
+#[cfg(test)]
+mod session_header_validation_tests {
+    use super::{
+        MAX_NATIVE_SESSION_ID_BYTES, session_identity_from_headers, valid_native_session_str,
+    };
+    use axum::http::HeaderMap;
+    use serde_json::json;
+
+    #[test]
+    fn session_headers_reject_oversized_traversal_and_unsafe_chars() {
+        let oversized = "a".repeat(MAX_NATIVE_SESSION_ID_BYTES + 1);
+        for bad in [
+            "",
+            "../../etc/passwd",
+            "sess%00evil",
+            "sess with space",
+            "sess/slash",
+            "sess\\back",
+            oversized.as_str(),
+        ] {
+            assert!(
+                valid_native_session_str(bad).is_none(),
+                "expected reject: {bad:?}"
+            );
+            let mut headers = HeaderMap::new();
+            if let Ok(val) = bad.parse() {
+                headers.insert("x-session-id", val);
+            }
+            let scope = session_identity_from_headers(&headers, "gpt-5", &json!({}));
+            assert!(!scope.is_explicit, "unsafe header accepted: {bad:?}");
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-modelwarden-session", "sess-ok_1.2:a".parse().unwrap());
+        let scope = session_identity_from_headers(&headers, "gpt-5", &json!({}));
+        assert!(scope.is_explicit);
+        assert_eq!(scope.session_id, "sess-ok_1.2:a");
     }
 }

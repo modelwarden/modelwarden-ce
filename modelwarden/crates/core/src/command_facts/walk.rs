@@ -1847,6 +1847,30 @@ impl Walker {
                 &context_at(hop.index),
             );
         }
+        // B1-F5: `Rule::Find` turns `-exec`/`-execdir`/`-ok`/`-okdir` into a
+        // wrapper hop whose payload is the child command (`cat {} +`), so
+        // `find` itself never reaches `derive_from_program`. Extract read
+        // targets from `find`'s roots and `-name`/`-path` predicates here.
+        if let Some(hop) = resolution.hops.iter().find(|hop| hop.wrapper == "find") {
+            let ctx = context_at(hop.index);
+            let args = &words[hop.index + 1..];
+            let resolved: Vec<Option<String>> = args
+                .iter()
+                .map(|arg| {
+                    (!literal(arg) && this_shells_variables(&ctx))
+                        .then(|| self.resolved_operand(arg))
+                        .flatten()
+                })
+                .collect();
+            let read_values: Vec<&str> = args
+                .iter()
+                .zip(&resolved)
+                .map(|(word, path)| path.as_deref().unwrap_or(word.value.as_str()))
+                .collect();
+            for file in derived::find_exec_read_paths(&read_values) {
+                self.derived.file_read(&file);
+            }
+        }
         let invalidates_non_path_roles = child_invalidated_roles
             || resolution
                 .hops
@@ -2485,6 +2509,11 @@ impl Walker {
             .collect();
         for file in derived::reader_operands(&program, &read_values) {
             self.derived.file_read(file);
+        }
+        if matches!(program.as_str(), "awk" | "gawk" | "mawk" | "nawk") {
+            for file in derived::awk_getline_read_paths(&read_values) {
+                self.derived.file_read(&file);
+            }
         }
         if program == "find" {
             for file in derived::find_exec_read_paths(&read_values) {

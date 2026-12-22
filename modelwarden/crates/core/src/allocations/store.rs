@@ -1141,13 +1141,26 @@ fn validate_learning_input(input: &AllocationLearningInput<'_>) -> Result<(), Al
                 || scope.trim() != scope
                 || scope.chars().any(char::is_control)
         })
-        || input.header_session_id.is_some_and(|session| {
-            session.is_empty() || session.len() > 4096 || session.chars().any(char::is_control)
-        })
+        || input
+            .header_session_id
+            .is_some_and(|session| !valid_allocation_header_session(session))
     {
         return Err(AllocationError::InvalidEntry);
     }
     Ok(())
+}
+
+/// Strict validation matching proxy session-header intake (`S-1` / `C-1`):
+/// ASCII-only, bounded to 256 bytes, `[A-Za-z0-9_.:-]`, no `..`, no control or
+/// whitespace characters, and no path separators or percent-encoding.
+fn valid_allocation_header_session(session: &str) -> bool {
+    !session.is_empty()
+        && session.len() <= 256
+        && session.is_ascii()
+        && !session.contains("..")
+        && session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
 fn allocation_id(
@@ -2173,5 +2186,27 @@ mod tests {
             );
             assert_eq!(store.snapshot(), before);
         }
+    }
+
+    #[test]
+    fn learning_rejects_oversized_or_traversal_session_headers() {
+        let oversized = "s".repeat(257);
+        for bad in [
+            "",
+            "../../etc/passwd",
+            "sess%00evil",
+            "sess with space",
+            "sess/slash",
+            "sess\nline",
+            oversized.as_str(),
+        ] {
+            let input = atomic_learning_input(bad);
+            assert_eq!(
+                validate_learning_input(&input),
+                Err(AllocationError::InvalidEntry),
+                "expected invalid header_session_id for {bad:?}"
+            );
+        }
+        assert!(validate_learning_input(&atomic_learning_input("sess-ok_1.2:a")).is_ok());
     }
 }

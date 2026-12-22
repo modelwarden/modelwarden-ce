@@ -20,6 +20,7 @@ struct CallRecord {
 struct SessionState {
     history: Vec<CallRecord>,
     last_seen: Option<Instant>,
+    is_conversation_scope: bool,
 }
 
 /// Per-session circuit breaker that hard-blocks repeated same-tool+args
@@ -68,9 +69,11 @@ impl CircuitBreaker {
         let state = self.sessions.entry(session_id.to_string()).or_default();
         state.last_seen = Some(now);
 
-        state
-            .history
-            .retain(|r| now.duration_since(r.timestamp) < Duration::from_secs(30));
+        if !state.is_conversation_scope {
+            state
+                .history
+                .retain(|r| now.duration_since(r.timestamp) < Duration::from_secs(30));
+        }
 
         let consecutive: u32 = state
             .history
@@ -104,13 +107,14 @@ impl CircuitBreaker {
     /// assistant tool calls (Reviewer 2026-10-31, contract #4308/#4318). They
     /// count toward the next check exactly like calls this breaker saw, so
     /// only identical calls with no other call between them form a run.
-    /// A request's history carries no times, so seeds are stamped now: unlike
-    /// a session's own calls, they do not age out of the 30 s window.
+    /// A request's history carries no times, so conversation-scope seeds do
+    /// not age out of the 30 s window used only for header-identified sessions.
     pub fn seed(&mut self, session_id: &str, calls: &[(String, u64)]) {
         let now = Instant::now();
         self.gc_idle_sessions(now);
         let state = self.sessions.entry(session_id.to_string()).or_default();
         state.last_seen = Some(now);
+        state.is_conversation_scope = true;
         state
             .history
             .extend(calls.iter().map(|(tool_name, args_hash)| CallRecord {
@@ -259,5 +263,18 @@ mod tests {
         assert!(!cb.check("idle", "echo", 2));
         assert!(!cb.check("idle", "echo", 2));
         assert!(cb.check("idle", "echo", 2));
+    }
+
+    #[test]
+    fn conversation_scope_history_does_not_expire_after_30s() {
+        let mut cb = CircuitBreaker::new(2);
+        cb.seed("conv", &[("rm".into(), 1)]);
+        // Age recorded history past 30s (but inside 300s idle window).
+        let old = Instant::now() - Duration::from_secs(45);
+        for rec in &mut cb.sessions.get_mut("conv").unwrap().history {
+            rec.timestamp = old;
+        }
+        assert!(!cb.check("conv", "rm", 1));
+        assert!(cb.check("conv", "rm", 1));
     }
 }

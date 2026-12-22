@@ -280,6 +280,36 @@ pub struct AuditDayFile {
     stats: Cell<DayReadStats>,
 }
 
+/// Open an audit day file without following symlinks or blocking on FIFOs/devices (A-1).
+fn open_regular_non_symlink_readonly(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "audit day file is not a regular file",
+            ));
+        }
+        File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "audit day file is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 impl AuditDayFile {
     /// Open a day by its logical name: the plain file when it exists, else
     /// the compressed file; `None` when neither exists. A plain file that
@@ -361,7 +391,7 @@ impl AuditDayFile {
                 path,
                 ProtectedFileAccess::ReadOnly,
             )?),
-            OpenMode::Plain => Handle::Plain(File::open(path)?),
+            OpenMode::Plain => Handle::Plain(open_regular_non_symlink_readonly(path)?),
         })
     }
 

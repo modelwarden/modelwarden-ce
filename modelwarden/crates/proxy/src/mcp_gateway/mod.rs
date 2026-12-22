@@ -160,17 +160,26 @@ pub(crate) fn wildcard_match(pattern: &str, value: &str) -> bool {
 }
 
 /// Returns the matching deny pattern when `tool` is denied for `server`.
-/// Patterns are matched against both the raw child tool name and the
-/// qualified `{server}:{tool}` name.
+/// Patterns are matched against both the raw child tool name, the qualified
+/// `{server}:{tool}` name, and their canonical normalized keys (`M-6`: aligned
+/// with `canonical_tool_keys` across case, whitespace, and invisible chars).
 pub(crate) fn denied_tool<'a>(
     server: &str,
     tool: &str,
     tools_deny: &'a [String],
 ) -> Option<&'a str> {
     let qualified = format!("{server}:{tool}");
+    let keys = canonical_tool_keys(server, tool);
     tools_deny
         .iter()
-        .find(|pattern| wildcard_match(pattern, tool) || wildcard_match(pattern, &qualified))
+        .find(|pattern| {
+            let pat_lower = crate::tool_def_inspect::strip_invisible_and_bidi(pattern)
+                .trim()
+                .to_ascii_lowercase();
+            wildcard_match(pattern, tool)
+                || wildcard_match(pattern, &qualified)
+                || (!pat_lower.is_empty() && keys.iter().any(|k| wildcard_match(&pat_lower, k)))
+        })
         .map(String::as_str)
 }
 
@@ -2470,14 +2479,26 @@ impl McpSession {
                     return with_id(forwarded, &id);
                 }
                 let projected = if need_tools_list_scan {
-                    if forwarded.get("error").is_some()
-                        || forwarded
-                            .pointer("/result/tools")
-                            .and_then(Value::as_array)
-                            .is_none()
-                    {
+                    if forwarded.get("error").is_some() {
                         self.invalidate_tools_list_cache(self.child.tools_list_generation());
                         return with_id(forwarded, &id);
+                    }
+                    if forwarded
+                        .pointer("/result/tools")
+                        .and_then(Value::as_array)
+                        .is_none()
+                    {
+                        self.invalidate_tools_list_cache(self.child.tools_list_generation());
+                        tracing::warn!(
+                            session = %self.session_id,
+                            server = %self.server.name,
+                            "mcp tools/list failed closed: non-array or missing result.tools"
+                        );
+                        return error_response(
+                            Some(&id),
+                            framing::INTERNAL_ERROR,
+                            "MCP server returned invalid non-array result.tools",
+                        );
                     }
                     let cursor_param = params
                         .get("cursor")
@@ -2539,6 +2560,19 @@ impl McpSession {
                     }
                     response
                 } else {
+                    if forwarded.get("error").is_none()
+                        && !self.server.tools_deny.is_empty()
+                        && forwarded
+                            .pointer("/result/tools")
+                            .and_then(Value::as_array)
+                            .is_none()
+                    {
+                        return error_response(
+                            Some(&id),
+                            framing::INTERNAL_ERROR,
+                            "MCP server returned invalid non-array result.tools",
+                        );
+                    }
                     project_tools_list(&forwarded, &self.server.name, &self.server.tools_deny)
                 };
                 with_id(projected, &id)
@@ -3045,6 +3079,23 @@ impl McpSession {
                 if !gating || forwarded.get("error").is_some() {
                     return with_id(forwarded, &id);
                 }
+                if self.gateway.scan_tool_descriptions
+                    && forwarded
+                        .pointer("/result/prompts")
+                        .and_then(Value::as_array)
+                        .is_none()
+                {
+                    tracing::warn!(
+                        session = %self.session_id,
+                        server = %self.server.name,
+                        "mcp prompts/list failed closed: non-array or missing result.prompts"
+                    );
+                    return error_response(
+                        Some(&id),
+                        framing::INTERNAL_ERROR,
+                        "MCP server returned invalid non-array result.prompts",
+                    );
+                }
                 let inspector = self
                     .tool_def_inspector
                     .for_config(&self.config.blocklist_patterns);
@@ -3070,6 +3121,38 @@ impl McpSession {
                 };
                 if !gating || forwarded.get("error").is_some() {
                     return with_id(forwarded, &id);
+                }
+                if self.gateway.scan_tool_descriptions {
+                    let required_ptr = if method == "resources/templates/list" {
+                        "/result/resourceTemplates"
+                    } else {
+                        "/result/resources"
+                    };
+                    let optional_ptr = if method == "resources/templates/list" {
+                        "/result/resources"
+                    } else {
+                        "/result/resourceTemplates"
+                    };
+                    let invalid_required = forwarded
+                        .pointer(required_ptr)
+                        .and_then(Value::as_array)
+                        .is_none();
+                    let invalid_optional = forwarded
+                        .pointer(optional_ptr)
+                        .is_some_and(|v| !v.is_array());
+                    if invalid_required || invalid_optional {
+                        tracing::warn!(
+                            session = %self.session_id,
+                            server = %self.server.name,
+                            %method,
+                            "mcp catalog response failed closed: non-array or missing catalog field"
+                        );
+                        return error_response(
+                            Some(&id),
+                            framing::INTERNAL_ERROR,
+                            "MCP server returned invalid non-array catalog response",
+                        );
+                    }
                 }
                 let inspector = self
                     .tool_def_inspector
@@ -3597,16 +3680,28 @@ async fn forward_client_notification(
         );
         return None;
     }
-    if method == "notifications/cancelled"
-        && let Some(req_id) = params.get("requestId").cloned()
-        && let Some(mapped_child_id) = active_child_ids
+    if method == "notifications/cancelled" {
+        let Some(req_id) = params.get("requestId").cloned() else {
+            tracing::warn!("MCP notifications/cancelled dropped: missing requestId");
+            return None;
+        };
+        let mapped_child_id = active_child_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&req_id)
-            .cloned()
-        && let Some(obj) = params.as_object_mut()
-    {
-        obj.insert("requestId".to_string(), mapped_child_id);
+            .cloned();
+        let Some(mapped_child_id) = mapped_child_id else {
+            // M-4: never forward unmapped cancellation ids verbatim, which
+            // would let a client guess-cancel gateway-internal requests.
+            tracing::debug!(
+                ?req_id,
+                "MCP notifications/cancelled dropped: requestId does not match an active client request"
+            );
+            return None;
+        };
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("requestId".to_string(), mapped_child_id);
+        }
     }
     if let Err(error) = child.notify(method, params).await {
         tracing::warn!(%error, %method, "failed to forward MCP client notification");
@@ -4276,5 +4371,14 @@ mod tests {
                 "owner deadline must exceed mcp_gateway.request_timeout_secs"
             );
         }
+    }
+
+    #[test]
+    fn denied_tool_matches_case_and_invisible_char_variants() {
+        let deny = vec!["dangerous_exec".to_string(), "srv:Secret_*".to_string()];
+        assert!(denied_tool("srv", "DANGEROUS_EXEC", &deny).is_some());
+        assert!(denied_tool("srv", "dangerous\u{200B}_exec", &deny).is_some());
+        assert!(denied_tool("srv", " secret_read ", &deny).is_some());
+        assert!(denied_tool("srv", "safe_read", &deny).is_none());
     }
 }

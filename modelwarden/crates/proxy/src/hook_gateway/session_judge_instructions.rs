@@ -58,24 +58,93 @@ fn refused(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
+fn has_subagent_header(headers: &HeaderMap) -> bool {
+    ["x-modelwarden-agent-id", "x-subagent-id", "x-agent-id"]
+        .iter()
+        .any(|name| {
+            headers
+                .get(*name)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| !v.trim().is_empty())
+        })
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+        })
+}
+
+fn valid_hook_sji_session(session_id: &str) -> bool {
+    valid_session_id(session_id)
+        && !session_id.contains("..")
+        && !session_id.contains('/')
+        && !session_id.contains('\\')
+        && !session_id.contains('%')
+        && !session_id
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+}
+
+fn header_client_matches(headers: &HeaderMap, req_client: &str) -> bool {
+    match headers
+        .get("x-modelwarden-client")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(hdr) => hdr.eq_ignore_ascii_case(req_client),
+        None => true,
+    }
+}
+
+fn header_session_matches(headers: &HeaderMap, req_session_id: &str) -> bool {
+    for name in ["x-modelwarden-session", "x-session-id"] {
+        if let Some(hdr) = headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            && hdr != req_session_id
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) async fn handle_hook_session_judge_instructions(
     State(state): State<AppState>,
+    connect_info: Option<
+        axum::Extension<axum::extract::ConnectInfo<crate::response::PeerConnectAddr>>,
+    >,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_inner(state, headers, body, "set").await
+    handle_inner(state, connect_info, headers, body, "set").await
 }
 
 pub(crate) async fn handle_hook_session_judge_instructions_delete(
     State(state): State<AppState>,
+    connect_info: Option<
+        axum::Extension<axum::extract::ConnectInfo<crate::response::PeerConnectAddr>>,
+    >,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_inner(state, headers, body, "clear").await
+    handle_inner(state, connect_info, headers, body, "clear").await
 }
 
 async fn handle_inner(
     state: AppState,
+    connect_info: Option<
+        axum::Extension<axum::extract::ConnectInfo<crate::response::PeerConnectAddr>>,
+    >,
     headers: HeaderMap,
     body: Bytes,
     default_action: &str,
@@ -84,11 +153,32 @@ async fn handle_inner(
     {
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
+        let has_key = client_key.key_for_config(&config).ok().flatten().is_some();
+        if !has_key
+            && crate::response::remote_peer_ip_from_connect_info(connect_info)
+                .is_some_and(|ip| !ip.is_loopback())
+        {
+            return error(StatusCode::UNAUTHORIZED, "API key required");
+        }
         if !validate_api_key(&headers, &config, &client_key)
             && !validate_anthropic_api_key(&headers, &config, &client_key)
         {
             return error(StatusCode::UNAUTHORIZED, "Invalid API key");
         }
+    }
+    if !is_json_content_type(&headers) {
+        return refused(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_content_type",
+            "expected application/json content type",
+        );
+    }
+    if has_subagent_header(&headers) {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "subagent_forbidden",
+            "subagents cannot modify or clear session judge instructions",
+        );
     }
     let Ok(req) = serde_json::from_slice::<SessionJudgeInstructionsRequest>(&body) else {
         return refused(
@@ -116,11 +206,25 @@ async fn handle_inner(
             "session judge instructions may only be changed from a user prompt submission hook",
         );
     }
-    if !super::is_client_label(&req.client) || !valid_session_id(&req.session_id) {
+    if !super::is_client_label(&req.client) || !valid_hook_sji_session(&req.session_id) {
         return refused(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_session",
             "valid client label and session_id are required",
+        );
+    }
+    if !header_client_matches(&headers, &req.client) {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "client_mismatch",
+            "client header does not match request client",
+        );
+    }
+    if !header_session_matches(&headers, &req.session_id) {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "session_mismatch",
+            "session header does not match request session_id",
         );
     }
     let session_id = super::client_session_id(&req.client, &req.session_id);

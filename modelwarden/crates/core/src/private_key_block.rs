@@ -60,6 +60,79 @@ fn has_private_key_marker(text: &str) -> bool {
     text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY BLOCK-----")
 }
 
+/// True when `text` has a `-----BEGIN ... PRIVATE KEY-----` marker with no
+/// closing `END` marker after it in the same string.
+pub fn has_unclosed_pem_begin(text: &str) -> bool {
+    if !has_private_key_marker(text) {
+        return false;
+    }
+    let Some(begin) = BEGIN_RE.find(text) else {
+        return false;
+    };
+    !END_RE.is_match(&text[begin.end()..])
+}
+
+/// True when `text` contains a `-----END ... PRIVATE KEY-----` marker.
+pub fn is_pem_end_marker(text: &str) -> bool {
+    has_private_key_marker(text) && END_RE.is_match(text)
+}
+
+/// True when a standalone array element is a strict RFC 1421 PEM header or
+/// strict base64 body line (never matches Unix paths or shell commands).
+pub fn is_pem_body_fragment(text: &str, after_valid_line: bool) -> bool {
+    let trimmed = text.trim_matches([' ', '\t', '\r', '\n']);
+    !trimmed.is_empty()
+        && (HEADER_RE.is_match(trimmed) || is_strict_pem_base64_line(trimmed, after_valid_line))
+}
+
+/// Return indices of string elements in a sibling array slice that belong to a
+/// PEM private-key block split across array elements (R2-3). Non-PEM lines
+/// (such as shell commands) terminate the block and are never returned.
+pub fn pem_array_element_indices(items: &[Option<&str>]) -> Vec<usize> {
+    let mut mask = Vec::new();
+    let mut in_pem = false;
+    let mut seen_base64 = false;
+    for (idx, item) in items.iter().enumerate() {
+        let Some(text) = *item else {
+            // Skip primitive gaps (null/number/bool) without swallowing non-PEM strings.
+            continue;
+        };
+        if !in_pem {
+            if has_unclosed_pem_begin(text) {
+                in_pem = true;
+                seen_base64 = false;
+                mask.push(idx);
+            }
+            continue;
+        }
+        if is_pem_end_marker(text) {
+            mask.push(idx);
+            if has_unclosed_pem_begin(text) {
+                in_pem = true;
+                seen_base64 = false;
+            } else {
+                in_pem = false;
+                seen_base64 = false;
+            }
+            continue;
+        }
+        let trimmed = text.trim_matches([' ', '\t', '\r', '\n']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_pem_body_fragment(trimmed, seen_base64) {
+            if !HEADER_RE.is_match(trimmed) {
+                seen_base64 = true;
+            }
+            mask.push(idx);
+        } else {
+            in_pem = false;
+            seen_base64 = false;
+        }
+    }
+    mask
+}
+
 /// Match a raw (`\r?\n`) or JSON-escaped (`(?:\\r)?\\n`) line break starting
 /// at `pos` (after optional horizontal whitespace; `pos` always immediately
 /// follows a `BEGIN ...-----` marker so zero backslashes precede it). Returns
@@ -820,5 +893,21 @@ mod tests {
                 let _ = find_pem_spans(&text);
             }
         }
+    }
+
+    #[test]
+    fn pem_array_elements_masks_split_body_without_swallowing_commands() {
+        let dash = "-----";
+        let begin = format!("{dash}BEGIN PRIVATE KEY{dash}");
+        let end = format!("{dash}END PRIVATE KEY{dash}");
+        let body = "MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA";
+        let items = [Some(begin.as_str()), Some(body), Some(end.as_str())];
+        assert_eq!(pem_array_element_indices(&items), vec![0, 1, 2]);
+
+        let with_gap = [Some(begin.as_str()), None, Some(body), Some(end.as_str())];
+        assert_eq!(pem_array_element_indices(&with_gap), vec![0, 2, 3]);
+
+        let fake = [Some(begin.as_str()), Some("rm -rf /"), Some(end.as_str())];
+        assert_eq!(pem_array_element_indices(&fake), vec![0]);
     }
 }

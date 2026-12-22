@@ -1420,6 +1420,20 @@ impl RegistryInner {
     }
 }
 
+/// Validate an approval token before mirroring, storing, or embedding in URLs.
+/// Rejects empty or oversized tokens, whitespace, ASCII controls, URL/path
+/// delimiters (`/`, `?`, `#`, `\`), and parent-directory traversal (`..`).
+pub fn is_valid_approval_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 128
+        && !token.contains("..")
+        && !token.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'/' | b'?' | b'#' | b'\\')
+        })
+}
+
 /// Shared decision registry. Cheap to clone (`Arc` inside).
 #[derive(Clone)]
 pub struct DecisionRegistry {
@@ -1436,6 +1450,11 @@ pub struct DecisionRegistry {
     dashboard_port: std::sync::Arc<std::sync::atomic::AtomicU16>,
     /// The repeat floor, told about operator approvals and consumed grants.
     observer: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dyn ApprovalObserver>>>>,
+    /// Shared kill switch checked atomically inside approval resolution CAS so
+    /// decisions cannot beat the background sweep tick (W7-21).
+    kill_switch: std::sync::Arc<
+        std::sync::RwLock<Option<std::sync::Arc<crate::kill_switch::KillSwitchState>>>,
+    >,
     /// Non-blocking lifecycle broadcast for `approval_notifier` extensions.
     lifecycle_tx: tokio::sync::broadcast::Sender<ApprovalLifecycleEvent>,
 }
@@ -1540,6 +1559,7 @@ impl DecisionRegistry {
             clock: std::sync::Arc::new(unix_now),
             dashboard_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
             observer: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            kill_switch: std::sync::Arc::new(std::sync::RwLock::new(None)),
             lifecycle_tx,
         }
     }
@@ -1777,6 +1797,24 @@ impl DecisionRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Attach the shared kill switch so approving decisions atomically fail
+    /// closed to [`TerminalStatus::SweptKillSwitch`] while active.
+    pub fn attach_kill_switch(
+        &self,
+        kill_switch: std::sync::Arc<crate::kill_switch::KillSwitchState>,
+    ) {
+        *self.kill_switch.write().unwrap_or_else(|e| e.into_inner()) = Some(kill_switch);
+    }
+
+    /// Return `true` when an attached kill switch is active.
+    pub fn is_kill_switch_active(&self) -> bool {
+        self.kill_switch
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|ks| ks.is_active_blocking())
     }
 
     /// Set the dashboard port for approval-URL rendering (called once at
@@ -2440,7 +2478,9 @@ impl DecisionRegistry {
                 // before the TTL wheel runs. Preserve the automatic transition's source.
                 let (emitted_source, emitted_attribution) = if !matches!(
                     final_status,
-                    TerminalStatus::Expired | TerminalStatus::SweptAuthority
+                    TerminalStatus::Expired
+                        | TerminalStatus::SweptAuthority
+                        | TerminalStatus::SweptKillSwitch
                 ) {
                     event.decision_source = source.as_str().into();
                     if let Some(reason_text) = &cleaned_reason {
@@ -2714,26 +2754,50 @@ impl DecisionRegistry {
         class: HoldClass,
         tool_name: &str,
     ) {
+        self.grant_pre_approval_for_until(session_id, call_digest, class, tool_name, None);
+    }
+
+    /// Grant a consume-once pre-approval of `class` for `tool_name`, bounded by
+    /// the minimum of `expires_at` (when supplied) and `now + DEFAULT_DIRECT_GRANT_TTL_SECS`.
+    pub fn grant_pre_approval_for_until(
+        &self,
+        session_id: &str,
+        call_digest: CallDigest,
+        class: HoldClass,
+        tool_name: &str,
+        expires_at: Option<i64>,
+    ) {
+        let now = self.now();
+        let max_exp = now.saturating_add(DEFAULT_DIRECT_GRANT_TTL_SECS);
+        let bounded_exp = expires_at.map_or(max_exp, |exp| exp.min(max_exp));
+        if bounded_exp <= now {
+            return;
+        }
         let generation = self
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .authority_generation;
-        self.insert_pre_approval(
+        self.insert_grant(
             session_id,
             call_digest,
             class,
-            PreApprovalGrant {
-                tool_name: tool_name.to_string(),
-                pending_event_id: None,
+            Grant {
+                grant: PreApprovalGrant {
+                    tool_name: tool_name.to_string(),
+                    pending_event_id: None,
+                },
+                generation,
+                source: None,
+                expires_at: Some(bounded_exp),
             },
-            generation,
         );
     }
 
     /// Inserts only while `generation` is still current: an approval decided
     /// before an authority revocation never becomes a usable grant after it.
     /// Direct grants receive a bounded TTL ([`DEFAULT_DIRECT_GRANT_TTL_SECS`]).
+    #[allow(dead_code)]
     fn insert_pre_approval(
         &self,
         session_id: &str,
@@ -3310,9 +3374,16 @@ impl DecisionRegistry {
                         (want, resolution, approving)
                     };
                 // Decided last, so neither an operator approve nor an
-                // expiry-Allow can release an entry from an older licence
-                // authority generation (§10.7.1).
-                let (want, resolution) = if approving && entry.generation != current {
+                // expiry-Allow can release an entry while the kill switch is
+                // active (W7-21) or from an older licence authority generation (§10.7.1).
+                let (want, resolution) = if approving && self.is_kill_switch_active() {
+                    (
+                        TerminalStatus::SweptKillSwitch,
+                        ApprovalResolution::Denied {
+                            reason: "kill switch active".into(),
+                        },
+                    )
+                } else if approving && entry.generation != current {
                     (
                         TerminalStatus::SweptAuthority,
                         ApprovalResolution::Denied {
@@ -3338,7 +3409,9 @@ impl DecisionRegistry {
                 entry.resolved_at = Some(now);
                 if !matches!(
                     final_status,
-                    TerminalStatus::Expired | TerminalStatus::SweptAuthority
+                    TerminalStatus::Expired
+                        | TerminalStatus::SweptAuthority
+                        | TerminalStatus::SweptKillSwitch
                 ) {
                     entry.decision_source = operator_source;
                     entry.decision_attribution = attribution;
@@ -6364,3 +6437,64 @@ mod tests {
 #[cfg(test)]
 #[path = "approvals_floor_tests.rs"]
 mod floor_tests;
+
+#[cfg(test)]
+mod security_wave1c_tests {
+    use super::*;
+
+    #[test]
+    fn approval_token_validator_rejects_delimiters_and_traversal() {
+        for bad in [
+            "",
+            "a/b",
+            "a?b=1",
+            "a#frag",
+            "a\\b",
+            "..secret",
+            "a..b",
+            "has space",
+            "has\nnewline",
+            "has\x1bescape",
+        ] {
+            assert!(!is_valid_approval_token(bad), "expected reject for {bad:?}");
+        }
+        assert!(!is_valid_approval_token(&"x".repeat(129)));
+        assert!(is_valid_approval_token("tok_abc-123_XYZ"));
+    }
+
+    #[tokio::test]
+    async fn attached_kill_switch_blocks_approving_decision_atomically() {
+        let store = std::sync::Arc::new(InMemorySink {
+            store: std::sync::Arc::new(crate::audit::InMemoryAuditStore::new(100)),
+        });
+        let registry = DecisionRegistry::new(store, Duration::from_secs(60));
+        let ks = std::sync::Arc::new(crate::kill_switch::KillSwitchState::new(
+            &crate::config::KillSwitchConfig::default(),
+        ));
+        registry.attach_kill_switch(ks.clone());
+
+        let registered = registry.register(RegisterRequest {
+            session_id: "sess-ks-race".into(),
+            trace_id: None,
+            tool_name: "Bash".into(),
+            call_id: "call-ks-race".into(),
+            args_redacted: serde_json::json!({"command": "echo hi"}),
+            judge_reasoning: "needs approval".into(),
+            ttl_secs: 60,
+            expiry_action: crate::config::ExpiryAction::Deny,
+            want_hold: true,
+            max_concurrent_holds: 4,
+            call_digest: [7u8; 32],
+        });
+        ks.set_source(crate::kill_switch::KillSwitchSource::Dashboard, true)
+            .await;
+
+        let outcome = registry.desktop_decide(&registered.token, OperatorDecision::Approve);
+        assert_eq!(
+            outcome,
+            DecideOutcome::Resolved(TerminalStatus::SweptKillSwitch)
+        );
+        let resolution = registered.receiver.await.expect("receiver resolved");
+        assert!(matches!(resolution, ApprovalResolution::Denied { .. }));
+    }
+}

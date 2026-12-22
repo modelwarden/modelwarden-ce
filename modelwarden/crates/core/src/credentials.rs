@@ -137,6 +137,14 @@ pub fn dashboard_authentication_change_requires_dedicated_operation(
                 None => !drain.credential_refs.is_empty(),
             }
         })
+        || previous.logging.drains.iter().any(|old| {
+            !old.credential_refs.is_empty()
+                && !candidate
+                    .logging
+                    .drains
+                    .iter()
+                    .any(|drain| drain.name == old.name)
+        })
         || candidate.mcp_gateway.servers.iter().any(|server| {
             match previous
                 .mcp_gateway
@@ -158,6 +166,17 @@ pub fn dashboard_authentication_change_requires_dedicated_operation(
                 }
             }
         })
+        || previous.mcp_gateway.servers.iter().any(|old| {
+            (!old.command_refs.is_empty()
+                || !old.env_refs.is_empty()
+                || old.auth_ref.is_some()
+                || !old.headers_refs.is_empty())
+                && !candidate
+                    .mcp_gateway
+                    .servers
+                    .iter()
+                    .any(|server| server.name == old.name)
+        })
         || candidate
             .alerting
             .notification_channels
@@ -173,6 +192,45 @@ pub fn dashboard_authentication_change_requires_dedicated_operation(
                     None => !channel.credential_refs.is_empty(),
                 }
             })
+        || previous.alerting.notification_channels.iter().any(|old| {
+            !old.credential_refs.is_empty()
+                && !candidate
+                    .alerting
+                    .notification_channels
+                    .iter()
+                    .any(|channel| channel.name == old.name)
+        })
+        || {
+            let drain_ref_count = |cfg: &crate::config::ModelWardenConfig| {
+                cfg.logging
+                    .drains
+                    .iter()
+                    .filter(|d| !d.credential_refs.is_empty())
+                    .count()
+            };
+            let mcp_ref_count = |cfg: &crate::config::ModelWardenConfig| {
+                cfg.mcp_gateway
+                    .servers
+                    .iter()
+                    .filter(|s| {
+                        !s.command_refs.is_empty()
+                            || !s.env_refs.is_empty()
+                            || s.auth_ref.is_some()
+                            || !s.headers_refs.is_empty()
+                    })
+                    .count()
+            };
+            let channel_ref_count = |cfg: &crate::config::ModelWardenConfig| {
+                cfg.alerting
+                    .notification_channels
+                    .iter()
+                    .filter(|c| !c.credential_refs.is_empty())
+                    .count()
+            };
+            drain_ref_count(previous) != drain_ref_count(candidate)
+                || mcp_ref_count(previous) != mcp_ref_count(candidate)
+                || channel_ref_count(previous) != channel_ref_count(candidate)
+        }
 }
 
 fn inline_credential_families(
@@ -612,5 +670,69 @@ mod tests {
                 "expected {forbidden_path} blocked"
             );
         }
+    }
+
+    #[test]
+    fn dedicated_operation_guard_blocks_removing_referenced_drain_mcp_or_channel() {
+        let env_ref = SecretReference::Environment {
+            name: "MW_TEST_REF".into(),
+        };
+
+        let mut with_drain = crate::config::ModelWardenConfig::default_valid();
+        let mut drain: crate::config::LogDrainConfig = serde_json::from_value(serde_json::json!({
+            "name": "siem",
+            "kind": "http",
+            "endpoint": "https://logs.example.test/ingest",
+        }))
+        .unwrap();
+        drain
+            .credential_refs
+            .headers
+            .insert("Authorization".into(), env_ref.clone());
+        with_drain.logging.drains.push(drain);
+        let without_drain = crate::config::ModelWardenConfig::default_valid();
+        assert!(
+            dashboard_authentication_change_requires_dedicated_operation(
+                &with_drain,
+                &without_drain
+            )
+        );
+
+        let mut with_mcp = crate::config::ModelWardenConfig::default_valid();
+        let mut server: crate::config::McpServerConfig =
+            serde_json::from_value(serde_json::json!({
+                "name": "docs",
+                "transport": "streamable_http",
+                "command": [],
+                "url": "https://mcp.example.test/rpc",
+            }))
+            .unwrap();
+        server.auth_ref = Some(env_ref.clone());
+        with_mcp.mcp_gateway.servers.push(server);
+        let without_mcp = crate::config::ModelWardenConfig::default_valid();
+        assert!(
+            dashboard_authentication_change_requires_dedicated_operation(&with_mcp, &without_mcp)
+        );
+
+        let mut with_channel = crate::config::ModelWardenConfig::default_valid();
+        let mut channel: crate::config::NotificationChannelConfig =
+            serde_json::from_value(serde_json::json!({
+                "name": "ops",
+                "kind": "Webhook",
+                "endpoint": "https://hooks.example.test/ops",
+            }))
+            .unwrap();
+        channel
+            .credential_refs
+            .headers
+            .insert("Authorization".into(), env_ref);
+        with_channel.alerting.notification_channels.push(channel);
+        let without_channel = crate::config::ModelWardenConfig::default_valid();
+        assert!(
+            dashboard_authentication_change_requires_dedicated_operation(
+                &with_channel,
+                &without_channel
+            )
+        );
     }
 }

@@ -250,6 +250,7 @@ impl ProtectedFiles {
         self.add_secret(&config_dir.join(crate::mcp_pins::MCP_TOOL_PINS_FILE));
         self.add_file(&config_dir.join(crate::mcp_pins::MCP_TOOL_PINS_LOCK_FILE));
         self.add_dir(&config_dir.join("peers"));
+        self.add_secret(&config_dir.join(".self-protection-state.pending"));
         self.add_file(&config_dir.join("license-state.json"));
         self.add_file(&config_dir.join("license-state.last-good.json"));
         self.add_file(&config_dir.join("license-state.corrupt.json"));
@@ -262,8 +263,8 @@ impl ProtectedFiles {
         default_bak.push(".bak");
         self.add_secret(Path::new(&default_bak));
 
-        // Scan existing sibling `license-state*.json` and `*.bak` files in `config_dir`
-        // (bounded to 256 entries, non-recursive, best-effort).
+        // Scan existing sibling `license-state*.json`, `*.bak`, and self-protection
+        // key/state temp sidecars in `config_dir` (bounded to 256 entries, non-recursive).
         if let Ok(entries) = std::fs::read_dir(config_dir) {
             for entry in entries.take(256).flatten() {
                 let name = entry.file_name();
@@ -272,7 +273,10 @@ impl ProtectedFiles {
                 };
                 if name_str.starts_with("license-state") && name_str.ends_with(".json") {
                     self.add_file(&entry.path());
-                } else if name_str.ends_with(".bak") {
+                } else if name_str.ends_with(".bak")
+                    || name_str.starts_with(".self-protection-state.key.tmp.")
+                    || name_str == ".self-protection-state.pending"
+                {
                     self.add_secret(&entry.path());
                 }
             }

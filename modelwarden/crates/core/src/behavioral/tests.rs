@@ -216,3 +216,39 @@ fn verdict_machine_labels_are_stable() {
         assert_eq!(serde_json::to_value(verdict).unwrap(), label);
     }
 }
+
+#[test]
+fn unknown_category_is_never_read_only_exempt() {
+    let cfg = config(2, 100, 30);
+    let mut detector = BehavioralDetector::from_config(&cfg);
+    assert_eq!(
+        detector.check_with_policy(&cfg, "s", "acme__read", Unknown, true),
+        None
+    );
+    assert_eq!(
+        detector.check_with_policy(&cfg, "s", "acme__read", Unknown, true),
+        None
+    );
+    assert_eq!(
+        detector.check_with_policy(&cfg, "s", "acme__read", Unknown, true),
+        Some(BehavioralVerdict::ToolFrequency)
+    );
+    // Verified read-only categories remain exempt when policy allows.
+    for _ in 0..5 {
+        assert_eq!(
+            detector.check_with_policy(&cfg, "s", "read_file", FileRead, true),
+            None
+        );
+    }
+}
+
+#[test]
+fn gc_is_amortized_and_bounds_session_cardinality() {
+    let cfg = config(5, 100, 30);
+    let mut detector = BehavioralDetector::from_config(&cfg);
+    let now = Instant::now();
+    for i in 0..=MAX_TRACKED_BEHAVIORAL_SESSIONS + 5 {
+        detector.check_at(&cfg, &format!("s-{i}"), "t", Unknown, now);
+    }
+    assert!(detector.sessions.len() <= MAX_TRACKED_BEHAVIORAL_SESSIONS);
+}

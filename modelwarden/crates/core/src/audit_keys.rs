@@ -30,11 +30,9 @@ pub(crate) fn baseline_signing_key(
         Err(error) => return Err(error),
     }
     // Lost keys require operator recovery. Generating a replacement identity
-    // beside existing evidence would break verification of the old chain.
-    if ["audit_chain_evidence.jsonl", "audit_chain.jsonl"]
-        .iter()
-        .any(|name| std::fs::metadata(log_dir.join(name)).is_ok_and(|metadata| metadata.len() > 0))
-    {
+    // beside existing evidence (active files, signed tips, rotated segments,
+    // or quarantine files) would break verification of the old chain.
+    if has_existing_chain_artifacts(log_dir)? {
         return Err(io::Error::other(
             "audit signing key is missing beside existing evidence; restore its signing key",
         ));
@@ -52,6 +50,37 @@ pub(crate) fn baseline_signing_key(
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read_key(&path),
         Err(error) => Err(error),
     }
+}
+
+fn has_existing_chain_artifacts(log_dir: &Path) -> io::Result<bool> {
+    let entries = match std::fs::read_dir(log_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let matches_active = name == "audit_chain_evidence.jsonl" || name == "audit_chain.jsonl";
+        let matches_artifact = name.starts_with("audit_chain_evidence.jsonl.")
+            || name.starts_with("audit_chain.jsonl.")
+            || name.starts_with("audit_chain_evidence.seg-")
+            || name.starts_with("audit_chain.seg-");
+        if !matches_active && !matches_artifact {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(io::Error::other(
+                "audit chain artifact is a symlink or non-regular file; refusing implicit key generation",
+            ));
+        }
+        if matches_artifact || metadata.len() > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_key(path: &Path) -> io::Result<SigningKey> {
@@ -244,5 +273,24 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".audit-key-")
         }));
+    }
+
+    #[test]
+    fn rotated_segment_tip_or_quarantine_blocks_implicit_key_generation() {
+        for artifact_name in [
+            "audit_chain_evidence.jsonl.tip",
+            "audit_chain.seg-1-5.jsonl",
+            "audit_chain.jsonl.torn-12345-abcd",
+        ] {
+            let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+            let log_dir = dir.path().join("logs");
+            crate::sensitive_file::create_private_directory(&log_dir).unwrap();
+            std::fs::write(log_dir.join(artifact_name), b"artifact").unwrap();
+            assert!(
+                baseline_signing_key(&log_dir, "").is_err(),
+                "{artifact_name} must prevent implicit audit signing-key generation"
+            );
+            assert!(!log_dir.join(".audit-chain-signing-key").exists());
+        }
     }
 }

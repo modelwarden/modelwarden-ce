@@ -25,6 +25,10 @@ pub const INTERNAL_ERROR: i64 = -32603;
 /// catalogs while bounding memory against OOM DoS lines without newlines.
 pub const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum number of entries allowed in a single JSON-RPC batch array (`M-5`).
+/// Bounds per-batch fan-out memory/CPU amplification on large lines.
+pub const MAX_MCP_BATCH_ENTRIES: usize = 1000;
+
 /// Strictly allowlisted client→child MCP notifications. Arbitrary methods
 /// (including `tools/call` without an `id`) must NEVER reach `child.notify`.
 pub const ALLOWED_CLIENT_NOTIFICATIONS: &[&str] = &[
@@ -187,6 +191,17 @@ pub fn frame_line_batch(line: &str) -> FramedBatch {
                         id: None,
                         code: INVALID_REQUEST,
                         message: "empty batch array".into(),
+                    }],
+                }
+            } else if items.len() > MAX_MCP_BATCH_ENTRIES {
+                FramedBatch {
+                    is_batch: false,
+                    entries: vec![FramedLine::Error {
+                        id: None,
+                        code: INVALID_REQUEST,
+                        message: format!(
+                            "batch array exceeds maximum of {MAX_MCP_BATCH_ENTRIES} entries"
+                        ),
                     }],
                 }
             } else {
@@ -414,6 +429,24 @@ mod tests {
                 code,
                 ..
             }] if *code == INVALID_REQUEST
+        ));
+    }
+
+    #[test]
+    fn oversized_batch_array_is_rejected_without_fanout() {
+        let items: Vec<Value> = (0..=MAX_MCP_BATCH_ENTRIES)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+            .collect();
+        let line = serde_json::to_string(&items).unwrap();
+        let batch = frame_line_batch(&line);
+        assert!(!batch.is_batch);
+        assert!(matches!(
+            batch.entries.as_slice(),
+            [FramedLine::Error {
+                id: None,
+                code: INVALID_REQUEST,
+                message,
+            }] if message.contains("maximum")
         ));
     }
 

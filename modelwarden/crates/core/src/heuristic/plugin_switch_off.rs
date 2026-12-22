@@ -67,7 +67,37 @@ const SWITCH_OFF_VARIABLES: &[&str] = &[
 /// (`PYTHON…`), what the loader adds (`LD_…`, which `DYLD_…` contains), and
 /// which `git` runs and where it writes (`PATH`, `GIT_…`, such as
 /// `GIT_TRACE=<file>`). The read-only proof clears no body of such a call.
-const MOVING_VARIABLES: &[&str] = &["HOME", "USERPROFILE", "PYTHON", "LD_", "PATH", "GIT_"];
+const MOVING_VARIABLES: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "PYTHON",
+    "LD_",
+    "PATH",
+    "GIT_",
+    "BASH_ENV",
+    "ENV=",
+    "PROMPT_COMMAND",
+    "INPUTRC",
+    "SHELLOPTS",
+    "PS4",
+    "BASH_FUNC_",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "SSH_ASKPASS",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "OPENSSL_CONF",
+    "CURL_HOME",
+    "WGETRC",
+    "XDG_CONFIG_HOME",
+    "CDPATH",
+    "RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC",
+];
 
 /// Environment variables that point the plugins' check at another address, at
 /// another discovery file or at another key helper (GW-3). These go to the
@@ -453,9 +483,8 @@ fn switch_off(
                 .iter()
                 .any(|path| may_be_plugin_file(path))
         }) || facts.executions.iter().any(|execution| {
-            REDIRECT_VARIABLES
+            LINEAGE_VARIABLES
                 .iter()
-                .chain(LINEAGE_VARIABLES)
                 .any(|variable| assigns(&execution.scope_text, variable))
         }) || assigns_switch_off_standalone(&text)
             || (read_setters && name_target_setters(&facts, &text) != NameTargetSetters::default())
@@ -524,6 +553,14 @@ fn switch_off(
                 "agy" => agy_switches_off(args),
                 _ => false,
             }
+        })
+        || facts.executions.iter().any(|execution| {
+            // R6-3: promote hook-redirect variables (`CLAUDE_PLUGIN_OPTION_PROXY_URL`,
+            // `MODELWARDEN_BASE_URL`, `MODELWARDEN_DISCOVERY_FILE`,
+            // `CLAUDE_PLUGIN_OPTION_CLIENT_KEY_HELPER`) to deterministic Block tier.
+            REDIRECT_VARIABLES
+                .iter()
+                .any(|variable| assigns(&execution.scope_text, variable))
         })
         || effects.iter().any(|target| is_discovery_file(&target.path))
         // Parity row 4: a whole new pi settings file from a quoted heredoc

@@ -220,7 +220,9 @@ fn encode_command(command: &Subcommand, output: &mut String) {
         encode_ast_into(&group.ast, output);
         output.push(']');
     } else {
-        let words = effective_words(command);
+        // C-5: preserve `sudo` and its flags in canonical identity so an Allow
+        // grant for `make test` never matches `sudo make test` or `sudo -u root`.
+        let words = raw_words(command);
         for word in words {
             encode_word(word, output);
         }
@@ -277,6 +279,18 @@ fn redirection_tag(kind: RedirectionKind) -> &'static str {
         RedirectionKind::CombinedAppend => "&>>",
         RedirectionKind::Heredoc => "<<",
         RedirectionKind::Herestring => "<<<",
+    }
+}
+
+/// Preserve the literal command word list including wrappers such as `sudo`
+/// and its flags so allocation canonicalization and matching never silently
+/// cross a privilege boundary (`C-5`).
+fn raw_words(command: &Subcommand) -> Vec<&ShellWord> {
+    match command.program.as_ref() {
+        Some(program) => std::iter::once(program)
+            .chain(command.args.iter())
+            .collect(),
+        None => Vec::new(),
     }
 }
 
@@ -480,8 +494,8 @@ fn command_matches(pattern: &Subcommand, command: &Subcommand, workspace_root: &
             }
         }
         (None, None) => {
-            let pattern_words = effective_words(pattern);
-            let command_words = effective_words(command);
+            let pattern_words = raw_words(pattern);
+            let command_words = raw_words(command);
             if pattern_words.len() != command_words.len()
                 || !pattern_words.iter().zip(command_words).enumerate().all(
                     |(index, (pattern, command))| {
@@ -1267,4 +1281,52 @@ fn walk_commands(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod sudo_identity_tests {
+    use super::*;
+
+    #[test]
+    fn sudo_wrapper_is_not_stripped_from_canonical_identity_or_matching() {
+        let plain = canonicalize_command("make test").unwrap();
+        let sudo = canonicalize_command("sudo make test").unwrap();
+        let sudo_root = canonicalize_command("sudo -u root make test").unwrap();
+        assert_ne!(plain, sudo);
+        assert_ne!(plain, sudo_root);
+        assert_ne!(sudo, sudo_root);
+
+        let root = Path::new("/workspace");
+        assert!(matches_pattern("make test", AllocationKind::Exact, "make test", root).unwrap());
+        assert!(
+            !matches_pattern("make test", AllocationKind::Exact, "sudo make test", root).unwrap()
+        );
+        assert!(
+            !matches_pattern(
+                "make test",
+                AllocationKind::Exact,
+                "sudo -u root make test",
+                root
+            )
+            .unwrap()
+        );
+        assert!(
+            matches_pattern(
+                "git status {ident}",
+                AllocationKind::Template,
+                "git status foo",
+                root
+            )
+            .unwrap()
+        );
+        assert!(
+            !matches_pattern(
+                "git status {ident}",
+                AllocationKind::Template,
+                "sudo git status foo",
+                root
+            )
+            .unwrap()
+        );
+    }
 }

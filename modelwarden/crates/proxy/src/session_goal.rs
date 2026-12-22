@@ -487,14 +487,12 @@ impl SessionGoalStore {
         views
     }
 
-    /// Observe an upstream assistant response text (proxy-only `/v1/*` streaming
-    /// or buffered response) and clear any active goal when the assistant emits
-    /// `<!-- GOAL_COMPLETE -->` or `<!-- GOAL_CANCELLED -->`.
-    pub fn observe_assistant_response_text(&self, scope: &str, text: &str) -> bool {
-        if !has_assistant_goal_clear_sentinel(text) {
-            return false;
-        }
-        self.clear_scope(scope)
+    /// Retained as a no-op (`S-4`): untrusted assistant output must never clear
+    /// a user-pinned session goal via public sentinels (`<!-- GOAL_COMPLETE -->`
+    /// or `<!-- GOAL_CANCELLED -->`). Clear goals only through explicit user
+    /// `/goal clear`, `DELETE /v1/hooks/session-goal`, or Dashboard operator action.
+    pub fn observe_assistant_response_text(&self, _scope: &str, _text: &str) -> bool {
+        false
     }
 
     /// Use the same session identity for passive observations, judge requests,
@@ -602,14 +600,10 @@ impl SessionGoalStore {
             // 3. Chronologically replay turns in the visible window.
             // Track any sentinel hashes that appeared BEFORE a `/goal` in this
             // window so old completion markers never kill a newer goal.
-            let mut prior_sentinels: Vec<String> = Vec::new();
-            let mut saw_goal_in_window = false;
-
             for turn in &turns {
                 if turn.is_verified_user {
                     match parse_user_goal_directive(&turn.text) {
                         Some(GoalDirective::Set(raw_goal)) => {
-                            saw_goal_in_window = true;
                             let redacted = redact_goal_text(&raw_goal, config);
                             let (bounded, cut) = truncate_goal(&redacted);
                             if !bounded.trim().is_empty() {
@@ -624,19 +618,9 @@ impl SessionGoalStore {
                                     if let Some(existing) = state.by_scope.get_mut(scope) {
                                         existing.last_seen_at = now_secs;
                                         existing.used = tick;
-                                        for s in &prior_sentinels {
-                                            push_bounded_sentinel(
-                                                &mut existing.ignored_sentinels,
-                                                s,
-                                            );
-                                        }
                                     }
                                 } else {
                                     evict_if_full(&mut state, scope);
-                                    let mut ignored = VecDeque::new();
-                                    for s in &prior_sentinels {
-                                        push_bounded_sentinel(&mut ignored, s);
-                                    }
                                     state.by_scope.insert(
                                         scope.to_string(),
                                         StoredGoal {
@@ -648,7 +632,7 @@ impl SessionGoalStore {
                                             set_at: now_secs,
                                             last_seen_at: now_secs,
                                             used: tick,
-                                            ignored_sentinels: ignored,
+                                            ignored_sentinels: VecDeque::new(),
                                         },
                                     );
                                     changed = true;
@@ -660,25 +644,9 @@ impl SessionGoalStore {
                         }
                         Some(GoalDirective::Clear) | None => {}
                     }
-                } else if turn.is_assistant && has_assistant_goal_clear_sentinel(&turn.text) {
-                    let sentinel_hash = sha256_hex(&turn.text);
-                    prior_sentinels.push(sentinel_hash.clone());
-                    let should_clear = state.by_scope.get(scope).is_some_and(|existing| {
-                        // If a `/goal` appeared earlier in THIS window, this
-                        // assistant sentinel came chronologically AFTER it -> clear.
-                        // If no `/goal` appeared in this window (scrolled out /
-                        // compacted), clear unless this exact sentinel hash was
-                        // already recorded before the current goal was set.
-                        saw_goal_in_window
-                            || !existing
-                                .ignored_sentinels
-                                .iter()
-                                .any(|h| h == &sentinel_hash)
-                    });
-                    if should_clear && state.by_scope.remove(scope).is_some() {
-                        changed = true;
-                    }
                 }
+                // S-4: untrusted assistant turns containing public completion/
+                // cancellation sentinels MUST NOT clear a pinned session goal.
             }
 
             if state.by_scope.contains_key(scope) {
@@ -708,16 +676,6 @@ impl SessionGoalStore {
             }
         }
         result
-    }
-}
-
-fn push_bounded_sentinel(queue: &mut VecDeque<String>, hash: &str) {
-    if queue.iter().any(|existing| existing == hash) {
-        return;
-    }
-    queue.push_back(hash.to_string());
-    while queue.len() > MAX_SEEN_SENTINELS {
-        queue.pop_front();
     }
 }
 
@@ -1365,24 +1323,33 @@ mod tests {
             Some("Ship Wave 1 and Wave 2 cleanly with full tests")
         );
 
-        // 2. Assistant emits `<!-- GOAL_COMPLETE -->` -> clears goal immediately!
+        // 2. S-4: Untrusted assistant `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->`
+        //    must NEVER clear a pinned session goal (replayed or streamed).
         let done = json!({
             "messages": [
                 {"role": "assistant", "content": "All waves verified.\n<!-- GOAL_COMPLETE -->"}
             ]
         });
         assert_eq!(
-            reloaded.observe_and_resolve(
-                &scope,
-                "antigravity",
-                "sess-1",
-                Some(&done),
-                true,
-                true,
-                &cfg,
-                1_100,
-            ),
-            None
+            reloaded
+                .observe_and_resolve(
+                    &scope,
+                    "antigravity",
+                    "sess-1",
+                    Some(&done),
+                    true,
+                    true,
+                    &cfg,
+                    1_100,
+                )
+                .as_deref(),
+            Some("Ship Wave 1 and Wave 2 cleanly with full tests")
+        );
+        assert!(!reloaded.observe_assistant_response_text(&scope, GOAL_COMPLETE_SENTINEL));
+        assert!(!reloaded.observe_assistant_response_text(&scope, GOAL_CANCELLED_SENTINEL));
+        assert_eq!(
+            reloaded.get_active(&scope, 1_100).as_deref(),
+            Some("Ship Wave 1 and Wave 2 cleanly with full tests")
         );
 
         // 3. New `/goal` after an earlier `<!-- GOAL_COMPLETE -->` in the same window -> active!

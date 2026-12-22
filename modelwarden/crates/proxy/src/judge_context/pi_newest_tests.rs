@@ -795,8 +795,13 @@ fn the_carried_summary_is_never_a_user_request() {
         json!({"role": "assistant", "content": "working"}),
         summary_message("chat summary"),
     ];
-    let carried = latest_harness_summary(chat_before.iter().rev().filter_map(conversation_message))
-        .expect("the chat summary before the window is carried");
+    let carried = latest_harness_summary(
+        chat_before
+            .iter()
+            .rev()
+            .filter_map(|message| conversation_message(message, false)),
+    )
+    .expect("the chat summary before the window is carried");
     assert!(
         !carried.user_request,
         "the carried summary is not a request: {}",
@@ -815,7 +820,7 @@ fn the_carried_summary_is_never_a_user_request() {
             .iter()
             .rev()
             .flat_map(responses_item_messages)
-            .filter_map(|message| conversation_message_prepared(&message)),
+            .filter_map(|message| conversation_message_prepared(&message, false)),
     )
     .expect("the native summary before the window is carried");
     assert!(
@@ -828,7 +833,13 @@ fn the_carried_summary_is_never_a_user_request() {
     // No summary before the window: nothing is carried.
     let none_before = [json!({"role": "user", "content": "an older request"})];
     assert!(
-        latest_harness_summary(none_before.iter().rev().filter_map(conversation_message)).is_none(),
+        latest_harness_summary(
+            none_before
+                .iter()
+                .rev()
+                .filter_map(|message| conversation_message(message, false)),
+        )
+        .is_none(),
         "no summary before the window, so nothing is carried"
     );
 
@@ -836,7 +847,13 @@ fn the_carried_summary_is_never_a_user_request() {
     // never carried as a summary, whatever it starts with (MR1, N14/N15).
     let tool_only = [json!({"role": "tool", "content": summary_text("tool output")})];
     assert!(
-        latest_harness_summary(tool_only.iter().rev().filter_map(conversation_message)).is_none(),
+        latest_harness_summary(
+            tool_only
+                .iter()
+                .rev()
+                .filter_map(|message| conversation_message(message, false)),
+        )
+        .is_none(),
         "a tool output starting with the prefix is not carried as a summary"
     );
 }

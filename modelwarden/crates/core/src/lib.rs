@@ -63,7 +63,7 @@ pub mod outbound_ssrf;
 #[cfg(test)]
 mod parser_differential;
 pub mod policy_rules;
-pub(crate) mod private_key_block;
+pub mod private_key_block;
 pub mod protected_files;
 pub mod provider_credentials;
 pub mod python_hazards;
