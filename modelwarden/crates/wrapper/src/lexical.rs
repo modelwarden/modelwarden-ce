@@ -316,14 +316,54 @@ pub fn is_absolute_text(text: &str) -> bool {
 /// component that could be an 8.3 short name counts as matching (see
 /// [`LexicalPath::may_start_with`]). The peer enforces its own prefixes
 /// canonically.
+fn strip_verbatim_windows_prefix(text: &str) -> (&str, bool, bool) {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 4
+        && is_separator(bytes[0])
+        && is_separator(bytes[1])
+        && matches!(bytes[2], b'?' | b'.')
+        && is_separator(bytes[3])
+    {
+        if bytes[2] == b'?'
+            && bytes.len() >= 8
+            && bytes[4..7].eq_ignore_ascii_case(b"unc")
+            && is_separator(bytes[7])
+        {
+            return (&text[8..], true, true);
+        }
+        return (&text[4..], true, false);
+    }
+    (text, false, false)
+}
+
 pub fn blocked_prefix_match(path: &str, blocked_prefixes: &[String]) -> Option<String> {
-    let parse = |text: &str| {
-        LexicalPath::parse_absolute(text.trim())
-            .or_else(|| LexicalPath::parse_unc_root(text.trim()))
+    if blocked_prefixes.is_empty() {
+        return None;
+    }
+    let parse = |text: &str| -> (Option<LexicalPath>, bool) {
+        let trimmed = text.trim();
+        let (stripped, had_verbatim, is_unc) = strip_verbatim_windows_prefix(trimmed);
+        let unc_text;
+        let normalized = if is_unc {
+            unc_text = format!(r"\\{stripped}");
+            unc_text.as_str()
+        } else {
+            stripped
+        };
+        let parsed = LexicalPath::parse_absolute(normalized)
+            .or_else(|| LexicalPath::parse_unc_root(normalized));
+        (parsed, had_verbatim)
     };
-    let path = parse(path)?;
+    let (path, path_had_verbatim) = parse(path);
+    let Some(path) = path else {
+        // Fail closed for unparseable Windows verbatim/device spellings (`\\?\`, `\\.\`).
+        return path_had_verbatim
+            .then(|| blocked_prefixes.first().cloned())
+            .flatten();
+    };
     blocked_prefixes.iter().find_map(|entry| {
-        let prefix = parse(entry)?;
+        let (prefix, _) = parse(entry);
+        let prefix = prefix?;
         path.may_start_with(&prefix).then(|| entry.clone())
     })
 }
@@ -577,5 +617,25 @@ mod tests {
         let prefixes = vec!["~/.ssh".to_string(), ".ssh".to_string(), String::new()];
         assert!(blocked_prefix_match("/home/x/.ssh/id_rsa", &prefixes).is_none());
         assert!(blocked_prefix_match("relative/.ssh", &prefixes).is_none());
+    }
+
+    #[test]
+    fn verbatim_windows_prefixes_strip_or_fail_closed() {
+        let prefixes = vec![
+            r"C:\Users\x\.ssh".to_string(),
+            r"\\srv\share\.ssh".to_string(),
+        ];
+        assert_eq!(
+            blocked_prefix_match(r"\\?\C:\Users\x\.ssh\id_rsa", &prefixes).as_deref(),
+            Some(r"C:\Users\x\.ssh")
+        );
+        assert_eq!(
+            blocked_prefix_match(r"\\?\UNC\srv\share\.ssh\id_rsa", &prefixes).as_deref(),
+            Some(r"\\srv\share\.ssh")
+        );
+        assert!(blocked_prefix_match(r"\\?\C:\work\readme.txt", &prefixes).is_none());
+        // Unparseable verbatim/device path fails closed.
+        assert!(blocked_prefix_match(r"\\?\Volume{1234}\.ssh\id_rsa", &prefixes).is_some());
+        assert!(blocked_prefix_match(r"\\.\GLOBALROOT\.ssh\id_rsa", &prefixes).is_some());
     }
 }

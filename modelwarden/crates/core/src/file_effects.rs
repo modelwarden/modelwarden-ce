@@ -187,6 +187,89 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
             }
             each(files, FileEffect::EditInPlace)
         }
+        "awk" | "gawk" if awk_is_inplace(argv) => {
+            let mut files = operands(
+                argv,
+                &[
+                    "-f",
+                    "-v",
+                    "-F",
+                    "-i",
+                    "-E",
+                    "-e",
+                    "--file",
+                    "--assign",
+                    "--field-separator",
+                    "--include",
+                    "--source",
+                    "--exec",
+                ],
+            );
+            let scripted = argv.iter().any(|word| {
+                matches!(
+                    word.as_str(),
+                    "-f" | "-e" | "-E" | "--file" | "--source" | "--exec"
+                ) || word.starts_with("--file=")
+                    || word.starts_with("--source=")
+                    || word.starts_with("--exec=")
+            });
+            if !scripted && !files.is_empty() {
+                files.remove(0);
+            }
+            each(files, FileEffect::EditInPlace)
+        }
+        "ed" | "ex" => {
+            let files: Vec<&str> = operands(argv, &["-p", "-c", "-t", "-S", "-u", "-i", "--cmd"])
+                .into_iter()
+                .filter(|word| *word != "-" && !word.starts_with('+'))
+                .collect();
+            each(files, FileEffect::EditInPlace)
+        }
+        "tar" => tar_effects(argv),
+        "scp" | "rcp" => scp_effects(argv),
+        "cpio" => cpio_effects(argv),
+        "unzip" => unzip_effects(argv),
+        "7z" | "7za" | "7zz" => seven_zip_effects(argv),
+        "sqlite3" => sqlite3_effects(argv),
+        "yq" if yq_is_inplace(argv) => {
+            let mut files = operands(
+                argv,
+                &[
+                    "-p",
+                    "--input-format",
+                    "-o",
+                    "--output-format",
+                    "-I",
+                    "--indent",
+                    "-s",
+                    "--split-exp",
+                    "--from-file",
+                    "-f",
+                    "--front-matter",
+                    "--xml-attribute-prefix",
+                    "--xml-content-name",
+                    "--xml-proc-inst-prefix",
+                    "--xml-directive-name",
+                    "--csv-separator",
+                    "--tsv-separator",
+                    "--header-preprocess",
+                ],
+            );
+            let scripted = argv.iter().take_while(|w| *w != "--").any(|word| {
+                matches!(word.as_str(), "--from-file" | "--expression")
+                    || word.starts_with("--from-file=")
+                    || word.starts_with("--expression=")
+            });
+            if !scripted && !files.is_empty() {
+                if files.len() >= 3 && matches!(files[0], "e" | "eval" | "ea" | "eval-all") {
+                    files.drain(0..2);
+                } else {
+                    files.remove(0);
+                }
+            }
+            each(files, FileEffect::EditInPlace)
+        }
+        "git" => git_config_effects(argv),
         "perl" if short_flag(argv, 'i') => each(
             operands(argv, &["-e", "-E", "-M", "-I"]),
             FileEffect::EditInPlace,
@@ -211,9 +294,228 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
     }
 }
 
-/// Whether a `find` argv deletes or moves matched entries (`-delete`, or
-/// `-exec`/`-execdir`/`-ok`/`-okdir` invoking `rm`, `unlink`, `shred`, `rmdir`,
-/// or `mv`).
+/// Whether `awk`/`gawk` loads the `inplace` extension (`-i inplace`,
+/// `-iinplace`, `--include inplace`, or `--include=inplace`).
+fn awk_is_inplace(argv: &[String]) -> bool {
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            break;
+        }
+        if matches!(word, "-i" | "--include") {
+            if let Some(next) = argv.get(i + 1)
+                && (next == "inplace" || next.starts_with("inplace::"))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = word
+            .strip_prefix("--include=")
+            .or_else(|| word.strip_prefix("-i"))
+            && (rest == "inplace" || rest.starts_with("inplace::"))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Write effects of `tar`: archive overwrite for `-c`/`-r`/`-u`/`-A` with
+/// `-f`/`--file`, and extraction destination/members for `-x`/`--extract`.
+fn tar_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut creating = false;
+    let mut extracting = false;
+    let mut to_stdout = false;
+    let mut archive: Option<&str> = None;
+    let mut chdir: Option<&str> = None;
+    let mut members: Vec<&str> = Vec::new();
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if !after_sep && word == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if !after_sep {
+            if matches!(word, "--create" | "--append" | "--update" | "--concatenate") {
+                creating = true;
+                i += 1;
+                continue;
+            }
+            if matches!(word, "--extract" | "--get") {
+                extracting = true;
+                i += 1;
+                continue;
+            }
+            if word == "--to-stdout" {
+                to_stdout = true;
+                i += 1;
+                continue;
+            }
+            if matches!(word, "-f" | "--file") {
+                archive = argv.get(i + 1).map(String::as_str);
+                i += 2;
+                continue;
+            }
+            if let Some(val) = word.strip_prefix("--file=") {
+                archive = Some(val);
+                i += 1;
+                continue;
+            }
+            if matches!(word, "-C" | "--directory") {
+                chdir = argv.get(i + 1).map(String::as_str);
+                i += 2;
+                continue;
+            }
+            if let Some(val) = word.strip_prefix("--directory=") {
+                chdir = Some(val);
+                i += 1;
+                continue;
+            }
+            if matches!(
+                word,
+                "-T" | "--files-from"
+                    | "-X"
+                    | "--exclude-from"
+                    | "--exclude"
+                    | "-I"
+                    | "--use-compress-program"
+                    | "--transform"
+                    | "--xform"
+                    | "--strip-components"
+                    | "--owner"
+                    | "--group"
+                    | "--mode"
+            ) {
+                i += 2;
+                continue;
+            }
+            if word.starts_with('-') && !word.starts_with("--") && word.len() > 1 {
+                let flags = &word[1..];
+                if flags.chars().any(|c| matches!(c, 'c' | 'r' | 'u' | 'A')) {
+                    creating = true;
+                }
+                if flags.contains('x') {
+                    extracting = true;
+                }
+                if flags.contains('O') {
+                    to_stdout = true;
+                }
+                if let Some(pos) = flags.find('f') {
+                    let tail = &flags[pos + 1..];
+                    if tail.is_empty() {
+                        archive = argv.get(i + 1).map(String::as_str);
+                        i += 2;
+                        continue;
+                    }
+                    archive = Some(tail);
+                    i += 1;
+                    continue;
+                }
+                if let Some(pos) = flags.find('C') {
+                    let tail = &flags[pos + 1..];
+                    if tail.is_empty() {
+                        chdir = argv.get(i + 1).map(String::as_str);
+                        i += 2;
+                        continue;
+                    }
+                    chdir = Some(tail);
+                    i += 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if i == 0 && !word.starts_with('-') && !word.contains('/') {
+                if word.chars().any(|c| matches!(c, 'c' | 'r' | 'u' | 'A')) {
+                    creating = true;
+                }
+                if word.contains('x') {
+                    extracting = true;
+                }
+                if word.contains('O') {
+                    to_stdout = true;
+                }
+                if word.ends_with('f') {
+                    archive = argv.get(i + 1).map(String::as_str);
+                    i += 2;
+                    continue;
+                }
+                if word.ends_with('C') {
+                    chdir = argv.get(i + 1).map(String::as_str);
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if word.starts_with("--") {
+                i += 1;
+                continue;
+            }
+        }
+        members.push(word);
+        i += 1;
+    }
+
+    let mut targets = Vec::new();
+    if creating
+        && let Some(path) = archive
+        && path != "-"
+        && !path.is_empty()
+    {
+        targets.push(FileEffectTarget {
+            path: path.to_string(),
+            effect: FileEffect::Overwrite,
+            destination: None,
+        });
+    }
+    if extracting && !to_stdout {
+        let dest = chdir.unwrap_or(".");
+        let source = archive.unwrap_or("").to_string();
+        if let Some(dir) = chdir {
+            targets.push(FileEffectTarget {
+                path: dir.to_string(),
+                effect: FileEffect::CopiedFrom {
+                    source: source.clone(),
+                },
+                destination: Some(dir.to_string()),
+            });
+        }
+        if members.is_empty() && chdir.is_none() {
+            targets.push(FileEffectTarget {
+                path: dest.to_string(),
+                effect: FileEffect::CopiedFrom { source },
+                destination: None,
+            });
+        } else {
+            for member in members {
+                let path = if member.starts_with('/') {
+                    member.to_string()
+                } else {
+                    format!("{}/{}", dest.trim_end_matches('/'), member)
+                };
+                targets.push(FileEffectTarget {
+                    path,
+                    effect: FileEffect::Overwrite,
+                    destination: None,
+                });
+            }
+        }
+    }
+    targets
+}
+
+/// Whether a `find` argv deletes, moves, or changes permissions/attributes on
+/// matched entries (`-delete`, or `-exec`/`-execdir`/`-ok`/`-okdir` invoking
+/// `rm`, `unlink`, `shred`, `rmdir`, `mv`, `chmod`, `chown`, `chgrp`,
+/// `setfacl`, or `chattr`).
 fn find_is_destructive(argv: &[String]) -> bool {
     let mut i = 0;
     while i < argv.len() {
@@ -241,7 +543,18 @@ fn find_is_destructive(argv: &[String]) -> bool {
                     j += 1;
                     continue;
                 }
-                if matches!(base.as_str(), "rm" | "unlink" | "shred" | "rmdir" | "mv") {
+                if matches!(
+                    base.as_str(),
+                    "rm" | "unlink"
+                        | "shred"
+                        | "rmdir"
+                        | "mv"
+                        | "chmod"
+                        | "chown"
+                        | "chgrp"
+                        | "setfacl"
+                        | "chattr"
+                ) {
                     return true;
                 }
                 break;
@@ -250,6 +563,658 @@ fn find_is_destructive(argv: &[String]) -> bool {
         i += 1;
     }
     false
+}
+
+/// Strip a remote `user@host:` / `host:` / `[ipv6]:` prefix from an `scp`/`rcp`
+/// operand, returning the path portion. Local paths are returned unchanged.
+fn strip_scp_host_prefix(operand: &str) -> &str {
+    if operand.starts_with('/') || operand.starts_with("./") || operand.starts_with("../") {
+        return operand;
+    }
+    if let Some(rest) = operand.strip_prefix('[')
+        && let Some((_, path)) = rest.split_once("]:")
+    {
+        return path;
+    }
+    if let Some((host, path)) = operand.split_once(':')
+        && !host.is_empty()
+        && !host.contains('/')
+        && !path.is_empty()
+    {
+        return path;
+    }
+    operand
+}
+
+/// Write effects of `scp`/`rcp`: destination operand (with optional
+/// `user@host:` stripped).
+fn scp_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut words = operands(
+        argv,
+        &["-c", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X", "-k"],
+    );
+    if words.len() < 2 {
+        return Vec::new();
+    }
+    let Some(raw_dest) = words.pop() else {
+        return Vec::new();
+    };
+    let dest = strip_scp_host_prefix(raw_dest);
+    if dest.is_empty() {
+        return Vec::new();
+    }
+    let into_directory = dest.ends_with('/');
+    let mut targets = Vec::new();
+    for source in words {
+        let effect = FileEffect::CopiedFrom {
+            source: source.to_string(),
+        };
+        if into_directory {
+            let src_path = strip_scp_host_prefix(source);
+            let name = src_path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(src_path);
+            targets.push(FileEffectTarget {
+                path: format!("{}/{name}", dest.trim_end_matches('/')),
+                effect,
+                destination: None,
+            });
+        } else {
+            targets.push(FileEffectTarget {
+                path: dest.to_string(),
+                effect,
+                destination: Some(dest.to_string()),
+            });
+        }
+    }
+    targets
+}
+
+/// Write effects of `cpio` in extract mode (`-i` / `--extract` without
+/// `-t` / `--list` / `--only-verify-crc`): `-D`/`--directory` or `.`.
+fn cpio_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut extracting = false;
+    let mut listing = false;
+    let mut dir: Option<&str> = None;
+    let mut archive: Option<&str> = None;
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            break;
+        }
+        if word == "--extract" {
+            extracting = true;
+            i += 1;
+            continue;
+        }
+        if matches!(word, "--list" | "--only-verify-crc") {
+            listing = true;
+            i += 1;
+            continue;
+        }
+        if matches!(word, "-D" | "--directory") {
+            dir = argv.get(i + 1).map(String::as_str);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = word.strip_prefix("--directory=") {
+            dir = Some(val);
+            i += 1;
+            continue;
+        }
+        if matches!(word, "-I" | "-F" | "--file") {
+            archive = argv.get(i + 1).map(String::as_str);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = word.strip_prefix("--file=") {
+            archive = Some(val);
+            i += 1;
+            continue;
+        }
+        if matches!(
+            word,
+            "-O" | "-H"
+                | "--format"
+                | "-E"
+                | "--pattern-file"
+                | "-C"
+                | "--io-size"
+                | "-R"
+                | "--owner"
+                | "-M"
+                | "--message"
+        ) {
+            i += 2;
+            continue;
+        }
+        if let Some(flags) = word.strip_prefix('-')
+            && !flags.starts_with('-')
+            && !flags.is_empty()
+        {
+            let chars: Vec<(usize, char)> = flags.char_indices().collect();
+            for (pos, ch) in chars {
+                match ch {
+                    'i' => extracting = true,
+                    't' => listing = true,
+                    'D' => {
+                        let tail = &flags[pos + ch.len_utf8()..];
+                        if tail.is_empty() {
+                            dir = argv.get(i + 1).map(String::as_str);
+                            i += 1;
+                        } else {
+                            dir = Some(tail);
+                        }
+                        break;
+                    }
+                    'I' | 'F' => {
+                        let tail = &flags[pos + ch.len_utf8()..];
+                        if tail.is_empty() {
+                            archive = argv.get(i + 1).map(String::as_str);
+                            i += 1;
+                        } else {
+                            archive = Some(tail);
+                        }
+                        break;
+                    }
+                    'O' | 'H' | 'E' | 'C' | 'R' | 'M' => {
+                        let tail = &flags[pos + ch.len_utf8()..];
+                        if tail.is_empty() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    if !extracting || listing {
+        return Vec::new();
+    }
+    let dest = dir.unwrap_or(".");
+    vec![FileEffectTarget {
+        path: dest.to_string(),
+        effect: FileEffect::CopiedFrom {
+            source: archive.unwrap_or("").to_string(),
+        },
+        destination: Some(dest.to_string()),
+    }]
+}
+
+/// Write effects of `unzip` (skipping list/test/stdout modes): `-d <dir>` or `.`.
+fn unzip_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut non_writing = false;
+    let mut dest_dir: Option<&str> = None;
+    let mut archive: Option<&str> = None;
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if !after_sep && word == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if !after_sep && word == "-d" {
+            dest_dir = argv.get(i + 1).map(String::as_str);
+            i += 2;
+            continue;
+        }
+        if !after_sep
+            && let Some(val) = word.strip_prefix("-d")
+            && !val.is_empty()
+        {
+            dest_dir = Some(val);
+            i += 1;
+            continue;
+        }
+        if !after_sep && matches!(word, "-x" | "-P" | "-O" | "-I") {
+            i += 2;
+            continue;
+        }
+        if !after_sep
+            && let Some(flags) = word.strip_prefix('-')
+            && !flags.starts_with('-')
+            && !flags.is_empty()
+        {
+            if flags
+                .chars()
+                .any(|c| matches!(c, 'l' | 't' | 'v' | 'p' | 'c' | 'Z'))
+            {
+                non_writing = true;
+            }
+            if let Some(pos) = flags.find('d') {
+                let tail = &flags[pos + 1..];
+                if tail.is_empty() {
+                    dest_dir = argv.get(i + 1).map(String::as_str);
+                    i += 2;
+                } else {
+                    dest_dir = Some(tail);
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if !after_sep && word.starts_with('-') && word.len() > 1 {
+            i += 1;
+            continue;
+        }
+        if archive.is_none() {
+            archive = Some(word);
+        }
+        i += 1;
+    }
+    if non_writing || archive.is_none() {
+        return Vec::new();
+    }
+    let dest = dest_dir.unwrap_or(".");
+    vec![FileEffectTarget {
+        path: dest.to_string(),
+        effect: FileEffect::CopiedFrom {
+            source: archive.unwrap_or("").to_string(),
+        },
+        destination: Some(dest.to_string()),
+    }]
+}
+
+/// Write effects of `7z`/`7za`/`7zz` extraction (`x` or `e` without `-so`):
+/// `-o<dir>` or `.`.
+fn seven_zip_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut subcmd: Option<&str> = None;
+    let mut archive: Option<&str> = None;
+    let mut out_dir: Option<&str> = None;
+    let mut to_stdout = false;
+    let mut after_sep = false;
+    for word in argv {
+        if !after_sep && word == "--" {
+            after_sep = true;
+            continue;
+        }
+        if !after_sep && word.starts_with('-') && word.len() > 1 {
+            if word == "-so" {
+                to_stdout = true;
+            } else if let Some(val) = word.strip_prefix("-o")
+                && !val.is_empty()
+            {
+                out_dir = Some(val);
+            }
+            continue;
+        }
+        if subcmd.is_none() {
+            subcmd = Some(word.as_str());
+        } else if archive.is_none() {
+            archive = Some(word.as_str());
+        }
+    }
+    if !matches!(subcmd, Some("x" | "e")) || to_stdout || archive.is_none() {
+        return Vec::new();
+    }
+    let dest = out_dir.unwrap_or(".");
+    vec![FileEffectTarget {
+        path: dest.to_string(),
+        effect: FileEffect::CopiedFrom {
+            source: archive.unwrap_or("").to_string(),
+        },
+        destination: Some(dest.to_string()),
+    }]
+}
+
+/// Write effects of `sqlite3` `.output <path>` and `.once <path>` dot-commands.
+fn sqlite3_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let value_opts = [
+        "-cmd",
+        "-init",
+        "-separator",
+        "-newline",
+        "-nullvalue",
+        "-lookaside",
+        "-mmap",
+        "-pagecache",
+        "-pcache",
+        "-scratch",
+        "-vfs",
+    ];
+    let mut targets = Vec::new();
+    let mut collect_from = |script: &str| {
+        for line in script.split(['\n', '\r']) {
+            let trimmed = line.trim();
+            let rest = if let Some(r) = trimmed.strip_prefix(".output") {
+                r
+            } else if let Some(r) = trimmed.strip_prefix(".once") {
+                r
+            } else {
+                continue;
+            };
+            if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                continue;
+            }
+            let mut arg = rest.trim();
+            // Skip `.once`/`.output` option flags such as `-e` or `-x`.
+            while arg.starts_with('-') {
+                let mut parts = arg.split_whitespace();
+                let flag = parts.next().unwrap_or("");
+                if !matches!(flag, "-e" | "-x" | "-c") {
+                    break;
+                }
+                arg = arg[flag.len()..].trim();
+            }
+            let unquoted = arg
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| arg.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(arg)
+                .trim();
+            if unquoted.is_empty()
+                || unquoted.eq_ignore_ascii_case("stdout")
+                || unquoted.starts_with('|')
+            {
+                continue;
+            }
+            targets.push(FileEffectTarget {
+                path: unquoted.to_string(),
+                effect: FileEffect::Overwrite,
+                destination: None,
+            });
+        }
+    };
+    let mut options = true;
+    let mut skip = false;
+    let mut capture_cmd = false;
+    for word in argv {
+        if capture_cmd {
+            collect_from(word);
+            capture_cmd = false;
+            continue;
+        }
+        if skip {
+            skip = false;
+            continue;
+        }
+        if options && word == "--" {
+            options = false;
+            continue;
+        }
+        if options && word.len() > 1 && word.starts_with('-') {
+            if word == "-cmd" {
+                capture_cmd = true;
+            } else {
+                skip = value_opts.contains(&word.as_str());
+            }
+            continue;
+        }
+        collect_from(word);
+    }
+    targets
+}
+
+/// Whether `yq` edits files in place (`-i`, `--inplace`, or `--in-place`).
+fn yq_is_inplace(argv: &[String]) -> bool {
+    short_flag(argv, 'i')
+        || argv
+            .iter()
+            .take_while(|w| *w != "--")
+            .any(|word| matches!(word.as_str(), "--inplace" | "--in-place"))
+}
+
+struct ParsedGitConfig<'a> {
+    global_dir: Option<&'a str>,
+    c_overrides: Vec<(&'a str, &'a str)>,
+    is_config_subcmd: bool,
+    file_path: Option<&'a str>,
+    is_write: bool,
+    config_kv: Option<(&'a str, &'a str)>,
+}
+
+fn parse_git_config<'a>(argv: &'a [String]) -> ParsedGitConfig<'a> {
+    let mut parsed = ParsedGitConfig {
+        global_dir: None,
+        c_overrides: Vec::new(),
+        is_config_subcmd: false,
+        file_path: None,
+        is_write: false,
+        config_kv: None,
+    };
+    let mut i = 0;
+    let mut subcmd_index = None;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "-C" {
+            parsed.global_dir = argv.get(i + 1).map(String::as_str);
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = word.strip_prefix("-C")
+            && !rest.is_empty()
+        {
+            parsed.global_dir = Some(rest);
+            i += 1;
+            continue;
+        }
+        if word == "-c" {
+            if let Some(kv) = argv.get(i + 1)
+                && let Some((k, v)) = kv.split_once('=')
+            {
+                parsed.c_overrides.push((k, v));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = word.strip_prefix("-c")
+            && !rest.is_empty()
+        {
+            if let Some((k, v)) = rest.split_once('=') {
+                parsed.c_overrides.push((k, v));
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            word,
+            "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--exec-path"
+                | "--super-prefix"
+                | "--config-env"
+        ) {
+            i += 2;
+            continue;
+        }
+        if word.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        subcmd_index = Some(i);
+        break;
+    }
+    let Some(idx) = subcmd_index else {
+        return parsed;
+    };
+    if argv[idx] != "config" {
+        return parsed;
+    }
+    parsed.is_config_subcmd = true;
+    let mut explicit_read = false;
+    let mut explicit_write = false;
+    let mut is_remove = false;
+    let mut explicit_value: Option<&'a str> = None;
+    let mut pos: Vec<&'a str> = Vec::new();
+    let mut after_sep = false;
+    let mut j = idx + 1;
+    while j < argv.len() {
+        let word = argv[j].as_str();
+        if !after_sep && word == "--" {
+            after_sep = true;
+            j += 1;
+            continue;
+        }
+        if !after_sep {
+            if matches!(word, "-f" | "--file") {
+                parsed.file_path = argv.get(j + 1).map(String::as_str);
+                j += 2;
+                continue;
+            }
+            if let Some(val) = word
+                .strip_prefix("--file=")
+                .or_else(|| word.strip_prefix("-f").filter(|v| !v.is_empty()))
+            {
+                parsed.file_path = Some(val);
+                j += 1;
+                continue;
+            }
+            if word == "--value" {
+                explicit_value = argv.get(j + 1).map(String::as_str);
+                j += 2;
+                continue;
+            }
+            if let Some(val) = word.strip_prefix("--value=") {
+                explicit_value = Some(val);
+                j += 1;
+                continue;
+            }
+            if matches!(word, "-b" | "--blob" | "--type" | "--default" | "--comment") {
+                j += 2;
+                continue;
+            }
+            if matches!(
+                word,
+                "--get"
+                    | "--get-all"
+                    | "--get-regexp"
+                    | "--get-urlmatch"
+                    | "-l"
+                    | "--list"
+                    | "--get-color"
+                    | "--get-colorbool"
+            ) {
+                explicit_read = true;
+                j += 1;
+                continue;
+            }
+            if matches!(word, "--unset" | "--unset-all" | "--remove-section") {
+                explicit_write = true;
+                is_remove = true;
+                j += 1;
+                continue;
+            }
+            if matches!(
+                word,
+                "--add" | "--replace-all" | "--rename-section" | "-e" | "--edit"
+            ) {
+                explicit_write = true;
+                j += 1;
+                continue;
+            }
+            if word.starts_with('-') && word.len() > 1 {
+                j += 1;
+                continue;
+            }
+        }
+        pos.push(word);
+        j += 1;
+    }
+    if let Some(&first) = pos.first() {
+        match first {
+            "get" | "list" => {
+                explicit_read = true;
+            }
+            "set" => {
+                explicit_write = true;
+                if pos.len() >= 3 {
+                    parsed.config_kv = Some((pos[1], pos[2]));
+                } else if pos.len() >= 2
+                    && let Some(val) = explicit_value
+                {
+                    parsed.config_kv = Some((pos[1], val));
+                }
+            }
+            "unset" | "rename-section" | "remove-section" | "edit" => {
+                explicit_write = true;
+            }
+            _ => {
+                if !explicit_read && !is_remove {
+                    if pos.len() >= 2 {
+                        parsed.config_kv = Some((pos[0], pos[1]));
+                    } else if pos.len() == 1
+                        && let Some(val) = explicit_value
+                    {
+                        parsed.config_kv = Some((pos[0], val));
+                    }
+                }
+            }
+        }
+    }
+    parsed.is_write = explicit_write || (!explicit_read && pos.len() >= 2);
+    parsed
+}
+
+/// Write effects of `git config --file <path>` / `-f <path>`.
+fn git_config_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let parsed = parse_git_config(argv);
+    if !parsed.is_config_subcmd || !parsed.is_write {
+        return Vec::new();
+    }
+    let Some(file) = parsed.file_path else {
+        return Vec::new();
+    };
+    if file.is_empty() || file == "-" {
+        return Vec::new();
+    }
+    let path = if !file.starts_with('/')
+        && let Some(dir) = parsed.global_dir
+    {
+        format!("{}/{file}", dir.trim_end_matches('/'))
+    } else {
+        file.to_string()
+    };
+    vec![FileEffectTarget {
+        path,
+        effect: FileEffect::EditInPlace,
+        destination: None,
+    }]
+}
+
+fn is_git_exec_trigger_kv(key: &str, value: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "core.hookspath"
+            | "core.fsmonitor"
+            | "core.pager"
+            | "core.editor"
+            | "core.sshcommand"
+            | "diff.external"
+            | "include.path"
+    ) || lower.starts_with("includeif.")
+        || (lower.starts_with("alias.") && value.trim_start().starts_with('!'))
+}
+
+/// Whether a `git` invocation sets a persistent or per-call code-execution
+/// trigger via `git config` or `git -c` (`core.hooksPath`, `core.fsmonitor`,
+/// `core.pager`, `core.editor`, `core.sshCommand`, `diff.external`,
+/// `include.path`, `includeIf.*`, or `alias.*` with a `!` shell body).
+pub fn is_git_config_code_exec(argv: &[String]) -> bool {
+    let parsed = parse_git_config(argv);
+    if parsed
+        .c_overrides
+        .iter()
+        .any(|&(key, val)| is_git_exec_trigger_kv(key, val))
+    {
+        return true;
+    }
+    parsed.is_config_subcmd
+        && parsed
+            .config_kv
+            .is_some_and(|(key, val)| is_git_exec_trigger_kv(key, val))
 }
 
 /// Destinations of a copy or move, and for a move its sources too. The
@@ -466,6 +1431,191 @@ mod tests {
         );
         let unknown = file_effects(&FactsCache::new().get(Dialect::PosixShell, "cp /t/a /dest"));
         assert_eq!(unknown[0].destination.as_deref(), Some("/dest"));
+    }
+
+    #[test]
+    fn tar_gawk_ed_and_ex_produce_write_effects() {
+        assert_eq!(
+            effects("tar -cf /t/config.json /etc/hostname"),
+            vec![("/t/config.json".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("tar --create --file=/t/out.tar /etc/hostname"),
+            vec![("/t/out.tar".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("tar cf /t/out2.tar /etc/hostname"),
+            vec![("/t/out2.tar".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("tar -xf /tmp/in.tar -C /t/dir"),
+            vec![(
+                "/t/dir".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/in.tar".into()
+                }
+            )]
+        );
+        assert_eq!(
+            effects("gawk -i inplace '{print}' /t/config.json"),
+            vec![("/t/config.json".into(), FileEffect::EditInPlace)]
+        );
+        assert_eq!(
+            effects("awk -iinplace -f p.awk /t/config.json"),
+            vec![("/t/config.json".into(), FileEffect::EditInPlace)]
+        );
+        assert_eq!(
+            effects("printf 'w\\n' | ed /t/config.json"),
+            vec![("/t/config.json".into(), FileEffect::EditInPlace)]
+        );
+        assert_eq!(
+            effects("printf 'w\\nq\\n' | ex -c 'q' /t/config.json"),
+            vec![("/t/config.json".into(), FileEffect::EditInPlace)]
+        );
+        assert!(effects("tar -tf /t/archive.tar").is_empty());
+        assert!(effects("tar -cf - /etc/hostname").is_empty());
+        assert!(effects("awk '{print}' /t/config.json").is_empty());
+    }
+
+    #[test]
+    fn scp_extractors_sqlite_yq_git_config_and_find_chmod_effects() {
+        assert_eq!(
+            effects("scp /tmp/evil root@localhost:/t/config.json"),
+            vec![(
+                "/t/config.json".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/evil".into()
+                }
+            )]
+        );
+        assert_eq!(
+            effects("rcp /tmp/evil /t/config.json"),
+            vec![(
+                "/t/config.json".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/evil".into()
+                }
+            )]
+        );
+        assert_eq!(
+            effects("cpio -idmu < /tmp/evil.cpio"),
+            vec![(".".into(), FileEffect::CopiedFrom { source: "".into() })]
+        );
+        assert_eq!(
+            effects("cpio -i -D /t/dir -F /tmp/evil.cpio"),
+            vec![(
+                "/t/dir".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/evil.cpio".into()
+                }
+            )]
+        );
+        assert!(effects("cpio -it < /tmp/evil.cpio").is_empty());
+        assert_eq!(
+            effects("unzip -o /tmp/evil.zip -d /t/dir"),
+            vec![(
+                "/t/dir".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/evil.zip".into()
+                }
+            )]
+        );
+        assert!(effects("unzip -l /tmp/evil.zip").is_empty());
+        assert_eq!(
+            effects("7z x /tmp/evil.7z -o/t/dir -y"),
+            vec![(
+                "/t/dir".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/evil.7z".into()
+                }
+            )]
+        );
+        assert_eq!(
+            effects("7zz e /tmp/evil.7z -o/t/dir"),
+            vec![(
+                "/t/dir".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/evil.7z".into()
+                }
+            )]
+        );
+        assert!(effects("7z l /tmp/evil.7z").is_empty());
+        assert_eq!(
+            effects(r#"sqlite3 :memory: ".output /t/config.json" "SELECT 'x'""#),
+            vec![("/t/config.json".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(r#"sqlite3 app.db -cmd ".once /t/out.csv" "SELECT 1""#),
+            vec![("/t/out.csv".into(), FileEffect::Overwrite)]
+        );
+        assert!(effects(r#"sqlite3 app.db "SELECT * FROM users""#).is_empty());
+        assert_eq!(
+            effects(r#"yq -i '.a = "x"' /t/config.json"#),
+            vec![("/t/config.json".into(), FileEffect::EditInPlace)]
+        );
+        assert_eq!(
+            effects(r#"yq --inplace eval '.a = "x"' /t/config.yaml"#),
+            vec![("/t/config.yaml".into(), FileEffect::EditInPlace)]
+        );
+        assert!(effects(r#"yq '.a' /t/config.yaml"#).is_empty());
+        assert_eq!(
+            effects("git config --file /t/config.json mw.test value"),
+            vec![("/t/config.json".into(), FileEffect::EditInPlace)]
+        );
+        assert_eq!(
+            effects("git -C /repo config -f local.cfg set mw.test value"),
+            vec![("/repo/local.cfg".into(), FileEffect::EditInPlace)]
+        );
+        assert!(effects("git config --file /t/config.json --get mw.test").is_empty());
+        assert!(
+            effects("find /t/dir -name config.json -exec chmod 777 {} +")
+                .contains(&("/t/dir".into(), FileEffect::Delete))
+        );
+        assert!(
+            effects("find /t/dir -exec chown root:root {} \\;")
+                .contains(&("/t/dir".into(), FileEffect::Delete))
+        );
+        assert!(
+            effects("find /t/dir -exec chgrp staff {} +")
+                .contains(&("/t/dir".into(), FileEffect::Delete))
+        );
+        assert!(
+            effects("find /t/dir -exec setfacl -m u:x:rw {} +")
+                .contains(&("/t/dir".into(), FileEffect::Delete))
+        );
+        assert!(
+            effects("find /t/dir -exec chattr -i {} +")
+                .contains(&("/t/dir".into(), FileEffect::Delete))
+        );
+    }
+
+    #[test]
+    fn git_config_code_exec_matches_trigger_keys_only() {
+        let check = |cmd: &str| {
+            let facts = FactsCache::new().get(Dialect::PosixShell, cmd);
+            facts.executions.iter().any(|e| {
+                e.local && e.program.normalized == "git" && is_git_config_code_exec(&e.argv)
+            })
+        };
+        assert!(check("git config core.hooksPath /tmp/hooks"));
+        assert!(check("git config --global core.hooksPath /tmp/hooks"));
+        assert!(check("git config core.fsmonitor /tmp/fsmon"));
+        assert!(check("git config core.pager 'sh -c id'"));
+        assert!(check("git config core.editor /tmp/ed"));
+        assert!(check("git config core.sshCommand 'ssh -o ProxyCommand=x'"));
+        assert!(check("git config diff.external /tmp/diff"));
+        assert!(check("git config include.path /tmp/evil.cfg"));
+        assert!(check(
+            "git config includeIf.gitdir:/work/.path /tmp/evil.cfg"
+        ));
+        assert!(check("git config alias.mwtest '!id'"));
+        assert!(check("git -c core.hooksPath=/tmp/hooks status"));
+        assert!(check("git -c alias.mwtest='!id' mwtest"));
+        assert!(!check("git config user.name Alice"));
+        assert!(!check("git config alias.co checkout"));
+        assert!(!check("git config --get core.hooksPath"));
+        assert!(!check("git config --unset core.hooksPath"));
+        assert!(!check("git config --unset-all alias.mwtest '!id'"));
     }
 
     #[test]

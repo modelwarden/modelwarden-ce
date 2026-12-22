@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use mw_core::types::ProviderFormat;
 use serde_json::{Value, json};
 
@@ -23,9 +25,113 @@ pub fn parse_stream_event(format: ProviderFormat, raw_event: &[u8]) -> ProviderS
     }
 }
 
+/// Decode JSON string escapes (`\uXXXX` including UTF-16 surrogate pairs and
+/// simple escapes) for tool-indicator scanning on malformed SSE frames.
+/// Returns `(decoded, had_invalid_unicode_escape)`.
+fn decode_json_escapes_for_indicator_scan(data: &str) -> (Cow<'_, str>, bool) {
+    if !data.as_bytes().contains(&b'\\') {
+        return (Cow::Borrowed(data), false);
+    }
+    let bytes = data.as_bytes();
+    let mut out = String::with_capacity(data.len());
+    let mut invalid_unicode = false;
+    let mut i = 0;
+
+    fn parse_hex4(bytes: &[u8], start: usize) -> Option<u16> {
+        let slice = bytes.get(start..start + 4)?;
+        let s = std::str::from_utf8(slice).ok()?;
+        u16::from_str_radix(s, 16).ok()
+    }
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'u' => {
+                    if let Some(first) = parse_hex4(bytes, i + 2) {
+                        i += 6;
+                        if (0xD800..=0xDBFF).contains(&first)
+                            && bytes.get(i..i + 2) == Some(b"\\u")
+                            && let Some(second) = parse_hex4(bytes, i + 2)
+                            && (0xDC00..=0xDFFF).contains(&second)
+                        {
+                            let code = 0x10000
+                                + (((first as u32) - 0xD800) << 10)
+                                + ((second as u32) - 0xDC00);
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                                i += 6;
+                                continue;
+                            }
+                            invalid_unicode = true;
+                            i += 6;
+                            continue;
+                        }
+                        if let Some(ch) = char::from_u32(first as u32) {
+                            out.push(ch);
+                        } else {
+                            invalid_unicode = true;
+                        }
+                        continue;
+                    }
+                    invalid_unicode = true;
+                    out.push_str("\\u");
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
+                b'/' => {
+                    out.push('/');
+                    i += 2;
+                    continue;
+                }
+                b'b' => {
+                    out.push('\u{0008}');
+                    i += 2;
+                    continue;
+                }
+                b'f' => {
+                    out.push('\u{000C}');
+                    i += 2;
+                    continue;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = data[i..].chars().next().expect("valid UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (Cow::Owned(out), invalid_unicode)
+}
+
 /// True when raw malformed/truncated SSE JSON text mentions any provider
-/// tool-call wire shape; prevents truncated JSON smuggling through lenient
-/// downstream decoders.
+/// tool-call wire shape (raw or after `\uXXXX`/JSON-escape decoding), or
+/// contains a truncated/invalid `\u` escape inside a JSON frame; prevents
+/// truncated JSON smuggling through lenient downstream decoders.
 fn raw_data_contains_tool_indicator(data: &str) -> bool {
     const INDICATORS: &[&str] = &[
         "functionCall",
@@ -47,7 +153,17 @@ fn raw_data_contains_tool_indicator(data: &str) -> bool {
         "function_call_arguments",
         "custom_tool_call_input",
     ];
-    INDICATORS.iter().any(|needle| data.contains(needle))
+    if INDICATORS.iter().any(|needle| data.contains(needle)) {
+        return true;
+    }
+    let (decoded, invalid_unicode) = decode_json_escapes_for_indicator_scan(data);
+    if invalid_unicode && data.trim_start().starts_with(['{', '[']) {
+        return true;
+    }
+    if matches!(decoded, Cow::Owned(_)) {
+        return INDICATORS.iter().any(|needle| decoded.contains(needle));
+    }
+    false
 }
 
 /// Parse one closed SSE `data` payload with strict duplicate-key checking.
@@ -239,6 +355,7 @@ fn openai_legacy_function_call_chunk(function_call: &Value) -> Option<BufferedTo
     let function_call = function_call.as_object()?;
     let update = StreamToolUpdate {
         index: LEGACY_FUNCTION_CALL_INDEX,
+        legacy_function_call: true,
         name: function_call
             .get("name")
             .and_then(Value::as_str)
@@ -1278,6 +1395,28 @@ fn responses_arguments_value(value: &Value, is_done: bool) -> Option<Value> {
 // Anthropic
 // ---------------------------------------------------------------------------
 
+fn required_block_index(
+    value: &Value,
+    keys: &[&str],
+    code: &'static str,
+    label: &str,
+) -> Result<usize, ProviderStreamEvent> {
+    let raw = keys.iter().find_map(|key| value.get(*key));
+    let Some(raw) = raw else {
+        return Err(ProviderStreamEvent::ProtocolError {
+            code,
+            message: format!("{label} missing required integer block index"),
+        });
+    };
+    let Some(index) = raw.as_u64().and_then(|v| usize::try_from(v).ok()) else {
+        return Err(ProviderStreamEvent::ProtocolError {
+            code,
+            message: format!("{label} carried non-integer or out-of-range block index"),
+        });
+    };
+    Ok(index)
+}
+
 fn parse_anthropic_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
     let Some(sse) = parse_sse(raw_event) else {
         return ProviderStreamEvent::Passthrough;
@@ -1295,13 +1434,15 @@ fn parse_anthropic_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
     match event_type {
         Some("content_block_start") => anthropic_content_block_start(&value),
         Some("content_block_delta") => anthropic_content_block_delta(&value),
-        Some("content_block_stop") => value
-            .get("index")
-            .and_then(Value::as_u64)
-            .map(|index| ProviderStreamEvent::FinalizeToolCall {
-                index: index as usize,
-            })
-            .unwrap_or(ProviderStreamEvent::Passthrough),
+        Some("content_block_stop") => match required_block_index(
+            &value,
+            &["index"],
+            "anthropic_missing_block_index",
+            "Anthropic content_block_stop",
+        ) {
+            Ok(index) => ProviderStreamEvent::FinalizeToolCall { index },
+            Err(event) => event,
+        },
         Some("message_delta") => ProviderStreamEvent::TerminalDelta,
         Some("message_stop") => ProviderStreamEvent::EndOfMessage,
         _ => ProviderStreamEvent::Passthrough,
@@ -1319,8 +1460,14 @@ fn anthropic_content_block_start(value: &Value) -> ProviderStreamEvent {
         return ProviderStreamEvent::Passthrough;
     }
 
-    let Some(index) = value.get("index").and_then(Value::as_u64) else {
-        return ProviderStreamEvent::Passthrough;
+    let index = match required_block_index(
+        value,
+        &["index"],
+        "anthropic_missing_block_index",
+        "Anthropic content_block_start",
+    ) {
+        Ok(index) => index,
+        Err(event) => return event,
     };
 
     let initial_arguments = content_block
@@ -1328,7 +1475,7 @@ fn anthropic_content_block_start(value: &Value) -> ProviderStreamEvent {
         .map(|v| crate::providers::arguments_from_value(Some(v)));
 
     let update = StreamToolUpdate {
-        index: index as usize,
+        index,
         call_id: content_block
             .get("id")
             .and_then(Value::as_str)
@@ -1359,12 +1506,18 @@ fn anthropic_content_block_delta(value: &Value) -> ProviderStreamEvent {
     if delta.get("type").and_then(Value::as_str) != Some("input_json_delta") {
         return ProviderStreamEvent::Passthrough;
     }
-    let Some(index) = value.get("index").and_then(Value::as_u64) else {
-        return ProviderStreamEvent::Passthrough;
+    let index = match required_block_index(
+        value,
+        &["index"],
+        "anthropic_missing_block_index",
+        "Anthropic content_block_delta",
+    ) {
+        Ok(index) => index,
+        Err(event) => return event,
     };
 
     let update = StreamToolUpdate {
-        index: index as usize,
+        index,
         call_id: None,
         name: None,
         args_chunk: delta
@@ -1488,14 +1641,15 @@ fn parse_bedrock_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
         return bedrock_converse_block_delta(delta_wrap);
     }
     if let Some(stop) = value.get("contentBlockStop") {
-        return stop
-            .get("contentBlockIndex")
-            .or_else(|| stop.get("index"))
-            .and_then(Value::as_u64)
-            .map(|index| ProviderStreamEvent::FinalizeToolCall {
-                index: index as usize,
-            })
-            .unwrap_or(ProviderStreamEvent::Passthrough);
+        return match required_block_index(
+            stop,
+            &["contentBlockIndex", "index"],
+            "bedrock_missing_block_index",
+            "Bedrock contentBlockStop",
+        ) {
+            Ok(index) => ProviderStreamEvent::FinalizeToolCall { index },
+            Err(event) => event,
+        };
     }
     if value.get("messageStop").is_some() {
         return ProviderStreamEvent::EndOfMessage;
@@ -1509,14 +1663,15 @@ fn parse_bedrock_stream_event(raw_event: &[u8]) -> ProviderStreamEvent {
     match event_type {
         Some("content_block_start" | "contentBlockStart") => bedrock_content_block_start(&value),
         Some("content_block_delta" | "contentBlockDelta") => bedrock_content_block_delta(&value),
-        Some("content_block_stop" | "contentBlockStop") => value
-            .get("index")
-            .or_else(|| value.get("contentBlockIndex"))
-            .and_then(Value::as_u64)
-            .map(|index| ProviderStreamEvent::FinalizeToolCall {
-                index: index as usize,
-            })
-            .unwrap_or(ProviderStreamEvent::Passthrough),
+        Some("content_block_stop" | "contentBlockStop") => match required_block_index(
+            &value,
+            &["index", "contentBlockIndex"],
+            "bedrock_missing_block_index",
+            "Bedrock content_block_stop",
+        ) {
+            Ok(index) => ProviderStreamEvent::FinalizeToolCall { index },
+            Err(event) => event,
+        },
         Some("message_delta") => ProviderStreamEvent::TerminalDelta,
         Some("message_stop" | "messageStop") => ProviderStreamEvent::EndOfMessage,
         _ => {
@@ -1540,15 +1695,17 @@ fn bedrock_content_block_start(value: &Value) -> ProviderStreamEvent {
         .get("toolUse")
         .or_else(|| content_block.get("tool_use"))
     {
-        let Some(index) = value
-            .get("index")
-            .or_else(|| value.get("contentBlockIndex"))
-            .and_then(Value::as_u64)
-        else {
-            return ProviderStreamEvent::Passthrough;
+        let index = match required_block_index(
+            value,
+            &["index", "contentBlockIndex"],
+            "bedrock_missing_block_index",
+            "Bedrock content_block_start",
+        ) {
+            Ok(index) => index,
+            Err(event) => return event,
         };
         let update = StreamToolUpdate {
-            index: index as usize,
+            index,
             call_id: tool_use
                 .get("toolUseId")
                 .or_else(|| tool_use.get("tool_use_id"))
@@ -1574,16 +1731,18 @@ fn bedrock_content_block_start(value: &Value) -> ProviderStreamEvent {
     if !is_anthropic_tool_block(content_block) {
         return ProviderStreamEvent::Passthrough;
     }
-    let Some(index) = value
-        .get("index")
-        .or_else(|| value.get("contentBlockIndex"))
-        .and_then(Value::as_u64)
-    else {
-        return ProviderStreamEvent::Passthrough;
+    let index = match required_block_index(
+        value,
+        &["index", "contentBlockIndex"],
+        "bedrock_missing_block_index",
+        "Bedrock content_block_start",
+    ) {
+        Ok(index) => index,
+        Err(event) => return event,
     };
 
     let update = StreamToolUpdate {
-        index: index as usize,
+        index,
         call_id: content_block
             .get("id")
             .or_else(|| content_block.get("toolUseId"))
@@ -1613,16 +1772,11 @@ fn bedrock_content_block_delta(value: &Value) -> ProviderStreamEvent {
     let Some(delta) = value.get("delta") else {
         return ProviderStreamEvent::Passthrough;
     };
-    let Some(index) = value
-        .get("index")
-        .or_else(|| value.get("contentBlockIndex"))
-        .and_then(Value::as_u64)
-    else {
-        return ProviderStreamEvent::Passthrough;
-    };
     // Handle InvokeModel `{"type":"input_json_delta","partial_json":...}`,
     // camelCase `{"inputJsonDelta":{"partialJson":...}}`, and Converse
-    // `{"toolUse":{"input":...}}`.
+    // `{"toolUse":{"input":...}}`. Check tool delta shape before requiring
+    // `index` so benign text deltas stay unaffected while tool deltas missing
+    // or carrying non-integer `index` fail closed.
     let (partial_json, converse) = if let Some(s) = delta
         .get("partial_json")
         .or_else(|| delta.get("partialJson"))
@@ -1650,9 +1804,18 @@ fn bedrock_content_block_delta(value: &Value) -> ProviderStreamEvent {
     } else {
         return ProviderStreamEvent::Passthrough;
     };
+    let index = match required_block_index(
+        value,
+        &["index", "contentBlockIndex"],
+        "bedrock_missing_block_index",
+        "Bedrock content_block_delta",
+    ) {
+        Ok(index) => index,
+        Err(event) => return event,
+    };
 
     let update = StreamToolUpdate {
-        index: index as usize,
+        index,
         args_chunk: partial_json,
         bedrock_converse: converse,
         ..Default::default()
@@ -1672,15 +1835,17 @@ fn bedrock_converse_block_start(start: &Value) -> ProviderStreamEvent {
     else {
         return ProviderStreamEvent::Passthrough;
     };
-    let Some(index) = start
-        .get("contentBlockIndex")
-        .or_else(|| start.get("index"))
-        .and_then(Value::as_u64)
-    else {
-        return ProviderStreamEvent::Passthrough;
+    let index = match required_block_index(
+        start,
+        &["contentBlockIndex", "index"],
+        "bedrock_missing_block_index",
+        "Bedrock contentBlockStart",
+    ) {
+        Ok(index) => index,
+        Err(event) => return event,
     };
     let update = StreamToolUpdate {
-        index: index as usize,
+        index,
         call_id: tool_use
             .get("toolUseId")
             .or_else(|| tool_use.get("tool_use_id"))
@@ -1707,13 +1872,6 @@ fn bedrock_converse_block_delta(delta_wrap: &Value) -> ProviderStreamEvent {
     let Some(delta) = delta_wrap.get("delta") else {
         return ProviderStreamEvent::Passthrough;
     };
-    let Some(index) = delta_wrap
-        .get("contentBlockIndex")
-        .or_else(|| delta_wrap.get("index"))
-        .and_then(Value::as_u64)
-    else {
-        return ProviderStreamEvent::Passthrough;
-    };
     let partial = delta
         .pointer("/toolUse/input")
         .or_else(|| delta.pointer("/tool_use/input"))
@@ -1723,8 +1881,17 @@ fn bedrock_converse_block_delta(delta_wrap: &Value) -> ProviderStreamEvent {
     let Some(partial) = partial else {
         return ProviderStreamEvent::Passthrough;
     };
+    let index = match required_block_index(
+        delta_wrap,
+        &["contentBlockIndex", "index"],
+        "bedrock_missing_block_index",
+        "Bedrock contentBlockDelta",
+    ) {
+        Ok(index) => index,
+        Err(event) => return event,
+    };
     let update = StreamToolUpdate {
-        index: index as usize,
+        index,
         args_chunk: Some(partial.to_owned()),
         bedrock_converse: true,
         ..Default::default()
@@ -2448,5 +2615,129 @@ mod tests {
             "response.shell_call_command.delta"
         ));
         assert!(!responses_type_is_relevant("response.output_text.delta"));
+    }
+
+    #[test]
+    fn malformed_sse_json_with_unicode_escaped_tool_indicator_fails_closed() {
+        let escaped_cases = [
+            "data: {\"choices\":[{\"delta\":{\"tool_\\u0063alls\":[{\"function\":{\"name\":\"bash\"}}]}}]}\x00\n\n",
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"\\u0074ool_use\",\"name\":\"bash\"}\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"\\u0066unctionCall\":{\"name\":\"bash\"}}]}}]\n",
+            "data: {\"type\":\"tool_\\u006",
+            "data: {\"choices\":[{\"delta\":{\"\\u0066unction\\u005fcall\":{\"name\":\"bash\"}}}\n\n",
+        ];
+        for raw in escaped_cases {
+            let format = if raw.contains("candidates") {
+                ProviderFormat::Gemini
+            } else if raw.contains("content_block") {
+                ProviderFormat::Anthropic
+            } else {
+                ProviderFormat::OpenAI
+            };
+            match parse_stream_event(format, raw.as_bytes()) {
+                ProviderStreamEvent::ProtocolError { code, .. } => {
+                    assert_eq!(code, "malformed_tool_json_sse_frame", "raw={raw:?}");
+                }
+                other => {
+                    panic!("expected malformed_tool_json_sse_frame for {raw:?}, got {other:?}")
+                }
+            }
+        }
+        // Benign truncated JSON without tool indicators or broken escapes stays Passthrough.
+        let benign = b"data: {\"choices\":[{\"delta\":{\"content\":\"caf\\u00e9\"}\n\n";
+        assert_eq!(
+            parse_stream_event(ProviderFormat::OpenAI, benign),
+            ProviderStreamEvent::Passthrough
+        );
+    }
+
+    #[test]
+    fn anthropic_and_bedrock_tool_blocks_without_valid_index_fail_closed() {
+        let anthropic_cases = [
+            br#"event: content_block_start
+data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"bash","input":{}}}
+
+"#
+            .as_slice(),
+            br#"event: content_block_start
+data: {"type":"content_block_start","index":"0","content_block":{"type":"mcp_tool_use","id":"t1","name":"bash","input":{}}}
+
+"#
+            .as_slice(),
+            br#"event: content_block_delta
+data: {"type":"content_block_delta","index":0.5,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+
+"#
+            .as_slice(),
+            br#"event: content_block_stop
+data: {"type":"content_block_stop","index":-1}
+
+"#
+            .as_slice(),
+        ];
+        for raw in anthropic_cases {
+            match parse_stream_event(ProviderFormat::Anthropic, raw) {
+                ProviderStreamEvent::ProtocolError { code, .. } => {
+                    assert_eq!(code, "anthropic_missing_block_index");
+                }
+                other => panic!("expected anthropic ProtocolError for {raw:?}, got {other:?}"),
+            }
+        }
+
+        let bedrock_cases = [
+            br#"data: {"contentBlockStart":{"start":{"toolUse":{"toolUseId":"t1","name":"bash"}}}}
+
+"#
+            .as_slice(),
+            br#"data: {"contentBlockDelta":{"contentBlockIndex":"0","delta":{"toolUse":{"input":"{}"}}}}
+
+"#
+            .as_slice(),
+            br#"data: {"contentBlockStop":{"contentBlockIndex":null}}
+
+"#
+            .as_slice(),
+            br#"data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"bash"}}
+
+"#
+            .as_slice(),
+            br#"data: {"type":"content_block_delta","index":-1,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+
+"#
+            .as_slice(),
+        ];
+        for raw in bedrock_cases {
+            match parse_stream_event(ProviderFormat::Bedrock, raw) {
+                ProviderStreamEvent::ProtocolError { code, .. } => {
+                    assert_eq!(code, "bedrock_missing_block_index");
+                }
+                other => panic!("expected bedrock ProtocolError for {raw:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn openai_tool_call_at_legacy_sentinel_index_is_not_flagged_legacy() {
+        let raw = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":LEGACY_FUNCTION_CALL_INDEX,"id":"call_hi","function":{"name":"bash","arguments":"{}"}}]}}]})
+        );
+        let ProviderStreamEvent::ToolCallChunks(chunks) =
+            parse_stream_event(ProviderFormat::OpenAI, raw.as_bytes())
+        else {
+            panic!("expected tool chunk");
+        };
+        assert_eq!(chunks[0].update.index, LEGACY_FUNCTION_CALL_INDEX);
+        assert!(!chunks[0].update.legacy_function_call);
+
+        let legacy = br#"data: {"choices":[{"index":0,"delta":{"function_call":{"name":"bash","arguments":"{}"}}}]}
+
+"#;
+        let ProviderStreamEvent::ToolCallChunks(legacy_chunks) =
+            parse_stream_event(ProviderFormat::OpenAI, legacy)
+        else {
+            panic!("expected legacy tool chunk");
+        };
+        assert!(legacy_chunks[0].update.legacy_function_call);
     }
 }

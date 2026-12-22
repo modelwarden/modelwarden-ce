@@ -38,11 +38,74 @@ pub struct WebsocketReleaseBarrier {
     pub resume: tokio::sync::Notify,
 }
 
+fn verify_responses_websocket_origin(
+    headers: &HeaderMap,
+    expected_https: bool,
+) -> Result<(), Box<Response>> {
+    let forbidden = || {
+        Box::new(
+            (
+                StatusCode::FORBIDDEN,
+                "Cross-origin WebSocket upgrade rejected",
+            )
+                .into_response(),
+        )
+    };
+    if headers.get_all("sec-fetch-site").iter().count() > 1
+        || headers.get_all(axum::http::header::ORIGIN).iter().count() > 1
+        || headers.get_all(axum::http::header::HOST).iter().count() > 1
+    {
+        return Err(forbidden());
+    }
+    if let Some(fetch_site) = headers.get("sec-fetch-site") {
+        let Ok(value) = fetch_site.to_str() else {
+            return Err(forbidden());
+        };
+        if !matches!(value, "same-origin" | "none") {
+            return Err(forbidden());
+        }
+    }
+    if let Some(origin_header) = headers.get(axum::http::header::ORIGIN) {
+        let origin = origin_header
+            .to_str()
+            .ok()
+            .and_then(|value| reqwest::Url::parse(value).ok())
+            .ok_or_else(forbidden)?;
+        let expected_scheme = if expected_https { "https" } else { "http" };
+        if origin.scheme() != expected_scheme
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+            || origin.path() != "/"
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+        {
+            return Err(forbidden());
+        }
+        let authority = headers
+            .get(axum::http::header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.contains('@'))
+            .and_then(|value| value.parse::<axum::http::uri::Authority>().ok())
+            .ok_or_else(forbidden)?;
+        let target = reqwest::Url::parse(&format!("{expected_scheme}://{authority}"))
+            .map_err(|_| forbidden())?;
+        if !target.username().is_empty()
+            || target.password().is_some()
+            || origin.host_str() != target.host_str()
+            || origin.port_or_known_default() != target.port_or_known_default()
+        {
+            return Err(forbidden());
+        }
+    }
+    Ok(())
+}
+
 pub async fn handle_responses_websocket(
     State(state): State<AppState>,
     connect_info: Option<
         axum::Extension<axum::extract::ConnectInfo<crate::response::PeerConnectAddr>>,
     >,
+    inbound_tls: Option<axum::Extension<crate::peer_cluster::InboundTlsTransport>>,
     headers: HeaderMap,
     #[cfg(any(test, feature = "test-helpers"))] release_barrier: Option<
         axum::Extension<std::sync::Arc<WebsocketReleaseBarrier>>,
@@ -54,6 +117,13 @@ pub async fn handle_responses_websocket(
         return crate::response::kill_switch_response(WireProtocol::Responses);
     }
     let config = state.config.read().await;
+    let expected_https = inbound_tls
+        .map(|axum::Extension(flag)| flag.0)
+        .unwrap_or_else(|| state.tls_acceptor_handle().is_some())
+        || config.dashboard.secure_cookies;
+    if let Err(response) = verify_responses_websocket_origin(&headers, expected_https) {
+        return *response;
+    }
     let client_key = state.client_key.snapshot();
     if !validate_api_key(&headers, &config, &client_key) {
         return (StatusCode::UNAUTHORIZED, "Invalid API key").into_response();
@@ -2308,5 +2378,142 @@ mod websocket_tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].followed_by, FollowedBy::TerminalEarlyAbort);
         assert_eq!(records[0].pass_index, 2);
+    }
+
+    #[test]
+    fn websocket_origin_guard_rejects_cswsh_and_duplicate_headers_and_allows_cli() {
+        use axum::http::header::{HOST, ORIGIN};
+
+        // Absent Origin and Sec-Fetch-Site (CLI/SDK clients) are allowed.
+        let mut cli = HeaderMap::new();
+        cli.insert(HOST, "127.0.0.1:3758".parse().unwrap());
+        assert!(verify_responses_websocket_origin(&cli, false).is_ok());
+        assert!(verify_responses_websocket_origin(&cli, true).is_ok());
+        assert!(verify_responses_websocket_origin(&HeaderMap::new(), false).is_ok());
+
+        // Matching same-origin browser upgrades are allowed.
+        let mut same_http = HeaderMap::new();
+        same_http.insert(HOST, "127.0.0.1:3758".parse().unwrap());
+        same_http.insert(ORIGIN, "http://127.0.0.1:3758".parse().unwrap());
+        same_http.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        assert!(verify_responses_websocket_origin(&same_http, false).is_ok());
+        assert_eq!(
+            verify_responses_websocket_origin(&same_http, true)
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut same_https = HeaderMap::new();
+        same_https.insert(HOST, "proxy.example.test".parse().unwrap());
+        same_https.insert(ORIGIN, "https://proxy.example.test".parse().unwrap());
+        same_https.insert("sec-fetch-site", "none".parse().unwrap());
+        assert!(verify_responses_websocket_origin(&same_https, true).is_ok());
+        assert_eq!(
+            verify_responses_websocket_origin(&same_https, false)
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Cross-site Origin, cross-site/same-site Sec-Fetch-Site, malformed Origin, userinfo Host -> 403.
+        for (origin, host, fetch_site, expected_https) in [
+            (
+                Some("https://evil.example.test"),
+                Some("127.0.0.1:3758"),
+                None,
+                true,
+            ),
+            (
+                Some("http://127.0.0.1:9999"),
+                Some("127.0.0.1:3758"),
+                Some("same-origin"),
+                false,
+            ),
+            (
+                Some("http://127.0.0.1:3758"),
+                Some("127.0.0.1:3758"),
+                Some("cross-site"),
+                false,
+            ),
+            (
+                Some("http://127.0.0.1:3758"),
+                Some("127.0.0.1:3758"),
+                Some("same-site"),
+                false,
+            ),
+            (None, Some("127.0.0.1:3758"), Some("cross-site"), false),
+            (Some("null"), Some("127.0.0.1:3758"), None, false),
+            (
+                Some("http://user@127.0.0.1:3758"),
+                Some("127.0.0.1:3758"),
+                None,
+                false,
+            ),
+            (
+                Some("http://127.0.0.1:3758"),
+                Some("@127.0.0.1:3758"),
+                None,
+                false,
+            ),
+            (Some("http://127.0.0.1:3758"), None, None, false),
+            (
+                Some("http://127.0.0.1:3758/extra"),
+                Some("127.0.0.1:3758"),
+                None,
+                false,
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(o) = origin {
+                headers.insert(ORIGIN, o.parse().unwrap());
+            }
+            if let Some(h) = host {
+                headers.insert(HOST, h.parse().unwrap());
+            }
+            if let Some(s) = fetch_site {
+                headers.insert("sec-fetch-site", s.parse().unwrap());
+            }
+            assert_eq!(
+                verify_responses_websocket_origin(&headers, expected_https)
+                    .unwrap_err()
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for origin={origin:?} host={host:?} fetch_site={fetch_site:?} https={expected_https}"
+            );
+        }
+
+        // Duplicate Origin, Sec-Fetch-Site, or Host headers fail closed with 403.
+        let mut dup_origin = HeaderMap::new();
+        dup_origin.insert(HOST, "127.0.0.1:3758".parse().unwrap());
+        dup_origin.append(ORIGIN, "http://127.0.0.1:3758".parse().unwrap());
+        dup_origin.append(ORIGIN, "http://evil.example.test".parse().unwrap());
+        assert_eq!(
+            verify_responses_websocket_origin(&dup_origin, false)
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut dup_fetch = HeaderMap::new();
+        dup_fetch.insert(HOST, "127.0.0.1:3758".parse().unwrap());
+        dup_fetch.append("sec-fetch-site", "same-origin".parse().unwrap());
+        dup_fetch.append("sec-fetch-site", "cross-site".parse().unwrap());
+        assert_eq!(
+            verify_responses_websocket_origin(&dup_fetch, false)
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut dup_host = HeaderMap::new();
+        dup_host.append(HOST, "127.0.0.1:3758".parse().unwrap());
+        dup_host.append(HOST, "evil.example.test".parse().unwrap());
+        assert_eq!(
+            verify_responses_websocket_origin(&dup_host, false)
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
     }
 }

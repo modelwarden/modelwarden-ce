@@ -1208,8 +1208,25 @@ fn blocked_prefix_match_candidates(
     candidates: &[PathBuf],
     blocked_prefixes: &[String],
 ) -> Option<String> {
+    let home = resolve_unix_home();
+    blocked_prefix_match_candidates_with(candidates, blocked_prefixes, home.as_deref())
+}
+
+#[cfg(not(windows))]
+fn blocked_prefix_match_candidates_with(
+    candidates: &[PathBuf],
+    blocked_prefixes: &[String],
+    home: Option<&Path>,
+) -> Option<String> {
     blocked_prefixes.iter().find_map(|prefix| {
-        let mut prefixes = native_path_candidates(Path::new(prefix));
+        let prefix_path = Path::new(prefix);
+        if (prefix_path == Path::new("~") || prefix_path.strip_prefix("~").is_ok())
+            && home.is_none()
+        {
+            // Fail closed when a `~/` blocked prefix cannot be expanded.
+            return Some(prefix.clone());
+        }
+        let mut prefixes = native_path_candidates_with(prefix_path, home);
         // A configured alias must protect the same target when addressed by
         // its real name. Retain lexical candidates for missing prefixes too.
         let canonical_prefixes = prefixes
@@ -1572,12 +1589,68 @@ fn enforce_not_blocked_canonical_path(
 }
 
 #[cfg(not(windows))]
+fn resolve_unix_home() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: queries the current effective user's passwd entry via thread-safe `getpwuid_r`.
+        unsafe {
+            let uid = libc::geteuid();
+            let suggested = libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX);
+            let mut buf_len = if suggested > 0 {
+                (suggested as usize).min(64 * 1024)
+            } else {
+                4096
+            };
+            loop {
+                let mut pwd = std::mem::zeroed::<libc::passwd>();
+                let mut buf = vec![0u8; buf_len];
+                let mut result = std::ptr::null_mut::<libc::passwd>();
+                let rc = libc::getpwuid_r(
+                    uid,
+                    &mut pwd,
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                    &mut result,
+                );
+                if rc == libc::ERANGE && buf_len < 64 * 1024 {
+                    buf_len = (buf_len * 2).min(64 * 1024);
+                    continue;
+                }
+                if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+                    return None;
+                }
+                let bytes = CStr::from_ptr(pwd.pw_dir).to_bytes();
+                if bytes.is_empty() {
+                    return None;
+                }
+                return Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+#[cfg(not(windows))]
 fn native_path_candidates(path: &Path) -> Vec<PathBuf> {
+    let home = resolve_unix_home();
+    native_path_candidates_with(path, home.as_deref())
+}
+
+#[cfg(not(windows))]
+fn native_path_candidates_with(path: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates = vec![normalize_native_path(path)];
     if let Ok(rest) = path.strip_prefix("~")
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = home
     {
-        candidates.push(normalize_native_path(&PathBuf::from(home).join(rest)));
+        candidates.push(normalize_native_path(&home.join(rest)));
     }
     candidates
 }
@@ -3449,6 +3522,25 @@ mod tests {
         assert!(
             result.is_err(),
             "FIFO must be refused as non-regular file: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unresolved_home_fails_closed_for_tilde_prefix() {
+        let prefixes = vec!["~/.ssh".to_string()];
+        let candidate = vec![PathBuf::from("/tmp/some/file.txt")];
+        assert_eq!(
+            blocked_prefix_match_candidates_with(&candidate, &prefixes, None),
+            Some("~/.ssh".to_string())
+        );
+        assert_eq!(
+            blocked_prefix_match_candidates_with(
+                &candidate,
+                &prefixes,
+                Some(Path::new("/home/alice")),
+            ),
+            None
         );
     }
 }

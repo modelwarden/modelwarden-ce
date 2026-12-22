@@ -314,8 +314,9 @@ pub struct StreamPipeline {
     session_gates: Option<Arc<crate::pipeline::template::SessionGates>>,
     allocation_view: Option<AllocationRequestView>,
     allocation_failure: Option<AllocationFailure>,
-    pending: HashMap<usize, PartialToolCall>,
+    pending: PendingToolMap,
     next_free_index: usize,
+    next_legacy_slot: usize,
     next_tool_ordinal: u64,
     total_pending_raw_bytes: usize,
     input_buffer: Vec<u8>,
@@ -463,7 +464,7 @@ pub struct StreamPipeline {
     /// being processed, account for the bytes that will become deferred if an
     /// Ask parks a hold.
     hold_current_terminal_bytes: usize,
-    suspended_finalize_indexes: Vec<usize>,
+    suspended_finalize_indexes: Vec<PendingKey>,
     post_hold_resume_pending: bool,
     available_shell_tool: Option<String>,
     /// One outcome per finalized built-in item, keyed by output index; the
@@ -491,6 +492,7 @@ struct ActiveHold {
     tool_name: String,
     call_id: Option<String>,
     arguments_are_text: bool,
+    legacy_function_call: bool,
     /// Calls the decision counts: 1, or a built-in item's view count (its
     /// rows and counters count each view).
     views: usize,
@@ -571,6 +573,102 @@ pub use mw_core::approvals::ask_args_hash;
 struct PendingPostToolBlock {
     block: Value,
     raw_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum PendingKey {
+    Indexed(usize),
+    Legacy(usize),
+}
+
+impl PendingKey {
+    fn from_update(update: &StreamToolUpdate) -> Self {
+        if update.legacy_function_call {
+            Self::Legacy(0)
+        } else {
+            Self::Indexed(update.index)
+        }
+    }
+
+    fn wire_index(self) -> usize {
+        match self {
+            Self::Indexed(index) => index,
+            Self::Legacy(_) => LEGACY_FUNCTION_CALL_INDEX,
+        }
+    }
+
+    fn is_legacy(self) -> bool {
+        matches!(self, Self::Legacy(_))
+    }
+}
+
+struct PendingToolMap(HashMap<PendingKey, PartialToolCall>);
+
+impl PendingToolMap {
+    fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    /// Look up a regular indexed slot (preserves submodule `self.pending.get(&index)` calls).
+    fn get(&self, index: &usize) -> Option<&PartialToolCall> {
+        self.0.get(&PendingKey::Indexed(*index))
+    }
+
+    fn get_key(&self, key: &PendingKey) -> Option<&PartialToolCall> {
+        self.0.get(key)
+    }
+
+    fn get_key_mut(&mut self, key: &PendingKey) -> Option<&mut PartialToolCall> {
+        self.0.get_mut(key)
+    }
+
+    fn contains_key(&self, key: &PendingKey) -> bool {
+        self.0.contains_key(key)
+    }
+
+    fn remove_key(&mut self, key: &PendingKey) -> Option<PartialToolCall> {
+        self.0.remove(key)
+    }
+
+    #[cfg(test)]
+    fn insert_key(&mut self, key: PendingKey, value: PartialToolCall) -> Option<PartialToolCall> {
+        self.0.insert(key, value)
+    }
+
+    fn entry_key(
+        &mut self,
+        key: PendingKey,
+    ) -> std::collections::hash_map::Entry<'_, PendingKey, PartialToolCall> {
+        self.0.entry(key)
+    }
+
+    fn try_reserve(&mut self, additional: usize) -> Result<(), std::collections::TryReserveError> {
+        self.0.try_reserve(additional)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn values(&self) -> impl Iterator<Item = &PartialToolCall> {
+        self.0.values()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&PendingKey, &PartialToolCall)> {
+        self.0.iter()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &PendingKey> {
+        self.0.keys()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -726,6 +824,9 @@ impl Drop for SalvageMark<'_> {
 pub struct StreamToolUpdate {
     /// Freeform input is text even when it happens to contain valid JSON.
     pub arguments_are_text: bool,
+    /// True only for OpenAI legacy `delta.function_call` frames (keeps them
+    /// disjoint from real `tool_calls` even if `index == LEGACY_FUNCTION_CALL_INDEX`).
+    pub(crate) legacy_function_call: bool,
     /// A complete snapshot replaces withheld deltas before evaluation.
     pub replace_previous: bool,
     pub index: usize,
@@ -802,8 +903,9 @@ impl StreamPipeline {
             session_gates: None,
             allocation_view: None,
             allocation_failure: None,
-            pending: HashMap::new(),
+            pending: PendingToolMap::new(),
             next_free_index: 0,
+            next_legacy_slot: 1,
             next_tool_ordinal: 0,
             total_pending_raw_bytes: 0,
             input_buffer: Vec::new(),
@@ -2427,7 +2529,7 @@ impl StreamPipeline {
                 .pending
                 .iter()
                 .filter(|(_, pending)| pending.is_builtin_involved())
-                .map(|(index, _)| *index)
+                .map(|(key, _)| key.wire_index())
                 .collect::<Vec<_>>();
             self.failed_builtin_indexes.extend(cleared_builtin);
             self.clear_pending();
@@ -2547,8 +2649,8 @@ impl StreamPipeline {
                     output
                 }
                 ProviderStreamEvent::FinalizeToolCall { index } => {
-                    Box::pin(self.finalize_one(
-                        index,
+                    Box::pin(self.finalize_one_key(
+                        PendingKey::Indexed(index),
                         Some((sequence, raw_event)),
                         config,
                         request_body,
@@ -2667,16 +2769,17 @@ impl StreamPipeline {
         &mut self,
         chunk: BufferedToolChunk,
         _sequence: u64,
-    ) -> Result<usize, BufferLimitExceeded> {
+    ) -> Result<PendingKey, BufferLimitExceeded> {
         if self.terminated_for_limit || self.terminated_for_protocol_error {
-            return Ok(chunk.update.index);
+            return Ok(PendingKey::from_update(&chunk.update));
         }
         let BufferedToolChunk { update, raw } = chunk;
+        let incoming_key = PendingKey::from_update(&update);
         // Complete-item identity (B1.2, N1), checked before the supersede
         // eviction and the field merge. An index with built-in involvement is
         // never relocated by the name-collision rule; a conflict mark survives
         // any later supersede, and the entry is removed at finalize.
-        let pending_at_index = self.pending.get(&update.index);
+        let pending_at_index = self.pending.get_key(&incoming_key);
         let identity_conflict = pending_at_index.is_some_and(|pending| {
             pending.identity_conflict || builtin_identity_conflict(pending, &update)
         });
@@ -2688,7 +2791,7 @@ impl StreamPipeline {
         // existing `protocol_conflict`).
         let mut replace_conflict: Option<String> = None;
         if update.replace_previous
-            && let Some(previous) = self.pending.remove(&update.index)
+            && let Some(previous) = self.pending.remove_key(&incoming_key)
         {
             if self.format == ProviderFormat::OpenAIResponses && !builtin_slot {
                 if previous.protocol_conflict.is_some() {
@@ -2733,52 +2836,64 @@ impl StreamPipeline {
         //   3. Differing non-empty `call_id` on the occupied slot (except on
         //      Responses where a conflicting `call_id` at the same `output_index`
         //      is a protocol conflict).
-        let index = if !builtin_slot
-            && !update.replace_previous
-            && let Some(existing) = self.pending.get(&update.index)
-        {
-            let name_differs = update
-                .name
-                .as_ref()
-                .zip(existing.name.as_ref())
-                .is_some_and(|(new_name, old_name)| new_name != old_name);
-            let initial_args_collide =
-                update.initial_arguments.is_some() && existing.initial_arguments.is_some();
-            let call_id_differs = update
-                .call_id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .zip(existing.call_id.as_deref().filter(|id| !id.is_empty()))
-                .is_some_and(|(new_id, old_id)| new_id != old_id);
-            let relocate = if self.format == ProviderFormat::OpenAIResponses {
-                name_differs && !update.item_done
+        let key =
+            if !builtin_slot
+                && !update.replace_previous
+                && let Some(existing) = self.pending.get_key(&incoming_key)
+            {
+                let name_differs = update
+                    .name
+                    .as_ref()
+                    .zip(existing.name.as_ref())
+                    .is_some_and(|(new_name, old_name)| new_name != old_name);
+                let initial_args_collide =
+                    update.initial_arguments.is_some() && existing.initial_arguments.is_some();
+                let call_id_differs = update
+                    .call_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .zip(existing.call_id.as_deref().filter(|id| !id.is_empty()))
+                    .is_some_and(|(new_id, old_id)| new_id != old_id);
+                let relocate = if self.format == ProviderFormat::OpenAIResponses {
+                    name_differs && !update.item_done
+                } else {
+                    name_differs || initial_args_collide || call_id_differs
+                };
+                if relocate {
+                    if incoming_key.is_legacy() {
+                        let slot = self.next_legacy_slot;
+                        self.next_legacy_slot = self.next_legacy_slot.checked_add(1).ok_or(
+                            BufferLimitExceeded::ArithmeticOverflow {
+                                counter: "next_legacy_slot",
+                            },
+                        )?;
+                        PendingKey::Legacy(slot)
+                    } else {
+                        let new_index = self.next_free_index;
+                        self.next_free_index = self.next_free_index.checked_add(1).ok_or(
+                            BufferLimitExceeded::ArithmeticOverflow {
+                                counter: "next_free_index",
+                            },
+                        )?;
+                        PendingKey::Indexed(new_index)
+                    }
+                } else {
+                    incoming_key
+                }
             } else {
-                name_differs || initial_args_collide || call_id_differs
+                if !incoming_key.is_legacy() {
+                    let next_index = update.index.checked_add(1).ok_or(
+                        BufferLimitExceeded::ArithmeticOverflow {
+                            counter: "tool_index",
+                        },
+                    )?;
+                    self.next_free_index = self.next_free_index.max(next_index);
+                }
+                incoming_key
             };
-            if relocate {
-                let new_index = self.next_free_index;
-                self.next_free_index = self.next_free_index.checked_add(1).ok_or(
-                    BufferLimitExceeded::ArithmeticOverflow {
-                        counter: "next_free_index",
-                    },
-                )?;
-                new_index
-            } else {
-                update.index
-            }
-        } else {
-            let next_index =
-                update
-                    .index
-                    .checked_add(1)
-                    .ok_or(BufferLimitExceeded::ArithmeticOverflow {
-                        counter: "tool_index",
-                    })?;
-            self.next_free_index = self.next_free_index.max(next_index);
-            update.index
-        };
+        let index = key.wire_index();
 
-        if !self.pending.contains_key(&index)
+        if !self.pending.contains_key(&key)
             && self.pending.len() >= self.streaming_config.max_pending_tool_calls
         {
             tracing::warn!(
@@ -2792,7 +2907,7 @@ impl StreamPipeline {
             });
         }
 
-        let is_new = !self.pending.contains_key(&index);
+        let is_new = !self.pending.contains_key(&key);
         let first_seen_ordinal = if is_new {
             if self.next_tool_ordinal.checked_add(1).is_none() {
                 return Err(BufferLimitExceeded::ArithmeticOverflow {
@@ -2816,7 +2931,7 @@ impl StreamPipeline {
         // Check both byte budgets before mutating the pending tool or its
         // argument metadata. The tracked total avoids repeatedly walking all
         // pending tools for every tiny fragment.
-        let current_tool_bytes = self.pending.get(&index).map(pending_raw_len).unwrap_or(0);
+        let current_tool_bytes = self.pending.get_key(&key).map(pending_raw_len).unwrap_or(0);
         let projected_bytes = current_tool_bytes.checked_add(raw.len()).ok_or(
             BufferLimitExceeded::ArithmeticOverflow {
                 counter: "per_tool_raw_bytes",
@@ -2833,7 +2948,7 @@ impl StreamPipeline {
                 max: self.streaming_config.max_pending_tool_bytes,
                 tool_name: self
                     .pending
-                    .get(&index)
+                    .get_key(&key)
                     .and_then(|pending| pending.name.clone())
                     .or_else(|| update.name.clone()),
             });
@@ -2859,7 +2974,7 @@ impl StreamPipeline {
 
         let pending = self
             .pending
-            .entry(index)
+            .entry_key(key)
             .or_insert_with(|| PartialToolCall {
                 arguments_are_text: false,
                 call_id: None,
@@ -2978,8 +3093,12 @@ impl StreamPipeline {
         {
             pending.call_id = Some(id);
         }
-        if update.name.is_some() {
-            pending.name = update.name;
+        // Preserve a previously captured tool name against an empty `name` on
+        // later frames (e.g. Responses `output_item.done` carrying `"name":""`).
+        if let Some(name) = update.name
+            && (!name.is_empty() || pending.name.is_none())
+        {
+            pending.name = Some(name);
         }
         if let Some(args_chunk) = update.args_chunk {
             // Bug 4: fail closed if Anthropic/Bedrock `content_block_start`
@@ -3071,7 +3190,7 @@ impl StreamPipeline {
 
         pending.raw_bytes.extend_from_slice(&raw);
         self.total_pending_raw_bytes = projected_total;
-        Ok(index)
+        Ok(key)
     }
 
     async fn finalize_all(
@@ -3082,7 +3201,7 @@ impl StreamPipeline {
         let mut indexes = self.pending.keys().copied().collect::<Vec<_>>();
         indexes.sort_by_key(|index| {
             self.pending
-                .get(index)
+                .get_key(index)
                 .map(|partial| (partial.first_seen_ordinal, *index))
                 .unwrap_or((u64::MAX, *index))
         });
@@ -3107,7 +3226,7 @@ impl StreamPipeline {
 
     async fn finalize_indexes(
         &mut self,
-        indexes: Vec<usize>,
+        indexes: Vec<PendingKey>,
         config: &ModelWardenConfig,
         request_body: Option<&Value>,
     ) -> Vec<u8> {
@@ -3115,7 +3234,7 @@ impl StreamPipeline {
 
         let mut output = Vec::new();
         for (position, index) in indexes.iter().copied().enumerate() {
-            output.extend(Box::pin(self.finalize_one(index, None, config, request_body)).await);
+            output.extend(Box::pin(self.finalize_one_key(index, None, config, request_body)).await);
             if self.allocation_failure.is_some() {
                 output.clear();
                 break;
@@ -3133,6 +3252,7 @@ impl StreamPipeline {
         output
     }
 
+    #[cfg(test)]
     async fn finalize_one(
         &mut self,
         index: usize,
@@ -3140,7 +3260,20 @@ impl StreamPipeline {
         config: &ModelWardenConfig,
         request_body: Option<&Value>,
     ) -> Vec<u8> {
-        let Some(existing) = self.pending.get(&index) else {
+        Box::pin(self.finalize_one_key(PendingKey::Indexed(index), final_raw, config, request_body))
+            .await
+    }
+
+    async fn finalize_one_key(
+        &mut self,
+        key: PendingKey,
+        final_raw: Option<(u64, Vec<u8>)>,
+        config: &ModelWardenConfig,
+        request_body: Option<&Value>,
+    ) -> Vec<u8> {
+        let index = key.wire_index();
+        let legacy_function_call = key.is_legacy();
+        let Some(existing) = self.pending.get_key(&key) else {
             return final_raw
                 .map(|(_, bytes)| self.filter_outbound_dlp(bytes))
                 .unwrap_or_default();
@@ -3182,7 +3315,7 @@ impl StreamPipeline {
         if final_raw_len > 0 {
             let pending = self
                 .pending
-                .get_mut(&index)
+                .get_key_mut(&key)
                 .expect("pending tool was checked immediately above");
             let tool_name = pending.name.clone();
             let reserve_failed = pending.raw_bytes.try_reserve(final_raw_len).is_err();
@@ -3194,7 +3327,7 @@ impl StreamPipeline {
             }
         }
 
-        let Some(mut partial) = self.pending.remove(&index) else {
+        let Some(mut partial) = self.pending.remove_key(&key) else {
             return Vec::new();
         };
 
@@ -3353,12 +3486,13 @@ impl StreamPipeline {
                 FinalAction::Deny(r) => r.clone(),
                 _ => "stream ended before tool call completed".to_string(),
             };
-            return self.emit_disarmed_tool_delta(
+            return self.emit_disarmed_tool_delta_with_origin(
                 index,
                 Some(&tool_call.call_id),
                 &tool_call.name,
                 &reason,
                 partial.arguments_are_text,
+                legacy_function_call,
             );
         }
         match evaluation.final_action {
@@ -3383,7 +3517,12 @@ impl StreamPipeline {
                 {
                     partial.raw_bytes
                 } else {
-                    self.synthesize_allowed_tool_frames(index, &tool_call, &partial)
+                    self.synthesize_allowed_tool_frames_with_origin(
+                        index,
+                        &tool_call,
+                        &partial,
+                        legacy_function_call,
+                    )
                 };
                 output.extend(self.filter_complete_tool_bytes(frame_bytes));
                 output
@@ -3412,16 +3551,17 @@ impl StreamPipeline {
                         self.terminated_for_denials = true;
                     }
                 }
-                self.emit_disarmed_tool_delta(
+                self.emit_disarmed_tool_delta_with_origin(
                     index,
                     Some(&tool_call.call_id),
                     &tool_call.name,
                     &reason,
                     partial.arguments_are_text,
+                    legacy_function_call,
                 )
             }
             FinalAction::Ask => {
-                Box::pin(self.handle_ask(
+                Box::pin(self.handle_ask_with_origin(
                     index,
                     &tool_call,
                     &evaluation,
@@ -3430,6 +3570,7 @@ impl StreamPipeline {
                     request_body,
                     1,
                     evaluation.repeat_floor.as_slice(),
+                    legacy_function_call,
                 ))
                 .await
             }
@@ -3465,9 +3606,36 @@ impl StreamPipeline {
         evaluation: &Evaluation,
         partial: PartialToolCall,
         config: &ModelWardenConfig,
+        request_body: Option<&Value>,
+        views: usize,
+        floors: &[mw_core::repeat_floor::RepeatFloorOutcome],
+    ) -> Vec<u8> {
+        Box::pin(self.handle_ask_with_origin(
+            index,
+            tool_call,
+            evaluation,
+            partial,
+            config,
+            request_body,
+            views,
+            floors,
+            false,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_ask_with_origin(
+        &mut self,
+        index: usize,
+        tool_call: &ToolCall,
+        evaluation: &Evaluation,
+        partial: PartialToolCall,
+        config: &ModelWardenConfig,
         _request_body: Option<&Value>,
         views: usize,
         floors: &[mw_core::repeat_floor::RepeatFloorOutcome],
+        legacy_function_call: bool,
     ) -> Vec<u8> {
         let responses_key = (index, tool_call.call_id.clone());
         self.responses_approved_calls.remove(&responses_key);
@@ -3476,24 +3644,26 @@ impl StreamPipeline {
             self.tool_calls_attempted += views;
             self.tool_calls_blocked += views;
             self.tool_calls_disarmed += 1;
-            return self.emit_disarmed_tool_delta(
+            return self.emit_disarmed_tool_delta_with_origin(
                 index,
                 Some(&tool_call.call_id),
                 &tool_call.name,
                 ASK_BLOCK_REASON,
                 partial.arguments_are_text,
+                legacy_function_call,
             );
         }
         let Some(approvals) = self.approvals.clone() else {
             self.tool_calls_attempted += views;
             self.tool_calls_blocked += views;
             self.tool_calls_disarmed += 1;
-            return self.emit_disarmed_tool_delta(
+            return self.emit_disarmed_tool_delta_with_origin(
                 index,
                 Some(&tool_call.call_id),
                 &tool_call.name,
                 ASK_BLOCK_REASON,
                 partial.arguments_are_text,
+                legacy_function_call,
             );
         };
         let approvals_cfg = crate::approvals::approvals_snapshot(config);
@@ -3501,12 +3671,13 @@ impl StreamPipeline {
             self.tool_calls_attempted += views;
             self.tool_calls_blocked += views;
             self.tool_calls_disarmed += 1;
-            return self.emit_disarmed_tool_delta(
+            return self.emit_disarmed_tool_delta_with_origin(
                 index,
                 Some(&tool_call.call_id),
                 &tool_call.name,
                 ASK_BLOCK_REASON,
                 partial.arguments_are_text,
+                legacy_function_call,
             );
         }
 
@@ -3554,7 +3725,12 @@ impl StreamPipeline {
             let frame_bytes = if partial.is_builtin_involved() {
                 partial.raw_bytes
             } else {
-                self.synthesize_allowed_tool_frames(index, tool_call, &partial)
+                self.synthesize_allowed_tool_frames_with_origin(
+                    index,
+                    tool_call,
+                    &partial,
+                    legacy_function_call,
+                )
             };
             return self.filter_complete_tool_bytes(frame_bytes);
         }
@@ -3562,7 +3738,12 @@ impl StreamPipeline {
         let canonical_held_bytes = if partial.is_builtin_involved() {
             partial.raw_bytes.clone()
         } else {
-            self.synthesize_allowed_tool_frames(index, tool_call, &partial)
+            self.synthesize_allowed_tool_frames_with_origin(
+                index,
+                tool_call,
+                &partial,
+                legacy_function_call,
+            )
         };
         let held_raw_bytes = plan.parks_stream.then_some(canonical_held_bytes.len());
         if let Err(limit) = self.preflight_approval_registration(held_raw_bytes) {
@@ -3640,12 +3821,13 @@ impl StreamPipeline {
                 // A built-in item stays disarmed in its own type, with the
                 // receipt as its printed text (plan §7 queue).
                 self.tool_calls_disarmed += 1;
-                return self.emit_disarmed_tool_delta(
+                return self.emit_disarmed_tool_delta_with_origin(
                     index,
                     Some(&tool_call.call_id),
                     &tool_call.name,
                     &notice,
                     false,
+                    legacy_function_call,
                 );
             }
             if self.format == ProviderFormat::OpenAIResponses
@@ -3679,6 +3861,7 @@ impl StreamPipeline {
             tool_name: tool_call.name.clone(),
             call_id: Some(tool_call.call_id.clone()),
             arguments_are_text: partial.arguments_are_text,
+            legacy_function_call,
             views,
             held_raw_bytes: canonical_held_bytes,
             receiver: registered.receiver,
@@ -3776,12 +3959,13 @@ impl StreamPipeline {
                     Some(approvals) => approvals.denied_reason(&hold.token, reason),
                     None => reason,
                 };
-                self.emit_disarmed_tool_delta(
+                self.emit_disarmed_tool_delta_with_origin(
                     hold.index,
                     hold.call_id.as_deref(),
                     &hold.tool_name,
                     &reason,
                     hold.arguments_are_text,
+                    hold.legacy_function_call,
                 )
             }
             // Registry dropped without resolving (shutdown) — fail closed.
@@ -3792,12 +3976,13 @@ impl StreamPipeline {
                 if let Some(counter) = &self.total_blocks {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                self.emit_disarmed_tool_delta(
+                self.emit_disarmed_tool_delta_with_origin(
                     hold.index,
                     hold.call_id.as_deref(),
                     &hold.tool_name,
                     "approval registry unavailable",
                     hold.arguments_are_text,
+                    hold.legacy_function_call,
                 )
             }
         };
@@ -3942,6 +4127,16 @@ impl StreamPipeline {
         tool_call: &ToolCall,
         partial: &PartialToolCall,
     ) -> Vec<u8> {
+        self.synthesize_allowed_tool_frames_with_origin(index, tool_call, partial, false)
+    }
+
+    fn synthesize_allowed_tool_frames_with_origin(
+        &mut self,
+        index: usize,
+        tool_call: &ToolCall,
+        partial: &PartialToolCall,
+        legacy_function_call: bool,
+    ) -> Vec<u8> {
         let canonical_args_str = if partial.arguments_are_text {
             match &tool_call.arguments {
                 Value::String(raw) => raw.clone(),
@@ -3952,9 +4147,10 @@ impl StreamPipeline {
         };
 
         match self.format {
-            ProviderFormat::OpenAI if index == LEGACY_FUNCTION_CALL_INDEX => {
+            ProviderFormat::OpenAI if legacy_function_call => {
                 openai_function_call_delta(&StreamToolUpdate {
                     index,
+                    legacy_function_call: true,
                     name: Some(tool_call.name.clone()),
                     args_chunk: Some(canonical_args_str),
                     ..Default::default()
@@ -4305,6 +4501,25 @@ impl StreamPipeline {
         reason: &str,
         arguments_are_text: bool,
     ) -> Vec<u8> {
+        self.emit_disarmed_tool_delta_with_origin(
+            index,
+            call_id,
+            tool_name,
+            reason,
+            arguments_are_text,
+            false,
+        )
+    }
+
+    fn emit_disarmed_tool_delta_with_origin(
+        &mut self,
+        index: usize,
+        call_id: Option<&str>,
+        tool_name: &str,
+        reason: &str,
+        arguments_are_text: bool,
+        legacy_function_call: bool,
+    ) -> Vec<u8> {
         let mut prefix = self.flush_outbound_dlp();
         // A built-in item is disarmed in its own type, never as a function
         // call (plan §6, §7: deny, expiry and the folds after an Ask).
@@ -4341,7 +4556,13 @@ impl StreamPipeline {
             self.responses_disarmed_calls
                 .insert((index, call_id.to_string()), item);
         }
-        prefix.extend(self.synthesize_disarmed_tool_delta(index, call_id, tool_name, reason));
+        prefix.extend(self.synthesize_disarmed_tool_delta_with_origin(
+            index,
+            call_id,
+            tool_name,
+            reason,
+            legacy_function_call,
+        ));
         prefix
     }
 
@@ -4372,11 +4593,28 @@ impl StreamPipeline {
         tool_name: &str,
         reason: &str,
     ) -> Vec<u8> {
+        self.synthesize_disarmed_tool_delta_with_origin(
+            index,
+            call_id,
+            tool_name,
+            reason,
+            index == LEGACY_FUNCTION_CALL_INDEX,
+        )
+    }
+
+    fn synthesize_disarmed_tool_delta_with_origin(
+        &mut self,
+        index: usize,
+        call_id: Option<&str>,
+        tool_name: &str,
+        reason: &str,
+        legacy_function_call: bool,
+    ) -> Vec<u8> {
         let (effective_name, disarmed_cmd) = self.disarmed_tool_parts(call_id, tool_name, reason);
         let effective_name = effective_name.to_string();
 
         match self.format {
-            ProviderFormat::OpenAI if index == LEGACY_FUNCTION_CALL_INDEX => {
+            ProviderFormat::OpenAI if legacy_function_call => {
                 // A legacy client reads only `function_call`; disarm it there.
                 let args_json = json!({ "command": disarmed_cmd });
                 openai_function_call_delta(&StreamToolUpdate {
@@ -4953,7 +5191,7 @@ impl StreamPipeline {
                     let kind = block.get("type").and_then(Value::as_str)?;
                     let is_post_tool = matches!(kind, "web_search_tool_result" | "mcp_tool_result");
                     if is_post_tool {
-                        if self.pending.contains_key(&index)
+                        if self.pending.contains_key(&PendingKey::Indexed(index))
                             || self.pending_post_tool_blocks.contains_key(&index)
                         {
                             self.pending_post_tool_blocks.remove(&index);
@@ -5052,7 +5290,7 @@ impl StreamPipeline {
                     let kind = item.get("type").and_then(Value::as_str)?;
                     let is_post_tool = matches!(kind, "web_search_tool_result" | "mcp_call");
                     if is_post_tool {
-                        if self.pending.contains_key(&index)
+                        if self.pending.contains_key(&PendingKey::Indexed(index))
                             || self.pending_post_tool_blocks.contains_key(&index)
                         {
                             self.pending_post_tool_blocks.remove(&index);
@@ -5096,7 +5334,7 @@ impl StreamPipeline {
                         }
                         return None;
                     }
-                    if self.pending.contains_key(&index) {
+                    if self.pending.contains_key(&PendingKey::Indexed(index)) {
                         self.pending_post_tool_blocks.remove(&index);
                         return Some(self.terminate_for_protocol_error(
                             "post_tool_slot_collision",
@@ -6092,9 +6330,10 @@ mod tests {
     use tokio::sync::RwLock;
 
     use super::{
-        ApprovalsRuntime, BufferLimitExceeded, BufferedToolChunk, MAX_PENDING_TOOL_CALLS,
-        MeasuredStage, PartialToolCall, ProviderStreamEvent, StreamPipeline, StreamToolUpdate,
-        TraceStorageReceipt, log_non_object_delta, parse_stream_event,
+        ApprovalsRuntime, BufferLimitExceeded, BufferedToolChunk, LEGACY_FUNCTION_CALL_INDEX,
+        MAX_PENDING_TOOL_CALLS, MeasuredStage, PartialToolCall, PendingKey, ProviderStreamEvent,
+        StreamPipeline, StreamToolUpdate, TraceStorageReceipt, log_non_object_delta,
+        parse_stream_event,
     };
     use crate::allocations_runtime::{
         AllocationFailure, AllocationRequestView, AllocationsRuntime,
@@ -7157,7 +7396,7 @@ mod tests {
         assert!(!first_notice.contains("first-secret"));
         assert!(!first_notice.contains("second-secret"));
         assert_eq!(pipeline.completed_evaluations().len(), 1);
-        assert!(pipeline.pending.contains_key(&1));
+        assert!(pipeline.pending.contains_key(&PendingKey::Indexed(1)));
 
         let first_token = registry.pending_list()[0].token.clone();
         assert_eq!(
@@ -7170,7 +7409,7 @@ mod tests {
         assert!(!first_resolution.contains("second-secret"));
         assert!(!pipeline.has_post_hold_resume());
         assert_eq!(pipeline.completed_evaluations().len(), 1);
-        assert!(pipeline.pending.contains_key(&1));
+        assert!(pipeline.pending.contains_key(&PendingKey::Indexed(1)));
         assert!(registry.pending_list().is_empty());
 
         let second_batch = format!(
@@ -7441,8 +7680,8 @@ mod tests {
         );
 
         for i in 0..MAX_PENDING_TOOL_CALLS {
-            pipeline.pending.insert(
-                i,
+            pipeline.pending.insert_key(
+                PendingKey::Indexed(i),
                 PartialToolCall {
                     arguments_are_text: false,
                     call_id: Some(format!("call_{i}")),
@@ -7568,8 +7807,8 @@ mod tests {
         );
 
         for i in 0..MAX_PENDING_TOOL_CALLS {
-            pipeline.pending.insert(
-                i,
+            pipeline.pending.insert_key(
+                PendingKey::Indexed(i),
                 PartialToolCall {
                     arguments_are_text: false,
                     call_id: Some(format!("call_{i}")),
@@ -7630,8 +7869,8 @@ mod tests {
         );
 
         for i in 0..MAX_PENDING_TOOL_CALLS {
-            pipeline.pending.insert(
-                i,
+            pipeline.pending.insert_key(
+                PendingKey::Indexed(i),
                 PartialToolCall {
                     arguments_are_text: false,
                     call_id: Some(format!("call_{i}")),
@@ -7706,8 +7945,8 @@ mod tests {
         .with_error_store(Some(error_store.clone()));
 
         for i in 0..MAX_PENDING_TOOL_CALLS {
-            pipeline.pending.insert(
-                i,
+            pipeline.pending.insert_key(
+                PendingKey::Indexed(i),
                 PartialToolCall {
                     arguments_are_text: false,
                     call_id: Some(format!("call_{i}")),
@@ -7778,8 +8017,8 @@ mod tests {
         );
 
         for i in 0..MAX_PENDING_TOOL_CALLS {
-            pipeline.pending.insert(
-                i,
+            pipeline.pending.insert_key(
+                PendingKey::Indexed(i),
                 PartialToolCall {
                     arguments_are_text: false,
                     call_id: Some(format!("call_{i}")),
@@ -10063,5 +10302,62 @@ mod tests {
         assert!(ev.dlp_redacted_span_count >= 2, "{ev:?}");
         let ev_json = serde_json::to_string(ev).unwrap();
         assert!(!ev_json.contains(text_secret) && !ev_json.contains(tool_secret));
+    }
+
+    #[tokio::test]
+    async fn responses_output_item_done_empty_name_preserves_prior_tool_name() {
+        let mut pipeline = StreamPipeline::new(
+            ProviderFormat::OpenAIResponses,
+            "w4-4-session".into(),
+            "00000000-0000-0000-0000-000000000000".into(),
+            5,
+        );
+        let config = ModelWardenConfig::default_valid();
+        let added = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_1\",\"name\":\"read_file\",\"arguments\":\"\"}}\n\n";
+        let delta = "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\\\"README.md\\\"}\"}\n\n";
+        let done = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}\n\n";
+        let stream = format!("{added}{delta}{done}");
+        let output = pipeline.process_chunk(stream.as_bytes(), &config).await;
+        let output_str = String::from_utf8_lossy(&output);
+        assert!(
+            output_str.contains("\"name\":\"read_file\""),
+            "empty output_item.done name must not clobber captured name: {output_str}"
+        );
+        assert!(
+            !output_str.contains("\"name\":\"\""),
+            "empty name leaked into output: {output_str}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_index_at_legacy_sentinel_does_not_collide_with_legacy_function_call() {
+        let mut pipeline = StreamPipeline::new(
+            ProviderFormat::OpenAI,
+            "w4-6-session".into(),
+            "00000000-0000-0000-0000-000000000000".into(),
+            5,
+        );
+        let config = ModelWardenConfig::default_valid();
+        let chunk_indexed = format!(
+            "data: {}\n\n",
+            serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":LEGACY_FUNCTION_CALL_INDEX,"id":"call_idx","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]}}]})
+        );
+        let chunk_legacy = "data: {\"choices\":[{\"index\":0,\"delta\":{\"function_call\":{\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}}}]}\n\n";
+        let finish =
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let stream = format!("{chunk_indexed}{chunk_legacy}{finish}");
+        let output = pipeline.process_chunk(stream.as_bytes(), &config).await;
+        let output_str = String::from_utf8_lossy(&output);
+        assert!(
+            output_str.contains("\"tool_calls\":[")
+                && output_str.contains(&format!("\"index\":{LEGACY_FUNCTION_CALL_INDEX}"))
+                && output_str.contains("\"name\":\"read_file\""),
+            "real tool_calls entry at 1<<20 must stay in tool_calls shape: {output_str}"
+        );
+        assert!(
+            output_str.contains("\"function_call\":{")
+                && output_str.contains("\"name\":\"list_dir\""),
+            "legacy function_call must remain disjoint in function_call shape: {output_str}"
+        );
     }
 }

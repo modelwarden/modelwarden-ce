@@ -151,8 +151,15 @@ fn local_project_file(
     let Some(name) = canonical_path.to_str() else {
         return false;
     };
+    let fold = crate::mount_casefold::deny_fold_for_local_path(&canonical_path);
     if canonical_root.join(relative) != canonical_path
-        || crate::credential_paths::is_credential_read_path(name)
+        || crate::credential_paths::is_credential_read_path_with(name, fold)
+        || crate::credential_paths::holds_store_dir_with(&canonical_path, fold)
+        || canonical_path
+            .file_name()
+            .and_then(|file_name| file_name.to_str())
+            .and_then(|file_name| crate::credential_paths::sensitive_name_with(file_name, fold))
+            .is_some()
         || crate::protected_files::registered().is_some_and(|files| files.is_protected(name))
         || crate::protected_files::registered_owner_modes()
             .is_some_and(|files| files.is_protected(name))
@@ -208,6 +215,30 @@ mod tests {
         assert!(!scope.same_call("another-directory", "Read", &scope.arguments));
         std::fs::remove_file(report).unwrap();
         assert!(!scope.valid());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn exact_read_rejects_sensitive_store_and_extension_files() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("server.pem"), "fake").unwrap();
+        let pem_scope = Scope {
+            working_directory: root.to_str().unwrap().to_owned(),
+            tool: "Read".into(),
+            arguments: json!({"file_path": "server.pem"}),
+        };
+        assert!(!pem_scope.valid());
+
+        let store = root.join(".mozilla").join("profile");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("logins.json"), "fake").unwrap();
+        let store_scope = Scope {
+            working_directory: root.to_str().unwrap().to_owned(),
+            tool: "Read".into(),
+            arguments: json!({"file_path": ".mozilla/profile/logins.json"}),
+        };
+        assert!(!store_scope.valid());
     }
 
     #[cfg(windows)]

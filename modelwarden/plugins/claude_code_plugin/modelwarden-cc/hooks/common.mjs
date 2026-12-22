@@ -1759,7 +1759,7 @@ export async function obtainClientKey(settings, { refresh = false, cacheOnly = f
   }
 }
 
-function isPlainObject(value) {
+export function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
@@ -2046,7 +2046,10 @@ export function request(method, admitted, options = {}) {
       caCert: configuredCaCert,
       lookup,
       headers: extraHeaders,
+      maxResponseBytes = MAX_HOOK_RESPONSE_BYTES,
     } = options;
+    const responseLimit = Number.isInteger(maxResponseBytes) && maxResponseBytes > 0
+      ? maxResponseBytes : MAX_HOOK_RESPONSE_BYTES;
     const timeoutMs = Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0
       ? configuredTimeoutMs : PRE_TOOL_USE_HTTP_TIMEOUT_MS;
     const rawConnectTimeoutMs =
@@ -2133,7 +2136,7 @@ export function request(method, admitted, options = {}) {
       let size = 0;
       res.on("data", (chunk) => {
         size += chunk.length;
-        if (size > 64 * 1024) {
+        if (size > responseLimit) {
           const error = new Error("response too large");
           req.destroy(error);
           fail(error);
@@ -2206,6 +2209,7 @@ export async function requestWithFailover(settings, method, apiPath, options = {
     timeoutMs,
     deadline,
     headers,
+    maxResponseBytes,
     cacheOnly = false,
     refresh = false,
     withAuth = true,
@@ -2258,6 +2262,7 @@ export async function requestWithFailover(settings, method, apiPath, options = {
       timeoutMs: reqTimeoutMs,
       connectTimeoutMs: settings.connectTimeoutMs,
       headers,
+      maxResponseBytes,
     });
     return { response, endpointIndex };
   };
@@ -3487,7 +3492,7 @@ export function keepHookBudgetLater(file, budget) {
 }
 
 /** Remove T files (and left-over temporaries) of sessions idle for 7 days. */
-function sweepHookBudgets(dir, now) {
+export function sweepHookBudgets(dir, now) {
   // At most 1,000 entries are read, so a huge folder can't keep the writer
   // busy.
   const names = [];
@@ -3521,6 +3526,9 @@ function sweepHookBudgets(dir, now) {
 export const OUTPUT_REDACTION_DIR = "output-redaction";
 export const OUTPUT_REDACTION_MAX_BYTES = 512 * 1024;
 export const OUTPUT_REDACTION_TIMEOUT_MS = 5_000;
+export const MAX_HOOK_RESPONSE_BYTES = 64 * 1024;
+/** Larger response ceiling solely for `/v1/hooks/tool-outcome` redaction responses (JSON-escaped 512 KiB + envelope). */
+export const MAX_OUTCOME_RESPONSE_BYTES = 4 * 1024 * 1024;
 const OUTPUT_REDACTION_FILE_MAX_BYTES = 256;
 
 export function normalizeOutputRedaction(value) {
@@ -3576,7 +3584,7 @@ function readOutputRedactionAt(file, platform) {
   }
 }
 
-export function writeOutputRedactionFile(dir, name, rawValue, { platform = process.platform, now = Date.now() } = {}) {
+export function writeOutputRedactionFile(dir, name, rawValue, { platform = process.platform, now = Date.now(), sweep = true } = {}) {
   const pathOf = platform === "win32" ? path.win32 : path.posix;
   if (typeof dir !== "string" || !pathOf.isAbsolute(dir)
     || pathOf.basename(dir) !== OUTPUT_REDACTION_DIR || typeof name !== "string" || !/^[0-9a-f]{32}$/.test(name)) return false;
@@ -3584,6 +3592,7 @@ export function writeOutputRedactionFile(dir, name, rawValue, { platform = proce
   const parsed = normalizeOutputRedaction(rawValue);
   if (parsed === undefined) {
     try { unlinkSync(file); } catch { /* absent */ }
+    if (sweep) sweepHookBudgets(dir, now);
     return true;
   }
   if (sameOutputRedaction(readOutputRedactionAt(file, platform), parsed)) return true;
@@ -3593,18 +3602,19 @@ export function writeOutputRedactionFile(dir, name, rawValue, { platform = proce
     if (!isPrivateOwnedEntry(dir, platform, { directory: true })) return false;
     writeFileSync(temporary, JSON.stringify(parsed), { mode: 0o600, flag: "wx" });
     renameSync(temporary, file);
-    return true;
   } catch {
     try { rmSync(temporary, { force: true }); } catch { /* best effort */ }
     return false;
   }
+  if (sweep) sweepHookBudgets(dir, now);
+  return true;
 }
 
-export function writeOutputRedaction(sessionId, value, env = process.env, { platform = process.platform, now = Date.now() } = {}) {
+export function writeOutputRedaction(sessionId, value, env = process.env, { platform = process.platform, now = Date.now(), sweep = true } = {}) {
   const file = outputRedactionFile(sessionId, env, platform);
   if (!file) return false;
   const pathOf = platform === "win32" ? path.win32 : path.posix;
-  return writeOutputRedactionFile(pathOf.dirname(file), pathOf.basename(file, ".json"), value, { platform, now });
+  return writeOutputRedactionFile(pathOf.dirname(file), pathOf.basename(file, ".json"), value, { platform, now, sweep });
 }
 
 export const OUTPUT_REDACTION_WRITER = 'import { join } from "node:path"; import { pathToFileURL } from "node:url"; '

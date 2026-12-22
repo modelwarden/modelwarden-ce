@@ -239,41 +239,80 @@ fn inspect_collected_texts(
     redact_blocks_too: bool,
 ) -> DlpRequestScan {
     let budget = config.max_scan_bytes.max(1);
-    let mut remaining = budget;
+    let total_bytes: usize = texts.iter().map(|t| t.value.len()).sum();
     let mut total = DlpScanResult::clear();
-    let mut truncated = false;
+    let truncated = total_bytes > budget;
     let mut redacted_span_count: u32 = 0;
     let mut matched_pointers: Vec<String> = Vec::new();
-    let mut field_matches: Vec<(usize, usize, Vec<mw_core::dlp::DlpMatch>)> = Vec::new();
+    let mut field_matches: Vec<(usize, usize, usize, Vec<mw_core::dlp::DlpMatch>)> = Vec::new();
 
-    for (idx, text) in texts.iter().enumerate() {
-        if remaining == 0 {
-            truncated = true;
-            continue;
+    let mut scan_slice = |idx: usize, start: usize, end: usize, truncated_here: bool| {
+        if end <= start {
+            return;
         }
-        let truncated_here = text.value.len() > remaining;
-        let scan_end = if truncated_here {
-            text.value.floor_char_boundary(remaining)
-        } else {
-            text.value.len()
-        };
-        remaining = remaining.saturating_sub(scan_end);
-        if truncated_here {
-            truncated = true;
-        }
-        if scan_end == 0 {
-            continue;
-        }
-        let subject = &text.value[..scan_end];
+        let text = &texts[idx];
+        let subject = &text.value[start..end];
         let scan = engine.scan_subject(subject, truncated_here, &config.actions);
         if !scan.is_clear() {
             let ptr = format_pointer(&text.path);
             if !matched_pointers.contains(&ptr) {
                 matched_pointers.push(ptr);
             }
-            field_matches.push((idx, scan_end, scan.matches.clone()));
+            field_matches.push((idx, start, end, scan.matches.clone()));
         }
         merge_scan(&mut total, scan);
+    };
+
+    if !truncated {
+        for (idx, text) in texts.iter().enumerate() {
+            scan_slice(idx, 0, text.value.len(), false);
+        }
+    } else {
+        // W6-4 + BUG-014-02: reserve part of the budget for the prefix (so head
+        // matches still block/redact) and part for the newest suffix (so padding
+        // in earlier/middle turns cannot push the latest message out of view).
+        let head_budget = budget.saturating_mul(3) / 5;
+        let tail_budget = budget.saturating_sub(head_budget);
+        let mut head_ends = vec![0usize; texts.len()];
+
+        let mut remaining_head = head_budget;
+        for (idx, text) in texts.iter().enumerate() {
+            if remaining_head == 0 {
+                break;
+            }
+            let truncated_here = text.value.len() > remaining_head;
+            let scan_end = if truncated_here {
+                text.value.floor_char_boundary(remaining_head)
+            } else {
+                text.value.len()
+            };
+            remaining_head = remaining_head.saturating_sub(scan_end);
+            head_ends[idx] = scan_end;
+            scan_slice(idx, 0, scan_end, truncated_here);
+        }
+
+        let mut remaining_tail = tail_budget;
+        for idx in (0..texts.len()).rev() {
+            if remaining_tail == 0 {
+                break;
+            }
+            let text = &texts[idx];
+            let floor_start = head_ends[idx];
+            let avail = text.value.len().saturating_sub(floor_start);
+            if avail == 0 {
+                continue;
+            }
+            let truncated_here = avail > remaining_tail;
+            let raw_start = if truncated_here {
+                text.value.len().saturating_sub(remaining_tail)
+            } else {
+                floor_start
+            };
+            let scan_start = text.value.ceil_char_boundary(raw_start).max(floor_start);
+            let scanned = text.value.len().saturating_sub(scan_start);
+            remaining_tail = remaining_tail.saturating_sub(scanned);
+            scan_slice(idx, scan_start, text.value.len(), truncated_here);
+        }
     }
 
     // BUG-014-02: ALWAYS apply Redact to spans matched within the scanned
@@ -603,24 +642,37 @@ fn is_tool_result_container(path: &[PathSeg], value: &Value, wire: Option<WirePr
     false
 }
 
-/// Rewrite redactable scanned prefixes in the body with the placeholder using
-/// the matches already collected during the scan pass (single-pass per field).
+/// Rewrite redactable scanned slices in the body with the placeholder using
+/// the matches already collected during the scan pass. Slices are applied from
+/// highest `scan_start` downward per field so head+tail spans never shift each other.
 fn apply_redactions(
     body: &mut Value,
     texts: &[ScannedText],
-    field_matches: &[(usize, usize, Vec<mw_core::dlp::DlpMatch>)],
+    field_matches: &[(usize, usize, usize, Vec<mw_core::dlp::DlpMatch>)],
     placeholder: &str,
     actions: &DlpActionsConfig,
 ) -> u32 {
+    let mut ordered: Vec<&(usize, usize, usize, Vec<mw_core::dlp::DlpMatch>)> =
+        field_matches.iter().collect();
+    ordered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     let mut total = 0u32;
-    for (idx, scan_len, matches) in field_matches {
-        if *scan_len == 0 {
+    for (idx, scan_start, scan_end, matches) in ordered {
+        if *scan_end <= *scan_start {
             continue;
         }
         let text = &texts[*idx];
-        let prefix = &text.value[..*scan_len];
-        let (redacted_prefix, count) =
-            DlpEngine::redact_from_matches(prefix, matches, placeholder, |category| {
+        let Some(target) = pointer_mut_by_path(body, &text.path) else {
+            continue;
+        };
+        let Some(current) = target.as_str() else {
+            continue;
+        };
+        if *scan_end > current.len() {
+            continue;
+        }
+        let slice = &current[*scan_start..*scan_end];
+        let (redacted_slice, count) =
+            DlpEngine::redact_from_matches(slice, matches, placeholder, |category| {
                 let configured = match category {
                     DlpCategory::Secret => actions.secrets,
                     DlpCategory::PromptInjection => actions.prompt_injection,
@@ -631,17 +683,13 @@ fn apply_redactions(
         if count == 0 {
             continue;
         }
-        let updated = if *scan_len < text.value.len() {
-            format!("{redacted_prefix}{}", &text.value[*scan_len..])
-        } else {
-            redacted_prefix
-        };
-        if let Some(target) = pointer_mut_by_path(body, &text.path)
-            && target.is_string()
-        {
-            *target = Value::String(updated);
-            total += count as u32;
-        }
+        let updated = format!(
+            "{}{redacted_slice}{}",
+            &current[..*scan_start],
+            &current[*scan_end..]
+        );
+        *target = Value::String(updated);
+        total += count as u32;
     }
     total
 }
@@ -2937,6 +2985,34 @@ mod tests {
             "prefix secret must be redacted despite tail truncation: {body2}"
         );
         assert!(scan2.notice_text().unwrap().contains("max_scan_bytes"));
+    }
+
+    #[test]
+    fn w6_4_newest_message_secret_past_max_scan_bytes_is_scanned_and_redacted() {
+        let mut cfg = DlpConfig {
+            enabled: true,
+            max_scan_bytes: 128,
+            ..DlpConfig::default()
+        };
+        cfg.actions.secrets = DlpAction::Redact;
+        let eng = DlpEngine::from_config(&cfg);
+        let mut body = json!({
+            "model": "gpt-x",
+            "messages": [
+                {"role": "user", "content": "A".repeat(256)},
+                {"role": "user", "content": "key sk-proj-abcdefghijklmnopqrstuv"}
+            ]
+        });
+        let scan = inspect_request(&eng, &cfg, &mut body);
+        assert!(scan.result.truncated);
+        assert_eq!(scan.result.action, DlpScanAction::Redact);
+        assert!(
+            !body["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("sk-proj-abcdefghijklmnopqrstuv"),
+            "newest message secret must be redacted despite head padding: {body}"
+        );
     }
 
     #[test]

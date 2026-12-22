@@ -1322,7 +1322,10 @@ fn build_router_inner(
         )
         .route(
             "/v1/hooks/tool-outcome",
-            post(crate::hook_gateway::handle_hook_tool_outcome),
+            post(crate::hook_gateway::handle_hook_tool_outcome)
+                // Tighter than the global 10 MiB limit: enough for a worst-case
+                // JSON-escaped 512 KiB tool_result (~3 MiB) plus envelope.
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route(
             "/v1/hooks/permission-hold",

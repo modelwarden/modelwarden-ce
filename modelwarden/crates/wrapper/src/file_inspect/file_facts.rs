@@ -442,14 +442,36 @@ pub fn facts_from_open_file(file: &File, canonical: &Path) -> io::Result<FileFac
         };
         (Some(digest), None)
     };
+    #[cfg(unix)]
+    let (leaf_root_owned_chain, leaf_writable) = {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(canonical) {
+            Ok(link_meta)
+                if !link_meta.file_type().is_symlink()
+                    && link_meta.dev() == metadata.dev()
+                    && link_meta.ino() == metadata.ino() =>
+            {
+                let leaf_ok = metadata.uid() == 0 && metadata.mode() & 0o022 == 0;
+                let parents_ok = canonical.parent().is_none_or(root_owned_chain);
+                (leaf_ok && parents_ok, writable_by_this_user(canonical))
+            }
+            // Path was swapped or disappeared after open: fail closed.
+            _ => (false, true),
+        }
+    };
+    #[cfg(not(unix))]
+    let (leaf_root_owned_chain, leaf_writable) = (
+        root_owned_chain(canonical),
+        writable_by_this_user(canonical),
+    );
     Ok(FileFacts {
         kind,
         size,
         modified_unix_secs,
         sha256,
         hash_note,
-        root_owned_chain: root_owned_chain(canonical),
-        writable_by_this_user: writable_by_this_user(canonical),
+        root_owned_chain: leaf_root_owned_chain,
+        writable_by_this_user: leaf_writable,
         identity,
     })
 }
@@ -589,5 +611,19 @@ mod tests {
             .collect();
         assert_eq!(facts_b.sha256.as_deref(), Some(expected_b.as_str()));
         assert_ne!(facts_a.sha256, facts_b.sha256);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_mismatch_fails_closed_on_ownership_and_writability() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("orig");
+        let swapped = dir.path().join("swapped");
+        std::fs::write(&original, b"a").unwrap();
+        std::fs::write(&swapped, b"b").unwrap();
+        let file = File::open(&original).unwrap();
+        let facts = facts_from_open_file(&file, &swapped).unwrap();
+        assert!(!facts.root_owned_chain);
+        assert!(facts.writable_by_this_user);
     }
 }

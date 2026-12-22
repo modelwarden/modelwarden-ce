@@ -117,4 +117,51 @@ describe("OpenCode post-tool output redaction", () => {
       contract.rememberOutputRedaction(downUrl, undefined);
     });
   });
+
+  test("W5-1/W5-5/W5-6/W5-7: >64 KiB response, failed v2 events, invalid fail_closed replies, and per-session isolation", async () => {
+    const bigMasked = "M".repeat(120 * 1024);
+    let reply = () => ({ recorded: true, extension_action: "redact", redacted_content: { output: bigMasked, error: "ERR_CLEAN" } });
+    const srv = await startServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(reply()));
+    });
+    try {
+      await withEnv({ MODELWARDEN_BASE_URL: srv.url, MODELWARDEN_CLIENT_API_KEY: "test-key" }, async () => {
+        // W5-7: session sA and sB are isolated on the same origin.
+        contract.rememberOutputRedaction(srv.url, { mode: "redact", fail_policy: "fail_closed", codex_block_on_secret_leak: false }, "sA");
+        contract.rememberOutputRedaction(srv.url, undefined, "sB");
+        assert.equal(contract.lookupOutputRedaction(srv.url, "sA")?.fail_policy, "fail_closed");
+        assert.equal(contract.lookupOutputRedaction(srv.url, "sB"), undefined);
+
+        // Origin fallback is shadowed by explicit per-session off without clobbering sA.
+        contract.rememberOutputRedaction(srv.url, { mode: "redact", fail_policy: "fail_open", codex_block_on_secret_leak: false });
+        contract.rememberOutputRedaction(srv.url, undefined, "sB");
+        assert.equal(contract.lookupOutputRedaction(srv.url, "sA")?.fail_policy, "fail_closed");
+        assert.equal(contract.lookupOutputRedaction(srv.url, "sB"), undefined);
+
+        // W5-1 + W5-5: >64 KiB redacted response on failed v2 event.
+        const errEvt = { status: "error", sessionID: "sA", id: "e1", tool: "bash", error: "SECRET=err", result: { output: "RAW" } };
+        await contract.handleToolExecuteAfterV2({}, errEvt);
+        assert.equal(errEvt.result.output.length, bigMasked.length);
+        assert.equal(errEvt.error, "ERR_CLEAN");
+        assert.equal(srv.requests.at(-1).body.outcome, "failed");
+
+        // W5-6: non-object JSON and invalid redact payload fail closed.
+        reply = () => [];
+        const arrEvt = { status: "completed", sessionID: "sA", id: "e2", tool: "bash", result: { output: "x" } };
+        await contract.handleToolExecuteAfterV2({}, arrEvt);
+        assert.match(arrEvt.result.output, /failed closed/);
+
+        reply = () => ({ recorded: true, extension_action: "redact", redacted_content: "bad" });
+        const badRedEvt = { status: "completed", sessionID: "sA", id: "e3", tool: "bash", result: { output: "x" } };
+        await contract.handleToolExecuteAfterV2({}, badRedEvt);
+        assert.match(badRedEvt.result.output, /failed closed/);
+      });
+    } finally {
+      contract.rememberOutputRedaction(srv.url, undefined);
+      contract.rememberOutputRedaction(srv.url, undefined, "sA");
+      contract.rememberOutputRedaction(srv.url, undefined, "sB");
+      await srv.close();
+    }
+  });
 });

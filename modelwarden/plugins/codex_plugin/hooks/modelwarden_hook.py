@@ -106,6 +106,8 @@ CA_CERT_MAX_BYTES = 256 * 1024
 MAX_STATE_BYTES = 64 * 1024
 MAX_KEY_BYTES = 16 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024
+# Larger response ceiling solely for /v1/hooks/tool-outcome redaction responses (JSON-escaped 512 KiB + envelope).
+MAX_OUTCOME_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_REASON_CHARS = 600
 # `\Z`, not `$`: Python's `$` also matches before a final newline, so `Bash\n`
 # would pass as a label and break a record across two lines.
@@ -1838,6 +1840,7 @@ def post_json(
     *,
     connect_timeout: float | None = None,
     ca_cert: str | None = None,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
 ) -> tuple[int, bytes]:
     """One HTTP request with a fast connect timeout and full response deadline. Returns (status, body)."""
     connection, prefix = _open_http_connection(base_url, timeout, connect_timeout=connect_timeout, ca_cert=ca_cert)
@@ -1857,8 +1860,9 @@ def post_json(
         response = connection.getresponse()
         if _state is not None:
             _state["response_received"] = True
-        data = response.read(MAX_RESPONSE_BYTES + 1)
-        if len(data) > MAX_RESPONSE_BYTES:
+        limit = max_response_bytes if isinstance(max_response_bytes, int) and max_response_bytes > 0 else MAX_RESPONSE_BYTES
+        data = response.read(limit + 1)
+        if len(data) > limit:
             raise HookFailure("the proxy's answer was too large")
         return response.status, data
     finally:
@@ -1887,6 +1891,7 @@ def request_with_failover(
     retry_ms: Any = None,
     soft_restart_retry: bool = False,
     with_auth: bool = True,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
 ) -> tuple[int, bytes, dict[str, Any]]:
     endpoints = _state_endpoints(state)
     connect_timeout_s = resolve_connect_timeout_ms(env, state) / 1000.0
@@ -1921,6 +1926,7 @@ def request_with_failover(
             _state=attempt_state,
             connect_timeout=connect_timeout_s,
             ca_cert=ep.get("ca_cert"),
+            max_response_bytes=max_response_bytes,
         )
 
     if len(endpoints) <= 1:
@@ -2866,7 +2872,17 @@ def pre_tool_use(
     if received is not None and isinstance(verdict, dict):
         received["session_id"] = data["session_id"]
         received["hook_budget_ms"] = verdict.get("hook_budget_ms")
-        received["output_redaction"] = normalize_output_redaction(verdict.get("output_redaction"))
+        # Only update or clear cached output_redaction when explicitly present;
+        # omitted or malformed fields (e.g. try_read contention / older peer)
+        # must preserve the last known policy.
+        if "output_redaction" in verdict:
+            raw_redaction = verdict.get("output_redaction")
+            parsed_redaction = normalize_output_redaction(raw_redaction)
+            explicit_off = raw_redaction is None or (
+                isinstance(raw_redaction, dict) and raw_redaction.get("mode") == "off"
+            )
+            if parsed_redaction is not None or explicit_off:
+                received["output_redaction"] = parsed_redaction
     verdict_state = dict(state, base_url=active_base_url) if active_base_url != state["base_url"] else state
     return verdict_output(verdict, verdict_state)
 
@@ -2906,34 +2922,66 @@ def session_start(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
 
 
 def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
-    """PostToolUse: report that the call ran. When output redaction is enabled with
-    ``codex_block_on_secret_leak``, also inspect tool output and emit ``decision: block``
-    on high-confidence secret leaks (or on failure under ``fail_closed``)."""
+    """PostToolUse / PostToolUseFailure: report the call outcome. When output redaction is
+    enabled with ``codex_block_on_secret_leak``, also inspect tool output/errors (including
+    failed tool runs) and emit ``decision: block`` on high-confidence secret leaks (or on
+    failure under ``fail_closed``)."""
+    fail_closed = False
     try:
-        state = load_state(env)
-        if state is None:
-            return None
         data = json.loads(raw)
         if not isinstance(data, dict) or not isinstance(data.get("session_id"), str) or not data["session_id"]:
             return None
-        if offline_mode("codex", data["session_id"], env):
+        session_id = data["session_id"]
+        if offline_mode("codex", session_id, env):
             return None
+        redaction = read_output_redaction(env, session_id)
+        fail_closed = redaction is not None and redaction.get("fail_policy") == "fail_closed"
+        state = load_state(env)
+        if state is None:
+            if fail_closed and redaction.get("codex_block_on_secret_leak") is True:
+                return {
+                    "decision": "block",
+                    "reason": "ModelWarden output redaction failed closed: hook state unavailable.",
+                }
+            return None
+        is_failed = (
+            data.get("hook_event_name") == "PostToolUseFailure"
+            or data.get("is_error") is True
+            or data.get("tool_status") == "failure"
+            or data.get("outcome") == "failed"
+        )
+        outcome = "failed" if is_failed else "ran"
         base_body = {
             "client": "codex",
-            "session_id": data["session_id"],
+            "session_id": session_id,
             "tool_use_id": sanitize_label(data.get("tool_use_id"), 256),
             "tool_name": _optional(data.get("tool_name")),
-            "outcome": "ran",
+            "outcome": outcome,
         }
         base_body = {name: value for name, value in base_body.items() if value is not None}
-        redaction = read_output_redaction(env, data["session_id"])
         has_output = "tool_response" in data or "tool_output" in data
-        tool_output = data.get("tool_response") if "tool_response" in data else data.get("tool_output")
+        raw_output = data.get("tool_response") if "tool_response" in data else data.get("tool_output")
+        raw_error = data.get("tool_error") if "tool_error" in data else data.get("error")
+        has_error_text = isinstance(raw_error, str) and raw_error != ""
+        if has_output and raw_output is not None and has_error_text:
+            if isinstance(raw_output, str):
+                tool_output: Any = f"{raw_output}\n{raw_error}" if raw_output else raw_error
+            else:
+                tool_output = {"output": raw_output, "error": raw_error}
+            has_scan_payload = True
+        elif has_output and raw_output is not None:
+            tool_output = raw_output
+            has_scan_payload = True
+        elif isinstance(raw_error, str):
+            tool_output = raw_error
+            has_scan_payload = True
+        else:
+            tool_output = None
+            has_scan_payload = False
         inspect_output = (
             redaction is not None
             and redaction.get("codex_block_on_secret_leak") is True
-            and has_output
-            and tool_output is not None
+            and has_scan_payload
         )
         if not inspect_output:
             request_with_failover(
@@ -2942,15 +2990,17 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
                 "POST",
                 "/v1/hooks/tool-outcome",
                 body=base_body,
-                session_id=data["session_id"],
+                session_id=session_id,
                 timeout=OUTCOME_TIMEOUT_SECONDS,
                 extra_headers=correlation_headers(env, state=state),
             )
             return None
 
-        fail_closed = redaction.get("fail_policy") == "fail_closed"
         try:
-            encoded_len = len(json.dumps(tool_output, ensure_ascii=False).encode("utf-8"))
+            if isinstance(tool_output, str):
+                encoded_len = len(tool_output.encode("utf-8"))
+            else:
+                encoded_len = len(json.dumps(tool_output, ensure_ascii=False).encode("utf-8"))
         except (TypeError, ValueError):
             encoded_len = OUTPUT_REDACTION_MAX_BYTES + 1
         if encoded_len > OUTPUT_REDACTION_MAX_BYTES:
@@ -2965,7 +3015,7 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
                 "POST",
                 "/v1/hooks/tool-outcome",
                 body=base_body,
-                session_id=data["session_id"],
+                session_id=session_id,
                 timeout=OUTCOME_TIMEOUT_SECONDS,
                 extra_headers=correlation_headers(env, state=state),
             )
@@ -2979,9 +3029,10 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
                 "POST",
                 "/v1/hooks/tool-outcome",
                 body=body,
-                session_id=data["session_id"],
+                session_id=session_id,
                 timeout=OUTPUT_REDACTION_TIMEOUT_SECONDS,
                 extra_headers=correlation_headers(env, state=state),
+                max_response_bytes=MAX_OUTCOME_RESPONSE_BYTES,
             )
         except Exception:  # noqa: BLE001
             if fail_closed:
@@ -3006,13 +3057,30 @@ def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
                     "reason": "ModelWarden output redaction failed closed: unreadable proxy response.",
                 }
             return None
-        if isinstance(answer, dict) and answer.get("extension_action") == "block":
+        if not isinstance(answer, dict):
+            if fail_closed:
+                return {
+                    "decision": "block",
+                    "reason": "ModelWarden output redaction failed closed: unreadable proxy response.",
+                }
+            return None
+        if answer.get("extension_action") == "block":
             reason = answer.get("extension_block_reason")
             if not isinstance(reason, str) or not reason:
                 reason = "ModelWarden blocked this tool output because it contained sensitive credentials."
             return {"decision": "block", "reason": reason}
+        if answer.get("extension_action") == "redact" and fail_closed and not isinstance(answer.get("redacted_content"), (str, dict, list)):
+            return {
+                "decision": "block",
+                "reason": "ModelWarden output redaction failed closed: invalid redacted proxy response.",
+            }
         return None
     except Exception:  # noqa: BLE001 - informational report unless fail-closed redaction triggered
+        if fail_closed:
+            return {
+                "decision": "block",
+                "reason": "ModelWarden output redaction failed closed: internal hook error.",
+            }
         return None
 
 
@@ -3183,16 +3251,19 @@ def main(
         output = tool_outcome(stdin.read(), env)
         if output is not None:
             stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
+            stdout.flush()
         return 0
     if mode == "session-start":
         output = session_start(stdin.read(), env)
         if output is not None:
             stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
+            stdout.flush()
         return 0
     if mode == "user-prompt-submit":
         output = user_prompt_submit(stdin.read(), env)
         if output is not None:
             stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
+            stdout.flush()
         return 0
     if mode == "stop":
         stop_timer = threading.Timer(resolve_stop_timeout_seconds(env) + 0.5, lambda: exit_fn(0))
@@ -3204,6 +3275,7 @@ def main(
             stop_timer.cancel()
         if output is not None:
             stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
+            stdout.flush()
         return 0
     if mode == "":
         raw = stdin.read()
@@ -3221,6 +3293,7 @@ def main(
                 stop_timer.cancel()
             if output is not None:
                 stdout.write(json.dumps(output, ensure_ascii=True) + "\n")
+                stdout.flush()
         return 0
     if mode != "pre-tool-use":
         return 0
@@ -3300,9 +3373,9 @@ def main(
         # never with Codex's own timeout. The answer is already flushed, so that exit is a hard
         # one that touches no stream.
         def _persist_session_caches() -> None:
-            write_hook_budget(env, received["session_id"], received["hook_budget_ms"])
             if "output_redaction" in received:
                 write_output_redaction(env, received["session_id"], received["output_redaction"])
+            write_hook_budget(env, received["session_id"], received["hook_budget_ms"])
 
         try:
             writer = threading.Thread(target=_persist_session_caches, daemon=True)

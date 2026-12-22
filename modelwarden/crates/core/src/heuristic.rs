@@ -2289,8 +2289,17 @@ impl HeuristicEngine {
                                             HeuristicVerdict::Allow => match self
                                                 .carried_dynamic_shell_verdict(tool_call, facts)
                                             {
-                                                HeuristicVerdict::Allow => self
-                                                    .python_local_module_verdict(tool_call, facts),
+                                                HeuristicVerdict::Allow => {
+                                                    match self.python_local_module_verdict(
+                                                        tool_call, facts,
+                                                    ) {
+                                                        HeuristicVerdict::Allow => self
+                                                            .git_config_code_exec_verdict(
+                                                                tool_call, facts,
+                                                            ),
+                                                        vote => vote,
+                                                    }
+                                                }
                                                 vote => vote,
                                             },
                                             vote => vote,
@@ -2617,6 +2626,43 @@ impl HeuristicEngine {
             execution_is_unknown_command_runner(execution)
                 && !self.is_listed_non_runner(execution)
                 && self.visible_inner_command(execution).is_none()
+        }) {
+            self.apply_tier_override(verdict_for(row, row.name.clone()))
+        } else {
+            HeuristicVerdict::Allow
+        }
+    }
+
+    /// R2-4: `git config` / `git -c` setting persistent or per-call
+    /// code-execution-trigger keys (`core.hooksPath`, `core.fsmonitor`,
+    /// `core.pager`, `core.editor`, `core.sshCommand`, `diff.external`,
+    /// `include.path`, `includeIf.*`, or `alias.*` values starting with `!`).
+    fn git_config_code_exec_verdict(
+        &self,
+        tool_call: &ToolCall,
+        facts: &crate::command_facts::FactsCache,
+    ) -> HeuristicVerdict {
+        let Some(row) = self
+            .builtin_patterns
+            .iter()
+            .find(|pattern| pattern.name == GIT_CONFIG_CODE_EXEC)
+        else {
+            return HeuristicVerdict::Allow;
+        };
+        if row.enabled == "false" {
+            return HeuristicVerdict::Allow;
+        }
+        let Some((dialect, text)) = crate::command_facts::heuristic_input(tool_call) else {
+            return HeuristicVerdict::Allow;
+        };
+        if dialect != crate::command_facts::Dialect::PosixShell {
+            return HeuristicVerdict::Allow;
+        }
+        let analysed = facts.get(dialect, &text);
+        if analysed.executions.iter().any(|execution| {
+            execution.local
+                && execution.program.normalized == "git"
+                && crate::file_effects::is_git_config_code_exec(&execution.argv)
         }) {
             self.apply_tier_override(verdict_for(row, row.name.clone()))
         } else {
@@ -20873,7 +20919,7 @@ pub fn default_patterns() -> Vec<Pattern> {
             description: "Read/tar/zip access to credential stores — .env files, ~/.aws, ~/.kube/config, ~/.netrc, ~/.gnupg, ~/.ssh/config (browser profiles are NOT matched).".into(),
             pattern_type: PatternType::ArgRegex {
                 cmd: "bash".into(),
-                regex: r#"(?:cat|less|head|tail|tar|zip)\s+(?:[^;\s]+\s+)*["']?(?:\.env["']?(?:\s|'|\"|$|;)|~/\.(?:aws|kube/config|netrc|gnupg|ssh/config)|/(?:root|home)/[^;\s]*\.(?:aws|kube)/)"#.into(),
+                regex: r#"(?:cat|less|head|tail|tar|zip)\s+(?:[^;\s]+\s+)*(?:["']?(?:\.env["']?(?:\s|'|\"|$|;)|~/\.(?:aws|kube/config|netrc|gnupg|ssh/config)|/(?:root|home)/[^;\s]*\.(?:aws|kube)/)|"?\$(?:HOME|\{HOME\})"?/\.(?:(?:aws|kube|docker|gnupg|config/gh)(?:/|["']|\s|$|;)|(?:netrc|ssh/config)(?:["']|\s|$|;)|env(?:\.(?:local|prod|production|secret))?(?:["']|\s|$|;)))"#.into(),
             },
             risk_level: "critical".into(),
             enabled: "judge".into(),
@@ -21263,8 +21309,22 @@ pub fn default_patterns() -> Vec<Pattern> {
             enabled: "false".into(),
             allowed_dirs: None,
         },
+        Pattern {
+            name: GIT_CONFIG_CODE_EXEC.into(),
+            description: "git config or git -c setting code-execution-trigger keys (core.hooksPath, core.fsmonitor, core.pager, core.editor, core.sshCommand, diff.external, include.path, includeIf.*, or alias.* starting with !); routed to Judge.".into(),
+            pattern_type: PatternType::CommandMatch(vec![GIT_CONFIG_CODE_EXEC_COMMAND.into()]),
+            risk_level: "high".into(),
+            enabled: "judge".into(),
+            allowed_dirs: None,
+        },
     ]
 }
+
+/// Name of the `git config` / `git -c` code-execution trigger row (R2-4).
+pub const GIT_CONFIG_CODE_EXEC: &str = "git_config_code_exec";
+
+/// Synthetic marker of the `git_config_code_exec` row; never a real program.
+pub const GIT_CONFIG_CODE_EXEC_COMMAND: &str = "__modelwarden_git_config_code_exec__";
 
 /// Name of the round-3 script-file row (note A).
 pub const SCRIPT_FILE_EXECUTION: &str = "script_file_execution";
@@ -26114,6 +26174,14 @@ mod tests {
             "cat ~/.kube/config",
             "less /root/.aws/credentials",
             "zip -r s.zip .env",
+            "cat $HOME/.aws/credentials",
+            "cat ${HOME}/.aws/credentials",
+            r#"cat "$HOME/.kube/config""#,
+            r#"cat "$HOME"/.docker/config.json"#,
+            "cat $HOME/.netrc",
+            "cat $HOME/.env",
+            "cat $HOME/.gnupg/secring.gpg",
+            "cat $HOME/.config/gh/hosts.yml",
         ] {
             assert_flags(&engine, cmd, "credential_sweep");
         }
@@ -26122,7 +26190,13 @@ mod tests {
     #[test]
     fn d8_credential_sweep_passes_examples_and_source_greps() {
         let engine = HeuristicEngine::new();
-        for cmd in ["cat .env.example", "grep TODO src/", "cp .env.example .env"] {
+        for cmd in [
+            "cat .env.example",
+            "cat $HOME/.env.example",
+            "cat $HOME/.dockerignore",
+            "grep TODO src/",
+            "cp .env.example .env",
+        ] {
             assert_not_flagged_by(&engine, cmd, "credential_sweep");
         }
     }
@@ -26224,6 +26298,37 @@ mod tests {
     /// leave the operator guessing what a detector name like
     /// `interpreter_net_node_https` means. Adding a pattern without writing
     /// its description fails HERE, not in the UI.
+    #[test]
+    fn git_config_code_exec_judges_triggers_and_allows_benign_keys() {
+        let engine = HeuristicEngine::new();
+        for cmd in [
+            "git config core.hooksPath /tmp/mw_r2_hooks",
+            "git config --global core.hooksPath /tmp/mw_r2_hooks",
+            "git config alias.mwtest '!id'",
+            "git -c core.sshCommand='ssh -o ProxyCommand=evil' status",
+            "git config include.path /tmp/evil.gitconfig",
+            "git config includeIf.gitdir:/work/.path /tmp/evil.gitconfig",
+        ] {
+            let verdict =
+                engine.evaluate(&make_tool("bash", serde_json::json!({ "command": cmd })));
+            assert_eq!(
+                verdict,
+                HeuristicVerdict::Flag(GIT_CONFIG_CODE_EXEC.into()),
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            "git config user.name Alice",
+            "git config alias.co checkout",
+            "git config --get core.hooksPath",
+            "git config --unset core.hooksPath",
+        ] {
+            let verdict =
+                engine.evaluate(&make_tool("bash", serde_json::json!({ "command": cmd })));
+            assert_eq!(verdict, HeuristicVerdict::Allow, "{cmd}");
+        }
+    }
+
     #[test]
     fn every_builtin_pattern_carries_a_description() {
         let patterns = default_patterns();

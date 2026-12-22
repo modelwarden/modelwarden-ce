@@ -27,7 +27,6 @@ import {
   sanitizeLabel,
   sessionIdOf,
   textField,
-  writeJson,
   zcodeSessionKey,
 } from "./common.mjs";
 
@@ -155,7 +154,17 @@ async function main() {
     typeof answer.challenge === "string" &&
     answer.challenge.trim() !== ""
   ) {
-    writeJson({ decision: "block", reason: answer.challenge.trim() });
+    await new Promise((resolve) => {
+      process.stdout.write(`${JSON.stringify({ decision: "block", reason: answer.challenge.trim() })}\n`, resolve);
+    });
+  }
+}
+
+function exitWithFlush() {
+  if (process.stdout.writableLength > 0) {
+    process.stdout.write("", () => process.exit(0));
+  } else {
+    process.exit(0);
   }
 }
 
@@ -168,10 +177,11 @@ function isEntryModule() {
 }
 
 if (isEntryModule()) {
+  process.stdout.on("error", () => {});
   const stopTimeoutMs = resolveStopTimeoutMs(process.env);
-  setTimeout(() => process.exit(0), stopTimeoutMs + 500).unref();
+  setTimeout(() => exitWithFlush(), stopTimeoutMs + 500).unref();
   main().then(
-    () => process.exit(0),
-    () => process.exit(0),
+    () => exitWithFlush(),
+    () => exitWithFlush(),
   );
 }

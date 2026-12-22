@@ -70,6 +70,8 @@ struct SessionModeRequest {
     /// `1` from an OpenCode or pi plugin that checks Offline grants itself.
     #[serde(default)]
     plugin_offline: Option<u8>,
+    #[serde(default)]
+    agent_id: Option<String>,
 }
 
 pub(super) fn now() -> u64 {
@@ -236,6 +238,17 @@ pub(crate) async fn handle_hook_session_mode(
             "expected client, session_id and mode",
         );
     };
+    if request
+        .agent_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "subagent_forbidden",
+            "subagents cannot change session mode",
+        );
+    }
     let origin = request.origin.as_deref().unwrap_or_default();
     if !ORIGINS.contains(&origin)
         || PLUGIN_COMMAND_ORIGINS
@@ -246,6 +259,13 @@ pub(crate) async fn handle_hook_session_mode(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_origin",
             "a session mode is switched only by the user's own command",
+        );
+    }
+    if !super::is_client_label(&request.client) || !valid_session_id(&request.session_id) {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_session",
+            "valid client label and session_id are required",
         );
     }
     let config = crate::free_config::effective_config(&*state.config.read().await);
@@ -955,5 +975,67 @@ mod local_report_tests {
             .expect("session_mode event must carry hook client_identity");
         assert_eq!(id.client, "pi");
         assert_eq!(id.source, mw_core::client_identity::IdentitySource::Hook);
+    }
+
+    #[tokio::test]
+    async fn session_mode_rejects_subagent_and_invalid_client_or_session() {
+        let (_dir, state) = state("");
+        let router = Router::new()
+            .route(
+                "/v1/hooks/session-mode",
+                post(super::handle_hook_session_mode),
+            )
+            .with_state(state);
+        let send = |body: Value| {
+            let router = router.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/v1/hooks/session-mode")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let resp = router.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                )
+            }
+        };
+
+        let (status, body) = send(json!({
+            "client": "claude-code",
+            "session_id": "s-1",
+            "mode": "audit",
+            "origin": "user_prompt_expansion",
+            "agent_id": "subagent-1",
+        }))
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["status"], "subagent_forbidden");
+
+        for (client, session_id) in [
+            ("bad client/label", "s-1"),
+            ("claude-code", "../escape"),
+            ("claude-code", ""),
+        ] {
+            let (status, body) = send(json!({
+                "client": client,
+                "session_id": session_id,
+                "mode": "on",
+                "origin": "user_prompt_expansion",
+            }))
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{client} {session_id}: {body}"
+            );
+            assert_eq!(body["status"], "invalid_session");
+        }
     }
 }

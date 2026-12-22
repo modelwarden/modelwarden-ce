@@ -246,12 +246,41 @@ impl StoreInner {
         count
     }
 
-    fn evict_one_lru(&mut self) -> bool {
-        if let Some((&seq, path)) = self.lru_order.iter().next() {
-            let path = path.clone();
-            self.lru_order.remove(&seq);
-            self.by_path.remove(&path);
-            true
+    /// Evict the oldest lease from the session currently holding the most
+    /// active leases (preferring `requesting_session` on ties), so one noisy
+    /// session cannot evict another session's active leases while staying
+    /// bounded by `max_leases`.
+    fn evict_one_for_session(&mut self, requesting_session: &str) -> bool {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for entry in self.by_path.values() {
+            *counts.entry(entry.session_id.as_str()).or_insert(0) += 1;
+        }
+        let Some(&max_count) = counts.values().max() else {
+            return false;
+        };
+        let prefer_self = counts.get(requesting_session).copied() == Some(max_count);
+        let target_path = if prefer_self {
+            self.lru_order
+                .iter()
+                .find(|(_, path)| {
+                    self.by_path
+                        .get(*path)
+                        .is_some_and(|e| e.session_id == requesting_session)
+                })
+                .map(|(_, path)| path.clone())
+        } else {
+            self.lru_order
+                .iter()
+                .find(|(_, path)| {
+                    self.by_path
+                        .get(*path)
+                        .and_then(|e| counts.get(e.session_id.as_str()).copied())
+                        == Some(max_count)
+                })
+                .map(|(_, path)| path.clone())
+        };
+        if let Some(path) = target_path {
+            self.remove_path_entry(&path)
         } else {
             false
         }
@@ -285,7 +314,7 @@ impl StoreInner {
         }
 
         while self.by_path.len() >= self.max_leases {
-            if !self.evict_one_lru() {
+            if !self.evict_one_for_session(session_id) {
                 break;
             }
         }
@@ -590,10 +619,7 @@ fn sanitize_client_label(raw: Option<&str>) -> Option<String> {
 ///   and never resolve against the proxy's own working directory.
 pub fn normalize_lease_path(raw: &str, cwd: Option<&str>) -> Option<String> {
     let clean_raw = clean_path_token(raw)?;
-    if clean_raw.starts_with('-')
-        || clean_raw.contains("://")
-        || clean_raw.contains(['$', '`', '*', '?', '['])
-    {
+    if clean_raw.starts_with('-') || clean_raw.contains("://") || clean_raw.contains('`') {
         return None;
     }
 
@@ -1454,6 +1480,58 @@ mod tests {
                 "seed={seed:#x} case={case}: all leases must expire after TTL"
             );
         }
+    }
+
+    #[test]
+    fn noisy_session_eviction_does_not_evict_other_sessions_active_lease() {
+        let store = FileLeaseStore::with_capacity(4);
+        let victim = store.acquire_or_check(AcquireLeaseRequest {
+            session_id: "ses-victim",
+            client: None,
+            cwd: Some("/repo"),
+            paths: &["critical.rs".into()],
+            mode: FileLeaseMode::Deny,
+            ttl_ms: 60_000,
+            now_epoch_ms: 1000,
+        });
+        assert!(matches!(victim, FileLeaseAcquireOutcome::Acquired { .. }));
+
+        for i in 0..8 {
+            store.acquire_or_check(AcquireLeaseRequest {
+                session_id: "ses-noisy",
+                client: None,
+                cwd: Some("/repo"),
+                paths: &[format!("noise-{i}.rs")],
+                mode: FileLeaseMode::Deny,
+                ttl_ms: 60_000,
+                now_epoch_ms: 1010 + i as u64,
+            });
+        }
+        let active = store.active_leases(1100);
+        assert_eq!(active.len(), 4);
+        assert!(
+            active
+                .iter()
+                .any(|l| l.session_id == "ses-victim" && l.path == "/repo/critical.rs"),
+            "noisy session must never evict another session's active lease: {active:?}"
+        );
+    }
+
+    #[test]
+    fn wildcard_and_dollar_paths_are_normalized_and_leased() {
+        assert_eq!(
+            normalize_lease_path("src/*.rs", Some("/repo")).as_deref(),
+            Some("/repo/src/*.rs")
+        );
+        assert_eq!(
+            normalize_lease_path("src/file?.rs", Some("/repo")).as_deref(),
+            Some("/repo/src/file?.rs")
+        );
+        assert_eq!(
+            normalize_lease_path("$HOME/config.json", Some("/repo")).as_deref(),
+            Some("/repo/$HOME/config.json")
+        );
+        assert!(normalize_lease_path("`id`", Some("/repo")).is_none());
     }
 
     #[test]

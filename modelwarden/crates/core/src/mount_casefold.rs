@@ -49,6 +49,10 @@ fn linux_mount_deny_fold(path: &Path) -> DenyFold {
     const EXT4_SUPER_MAGIC: i64 = 0xef53;
     const F2FS_SUPER_MAGIC: i64 = 0xf2f5_2010;
     const TMPFS_MAGIC: i64 = 0x0102_1994;
+    const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+    const HFS_SUPER_MAGIC: i64 = 0x4244;
+    const HFSPLUS_SUPER_MAGIC: i64 = 0x482b;
+    const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
 
     // Walk up to the nearest existing ancestor so non-existent leaf paths on
     // case-insensitive mounts are still detected.
@@ -66,6 +70,9 @@ fn linux_mount_deny_fold(path: &Path) -> DenyFold {
             continue;
         }
         let f_type = st.f_type as i64;
+        if matches!(f_type, HFS_SUPER_MAGIC | HFSPLUS_SUPER_MAGIC) {
+            return DenyFold::UnicodeCaseless;
+        }
         if matches!(
             f_type,
             MSDOS_SUPER_MAGIC
@@ -76,6 +83,8 @@ fn linux_mount_deny_fold(path: &Path) -> DenyFold {
                 | V9FS_MAGIC
                 | NTFS_SB_MAGIC
                 | NTFS3_SUPER_MAGIC
+                | FUSE_SUPER_MAGIC
+                | OVERLAYFS_SUPER_MAGIC
         ) {
             return DenyFold::NtfsUpcase;
         }
@@ -90,12 +99,38 @@ fn linux_mount_deny_fold(path: &Path) -> DenyFold {
 }
 
 #[cfg(target_os = "linux")]
+const fn fs_ioc_getflags() -> libc::c_ulong {
+    #[cfg(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))]
+    const IOC_READ: libc::c_ulong = 2 << 29;
+    #[cfg(not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )))]
+    const IOC_READ: libc::c_ulong = 2 << 30;
+    IOC_READ
+        | ((std::mem::size_of::<libc::c_long>() as libc::c_ulong) << 16)
+        | ((b'f' as libc::c_ulong) << 8)
+        | 1
+}
+
+#[cfg(target_os = "linux")]
 fn ancestor_has_casefold_flag(start: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
     // Linux `FS_IOC_GETFLAGS` (`_IOR('f', 1, long)`) and `FS_CASEFOLD_FL`.
-    const FS_IOC_GETFLAGS: libc::c_ulong = 0x8008_6601;
+    const FS_IOC_GETFLAGS: libc::c_ulong = fs_ioc_getflags();
     const FS_CASEFOLD_FL: libc::c_long = 0x4000_0000;
 
     // Check the nearest few directory ancestors (bounded to avoid excessive syscalls).
@@ -127,4 +162,20 @@ fn ancestor_has_casefold_flag(start: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fs_ioc_getflags_matches_arch_long_width() {
+        let size = (std::mem::size_of::<libc::c_long>() as libc::c_ulong) << 16;
+        assert_eq!(fs_ioc_getflags() & (0xff << 16), size);
+        assert_eq!(fs_ioc_getflags() & 0xffff, 0x6601);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert_eq!(fs_ioc_getflags(), 0x8008_6601);
+        #[cfg(any(target_arch = "x86", target_arch = "arm"))]
+        assert_eq!(fs_ioc_getflags(), 0x8004_6601);
+    }
 }

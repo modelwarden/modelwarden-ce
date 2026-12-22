@@ -81,12 +81,20 @@ function crashed(error) {
 process.on("uncaughtException", crashed);
 process.on("unhandledRejection", crashed);
 
+function exitWithFlush(code = 0) {
+  if (process.stdout.writableLength > 0) {
+    process.stdout.write("", () => process.exit(code));
+  } else {
+    process.exit(code);
+  }
+}
+
 /** Wait until `deadlineMs` (epoch), then deny with `message`. */
 function denyAt(deadlineMs, message) {
   const delay = Math.max(0, deadlineMs - Date.now());
   setTimeout(() => {
     respond("deny", message);
-    process.exit(0);
+    exitWithFlush(0);
   }, delay);
 }
 
@@ -131,7 +139,7 @@ async function main() {
   // Never later than the hook's own budget, whatever happens below.
   setTimeout(() => {
     respond("deny", NOT_HELD);
-    process.exit(0);
+    exitWithFlush(0);
   }, holdSecs * 1000 + HOLD_HARD_TIMER_GRACE_MS).unref();
 
   if (claim.kind === "unmatched") {
@@ -213,8 +221,8 @@ async function main() {
 
 main().then(
   () => {
-    if (!marked) process.exit(0);
-    if (answered) process.exit(0);
+    if (!marked) exitWithFlush(0);
+    if (answered) exitWithFlush(0);
   },
   crashed,
 );

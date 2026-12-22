@@ -147,6 +147,8 @@ export function truncateUtf8Bytes(text, maxBytes = STOP_FINAL_RESPONSE_MAX_BYTES
 }
 const MAX_SMALL_FILE_BYTES = 64 * 1024;
 const MAX_RESPONSE_BYTES = 64 * 1024;
+/** Larger response ceiling solely for `/v1/hooks/tool-outcome` redaction responses (JSON-escaped 512 KiB + envelope). */
+export const MAX_OUTCOME_RESPONSE_BYTES = 4 * 1024 * 1024;
 const REASON_MAX = 600;
 const TRUE_VALUES = new Set(["1", "true", "yes", "on"]);
 const FALSE_VALUES = new Set(["0", "false", "no", "off"]);
@@ -707,13 +709,14 @@ function readOutputRedactionAt(file, platform) {
   }
 }
 
-export function writeOutputRedactionFile(dir, name, rawValue, { now = Date.now(), platform = process.platform } = {}) {
+export function writeOutputRedactionFile(dir, name, rawValue, { now = Date.now(), platform = process.platform, sweep = true } = {}) {
   if (typeof dir !== "string" || !path.isAbsolute(dir) || path.basename(dir) !== OUTPUT_REDACTION_DIR
     || typeof name !== "string" || !/^[0-9a-f]{32}$/.test(name)) return false;
   const file = path.join(dir, `${name}.json`);
   const parsed = normalizeOutputRedaction(rawValue);
   if (parsed === undefined) {
     try { unlinkSync(file); } catch { /* absent */ }
+    if (sweep) sweepHookBudgets(dir, now);
     return true;
   }
   if (sameOutputRedaction(readOutputRedactionAt(file, platform), parsed)) return true;
@@ -727,17 +730,18 @@ export function writeOutputRedactionFile(dir, name, rawValue, { now = Date.now()
     }
     writeFileSync(temp, JSON.stringify(parsed), { mode: 0o600, flag: "wx" });
     renameSync(temp, file);
-    return true;
   } catch {
     try { unlinkSync(temp); } catch { /* best effort */ }
     return false;
   }
+  if (sweep) sweepHookBudgets(dir, now);
+  return true;
 }
 
-export function writeOutputRedaction(dataDir, sessionId, value, { now = Date.now(), platform = process.platform } = {}) {
+export function writeOutputRedaction(dataDir, sessionId, value, { now = Date.now(), platform = process.platform, sweep = true } = {}) {
   const file = outputRedactionFile(dataDir, sessionId);
   if (!file) return false;
-  return writeOutputRedactionFile(path.dirname(file), path.basename(file, ".json"), value, { now, platform });
+  return writeOutputRedactionFile(path.dirname(file), path.basename(file, ".json"), value, { now, platform, sweep });
 }
 
 export const OUTPUT_REDACTION_WRITER = 'import { join } from "node:path"; import { pathToFileURL } from "node:url"; '
@@ -1465,7 +1469,8 @@ export function formatStructuredReason(verdict, fallback = "ModelWarden safety p
  * One HTTP request with a hard TOTAL deadline (not only an idle timeout).
  * Resolves {status, body}. The key goes only into the Authorization header.
  */
-export function request(method, url, { body, apiKey, timeoutMs, connectTimeoutMs, caCert, headers: extraHeaders }) {
+export function request(method, url, { body, apiKey, timeoutMs, connectTimeoutMs, caCert, headers: extraHeaders, maxResponseBytes = MAX_RESPONSE_BYTES }) {
+  const responseLimit = Number.isInteger(maxResponseBytes) && maxResponseBytes > 0 ? maxResponseBytes : MAX_RESPONSE_BYTES;
   return new Promise((resolve, reject) => {
     let target;
     try {
@@ -1528,7 +1533,7 @@ export function request(method, url, { body, apiKey, timeoutMs, connectTimeoutMs
       let size = 0;
       res.on("data", (chunk) => {
         size += chunk.length;
-        if (size > MAX_RESPONSE_BYTES) {
+        if (size > responseLimit) {
           req.destroy(new Error("response too large"));
           return;
         }
@@ -1568,7 +1573,7 @@ export async function requestWithFailover(
   settings,
   method,
   apiPath,
-  { body, buildBody, sessionId, headers, deadline, timeoutMs, softRestartRetry = false, env = process.env, platform = process.platform, now = () => Date.now() } = {},
+  { body, buildBody, sessionId, headers, deadline, timeoutMs, softRestartRetry = false, maxResponseBytes, env = process.env, platform = process.platform, now = () => Date.now() } = {},
 ) {
   const endpoints = Array.isArray(settings?.endpoints) && settings.endpoints.length > 0 ? settings.endpoints : [settings];
   const computeTimeoutMs = () => {
@@ -1591,6 +1596,7 @@ export async function requestWithFailover(
       connectTimeoutMs: endpoints.length > 1 ? settings.connectTimeoutMs : undefined,
       caCert: ep.caCert,
       headers,
+      maxResponseBytes,
     });
     return { response, endpoint: ep };
   };
@@ -2372,15 +2378,35 @@ async function preTool(env) {
   // detached writer keeps it, only when it changed.
   const budget = validHookBudget(verdict.hook_budget_ms);
   const keptRedaction = readOutputRedaction(dataDir, attribution.sessionId);
-  const nextRedaction = normalizeOutputRedaction(verdict.output_redaction);
+  // Only update or clear cached output-redaction when the verdict explicitly
+  // carries the field; omitted fields (config.try_read() contention or older
+  // peer) must preserve the last known policy.
+  const hasExplicitRedaction = Object.hasOwn(verdict, "output_redaction");
+  const isExplicitRedactionOff = hasExplicitRedaction
+    && (verdict.output_redaction === null
+      || (isPlainObject(verdict.output_redaction) && verdict.output_redaction.mode === "off"));
+  const parsedRedaction = hasExplicitRedaction ? normalizeOutputRedaction(verdict.output_redaction) : undefined;
+  const shouldUpdateRedaction = parsedRedaction !== undefined || isExplicitRedactionOff;
+  const nextRedaction = parsedRedaction;
   const budgetChanged = budget !== undefined && budget !== kept;
-  const redactionChanged = !sameOutputRedaction(keptRedaction, nextRedaction);
-  if (budgetChanged || redactionChanged) {
-    const file = budgetChanged ? hookBudgetFile(dataDir, attribution.sessionId) : "";
-    const redactionFile = redactionChanged ? outputRedactionFile(dataDir, attribution.sessionId) : "";
+  const redactionChanged = shouldUpdateRedaction && !sameOutputRedaction(keptRedaction, nextRedaction);
+  if (redactionChanged) {
+    // Persist synchronously (atomic write, no directory sweep) before finish()
+    // so an immediate back-to-back post_tool never races to a stale policy.
+    const redactionFile = outputRedactionFile(dataDir, attribution.sessionId);
+    if (redactionFile) {
+      writeOutputRedactionFile(
+        path.dirname(redactionFile),
+        path.basename(redactionFile, ".json"),
+        nextRedaction,
+        { sweep: false },
+      );
+    }
+  }
+  if (budgetChanged) {
+    const file = hookBudgetFile(dataDir, attribution.sessionId);
     afterAnswer = () => {
       if (file) keepHookBudgetLater(file, budget);
-      if (redactionFile) keepOutputRedactionLater(redactionFile, nextRedaction);
     };
   }
   const reason = formatStructuredReason(verdict, "ModelWarden safety policy");
@@ -2417,20 +2443,61 @@ async function preTool(env) {
 const OUTCOME_BY_STATUS = Object.freeze({ success: "ran", failure: "failed" });
 
 async function postTool(env) {
-  // Informational only when output redaction is off: nothing on stdout/stderr, exit 0.
-  const quiet = () => process.exit(0);
-  process.on("uncaughtException", quiet);
-  process.on("unhandledRejection", quiet);
-  let hardTimer = setTimeout(quiet, OUTCOME_HTTP_TIMEOUT_MS + 500).unref();
+  // Informational only when output redaction is off or fail_open: nothing on
+  // stdout/stderr, exit 0. When cached fail_policy is fail_closed, errors emit
+  // decision: "deny" and flush stdout before exiting.
+  let failClosed = false;
+  let hardTimer;
+  const clearHardTimer = () => {
+    if (hardTimer) {
+      clearTimeout(hardTimer);
+      hardTimer = undefined;
+    }
+  };
+  const emitAndExit = (reason) => {
+    clearHardTimer();
+    finish(reason !== undefined ? { decision: "deny", reason } : undefined);
+  };
+  const onFatal = () => {
+    if (failClosed) emitAndExit("ModelWarden output redaction failed closed: internal hook error.");
+    else emitAndExit();
+  };
+  process.stdout.on("error", () => {});
+  process.stderr.on("error", () => {});
+  process.on("uncaughtException", onFatal);
+  process.on("unhandledRejection", onFatal);
+  hardTimer = setTimeout(() => {
+    if (failClosed) emitAndExit("ModelWarden output redaction failed closed: local proxy timed out.");
+    else emitAndExit();
+  }, OUTCOME_HTTP_TIMEOUT_MS + 500).unref();
   try {
+    const dataDir = firstNonEmpty(env.PLUGIN_DATA);
     const input = JSON.parse(readFileSync(0, "utf8"));
-    if (!isPlainObject(input) || input.hook_event_name !== "post_tool") return;
+    if (!isPlainObject(input)) return;
     if (typeof input.session_id !== "string" || !SESSION_ID.test(input.session_id)) return;
-    if (typeof input.tool_name !== "string" || input.tool_name === "") return;
-    const outcome = Object.hasOwn(OUTCOME_BY_STATUS, input.tool_status) ? OUTCOME_BY_STATUS[input.tool_status] : undefined;
-    if (!outcome) return;
     const attribution = resolveAttribution(input, env);
     if (offlineMode(HOOK_CLIENT, resolveOfflineSessionId(input), env)) return;
+    const redaction = readOutputRedaction(dataDir, attribution.sessionId);
+    failClosed = redaction?.fail_policy === "fail_closed";
+    if (redaction && dataDir) {
+      const redactionDir = path.join(dataDir, OUTPUT_REDACTION_DIR);
+      afterAnswer = () => {
+        sweepHookBudgets(redactionDir, Date.now());
+      };
+    }
+    if (input.hook_event_name !== "post_tool") {
+      if (failClosed) emitAndExit("ModelWarden output redaction failed closed: invalid post_tool event.");
+      return;
+    }
+    if (typeof input.tool_name !== "string" || input.tool_name === "") {
+      if (failClosed) emitAndExit("ModelWarden output redaction failed closed: missing tool name.");
+      return;
+    }
+    const outcome = Object.hasOwn(OUTCOME_BY_STATUS, input.tool_status) ? OUTCOME_BY_STATUS[input.tool_status] : undefined;
+    if (!outcome) {
+      if (failClosed) emitAndExit("ModelWarden output redaction failed closed: unknown tool status.");
+      return;
+    }
     const settings = resolveSettings(env);
     const body = {
       client: HOOK_CLIENT,
@@ -2443,12 +2510,21 @@ async function postTool(env) {
     if (callId !== undefined) {
       body.tool_use_id = callId;
     }
-    const dataDir = firstNonEmpty(env.PLUGIN_DATA);
-    const redaction = outcome === "ran" && typeof input.tool_output_text === "string"
-      ? readOutputRedaction(dataDir, attribution.sessionId)
-      : undefined;
+    let scanText;
+    if (redaction) {
+      if (outcome === "ran") {
+        if (typeof input.tool_output_text === "string") scanText = input.tool_output_text;
+      } else if (outcome === "failed") {
+        const hasOut = typeof input.tool_output_text === "string" && input.tool_output_text !== "";
+        const hasErr = typeof input.tool_error === "string" && input.tool_error !== "";
+        if (hasOut && hasErr) scanText = `${input.tool_output_text}\n${input.tool_error}`;
+        else if (hasErr) scanText = input.tool_error;
+        else if (typeof input.tool_output_text === "string") scanText = input.tool_output_text;
+        else if (typeof input.tool_error === "string") scanText = input.tool_error;
+      }
+    }
 
-    if (!redaction) {
+    if (!redaction || scanText === undefined) {
       await requestWithFailover(settings, "POST", "/v1/hooks/tool-outcome", {
         body,
         sessionId: attribution.sessionId,
@@ -2459,13 +2535,9 @@ async function postTool(env) {
       return;
     }
 
-    const failClosed = redaction.fail_policy === "fail_closed";
-    const emitDeny = (reason) => {
-      try { process.stdout.write(`${JSON.stringify({ decision: "deny", reason })}\n`); } catch { /* ignore */ }
-    };
-    if (Buffer.byteLength(input.tool_output_text, "utf8") > OUTPUT_REDACTION_MAX_BYTES) {
+    if (Buffer.byteLength(scanText, "utf8") > OUTPUT_REDACTION_MAX_BYTES) {
       if (failClosed) {
-        emitDeny("ModelWarden blocked this tool output: exceeded 512 KiB redaction inspection limit under fail-closed policy.");
+        emitAndExit("ModelWarden blocked this tool output: exceeded 512 KiB redaction inspection limit under fail-closed policy.");
         return;
       }
       await requestWithFailover(settings, "POST", "/v1/hooks/tool-outcome", {
@@ -2478,49 +2550,64 @@ async function postTool(env) {
       return;
     }
 
-    if (hardTimer) clearTimeout(hardTimer);
+    clearHardTimer();
     hardTimer = setTimeout(() => {
-      if (failClosed) emitDeny("ModelWarden output redaction failed closed: local proxy timed out.");
-      process.exit(0);
+      if (failClosed) emitAndExit("ModelWarden output redaction failed closed: local proxy timed out.");
+      else emitAndExit();
     }, OUTPUT_REDACTION_TIMEOUT_MS + 1000).unref();
 
     let res;
     try {
       res = await requestWithFailover(settings, "POST", "/v1/hooks/tool-outcome", {
-        body: { ...body, tool_result: input.tool_output_text },
+        body: { ...body, tool_result: scanText },
         sessionId: attribution.sessionId,
         timeoutMs: OUTPUT_REDACTION_TIMEOUT_MS,
+        maxResponseBytes: MAX_OUTCOME_RESPONSE_BYTES,
         headers: correlationHeaders(env),
         env,
       });
     } catch {
-      if (failClosed) emitDeny("ModelWarden output redaction failed closed: local proxy could not be reached.");
+      if (failClosed) emitAndExit("ModelWarden output redaction failed closed: local proxy could not be reached.");
       return;
     }
     const response = res?.response;
     if (!response || response.status !== 200) {
-      if (failClosed) emitDeny(`ModelWarden output redaction failed closed: proxy returned HTTP ${response?.status ?? "error"}.`);
+      if (failClosed) emitAndExit(`ModelWarden output redaction failed closed: proxy returned HTTP ${response?.status ?? "error"}.`);
       return;
     }
     let answer;
     try {
       answer = JSON.parse(response.body);
     } catch {
-      if (failClosed) emitDeny("ModelWarden output redaction failed closed: unreadable proxy response.");
+      if (failClosed) emitAndExit("ModelWarden output redaction failed closed: unreadable proxy response.");
       return;
     }
-    if (answer?.extension_action === "redact" && typeof answer.redacted_content === "string") {
-      // Vibe 3.0.4 replaces tool_output_text with raw reason on decision: deny (no self-prefix).
-      emitDeny(answer.redacted_content);
-    } else if (answer?.extension_action === "block") {
-      emitDeny(
+    if (!isPlainObject(answer)) {
+      if (failClosed) emitAndExit("ModelWarden output redaction failed closed: unreadable proxy response.");
+      return;
+    }
+    if (answer.extension_action === "redact") {
+      if (typeof answer.redacted_content === "string") {
+        // Vibe 3.0.4 replaces tool_output_text with raw reason on decision: deny (no self-prefix).
+        emitAndExit(answer.redacted_content);
+      } else if (failClosed) {
+        emitAndExit("ModelWarden output redaction failed closed: invalid redacted proxy response.");
+      }
+    } else if (answer.extension_action === "block") {
+      emitAndExit(
         typeof answer.extension_block_reason === "string" && answer.extension_block_reason !== ""
           ? answer.extension_block_reason
           : "ModelWarden blocked this tool output because it contained sensitive credentials.",
       );
     }
   } catch {
-    // Swallowed on purpose (invariant 6).
+    if (failClosed) {
+      emitAndExit("ModelWarden output redaction failed closed: internal hook error.");
+      return;
+    }
+    // Swallowed on purpose when redaction is off or fail_open (invariant 6).
+  } finally {
+    if (!finished) emitAndExit();
   }
 }
 
@@ -2647,7 +2734,7 @@ export async function run(mode, env = process.env) {
   }
   if (mode === "post_tool") {
     await postTool(env);
-    process.exit(0);
+    return;
   }
   if (mode === "post_agent" || mode === "stop") {
     await postAgent(env);

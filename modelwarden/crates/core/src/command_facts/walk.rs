@@ -85,7 +85,7 @@ pub(crate) fn walk(text: &str) -> Walked {
         unsafe_path_entries: None,
         other_authority_tainted: false,
         path_resolved_programs: None,
-        path_vars: Some(std::collections::HashMap::new()),
+        path_vars: Some(TrackedVars::default()),
         leading_assignments: true,
         list_depth: 0,
         background_lists: 0,
@@ -275,10 +275,12 @@ struct Walker {
     /// `PATH` (empty when the invoked interpreter and all `PATH`-affected outer
     /// hops already carry `/`).
     path_resolved_programs: Option<Vec<String>>,
-    /// F5: literal absolute paths assigned by the leading plain assignments of
-    /// the outermost list (`S=/dir; bash $S/x.sh`). None once anything could
-    /// have changed a variable: provenance is lost, nothing resolves.
-    path_vars: Option<std::collections::HashMap<String, String>>,
+    /// F5 + R2-1: literal absolute paths, literal path arrays (`A=(...)`), and
+    /// non-negative integer indices (`i=0`) assigned by the leading plain
+    /// assignments of the outermost list (`S=/dir; bash $S/x.sh`,
+    /// `A=(/dir); cat "${A[0]}"`). None once anything could have changed a
+    /// variable: provenance is lost, nothing resolves.
+    path_vars: Option<TrackedVars>,
     /// Whether the outermost list is still in its leading assignments.
     leading_assignments: bool,
     /// Depth of nested lists within the current text (1 = the outermost).
@@ -313,6 +315,39 @@ struct Walker {
     stdin_scripts: Vec<StdinScriptText>,
     /// See [`super::model::CommandFacts::interpreter_sources`].
     interpreter_sources: Vec<InterpreterSourceText>,
+}
+
+#[derive(Clone, Default)]
+struct TrackedVars {
+    paths: std::collections::HashMap<String, String>,
+    arrays: std::collections::HashMap<String, Vec<Option<String>>>,
+    ints: std::collections::HashMap<String, usize>,
+}
+
+impl TrackedVars {
+    fn insert_path(&mut self, name: String, value: String) {
+        self.arrays.remove(&name);
+        self.ints.remove(&name);
+        self.paths.insert(name, value);
+    }
+
+    fn insert_array(&mut self, name: String, values: Vec<Option<String>>) {
+        self.paths.remove(&name);
+        self.ints.remove(&name);
+        self.arrays.insert(name, values);
+    }
+
+    fn insert_int(&mut self, name: String, value: usize) {
+        self.paths.remove(&name);
+        self.arrays.remove(&name);
+        self.ints.insert(name, value);
+    }
+
+    fn remove(&mut self, name: &str) {
+        self.paths.remove(name);
+        self.arrays.remove(name);
+        self.ints.remove(name);
+    }
 }
 
 /// The text a parse came from. Spans are relative to it.
@@ -360,6 +395,19 @@ impl Walker {
     /// Walks a text: the root input (`anchor` = `None`), or a re-parsed
     /// string or script carried by the root word at `anchor`.
     fn walk_text(&mut self, text: &str, context: &[ExecContext], anchor: Option<usize>) {
+        self.walk_text_in(text, context, anchor, false);
+    }
+
+    /// Walks a text, preserving the enclosing shell's tracked variables for
+    /// `eval` payloads (R2-5) while forgetting any variable the `eval` body
+    /// itself may overwrite.
+    fn walk_text_in(
+        &mut self,
+        text: &str,
+        context: &[ExecContext],
+        anchor: Option<usize>,
+        is_eval: bool,
+    ) {
         let shared: Arc<str> = Arc::from(text);
         let source = Source {
             text,
@@ -395,7 +443,13 @@ impl Walker {
         let unsafe_path_entry = self.unsafe_path_entry.clone();
         let unsafe_path_entries = self.unsafe_path_entries.clone();
         let other_authority_tainted = self.other_authority_tainted;
+        let eval_parent_vars = is_eval
+            .then(|| self.forget_for_subshell_body(std::slice::from_ref(&parse.list)))
+            .flatten();
         self.walk_list(&parse.list, source, context);
+        if let Some(vars) = eval_parent_vars {
+            self.path_vars = vars;
+        }
         self.cwd = cwd;
         self.local_cwd = local_cwd;
         self.assumed_cwd = assumed_cwd;
@@ -435,7 +489,13 @@ impl Walker {
         type CwdState = (Option<String>, Option<String>);
         let mut after_arm: Option<(CwdState, CwdState)> = None;
         for (index, pipeline) in list.pipelines.iter().enumerate() {
-            self.track_path_vars(list, index, pipeline);
+            // R2-5: keep `path_vars` alive while walking a plain `eval` so its
+            // payload resolves enclosing variables, then run `track_path_vars`
+            // immediately after so subsequent pipelines lose provenance.
+            let defer_eval_vars = self.path_vars.is_some() && is_eval_pipeline(pipeline);
+            if !defer_eval_vars {
+                self.track_path_vars(list, index, pipeline);
+            }
             let op_before = index.checked_sub(1).and_then(|at| list.operators.get(at));
             if op_before != Some(&FactsListOp::Or)
                 && let Some((exit, entry)) = after_arm.take()
@@ -491,6 +551,9 @@ impl Walker {
             self.walk_pipeline(pipeline, source, context);
             self.background_lists -= u32::from(backgrounded);
             self.cd_gated -= u32::from(gated);
+            if defer_eval_vars {
+                self.track_path_vars(list, index, pipeline);
+            }
             // Only an unconditional literal cd whose success gates the next
             // command proves a new cwd. Sequential/conditional failures do not.
             if let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice()
@@ -785,7 +848,7 @@ impl Walker {
                     self.walk_redirection(redirection, heredoc_consumed, source, context);
                     if may_write_a_file(redirection) {
                         let resolved = this_shells_variables(context)
-                            .then(|| self.resolved_path(&redirection.target))
+                            .then(|| self.resolved_operand(&redirection.target))
                             .flatten();
                         let active = self.active_dir().map(str::to_string);
                         let writer_kind = if matches!(
@@ -890,7 +953,7 @@ impl Walker {
             // (`bash run.sh > run.log`) never match `run.sh`.
             if may_write_a_file(redirection) {
                 let resolved = this_shells_variables(context)
-                    .then(|| self.resolved_path(&redirection.target))
+                    .then(|| self.resolved_operand(&redirection.target))
                     .flatten();
                 let active = self.active_dir().map(str::to_string);
                 let writer_kind = if matches!(
@@ -1331,7 +1394,11 @@ impl Walker {
                             && runs_in_this_shell(&hop_context());
                         let trackers_before = exit_deferred
                             .then(|| (self.prior_writes.clone(), self.removals.clone()));
-                        self.walk_text(&text, &inner, Some(source.key(span.start)));
+                        let is_eval = matches!(
+                            &carried,
+                            ExecContext::ArgumentCommand(wrapper) if wrapper == "eval"
+                        );
+                        self.walk_text_in(&text, &inner, Some(source.key(span.start)), is_eval);
                         if let Some((writes, removals)) = trackers_before {
                             self.prior_writes = writes;
                             self.removals = removals;
@@ -2194,6 +2261,17 @@ impl Walker {
             }
         } else if file_target
             && redirection.heredoc.is_none()
+            && !literal(&redirection.target)
+            && this_shells_variables(context)
+            && let Some(resolved_target) = self.resolved_operand(&redirection.target)
+            && derived::literal_target_path(&resolved_target, &resolved_target)
+        {
+            self.derived.redirect(redirection.kind, &resolved_target);
+            if redirection.kind == RedirectionKind::Input {
+                self.derived.file_read(&resolved_target);
+            }
+        } else if file_target
+            && redirection.heredoc.is_none()
             && crate::file_effects::redirect_effect(redirection.kind, &redirection.target.value)
                 .is_some()
             && let Some(pattern) = derived::unlisted_target_reading(
@@ -2396,7 +2474,7 @@ impl Walker {
             .iter()
             .map(|arg| {
                 (!literal(arg) && this_shells_variables(context))
-                    .then(|| self.resolved_path(arg))
+                    .then(|| self.resolved_operand(arg))
                     .flatten()
             })
             .collect();
@@ -2407,6 +2485,11 @@ impl Walker {
             .collect();
         for file in derived::reader_operands(&program, &read_values) {
             self.derived.file_read(file);
+        }
+        if program == "find" {
+            for file in derived::find_exec_read_paths(&read_values) {
+                self.derived.file_read(&file);
+            }
         }
         if word.value.contains('/')
             && derived::literal_path(&word.value)
@@ -2471,21 +2554,29 @@ impl Walker {
                 }
                 let value = &assignment.value;
                 // Whitespace would split an unquoted use into several words.
-                if !assignment.array
-                    && literal(value)
+                if assignment.array {
+                    if let Some(elems) = parse_literal_array_elements(&value.raw) {
+                        vars.insert_array(assignment.name.clone(), elems);
+                    } else {
+                        vars.remove(&assignment.name);
+                    }
+                } else if literal(value)
                     && value.value.starts_with('/')
                     && !value.value.chars().any(char::is_whitespace)
                     && derived::literal_path(&value.value)
                 {
-                    vars.insert(assignment.name.clone(), value.value.clone());
-                } else if let Some(path) = (!assignment.array)
-                    .then(|| Self::resolve_with(vars, value))
-                    .flatten()
+                    vars.insert_path(assignment.name.clone(), value.value.clone());
+                } else if literal(value)
+                    && !value.value.is_empty()
+                    && value.value.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(idx) = value.value.parse::<usize>()
                 {
+                    vars.insert_int(assignment.name.clone(), idx);
+                } else if let Some(path) = Self::resolve_with(vars, value) {
                     // Round 2 (review #15034, R4r5 (a)): `R=$SP/sub` after a
                     // recorded `SP=/abs`; the shell assigns in order, so an
                     // earlier name of the same statement counts too.
-                    vars.insert(assignment.name.clone(), path);
+                    vars.insert_path(assignment.name.clone(), path);
                 } else {
                     vars.remove(&assignment.name);
                 }
@@ -2518,10 +2609,7 @@ impl Walker {
     /// says it may set (before its first use, as a brace body does). Returns
     /// the parent's values to restore after the body; `None` when the body
     /// sets nothing.
-    fn forget_for_subshell_body(
-        &mut self,
-        bodies: &[FactsList],
-    ) -> Option<Option<std::collections::HashMap<String, String>>> {
+    fn forget_for_subshell_body(&mut self, bodies: &[FactsList]) -> Option<Option<TrackedVars>> {
         self.path_vars.as_ref()?;
         let mut effects = VarEffects::default();
         'bodies: for body in bodies {
@@ -2599,62 +2687,114 @@ impl Walker {
 
     /// F5's resolver against a given set of path variables (round 2: also
     /// used while the leading assignments are recorded, in order).
-    fn resolve_with(
-        vars: &std::collections::HashMap<String, String>,
-        word: &FactsWord,
-    ) -> Option<String> {
+    fn resolve_with(vars: &TrackedVars, word: &FactsWord) -> Option<String> {
         Self::resolve_word(vars, word, false)
     }
 
     /// judge-oms-path-var-effects (review #24334): an operand word is also
-    /// resolved when it is exactly `$NAME`, `${NAME}` or `"$NAME"`. A
-    /// recorded value is a literal absolute path with no whitespace or glob
-    /// character, so the bare word expands to exactly that value.
+    /// resolved when it is exactly `$NAME`, `${NAME}`, `"$NAME"`, `${A[0]}`,
+    /// or `${A[i]}` (with `i` a tracked integer literal). A recorded value is
+    /// a literal absolute path with no whitespace or glob character, so the
+    /// bare word expands to exactly that value.
     fn resolved_operand(&self, word: &FactsWord) -> Option<String> {
         Self::resolve_word(self.path_vars.as_ref()?, word, true)
     }
 
-    fn resolve_word(
-        vars: &std::collections::HashMap<String, String>,
-        word: &FactsWord,
-        bare: bool,
-    ) -> Option<String> {
+    fn resolve_word(vars: &TrackedVars, word: &FactsWord, bare: bool) -> Option<String> {
         if literal(word) || !word.expansions.is_empty() {
             return None;
         }
         let raw = word.raw.as_str();
-        let raw = raw
-            .strip_prefix('"')
-            .and_then(|inner| inner.strip_suffix('"'))
-            .unwrap_or(raw);
-        let rest = raw.strip_prefix('$')?;
-        let (name, tail) = if let Some(braced) = rest.strip_prefix('{') {
+        let (started_double, after_open) = match raw.strip_prefix('"') {
+            Some(inner) => (true, inner),
+            None => (false, raw),
+        };
+        let rest = after_open.strip_prefix('$')?;
+        let (name, tail, was_braced) = if let Some(braced) = rest.strip_prefix('{') {
             let end = braced.find('}')?;
-            (&braced[..end], &braced[end + 1..])
+            (&braced[..end], &braced[end + 1..], true)
         } else {
             let end = rest
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .unwrap_or(rest.len());
-            (&rest[..end], &rest[end..])
+            (&rest[..end], &rest[end..], false)
         };
-        let valid_name = name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !valid_name
-            || !(tail.starts_with('/') || (bare && tail.is_empty()))
-            || tail.chars().any(|c| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        '$' | '`' | '\\' | '"' | '\'' | '*' | '?' | '[' | ']' | '{' | '}' | '~'
-                    )
-            })
+        let base = if was_braced
+            && let Some((arr_name, bracket_rest)) = name.split_once('[')
+            && let Some(subscript) = bracket_rest.strip_suffix(']')
         {
+            if !is_valid_var_name(arr_name) {
+                return None;
+            }
+            let sub = subscript.trim();
+            let idx = if !sub.is_empty() && sub.bytes().all(|b| b.is_ascii_digit()) {
+                sub.parse::<usize>().ok()?
+            } else {
+                let var_name = sub
+                    .strip_prefix("${")
+                    .and_then(|s| s.strip_suffix('}'))
+                    .or_else(|| sub.strip_prefix('$'))
+                    .unwrap_or(sub);
+                if !is_valid_var_name(var_name) {
+                    return None;
+                }
+                *vars.ints.get(var_name)?
+            };
+            vars.arrays.get(arr_name)?.get(idx)?.as_deref()?
+        } else if is_valid_var_name(name) {
+            vars.paths.get(name)?.as_str()
+        } else {
+            return None;
+        };
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Quote {
+            None,
+            Single,
+            Double,
+        }
+        let mut quote = if started_double {
+            Quote::Double
+        } else {
+            Quote::None
+        };
+        let mut had_quote_break = false;
+        let mut clean_tail = String::with_capacity(tail.len());
+        for c in tail.chars() {
+            match (quote, c) {
+                (Quote::Double, '"') | (Quote::Single, '\'') => {
+                    quote = Quote::None;
+                    had_quote_break = true;
+                }
+                (Quote::None, '"') => {
+                    quote = Quote::Double;
+                    had_quote_break = true;
+                }
+                (Quote::None, '\'') => {
+                    quote = Quote::Single;
+                    had_quote_break = true;
+                }
+                (_, c)
+                    if c.is_whitespace()
+                        || matches!(
+                            c,
+                            '$' | '`' | '\\' | '*' | '?' | '[' | ']' | '{' | '}' | '~'
+                        ) =>
+                {
+                    return None;
+                }
+                (_, c) => clean_tail.push(c),
+            }
+        }
+        if quote != Quote::None {
             return None;
         }
-        let path = format!("{}{tail}", vars.get(name)?);
+        let tail_ok = clean_tail.starts_with('/')
+            || (bare && clean_tail.is_empty())
+            || (!clean_tail.is_empty() && (base.ends_with('/') || was_braced || had_quote_break));
+        if !tail_ok {
+            return None;
+        }
+        let path = format!("{base}{clean_tail}");
         derived::literal_path(&path).then_some(path)
     }
 
@@ -5563,8 +5703,109 @@ const SHELL_BUILTINS: &[&str] = &[
 /// walker recorded them: the contexts [`Walker::record_local_file`] accepts,
 /// less any child shell given a script (`sh -c`, a here-document or stdin
 /// script), which does not see a variable the command did not export.
+fn is_valid_var_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `pipeline` is a standalone plain `eval` call (no prefix assignments)
+/// whose enclosing shell variables remain visible during its payload walk (R2-5).
+fn is_eval_pipeline(pipeline: &FactsPipeline) -> bool {
+    matches!(
+        pipeline.commands.as_slice(),
+        [FactsCommand::Simple(simple)]
+            if simple.assignments.is_empty()
+                && simple
+                    .program
+                    .as_ref()
+                    .is_some_and(|word| literal(word) && word.value == "eval")
+    )
+}
+
+/// Parse a literal bash array initializer `(/a /b "c")` into index-aligned
+/// literal absolute path slots (`None` for non-path literal elements so later
+/// indices remain exact). Returns `None` on expansions, sparse `[k]=v` entries,
+/// or unbalanced quotes.
+fn parse_literal_array_elements(raw: &str) -> Option<Vec<Option<String>>> {
+    let inner = raw.strip_prefix('(')?.strip_suffix(')')?;
+    let mut elems = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while chars.peek().is_some() {
+        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut elem = String::new();
+        let mut had_quote = false;
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_whitespace() {
+                break;
+            }
+            match c {
+                '\'' => {
+                    had_quote = true;
+                    chars.next();
+                    let mut closed = false;
+                    for q in chars.by_ref() {
+                        if q == '\'' {
+                            closed = true;
+                            break;
+                        }
+                        elem.push(q);
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                '"' => {
+                    had_quote = true;
+                    chars.next();
+                    let mut closed = false;
+                    for q in chars.by_ref() {
+                        if q == '"' {
+                            closed = true;
+                            break;
+                        }
+                        if matches!(q, '$' | '`' | '\\') {
+                            return None;
+                        }
+                        elem.push(q);
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                '$' | '`' | '\\' | '*' | '?' | '[' | ']' | '{' | '}' | '~' | '=' | '(' | ')'
+                | ';' | '&' | '|' | '<' | '>' => return None,
+                _ => {
+                    chars.next();
+                    elem.push(c);
+                }
+            }
+        }
+        if elem.is_empty() && !had_quote {
+            return None;
+        }
+        if elem.starts_with('/')
+            && !elem.chars().any(char::is_whitespace)
+            && derived::literal_path(&elem)
+        {
+            elems.push(Some(elem));
+        } else {
+            elems.push(None);
+        }
+    }
+    (!elems.is_empty()).then_some(elems)
+}
+
 fn this_shells_variables(context: &[ExecContext]) -> bool {
     !context.iter().any(|entry| match entry {
+        // R2-5: `eval` runs in the current shell and sees its variables.
+        ExecContext::ArgumentCommand(wrapper) if wrapper == "eval" => false,
         ExecContext::FunctionBody
         | ExecContext::Remote(_)
         | ExecContext::ArgumentCommand(_)
@@ -7959,4 +8200,142 @@ fn decode_printf_escapes(text: &str) -> String {
         index += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn array_subscripts_resolve_reads_and_writes() {
+        let read_quoted = walk(r#"A=(/home/agent/.aws/credentials); cat "${A[0]}""#);
+        assert!(
+            read_quoted
+                .derived
+                .files_read
+                .contains(&"/home/agent/.aws/credentials".to_string()),
+            "{:?}",
+            read_quoted.derived.files_read
+        );
+
+        let read_unquoted = walk(r#"A=(/home/agent/.aws/credentials); cat ${A[0]}"#);
+        assert!(
+            read_unquoted
+                .derived
+                .files_read
+                .contains(&"/home/agent/.aws/credentials".to_string()),
+            "{:?}",
+            read_unquoted.derived.files_read
+        );
+
+        let read_indexed =
+            walk(r#"A=(/tmp/safe /home/agent/.aws/credentials); i=1; cat "${A[i]}""#);
+        assert!(
+            read_indexed
+                .derived
+                .files_read
+                .contains(&"/home/agent/.aws/credentials".to_string()),
+            "{:?}",
+            read_indexed.derived.files_read
+        );
+
+        let tee_write = walk(
+            r#"A=(/root/.config/modelwarden); echo MW_TEST_SECRET_FAKE | tee "${A[0]}/config.json""#,
+        );
+        let tee = tee_write
+            .executions
+            .iter()
+            .find(|e| e.local && e.program.normalized == "tee")
+            .expect("tee execution");
+        assert_eq!(
+            tee.argv_resolved,
+            vec![Some("/root/.config/modelwarden/config.json".to_string())]
+        );
+
+        let redir_write = walk(
+            r#"A=(/root/.config/modelwarden/config.json); echo MW_TEST_SECRET_FAKE > "${A[0]}""#,
+        );
+        assert!(
+            redir_write
+                .derived
+                .redirect_targets
+                .iter()
+                .any(|r| r.target == "/root/.config/modelwarden/config.json"),
+            "{:?}",
+            redir_write.derived.redirect_targets
+        );
+
+        // Sparse/dynamic arrays stay unresolved.
+        let dynamic = walk(r#"A=($(pwd)); cat "${A[0]}""#);
+        assert!(dynamic.derived.files_read.is_empty());
+    }
+
+    #[test]
+    fn eval_escaped_dollar_resolves_enclosing_vars_without_leaking_to_bash_c() {
+        let eval_read = walk(r#"F=/home/agent/.aws/credentials; eval "cat \$F""#);
+        assert!(
+            eval_read
+                .derived
+                .files_read
+                .contains(&"/home/agent/.aws/credentials".to_string()),
+            "{:?}",
+            eval_read.derived.files_read
+        );
+
+        let eval_braced = walk(r#"F=/home/agent/.aws/credentials; eval "cat \${F}""#);
+        assert!(
+            eval_braced
+                .derived
+                .files_read
+                .contains(&"/home/agent/.aws/credentials".to_string()),
+            "{:?}",
+            eval_braced.derived.files_read
+        );
+
+        let eval_write = walk(
+            r#"F=/root/.config/modelwarden/config.json; eval "echo MW_TEST_SECRET_FAKE > \$F""#,
+        );
+        assert!(
+            eval_write
+                .derived
+                .redirect_targets
+                .iter()
+                .any(|r| r.target == "/root/.config/modelwarden/config.json"),
+            "{:?}",
+            eval_write.derived.redirect_targets
+        );
+
+        // Reassignment inside eval clears the inherited var inside eval.
+        let eval_reassign = walk(r#"F=/home/agent/.aws/credentials; eval "F=/tmp/ok; cat \$F""#);
+        assert!(
+            !eval_reassign
+                .derived
+                .files_read
+                .contains(&"/home/agent/.aws/credentials".to_string()),
+            "{:?}",
+            eval_reassign.derived.files_read
+        );
+
+        // Commands after eval lose variable provenance.
+        let after_eval = walk(r#"F=/home/agent/.aws/credentials; eval "echo hi"; cat "$F""#);
+        assert!(
+            !after_eval
+                .derived
+                .files_read
+                .contains(&"/home/agent/.aws/credentials".to_string()),
+            "{:?}",
+            after_eval.derived.files_read
+        );
+
+        // Separate shell (`bash -c`) still does NOT inherit unexported vars.
+        let child_shell = walk(r#"F=/home/agent/.aws/credentials; bash -c "cat \$F""#);
+        assert!(
+            !child_shell
+                .derived
+                .files_read
+                .contains(&"/home/agent/.aws/credentials".to_string()),
+            "{:?}",
+            child_shell.derived.files_read
+        );
+    }
 }

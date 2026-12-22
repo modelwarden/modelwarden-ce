@@ -117,6 +117,88 @@ class OutputRedactionTests(unittest.TestCase):
         self.assertTrue(hook.write_output_redaction(env, "ses-clear", None))
         self.assertIsNone(hook.read_output_redaction(env, "ses-clear"))
 
+    def test_w5_large_response_failed_output_omitted_policy_and_fail_closed(self):
+        import time
+
+        reply_holder = {"obj": {"recorded": True, "extension_action": "redact", "redacted_content": "R" * (120 * 1024)}}
+        recorded = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                recorded.append((self.path, json.loads(raw)))
+                body = json.dumps(reply_holder["obj"]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        env = self._make_env(url)
+        state = hook.load_state(env)
+
+        # W5-2: pre_tool_use only updates received["output_redaction"] when explicitly present.
+        received = {}
+        reply_holder["obj"] = {"decision": "none"}
+        hook.pre_tool_use(
+            json.dumps({"session_id": "ses-w5", "tool_name": "Bash", "tool_input": {"command": "ls"}}),
+            env, state, time.monotonic() + 10, received,
+        )
+        self.assertNotIn("output_redaction", received)
+        reply_holder["obj"] = {"decision": "none", "output_redaction": "invalid"}
+        hook.pre_tool_use(
+            json.dumps({"session_id": "ses-w5", "tool_name": "Bash", "tool_input": {"command": "ls"}}),
+            env, state, time.monotonic() + 10, received,
+        )
+        self.assertNotIn("output_redaction", received)
+        reply_holder["obj"] = {"decision": "none", "output_redaction": {"mode": "off"}}
+        hook.pre_tool_use(
+            json.dumps({"session_id": "ses-w5", "tool_name": "Bash", "tool_input": {"command": "ls"}}),
+            env, state, time.monotonic() + 10, received,
+        )
+        self.assertIn("output_redaction", received)
+        self.assertIsNone(received["output_redaction"])
+
+        # Seed fail_closed + codex_block_on_secret_leak.
+        hook.write_output_redaction(
+            env, "ses-w5", {"mode": "redact", "fail_policy": "fail_closed", "codex_block_on_secret_leak": True}
+        )
+        # W5-1: > 64 KiB response does not trip MAX_RESPONSE_BYTES.
+        reply_holder["obj"] = {"recorded": True, "extension_action": "redact", "redacted_content": "R" * (120 * 1024)}
+        self.assertIsNone(hook.tool_outcome(json.dumps({"session_id": "ses-w5", "tool_name": "Bash", "tool_response": "ok"}), env))
+
+        # W5-5: failed output/error is scanned and blocked.
+        reply_holder["obj"] = {"recorded": True, "extension_action": "block", "extension_block_reason": "leaked in error"}
+        out = hook.tool_outcome(
+            json.dumps({"session_id": "ses-w5", "tool_name": "Bash", "hook_event_name": "PostToolUseFailure", "tool_error": "SECRET=1"}),
+            env,
+        )
+        self.assertEqual(out, {"decision": "block", "reason": "leaked in error"})
+        self.assertEqual(recorded[-1][1]["outcome"], "failed")
+        self.assertEqual(recorded[-1][1]["tool_result"], "SECRET=1")
+
+        # W5-6: non-dict JSON and invalid redact fail closed.
+        reply_holder["obj"] = []
+        self.assertEqual(
+            hook.tool_outcome(json.dumps({"session_id": "ses-w5", "tool_name": "Bash", "tool_response": "ok"}), env)["decision"],
+            "block",
+        )
+        reply_holder["obj"] = {"recorded": True, "extension_action": "redact"}
+        self.assertEqual(
+            hook.tool_outcome(json.dumps({"session_id": "ses-w5", "tool_name": "Bash", "tool_response": "ok"}), env)["decision"],
+            "block",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

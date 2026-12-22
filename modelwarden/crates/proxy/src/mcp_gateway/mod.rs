@@ -1197,8 +1197,38 @@ impl McpSession {
                                 Some(drift)
                             }
                         }
+                    } else if let Some(existing) = self.lookup_drifted_tool(tool) {
+                        Some(existing)
                     } else {
-                        self.lookup_drifted_tool(tool)
+                        let tool_keys = canonical_tool_keys(&self.server.name, tool);
+                        lockfile
+                            .servers
+                            .get(&self.server.name)
+                            .and_then(|tools| {
+                                tools.get(tool).map(|entry| (tool, entry)).or_else(|| {
+                                    tools.iter().find_map(|(name, entry)| {
+                                        canonical_tool_keys(&self.server.name, name)
+                                            .iter()
+                                            .any(|key| tool_keys.contains(key))
+                                            .then_some((name.as_str(), entry))
+                                    })
+                                })
+                            })
+                            .and_then(|(raw_name, entry)| {
+                                entry
+                                    .pending_drift
+                                    .as_ref()
+                                    .map(|pending| ObservedToolDrift {
+                                        raw_name: raw_name.to_string(),
+                                        pinned_digest: entry.pinned_digest.clone(),
+                                        observed_digest: pending.observed_digest.clone(),
+                                        diff: pending.diff.clone(),
+                                        strict_unpinned: entry.pinned_digest.is_none()
+                                            && self.gateway.schema_pinning.mode
+                                                == McpPinMode::StrictLockfile,
+                                        capacity_exceeded: None,
+                                    })
+                            })
                     }
                 }
                 Err(err) => {
@@ -1394,18 +1424,149 @@ impl McpSession {
                     continue;
                 };
 
-                // Poisoned tools (even under Flag or AuditOnly) MUST NEVER be auto-pinned.
+                let digest = canonical_tool_digest(&tool);
+                let fingerprint = ToolSchemaFingerprint::from_mcp_tool(&tool);
+                self.record_observed_tool(&tool_name, digest.clone(), fingerprint.clone());
+
+                // Poisoned tools (even under Flag or AuditOnly) MUST NEVER be auto-pinned,
+                // but still run read-only pin verification so drift on a previously pinned
+                // tool (or unpinned tool in strict_lockfile mode) is enforced.
                 if canonical_tool_keys(&self.server.name, &tool_name)
                     .iter()
                     .any(|key| poisoned_keys.contains(key))
                 {
-                    kept.push(tool);
+                    let lockfile_res = if let Some(path) = self.pin_store_path.as_deref() {
+                        McpPinStore::load(path)
+                    } else {
+                        Ok(self.in_memory_pins.clone())
+                    };
+                    match lockfile_res {
+                        Ok(lockfile) => match lockfile.check_observed(
+                            &self.server.name,
+                            &tool_name,
+                            &digest,
+                            &fingerprint,
+                            pin_mode,
+                        ) {
+                            PinObserveOutcome::Drifted {
+                                pinned_digest,
+                                observed_digest,
+                                diff,
+                            } => {
+                                let drift = ObservedToolDrift {
+                                    raw_name: tool_name.clone(),
+                                    pinned_digest: Some(pinned_digest),
+                                    observed_digest,
+                                    diff,
+                                    strict_unpinned: false,
+                                    capacity_exceeded: None,
+                                };
+                                let details = self.drift_audit_details(&drift);
+                                let reason = self.format_drift_reason(&drift);
+                                self.record_drifted_tool(drift);
+                                tracing::warn!(
+                                    session = %self.session_id,
+                                    server = %self.server.name,
+                                    tool = %tool_name,
+                                    on_drift = ?on_drift,
+                                    reason = %reason,
+                                    "mcp tools/list detected tool-schema drift on poisoned tool"
+                                );
+                                let audit_action = match on_drift {
+                                    McpDriftAction::Block => "Deny",
+                                    McpDriftAction::Ask => "Ask",
+                                    McpDriftAction::Warn => "Flag",
+                                };
+                                self.record_poison_audit_event(
+                                    &tool_name,
+                                    "mcp_gateway:schema_pin_drift",
+                                    "mcp_schema_pin_drift".to_string(),
+                                    audit_action,
+                                    "high",
+                                    details,
+                                )
+                                .await;
+                                if on_drift != McpDriftAction::Block {
+                                    kept.push(tool);
+                                }
+                            }
+                            PinObserveOutcome::UnpinnedStrict {
+                                observed_digest,
+                                diff,
+                            } if pin_mode == McpPinMode::StrictLockfile => {
+                                let drift = ObservedToolDrift {
+                                    raw_name: tool_name.clone(),
+                                    pinned_digest: None,
+                                    observed_digest,
+                                    diff,
+                                    strict_unpinned: true,
+                                    capacity_exceeded: None,
+                                };
+                                let details = self.drift_audit_details(&drift);
+                                let reason = self.format_drift_reason(&drift);
+                                self.record_drifted_tool(drift);
+                                tracing::warn!(
+                                    session = %self.session_id,
+                                    server = %self.server.name,
+                                    tool = %tool_name,
+                                    on_drift = ?on_drift,
+                                    reason = %reason,
+                                    "mcp tools/list observed unpinned poisoned tool in strict_lockfile mode"
+                                );
+                                let audit_action = match on_drift {
+                                    McpDriftAction::Block => "Deny",
+                                    McpDriftAction::Ask => "Ask",
+                                    McpDriftAction::Warn => "Flag",
+                                };
+                                self.record_poison_audit_event(
+                                    &tool_name,
+                                    "mcp_gateway:schema_pin_drift",
+                                    "mcp_schema_pin_unpinned_strict".to_string(),
+                                    audit_action,
+                                    "high",
+                                    details,
+                                )
+                                .await;
+                                if on_drift != McpDriftAction::Block {
+                                    kept.push(tool);
+                                }
+                            }
+                            PinObserveOutcome::Matched { .. } => {
+                                self.clear_drifted_tool(&tool_name);
+                                kept.push(tool);
+                            }
+                            PinObserveOutcome::UnpinnedStrict { .. }
+                            | PinObserveOutcome::PinnedTofu { .. }
+                            | PinObserveOutcome::CapacityExceeded { .. } => {
+                                kept.push(tool);
+                            }
+                        },
+                        Err(err) => {
+                            let msg = err.to_string();
+                            self.pin_store_fault = Some(msg.clone());
+                            if !reported_store_fault {
+                                reported_store_fault = true;
+                                tracing::error!(
+                                    session = %self.session_id,
+                                    server = %self.server.name,
+                                    tool = %tool_name,
+                                    error = %msg,
+                                    "mcp tools/list pin lockfile integrity failure on poisoned tool; failing closed"
+                                );
+                                self.record_poison_audit_event(
+                                    &tool_name,
+                                    "mcp_gateway:schema_pin_error",
+                                    "mcp_schema_pin_store_error".to_string(),
+                                    "Deny",
+                                    "high",
+                                    json!({"server": self.server.name, "tool": tool_name, "error": msg}),
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     continue;
                 }
-
-                let digest = canonical_tool_digest(&tool);
-                let fingerprint = ToolSchemaFingerprint::from_mcp_tool(&tool);
-                self.record_observed_tool(&tool_name, digest.clone(), fingerprint);
 
                 let observe_res = if let Some(path) = self.pin_store_path.as_deref() {
                     McpPinStore::observe_tool_locked(

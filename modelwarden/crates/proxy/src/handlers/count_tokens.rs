@@ -22,8 +22,8 @@
 //!
 //! Counting generates nothing, so the response pipeline does not run, and
 //! there is no retry and no failover to the next binding: the upstream's
-//! status and body are passed through as they arrived. There is deliberately
-//! no rate limit: a count costs nothing upstream and generates no output.
+//! status and body are passed through as they arrived. Request rate limiting
+//! mirrors `/v1/messages` (`BucketKind::Request`).
 //! The count leaves out what the proxy adds on the real path (the
 //! output-leakage verification token when it is on, the tool-definition
 //! preamble and a DLP notice), so it can be a few dozen tokens under the
@@ -37,12 +37,13 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use mw_core::rate_limit::BucketKind;
 use mw_core::types::{ProviderEntry, ProviderFormat};
 use serde_json::{Value, json};
 
 use crate::auth::{extract_model, validate_model_client_key};
 use crate::protocol_bridge::WireProtocol;
-use crate::response::session_scope_from_headers;
+use crate::response::{rate_limit_response, session_scope_from_headers};
 use crate::server::AppState;
 
 /// The upstream path Anthropic's token counter answers on.
@@ -95,6 +96,31 @@ pub async fn handle_count_tokens(
 
     let session_scope = session_scope_from_headers(&headers, &model, &request_body);
     let session_id = session_scope.session_id.clone();
+
+    let rate_limits = config.rate_limit.limits_for_tier("free");
+    let rate_limit_decision =
+        state
+            .rate_limiter
+            .check(&session_id, BucketKind::Request, rate_limits);
+    if !rate_limit_decision.allowed {
+        state.extension_runner.try_enqueue_session_health(
+            crate::extensions::context::SessionHealthEvent {
+                kind: crate::extensions::context::SessionHealthKind::RateLimited,
+                session_id: session_id.clone(),
+                harness: session_scope
+                    .client_identity
+                    .as_deref()
+                    .map(|id| id.client.clone()),
+                client_context: crate::extensions::context::client_context_from_headers(&headers),
+                provider: None,
+                model: Some(model.clone()),
+                detail: Some("request_rate_limit".into()),
+                approval_wait_ms: None,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+            },
+        );
+        return rate_limit_response(rate_limit_decision, WireProtocol::Messages);
+    }
 
     // Request-side DLP, exactly as on Messages, before anything leaves: a
     // block fails closed with no upstream call, a redaction is what gets
@@ -490,4 +516,32 @@ fn upstream_failure(message: &str) -> Response {
         ),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mw_core::config::ModelWardenConfig;
+
+    #[tokio::test]
+    async fn count_tokens_enforces_request_rate_limit() {
+        let mut config = ModelWardenConfig::default_valid();
+        config.api_key = "test-key".into();
+        config.rate_limit.requests_per_minute = 1;
+        let state = crate::server::test_state(config);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "test-key".parse().unwrap());
+        headers.insert("x-session-id", "rl-sess".parse().unwrap());
+        let body = Bytes::from_static(
+            br#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+
+        let first = handle_count_tokens(State(state.clone()), headers.clone(), body.clone()).await;
+        assert_ne!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_ne!(first.status(), StatusCode::PAYMENT_REQUIRED);
+
+        let second = handle_count_tokens(State(state), headers, body).await;
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
 }

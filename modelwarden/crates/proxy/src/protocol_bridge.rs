@@ -1958,6 +1958,7 @@ pub(crate) fn convert_response_with_request(
             let mut chat =
                 crate::response::responses_value_to_chat_completion(&value, requested_model);
             copy_responses_thought_signatures_to_chat(&value, &mut chat);
+            preserve_responses_terminal_reason(&value, &mut chat);
             chat
         }
         WireProtocol::Messages => messages_response_to_chat(value, requested_model)?,
@@ -2001,6 +2002,48 @@ fn attach_thought_signature(target: &mut Value, source: &Value) {
         .as_object_mut()
         .expect("google extension normalized to object")
         .insert("thought_signature".into(), signature);
+}
+
+fn preserve_responses_terminal_reason(source: &Value, chat: &mut Value) {
+    let status = source.get("status").and_then(Value::as_str);
+    let reason = source
+        .pointer("/incomplete_details/reason")
+        .and_then(Value::as_str);
+    let has_refusal_block = source
+        .get("output")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("message")
+                    && item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part.get("type").and_then(Value::as_str) == Some("refusal")
+                            })
+                        })
+            })
+        });
+    let preserved = match status {
+        Some("failed") => Some("failed"),
+        Some("incomplete") => match reason {
+            Some("content_filter" | "refusal") => Some("content_filter"),
+            Some("pause_turn") => Some("pause_turn"),
+            Some("incomplete") => Some("incomplete"),
+            Some("max_output_tokens") | None => Some("length"),
+            Some(_) => Some("incomplete"),
+        },
+        _ if has_refusal_block => Some("content_filter"),
+        _ => None,
+    };
+    if let Some(finish_reason) = preserved
+        && let Some(choice) = chat
+            .pointer_mut("/choices/0")
+            .and_then(Value::as_object_mut)
+    {
+        choice.insert("finish_reason".into(), json!(finish_reason));
+    }
 }
 
 fn copy_responses_thought_signatures_to_chat(source: &Value, chat: &mut Value) {
@@ -2755,7 +2798,7 @@ fn message_request_to_chat(message: &Value) -> Result<Vec<Value>, BridgeError> {
             Some("redacted_thinking") => {
                 thinking_blocks.push(block.clone());
             }
-            Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
+            Some("tool_use") => {
                 let mut tool_call = json!({
                     "id": block.get("id").cloned().unwrap_or_else(|| json!("call_modelwarden")),
                     "type": "function",
@@ -2766,6 +2809,11 @@ fn message_request_to_chat(message: &Value) -> Result<Vec<Value>, BridgeError> {
                 });
                 attach_thought_signature(&mut tool_call, block);
                 tool_calls.push(tool_call);
+            }
+            Some(kind @ ("server_tool_use" | "mcp_tool_use")) => {
+                return Err(BridgeError::InvalidRequest(format!(
+                    "cannot bridge Anthropic {kind} block to Chat Completions without losing tool origin metadata"
+                )));
             }
             Some("tool_result") => tool_results.push(json!({
                 "role": "tool",
@@ -4046,7 +4094,7 @@ fn messages_response_to_chat(value: Value, requested_model: &str) -> Result<Valu
             Some("redacted_thinking") => {
                 thinking_blocks.push(block);
             }
-            Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
+            Some("tool_use") => {
                 let mut tool_call = json!({
                     "id": block.get("id").cloned().unwrap_or_else(|| json!("call_modelwarden")),
                     "type": "function",
@@ -4058,17 +4106,23 @@ fn messages_response_to_chat(value: Value, requested_model: &str) -> Result<Valu
                 attach_thought_signature(&mut tool_call, &block);
                 tool_calls.push(tool_call);
             }
+            Some(kind @ ("server_tool_use" | "mcp_tool_use")) => {
+                return Err(format!(
+                    "cannot bridge Anthropic {kind} response block to Chat Completions without losing tool origin metadata"
+                ));
+            }
             _ => {}
         }
     }
-    let finish_reason = if !tool_calls.is_empty()
-        || value.get("stop_reason").and_then(Value::as_str) == Some("tool_use")
-    {
-        "tool_calls"
-    } else if value.get("stop_reason").and_then(Value::as_str) == Some("max_tokens") {
-        "length"
-    } else {
-        "stop"
+    let finish_reason = match value.get("stop_reason").and_then(Value::as_str) {
+        Some("tool_use") => "tool_calls",
+        Some("max_tokens") => "length",
+        Some("refusal" | "content_filter") => "content_filter",
+        Some("pause_turn") => "pause_turn",
+        Some("incomplete") => "incomplete",
+        Some("failed") => "failed",
+        _ if !tool_calls.is_empty() => "tool_calls",
+        _ => "stop",
     };
     let mut message = json!({"role": "assistant", "content": text.join("")});
     if !reasoning.is_empty() {
@@ -4228,6 +4282,10 @@ fn chat_response_to_messages(value: Value, requested_model: &str) -> Result<Valu
         "stop_reason": match finish {
             Some("tool_calls") => "tool_use",
             Some("length") => "max_tokens",
+            Some("content_filter" | "refusal") => "refusal",
+            Some("pause_turn") => "pause_turn",
+            Some("incomplete") => "incomplete",
+            Some("failed") => "failed",
             _ => "end_turn",
         },
         "stop_sequence": Value::Null,
@@ -4299,17 +4357,45 @@ fn chat_response_to_responses(
             "total_tokens": usage.get("total_tokens").cloned().unwrap_or_else(|| json!(0)),
         })
     });
-    Ok(json!({
+    let finish = choice.get("finish_reason").and_then(Value::as_str);
+    let (status, incomplete_details, error_obj) = match finish {
+        Some("length") => (
+            "incomplete",
+            Some(json!({"reason": "max_output_tokens"})),
+            None,
+        ),
+        Some("content_filter" | "refusal") => (
+            "incomplete",
+            Some(json!({"reason": "content_filter"})),
+            None,
+        ),
+        Some("pause_turn") => ("incomplete", Some(json!({"reason": "pause_turn"})), None),
+        Some("incomplete") => ("incomplete", Some(json!({"reason": "incomplete"})), None),
+        Some("failed") => (
+            "failed",
+            None,
+            Some(json!({"code": "upstream_failed", "message": "upstream response failed"})),
+        ),
+        _ => ("completed", None, None),
+    };
+    let mut response = json!({
         "id": value.get("id").cloned().unwrap_or_else(|| json!("resp_modelwarden")),
         "object": "response",
         "created_at": value.get("created").cloned().unwrap_or_else(|| json!(crate::response::current_unix_time())),
-        "status": "completed",
+        "status": status,
         "model": value.get("model").cloned().unwrap_or_else(|| json!(requested_model)),
         "output": output,
         "parallel_tool_calls": true,
         "store": false,
         "usage": usage,
-    }))
+    });
+    if let Some(details) = incomplete_details {
+        response["incomplete_details"] = details;
+    }
+    if let Some(error) = error_obj {
+        response["error"] = error;
+    }
+    Ok(response)
 }
 
 fn collapse_chat_sse(body: &[u8]) -> Result<Vec<u8>, String> {
@@ -4745,10 +4831,15 @@ fn encode_responses_sse(value: &Value) -> Result<Vec<u8>, String> {
             &json!({"type": "response.output_item.done", "output_index": index, "item": item}),
         )?;
     }
+    let terminal_event = match value.get("status").and_then(Value::as_str) {
+        Some("incomplete") => "response.incomplete",
+        Some("failed") => "response.failed",
+        _ => "response.completed",
+    };
     push_named_sse(
         &mut events,
-        "response.completed",
-        &json!({"type": "response.completed", "response": value}),
+        terminal_event,
+        &json!({"type": terminal_event, "response": value}),
     )?;
     Ok(events)
 }
@@ -10655,6 +10746,152 @@ mod responses_input_history_tests {
                 bridged["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64(),
                 Some(reasoning),
                 "seed={seed:#x} case={case}: reasoning_tokens lost across bridge"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_terminal_reasons_across_protocols_and_responses_sse() {
+        for (stop_reason, expected_chat, expected_status, expected_detail, expected_sse) in [
+            (
+                "refusal",
+                "content_filter",
+                "incomplete",
+                Some("content_filter"),
+                "response.incomplete",
+            ),
+            (
+                "pause_turn",
+                "pause_turn",
+                "incomplete",
+                Some("pause_turn"),
+                "response.incomplete",
+            ),
+            (
+                "incomplete",
+                "incomplete",
+                "incomplete",
+                Some("incomplete"),
+                "response.incomplete",
+            ),
+            ("failed", "failed", "failed", None, "response.failed"),
+            (
+                "max_tokens",
+                "length",
+                "incomplete",
+                Some("max_output_tokens"),
+                "response.incomplete",
+            ),
+        ] {
+            let msg = json!({
+                "id": "msg_term",
+                "type": "message",
+                "role": "assistant",
+                "model": "m",
+                "content": [{"type": "text", "text": "stopped"}],
+                "stop_reason": stop_reason,
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            });
+            let chat = convert_response(
+                WireProtocol::Messages,
+                WireProtocol::ChatCompletions,
+                msg,
+                "m",
+            )
+            .expect("messages -> chat");
+            assert_eq!(
+                chat["choices"][0]["finish_reason"], expected_chat,
+                "stop_reason={stop_reason}"
+            );
+
+            let back_msg = convert_response(
+                WireProtocol::ChatCompletions,
+                WireProtocol::Messages,
+                chat.clone(),
+                "m",
+            )
+            .expect("chat -> messages");
+            assert_eq!(
+                back_msg["stop_reason"], stop_reason,
+                "stop_reason={stop_reason}"
+            );
+
+            let resp = convert_response(
+                WireProtocol::ChatCompletions,
+                WireProtocol::Responses,
+                chat,
+                "m",
+            )
+            .expect("chat -> responses");
+            assert_eq!(resp["status"], expected_status, "stop_reason={stop_reason}");
+            assert_eq!(
+                resp.pointer("/incomplete_details/reason")
+                    .and_then(Value::as_str),
+                expected_detail,
+                "stop_reason={stop_reason}"
+            );
+
+            let sse = encode_responses_sse(&resp).expect("encode responses sse");
+            let sse_text = String::from_utf8(sse).expect("utf8");
+            assert!(
+                sse_text.contains(&format!("event: {expected_sse}\n")),
+                "expected {expected_sse} in SSE for {stop_reason}: {sse_text}"
+            );
+            if expected_sse != "response.completed" {
+                assert!(!sse_text.contains("event: response.completed\n"));
+            }
+
+            // Responses -> Chat -> Messages preserves terminal reasons too.
+            let resp_to_msg =
+                convert_response(WireProtocol::Responses, WireProtocol::Messages, resp, "m")
+                    .expect("responses -> messages");
+            assert_eq!(
+                resp_to_msg["stop_reason"], stop_reason,
+                "roundtrip {stop_reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_server_and_mcp_tool_use_instead_of_flattening_to_function() {
+        for kind in ["server_tool_use", "mcp_tool_use"] {
+            let req = json!({
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 128,
+                "messages": [{
+                    "role": "assistant",
+                    "content": [{
+                        "type": kind,
+                        "id": "tu_1",
+                        "name": "search",
+                        "server_name": "docs",
+                        "input": {"q": "hi"}
+                    }]
+                }]
+            });
+            assert!(
+                messages_request_to_chat(req).is_err(),
+                "{kind} request block must not flatten silently to function"
+            );
+
+            let resp = json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [{
+                    "type": kind,
+                    "id": "tu_1",
+                    "name": "search",
+                    "server_name": "docs",
+                    "input": {"q": "hi"}
+                }],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            });
+            assert!(
+                messages_response_to_chat(resp, "claude-sonnet-4-5").is_err(),
+                "{kind} response block must not flatten silently to function"
             );
         }
     }

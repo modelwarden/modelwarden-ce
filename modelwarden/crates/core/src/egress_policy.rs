@@ -795,38 +795,10 @@ pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
 }
 
 pub fn ipv6_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    let s = v6.segments();
-    // IPv4-mapped (::ffff:a.b.c.d)
-    if s[0..=4] == [0, 0, 0, 0, 0] && s[5] == 0xffff {
-        let [a, b] = s[6].to_be_bytes();
-        let [c, d] = s[7].to_be_bytes();
-        return Some(Ipv4Addr::new(a, b, c, d));
+    match crate::egress::canonicalize_ip(IpAddr::V6(v6)) {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(_) => None,
     }
-    // IPv4-compatible (::a.b.c.d), excluding `::` and `::1`
-    if s[0..=5] == [0, 0, 0, 0, 0, 0] && (s[6] != 0 || s[7] > 1) {
-        let [a, b] = s[6].to_be_bytes();
-        let [c, d] = s[7].to_be_bytes();
-        return Some(Ipv4Addr::new(a, b, c, d));
-    }
-    // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48)
-    if s[0] == 0x0064 && s[1] == 0xff9b && (s[2] == 0 || s[2] == 0x0001) && s[3..=5] == [0, 0, 0] {
-        let [a, b] = s[6].to_be_bytes();
-        let [c, d] = s[7].to_be_bytes();
-        return Some(Ipv4Addr::new(a, b, c, d));
-    }
-    // 6to4 (2002::/16)
-    if s[0] == 0x2002 {
-        let [a, b] = s[1].to_be_bytes();
-        let [c, d] = s[2].to_be_bytes();
-        return Some(Ipv4Addr::new(a, b, c, d));
-    }
-    // Teredo (2001:0000::/32): embedded IPv4 is bitwise inverted in last 32 bits
-    if s[0] == 0x2001 && s[1] == 0x0000 {
-        let [a, b] = (!s[6]).to_be_bytes();
-        let [c, d] = (!s[7]).to_be_bytes();
-        return Some(Ipv4Addr::new(a, b, c, d));
-    }
-    None
 }
 
 pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
@@ -886,14 +858,8 @@ pub fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
 }
 
 fn is_blocked_metadata_hostname(lower_no_dot: &str) -> bool {
-    matches!(
-        lower_no_dot,
-        "metadata.google.internal"
-            | "metadata.goog"
-            | "metadata"
-            | "instance-data"
-            | "instance-data.ec2.internal"
-    )
+    crate::egress::is_imds_hostname(lower_no_dot)
+        || matches!(lower_no_dot, "metadata" | "instance-data")
 }
 
 fn normalize_idna_host(raw: &str) -> String {
@@ -998,6 +964,7 @@ mod tests {
             "::169.254.169.254",
             "64:ff9b::169.254.169.254",
             "64:ff9b:1::169.254.169.254",
+            "64:ff9b:1:abcd:1234:5678:169.254.169.254",
             "2002:a9fe:a9fe::1",
             "fe80::1",
             "fd00:ec2::254",
@@ -1016,6 +983,8 @@ mod tests {
                 .check_ip("172.16.0.5".parse().unwrap(), None)
                 .is_err()
         );
+        assert!(policy.check_host("metadata.azure.internal", None).is_err());
+        assert!(policy.check_host("METADATA.AZURE.INTERNAL.", None).is_err());
     }
 
     #[test]

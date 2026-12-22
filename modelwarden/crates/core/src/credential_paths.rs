@@ -418,7 +418,38 @@ pub fn is_credential_read_path(path: &str) -> bool {
 /// in ASCII and is compared literally).
 pub fn is_credential_read_path_with(path: &str, fold: DenyFold) -> bool {
     let normalized = path.replace('\\', "/");
-    let normalized = normalized.strip_prefix("~/").unwrap_or(&normalized);
+    if is_credential_read_path_inner(&normalized, fold) {
+        return true;
+    }
+    // `git rev:path` / `:stage:path` object-store reads (e.g. `HEAD:.env`,
+    // `origin/main:.aws/credentials`, `:0:.env`), excluding URLs (`://`) and
+    // Windows drive letters (`C:/...`).
+    if !normalized.contains("://")
+        && let Some((prefix, rest)) = normalized.split_once(':')
+    {
+        if prefix.is_empty()
+            && let Some((stage, staged_path)) = rest.split_once(':')
+            && matches!(stage, "0" | "1" | "2" | "3")
+        {
+            return is_credential_read_path_inner(staged_path, fold);
+        }
+        let is_windows_drive = prefix.len() == 1
+            && prefix.as_bytes()[0].is_ascii_alphabetic()
+            && rest.starts_with('/');
+        if !is_windows_drive
+            && !prefix.is_empty()
+            && !rest.is_empty()
+            && !prefix.contains(char::is_whitespace)
+            && !rest.starts_with(char::is_whitespace)
+        {
+            return is_credential_read_path_inner(rest, fold);
+        }
+    }
+    false
+}
+
+fn is_credential_read_path_inner(normalized: &str, fold: DenyFold) -> bool {
+    let normalized = normalized.strip_prefix("~/").unwrap_or(normalized);
     let lower = normalized.to_ascii_lowercase();
     let parts: Vec<&str> = lower
         .split('/')
@@ -514,6 +545,19 @@ fn is_env_file_name_with(folded: &str, allow_name: &str) -> bool {
     if folded == ".env" {
         return true;
     }
+    // Basename glob patterns such as `tar --wildcards "*.env"` or `'.env*'`.
+    if folded.contains(['*', '?'])
+        && !matches!(allow_name, ".env.example" | ".env.sample" | ".env.template")
+        && !allow_name.ends_with(".env.example")
+        && !allow_name.ends_with(".env.sample")
+        && !allow_name.ends_with(".env.template")
+        && (matches!(folded, ".env*" | ".env.*" | ".env?")
+            || folded.ends_with(".env")
+            || folded.ends_with(".env*")
+            || folded.ends_with(".env.*"))
+    {
+        return true;
+    }
     let Some(suffix) = folded.strip_prefix(".env.") else {
         return false;
     };
@@ -529,3 +573,38 @@ fn is_terraform_state(name: &str) -> bool {
 
 #[cfg(test)]
 mod deny_fold_tests;
+
+#[cfg(test)]
+mod indirect_read_tests {
+    use super::*;
+
+    #[test]
+    fn git_rev_paths_and_env_basename_globs_classify() {
+        for path in [
+            "HEAD:.env",
+            "origin/main:.aws/credentials",
+            "HEAD~1:.ssh/id_rsa",
+            ":0:.env",
+            "*.env",
+            ".env*",
+            ".env.*",
+            "*.env*",
+        ] {
+            assert!(is_credential_read_path(path), "expected match for {path}");
+        }
+        for benign in [
+            "HEAD:.env.example",
+            "HEAD:.ssh/known_hosts",
+            "app.env",
+            "example.env",
+            "*.env.example",
+            "*.rs",
+            "C:\\proj\\.env.example",
+        ] {
+            assert!(
+                !is_credential_read_path(benign),
+                "unexpected match for {benign}"
+            );
+        }
+    }
+}

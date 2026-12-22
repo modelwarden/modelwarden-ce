@@ -181,16 +181,21 @@ fn strip_zero_width(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
 fn is_zero_width(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200B}'
-            | '\u{200C}'
-            | '\u{200D}'
-            | '\u{200E}'
-            | '\u{200F}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2061}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -278,6 +283,25 @@ fn decode_backslash_escapes_mode(input: &str, ansi_c: bool) -> (String, bool) {
                 out.push(value as char);
                 changed = true;
                 i += 4;
+            }
+            Some('x') if has_hex_chars(&chars, i + 2, 1) => {
+                let hex: String = chars[i + 2..i + 3].iter().collect();
+                let value = u8::from_str_radix(&hex, 16).expect("validated single hex digit");
+                out.push(value as char);
+                changed = true;
+                i += 3;
+            }
+            Some('U') if has_hex_chars(&chars, i + 2, 8) => {
+                let hex: String = chars[i + 2..i + 10].iter().collect();
+                let value = u32::from_str_radix(&hex, 16).expect("validated unicode escape");
+                if let Some(ch) = char::from_u32(value) {
+                    out.push(ch);
+                    changed = true;
+                    i += 10;
+                } else {
+                    out.push(chars[i]);
+                    i += 1;
+                }
             }
             Some('u') if has_hex_chars(&chars, i + 2, 4) => {
                 let hex: String = chars[i + 2..i + 6].iter().collect();
@@ -668,18 +692,33 @@ fn find_base64_candidates<'a>(
     }
 
     // Process substitution: . <(echo ... | base64 -d)  or  . <(printf ... | base64 -d)
-    // Token "<(echo" or "<(printf" is a single token. Handle attached closing paren
-    // like "-d)" where ) is not separated by whitespace.
+    // Token "<(echo" or "<(printf" is a single token. Track parenthesis depth
+    // so nested command substitutions like `$(...)` do not truncate the scan.
     for (idx, token) in tokens.iter().enumerate() {
         if token.starts_with("<(") || token.starts_with("$<(") {
             let inner = token.trim_start_matches('$').trim_start_matches("<(");
             if inner == "echo" || inner == "printf" {
                 let mut remaining_parts: Vec<String> = Vec::new();
+                let mut paren_depth = 1usize;
                 for t in &tokens[idx + 1..] {
-                    if let Some(p) = t.find(')') {
-                        let stripped: String = t[..p].to_string();
+                    let mut cut_at = None;
+                    for (byte_idx, ch) in t.char_indices() {
+                        match ch {
+                            '(' => paren_depth += 1,
+                            ')' => {
+                                paren_depth -= 1;
+                                if paren_depth == 0 {
+                                    cut_at = Some(byte_idx);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(p) = cut_at {
+                        let stripped = &t[..p];
                         if !stripped.is_empty() {
-                            remaining_parts.push(stripped);
+                            remaining_parts.push(stripped.to_string());
                         }
                         break;
                     }
@@ -701,8 +740,17 @@ fn find_base64_candidates<'a>(
                             inner_tokens.get(check_idx).copied() == Some("base64")
                         }
                         && has_decode_flag_at(&inner_tokens, abs_pipe + 2)
+                        && let payload_idx = if *t2 == "echo" {
+                            skip_echo_flags(&inner_tokens, i2).0
+                        } else if inner_tokens.get(i2 + 1).is_some_and(|f| {
+                            matches!(f.trim_matches(|c: char| c == '"' || c == '\''), "%s" | "%b")
+                        }) {
+                            i2 + 2
+                        } else {
+                            i2 + 1
+                        }
                         && let Some(payload_str) = inner_tokens
-                            .get(i2 + 1)
+                            .get(payload_idx)
                             .and_then(|t| clean_payload_token(t))
                         && let Some(payload) = find_in_input_from(
                             input,
@@ -906,11 +954,36 @@ fn find_base64_candidates<'a>(
             && has_decode_flag_at(&tokens, idx + 1)
             && let Some(sub_token) = tokens.get(idx + 2)
             && sub_token.starts_with("<(")
-            && sub_token.strip_prefix("<(").is_some()
         {
+            let inner_head = sub_token
+                .strip_prefix("<(")
+                .unwrap_or("")
+                .trim_end_matches(')');
+            let mut skip_cmd = matches!(inner_head, "echo" | "printf");
+            let mut skip_fmt = inner_head == "printf";
             for t in tokens[idx + 2..].iter() {
-                let cleaned = t.trim_end_matches(')').trim_matches('\'').trim_matches('"');
-                if let Some(payload) = clean_payload_token(cleaned) {
+                let raw = t
+                    .strip_prefix("<(")
+                    .unwrap_or(t)
+                    .trim_end_matches(')')
+                    .trim_matches('\'')
+                    .trim_matches('"');
+                if skip_cmd && matches!(raw, "echo" | "printf") {
+                    skip_cmd = false;
+                    continue;
+                }
+                if raw.starts_with('-')
+                    && raw.len() >= 2
+                    && raw[1..].chars().all(|c| matches!(c, 'e' | 'E' | 'n'))
+                {
+                    continue;
+                }
+                if skip_fmt && matches!(raw, "%s" | "%b") {
+                    skip_fmt = false;
+                    continue;
+                }
+                skip_fmt = false;
+                if let Some(payload) = clean_payload_token(raw) {
                     candidates.push(Base64Candidate {
                         payload,
                         decode_type: DecodeType::Base64,
@@ -1596,6 +1669,7 @@ fn expand_brace(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
 
     while i < chars.len() {
         if chars[i] == '{'
+            && !(i > 0 && chars[i - 1] == '$')
             && let Some(end) = matching[i]
         {
             if end - i > budget {
@@ -1605,11 +1679,11 @@ fn expand_brace(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
             }
             budget -= end - i;
             let inner: String = chars[i + 1..end].iter().collect();
-            let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
-            if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
+            let parts = split_top_level_commas(&inner);
+            if parts.len() >= 2 {
                 // Distribute any immediately attached word prefix and suffix
                 // across the brace alternatives (`r{m,s}` -> `rm rs`,
-                // `a{b,c}d` -> `abd acd`; Bug 12).
+                // `a{b,c}d` -> `abd acd`, `r{,m}` -> `r rm`, `{,rm}` -> `rm`).
                 let is_delim = |c: char| {
                     c.is_whitespace()
                         || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '"' | '\'')
@@ -1647,13 +1721,18 @@ fn expand_brace(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
                     result.extend(&chars[i..]);
                     return result;
                 }
-                for (idx, part) in parts.iter().enumerate() {
-                    if idx > 0 {
+                let mut emitted = 0usize;
+                for part in &parts {
+                    if prefix.is_empty() && suffix.is_empty() && part.is_empty() {
+                        continue;
+                    }
+                    if emitted > 0 {
                         result.push(' ');
                     }
                     result.push_str(&prefix);
                     result.push_str(part);
                     result.push_str(&suffix);
+                    emitted += 1;
                 }
                 i = suffix_end;
                 continue;
@@ -1664,6 +1743,25 @@ fn expand_brace(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
     }
 
     result
+}
+
+fn split_top_level_commas(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(inner[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(inner[start..].trim());
+    parts
 }
 
 fn expand_variables(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
@@ -1751,14 +1849,22 @@ fn expand_variables(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
                 {
                     var_name = Some(t.to_string());
                     ri += 1;
+                    if tokens[ri - 1].ends_with([';', '&', '|']) {
+                        ri = tokens.len();
+                    }
                 }
                 break;
             }
 
-            // Look for <<< and extract the heredoc value
+            // Look for <<< and extract the heredoc value (do not cross into a
+            // later command separated by `;`, `&`, or `|`).
             let mut heredoc_found = false;
             while ri < tokens.len() {
-                let t = tokens[ri].trim_end_matches([';', '&', '|']);
+                let raw_t = tokens[ri];
+                if matches!(raw_t, ";" | "|" | "||" | "&&" | "&") {
+                    break;
+                }
+                let t = raw_t.trim_end_matches([';', '&', '|']);
                 if t.starts_with("<<<") {
                     heredoc_found = true;
                     let after = t.strip_prefix("<<<").unwrap_or("");
@@ -1823,6 +1929,9 @@ fn expand_variables(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
                     }
                     break;
                 }
+                if raw_t.ends_with([';', '&', '|']) {
+                    break;
+                }
                 ri += 1;
             }
 
@@ -1874,29 +1983,21 @@ fn expand_variables(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             {
                 let raw_value = &cleaned[eq_pos + 1..];
-                let value = if (raw_value.starts_with('\'') && !raw_value.ends_with('\''))
-                    || (raw_value.starts_with('"') && !raw_value.ends_with('"'))
-                {
-                    let opening = raw_value.chars().next().unwrap();
+                let value = if has_unclosed_shell_quote(raw_value) {
                     let mut parts = vec![raw_value];
-                    let mut found_close = false;
+                    let mut quote_state = shell_quote_state(raw_value, (false, false));
                     for (j, token) in tokens[(i + 1)..].iter().enumerate() {
                         let t = token.trim_end_matches([';', '&', '|']);
                         parts.push(t);
-                        if t.ends_with(opening) {
-                            found_close = true;
+                        quote_state = shell_quote_state(t, quote_state);
+                        if quote_state == (false, false) {
                             i = i + 1 + j;
                             break;
                         }
                     }
-                    if found_close {
-                        let joined = parts.join(" ");
-                        joined.trim_matches('\'').trim_matches('"').to_string()
-                    } else {
-                        raw_value.trim_matches('\'').trim_matches('"').to_string()
-                    }
+                    strip_shell_quotes(&parts.join(" "))
                 } else {
-                    raw_value.trim_matches('\'').trim_matches('"').to_string()
+                    strip_shell_quotes(raw_value)
                 };
                 assignments.insert(name.to_string(), value);
             }
@@ -1904,134 +2005,238 @@ fn expand_variables(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
         i += 1;
     }
 
-    // Replace $var and ${...} references
+    // Replace all $var and ${...} references left-to-right within each token.
     let mut result = String::new();
     for token in &tokens {
-        let trimmed_token = token.trim_matches('"').trim_matches('\'');
-
-        // Handle ${!var} indirect expansion, ${var:=default}, ${var:-default}
-        // Search for ${...} patterns anywhere in the token (not just at start)
-        // because tokens like "+${s:-s}" contain embedded variable expansions.
-        // Also handle cases where ${...} has trailing content.
-        if let Some(dollar_brace) = trimmed_token.find("${") {
-            let after_brace = &trimmed_token[dollar_brace + 2..];
-            let brace_end = after_brace.find('}');
-            if let Some(end_offset) = brace_end {
-                let inner = &after_brace[..end_offset];
-                let prefix = &trimmed_token[..dollar_brace];
-                let suffix = &after_brace[end_offset + 1..];
-
-                // ${!var} indirect expansion
-                if let Some(indirect_name) = inner.strip_prefix('!')
-                    && let Some(indirect_value) = assignments.get(indirect_name)
-                    && let Some(final_value) = assignments.get(indirect_value)
-                {
-                    if !result.is_empty() && !result.ends_with(' ') {
-                        result.push(' ');
-                    }
-                    result.push_str(prefix);
-                    result.push_str(final_value);
-                    result.push_str(suffix);
-                    changed = true;
-                    continue;
-                }
-
-                // ${var:=default}
-                if let Some(eq_pos) = inner.find(":=") {
-                    let var_name = &inner[..eq_pos];
-                    let default_value = &inner[eq_pos + 2..];
-                    if !assignments.contains_key(var_name) {
-                        assignments.insert(var_name.to_string(), default_value.to_string());
-                        if !result.is_empty() && !result.ends_with(' ') {
-                            result.push(' ');
-                        }
-                        result.push_str(prefix);
-                        result.push_str(default_value);
-                        result.push_str(suffix);
-                        changed = true;
-                        continue;
-                    }
-                }
-
-                // ${var:-default}
-                if let Some(dash_pos) = inner.find(":-") {
-                    let var_name = &inner[..dash_pos];
-                    let default_value = &inner[dash_pos + 2..];
-                    if !assignments.contains_key(var_name) || assignments[var_name].is_empty() {
-                        if !result.is_empty() && !result.ends_with(' ') {
-                            result.push(' ');
-                        }
-                        result.push_str(prefix);
-                        result.push_str(default_value);
-                        result.push_str(suffix);
-                        changed = true;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        // Handle $var (simple variable reference) — both standalone and embedded
-        // in a token like rm$a or prefix$var/suffix
-        if let Some(dollar_pos) = trimmed_token.find('$') {
-            let after_dollar = &trimmed_token[dollar_pos + 1..];
-            let var_end = after_dollar
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .unwrap_or(after_dollar.len());
-            if var_end > 0 {
-                let var_name = &after_dollar[..var_end];
-                if let Some(value) = assignments.get(var_name) {
-                    let mut expanded = trimmed_token.to_string();
-                    let repl = format!("${}", var_name);
-                    expanded = expanded.replace(&repl, value);
-                    if !result.is_empty() && !result.ends_with(' ') {
-                        result.push(' ');
-                    }
-                    result.push_str(&expanded);
-                    changed = true;
-                    continue;
-                }
-            }
-        }
-
-        // Handle ${var} — plain brace expansion (not ${!var}, ${var:=}, ${var:-})
-        if let Some(dollar_brace) = trimmed_token.find("${") {
-            let after_open = &trimmed_token[dollar_brace + 2..];
-            if let Some(brace_end) = after_open.find('}') {
-                let inner = &after_open[..brace_end];
-                let suffix = &after_open[brace_end + 1..];
-                if !inner.contains(':')
-                    && !inner.starts_with('!')
-                    && inner
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '[' || c == ']')
-                    && let Some(value) = assignments.get(inner)
-                {
-                    let prefix = &trimmed_token[..dollar_brace];
-                    let mut expanded = String::new();
-                    expanded.push_str(prefix);
-                    expanded.push_str(value);
-                    expanded.push_str(suffix);
-                    if !result.is_empty() && !result.ends_with(' ') {
-                        result.push(' ');
-                    }
-                    result.push_str(&expanded);
-                    changed = true;
-                    continue;
-                }
-            }
-        }
-
+        let (expanded, token_changed) = expand_token_vars(token, &mut assignments, 0);
         if !result.is_empty() && !result.ends_with(' ') {
             result.push(' ');
         }
-        result.push_str(token);
+        if token_changed {
+            changed = true;
+            result.push_str(&expanded);
+        } else {
+            result.push_str(token);
+        }
     }
 
     if changed {
         push_flag(flags, NormalizationFlag::EscapedCharsDecoded);
     }
     result
+}
+
+fn shell_quote_state(text: &str, (mut in_single, mut in_double): (bool, bool)) -> (bool, bool) {
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            _ => {}
+        }
+    }
+    (in_single, in_double)
+}
+
+fn has_unclosed_shell_quote(text: &str) -> bool {
+    shell_quote_state(text, (false, false)) != (false, false)
+}
+
+fn strip_shell_quotes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn find_matching_var_brace(bytes: &[u8], open_brace_end: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut i = open_brace_end;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_var_operator(inner: &str) -> Option<(&str, &str, &str)> {
+    let name_end = inner
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '[' || c == ']'))
+        .unwrap_or(inner.len());
+    if name_end == 0 {
+        return None;
+    }
+    let name = &inner[..name_end];
+    let rest = &inner[name_end..];
+    for op in [":-", ":=", ":+", "-", "=", "+"] {
+        if let Some(word) = rest.strip_prefix(op) {
+            return Some((name, op, word));
+        }
+    }
+    None
+}
+
+fn expand_token_vars(
+    token: &str,
+    assignments: &mut std::collections::HashMap<String, String>,
+    depth: usize,
+) -> (String, bool) {
+    if depth >= MAX_DECODE_DEPTH || !token.as_bytes().contains(&b'$') {
+        return (token.to_string(), false);
+    }
+    let bytes = token.as_bytes();
+    let mut out = String::with_capacity(token.len());
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            if let Some(end) = find_matching_var_brace(bytes, i + 2) {
+                let inner = &token[i + 2..end];
+                if let Some(indirect_name) = inner.strip_prefix('!') {
+                    if let Some(target) = assignments.get(indirect_name)
+                        && let Some(final_value) = assignments.get(target)
+                    {
+                        out.push_str(final_value);
+                        changed = true;
+                        i = end + 1;
+                        continue;
+                    }
+                } else if let Some((var_name, op, raw_word)) = split_var_operator(inner) {
+                    let current = assignments.get(var_name).cloned();
+                    let (word, _) = expand_token_vars(raw_word, assignments, depth + 1);
+                    let word = strip_shell_quotes(&word);
+                    match op {
+                        ":-" => {
+                            if let Some(val) = current.filter(|v| !v.is_empty()) {
+                                out.push_str(&val);
+                            } else {
+                                out.push_str(&word);
+                            }
+                            changed = true;
+                            i = end + 1;
+                            continue;
+                        }
+                        ":=" => {
+                            if let Some(val) = current.filter(|v| !v.is_empty()) {
+                                out.push_str(&val);
+                            } else {
+                                assignments.insert(var_name.to_string(), word.clone());
+                                out.push_str(&word);
+                            }
+                            changed = true;
+                            i = end + 1;
+                            continue;
+                        }
+                        ":+" => {
+                            if current.is_some_and(|v| !v.is_empty()) {
+                                out.push_str(&word);
+                            }
+                            changed = true;
+                            i = end + 1;
+                            continue;
+                        }
+                        "-" => {
+                            if let Some(val) = current {
+                                out.push_str(&val);
+                            } else {
+                                out.push_str(&word);
+                            }
+                            changed = true;
+                            i = end + 1;
+                            continue;
+                        }
+                        "=" => {
+                            if let Some(val) = current {
+                                out.push_str(&val);
+                            } else {
+                                assignments.insert(var_name.to_string(), word.clone());
+                                out.push_str(&word);
+                            }
+                            changed = true;
+                            i = end + 1;
+                            continue;
+                        }
+                        "+" => {
+                            if current.is_some() {
+                                out.push_str(&word);
+                            }
+                            changed = true;
+                            i = end + 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                } else if inner
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '[' || c == ']')
+                    && let Some(value) = assignments.get(inner)
+                {
+                    out.push_str(value);
+                    changed = true;
+                    i = end + 1;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'$' && i + 1 < bytes.len() {
+            let after_dollar = &token[i + 1..];
+            let var_end = after_dollar
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(after_dollar.len());
+            if var_end > 0 {
+                let var_name = &after_dollar[..var_end];
+                if let Some(value) = assignments.get(var_name) {
+                    out.push_str(value);
+                    changed = true;
+                    i += 1 + var_end;
+                    continue;
+                }
+            }
+        }
+        let ch = token[i..].chars().next().expect("valid UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if changed {
+        (strip_shell_quotes(&out), true)
+    } else {
+        (token.to_string(), false)
+    }
 }
 
 fn expand_ifs(input: &str, flags: &mut Vec<NormalizationFlag>) -> String {
@@ -2306,8 +2511,20 @@ fn normalize_heredoc_and_pipe(
 ) -> String {
     let tokens: Vec<&str> = input.split_whitespace().collect();
 
-    if let Some(heredoc_start) = input.find("<<<") {
-        let after_heredoc = &input[heredoc_start + 3..];
+    const MAX_HERESTRINGS: usize = 64;
+    let mut herestring_count = 0usize;
+    let mut search_from = 0usize;
+    while let Some(rel) = input[search_from..].find("<<<") {
+        if herestring_count >= MAX_HERESTRINGS {
+            push_flag(flags, NormalizationFlag::MaxDepthReached);
+            break;
+        }
+        herestring_count += 1;
+        let heredoc_start = search_from + rel;
+        search_from = heredoc_start + 3;
+        let next_heredoc = input[search_from..].find("<<<").map(|p| search_from + p);
+        let segment_end = next_heredoc.unwrap_or(input.len());
+        let after_heredoc = &input[search_from..segment_end];
         let trimmed = after_heredoc.trim();
         let read_value = herestring_read_expansion(input, heredoc_start);
         let is_read_value = |content: &str| {
@@ -2356,19 +2573,34 @@ fn normalize_heredoc_and_pipe(
         }
     }
 
-    // Process substitution source: . <(echo/printf ... ) [args...]
-    // Extract content from the process substitution and try to decode base64 or use raw content.
+    // Process substitution source: ./source/shell/eval <(echo/printf ... ) [args...]
+    // Track paren depth so nested `$(...)` does not cut the substitution short.
     for (idx, token) in tokens.iter().enumerate() {
-        if (*token == "." || *token == "source")
-            && let Some(next) = tokens.get(idx + 1)
+        if matches!(
+            *token,
+            "." | "source" | "bash" | "sh" | "zsh" | "dash" | "ksh" | "eval"
+        ) && let Some(next) = tokens.get(idx + 1)
             && next.starts_with("<(")
         {
             let mut paren_token_offset = None;
-            let mut paren_attached = false;
+            let mut paren_cut = None;
+            let mut paren_depth = 0usize;
             for (offset, t) in tokens[idx + 1..].iter().enumerate() {
-                if let Some(p) = t.find(')') {
-                    paren_token_offset = Some(offset);
-                    paren_attached = p + 1 < t.len() || p + 1 == t.len();
+                for (byte_idx, ch) in t.char_indices() {
+                    match ch {
+                        '(' => paren_depth += 1,
+                        ')' => {
+                            paren_depth = paren_depth.saturating_sub(1);
+                            if paren_depth == 0 {
+                                paren_token_offset = Some(offset);
+                                paren_cut = Some(byte_idx);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if paren_token_offset.is_some() {
                     break;
                 }
             }
@@ -2378,32 +2610,28 @@ fn normalize_heredoc_and_pipe(
             };
             let paren_token_abs = idx + 1 + paren_offset;
 
-            // When paren is attached to the token, include it in inner_tokens
-            // and strip the paren. When separate, exclude it.
-            let inner_end_exclusive = if paren_attached {
-                paren_token_abs + 1
-            } else {
-                paren_token_abs
-            };
-            let mut inner_tokens: Vec<String> = tokens[idx + 1..inner_end_exclusive]
+            let mut inner_tokens: Vec<String> = tokens[idx + 1..=paren_token_abs]
                 .iter()
                 .copied()
                 .map(|t| t.to_string())
                 .collect();
-            if paren_attached
-                && let Some(last) = inner_tokens.last_mut()
-                && let Some(p) = last.rfind(')')
-            {
+            if let (Some(last), Some(p)) = (inner_tokens.last_mut(), paren_cut) {
                 last.truncate(p);
+                if last.is_empty() {
+                    inner_tokens.pop();
+                }
             }
 
             if !inner_tokens.is_empty() {
                 let joined = inner_tokens.join(" ");
-                let cleaned = joined.trim_start_matches("<(").trim_end_matches(')');
+                let cleaned = joined.strip_prefix("<(").unwrap_or(&joined);
                 let inner_parts: Vec<&str> = shellish_tokens(cleaned);
                 if inner_parts.len() >= 2 && matches!(inner_parts[0], "echo" | "printf") {
-                    let start_arg = if inner_parts[0] == "echo" && inner_parts.get(1) == Some(&"-e")
-                    {
+                    let start_arg = if inner_parts[0] == "echo" {
+                        skip_echo_flags(&inner_parts, 0).0
+                    } else if inner_parts.get(1).is_some_and(|f| {
+                        matches!(f.trim_matches(|c: char| c == '"' || c == '\''), "%s" | "%b")
+                    }) {
                         2
                     } else {
                         1
@@ -3485,4 +3713,138 @@ fn ascii_normalizer_fast_paths_match_full_unicode_and_byte_invariants() {
             "SEED={seed:#x} case={case_idx} normalize_homoglyphs diverged for {sample:?}"
         );
     }
+}
+
+#[test]
+fn w4_8_escapes_zero_width_braces_herestrings_and_process_sub() {
+    let n = CommandNormalizer::new();
+
+    // \UXXXXXXXX and \xH escapes
+    let r = n.normalize("$'\\U00000072\\U0000006d' -rf /");
+    assert!(r.normalized.contains("rm"), "got {:?}", r.normalized);
+    assert!(r.flags.contains(&NormalizationFlag::EscapedCharsDecoded));
+    let (decoded, changed) = decode_backslash_escapes_mode("\\x7\\x20r\\x6d", true);
+    assert!(changed && decoded.contains('\u{7}') && decoded.contains("rm"));
+
+    // Expanded zero-width / bidi / format / tag stripping (W6-1 parity)
+    for ch in [
+        '\u{00AD}',
+        '\u{034F}',
+        '\u{061C}',
+        '\u{180E}',
+        '\u{FE0F}',
+        '\u{E0041}',
+        '\u{E0100}',
+    ] {
+        let s = format!("r{ch}m -rf /");
+        let res = n.normalize(&s);
+        assert!(
+            res.flags.contains(&NormalizationFlag::ZeroWidthStripped),
+            "char U+{:04X} must be stripped",
+            ch as u32
+        );
+        assert!(
+            !res.normalized.contains(ch),
+            "char U+{:04X} leaked",
+            ch as u32
+        );
+    }
+
+    // Empty and nested brace expansion
+    let mut flags = Vec::new();
+    assert_eq!(expand_brace("r{,m}", &mut flags), "r rm");
+    assert_eq!(expand_brace("{,rm}", &mut flags), "rm");
+    assert_eq!(expand_brace("{r{m,s},ls}", &mut flags), "r{m,s} ls");
+    assert_eq!(expand_brace("r{m,s}", &mut flags), "rm rs");
+    let nested = n.normalize("{r{m,s},ls}");
+    assert!(
+        nested.normalized.contains("rm"),
+        "got {:?}",
+        nested.normalized
+    );
+    // `${...}` must not be corrupted by brace expansion
+    assert_eq!(expand_brace("${a:-x,y}", &mut flags), "${a:-x,y}");
+
+    // Multiple <<< here-strings
+    let multi = n.normalize("read -r safe <<< 'ok'; read -r cmd <<< 'rm -rf /'; $cmd");
+    assert!(
+        multi
+            .decoded_variants
+            .iter()
+            .any(|v| v.decoded.contains("rm -rf /"))
+            || multi.normalized.contains("rm -rf /"),
+        "second here-string must be extracted: {multi:?}"
+    );
+    // First read without <<< must not steal second read's <<<
+    let mut vflags = Vec::new();
+    let expanded = expand_variables(
+        "read -r a; read -r cmd <<< 'rm -rf /'; $a $cmd",
+        &mut vflags,
+    );
+    assert!(
+        expanded.contains("$a rm -rf /"),
+        "first read stole second read's here-string: {expanded:?}"
+    );
+
+    // Process substitution with nested parens and echo flags
+    let psub = n.normalize("bash <(echo -n $(echo rm -rf /))");
+    assert!(
+        psub.decoded_variants
+            .iter()
+            .any(|v| v.decoded.contains("rm -rf /")),
+        "process sub with bash and nested parens missed: {psub:?}"
+    );
+    let b64_psub = n.normalize("base64 -d <(echo cm0gLXJmIC8=)");
+    assert!(
+        b64_psub
+            .decoded_variants
+            .iter()
+            .any(|v| v.decoded == "rm -rf /"),
+        "base64 -d <(echo ...) missed: {b64_psub:?}"
+    );
+}
+
+#[test]
+fn w4_9_expand_variables_multiple_operators_and_interior_quotes() {
+    let mut flags = Vec::new();
+    // Multiple $ and ${...} in one token
+    assert_eq!(
+        expand_variables("a=r; b=m; $a$b -rf /", &mut flags),
+        "a=r; b=m; rm -rf /"
+    );
+    assert_eq!(
+        expand_variables("a=r; b=m; ${a}${b} -rf /", &mut flags),
+        "a=r; b=m; rm -rf /"
+    );
+    // Operators -, =, +, :+, :-, :=
+    assert_eq!(
+        expand_variables("a=''; ${a-rm} ${b-ls}", &mut flags),
+        "a=''; ls"
+    );
+    assert_eq!(expand_variables("${a=rm} $a", &mut flags), "rm rm");
+    assert_eq!(
+        expand_variables("a=''; ${a+rm} ${b+ls}", &mut flags),
+        "a=''; rm "
+    );
+    assert_eq!(
+        expand_variables("a=''; b=x; ${a:+rm} ${b:+curl}", &mut flags),
+        "a=''; b=x; curl"
+    );
+    assert_eq!(
+        expand_variables("a=rm; ${a:-ls} ${b:-wget}", &mut flags),
+        "a=rm; rm wget"
+    );
+    assert_eq!(
+        expand_variables("${a:-r}${b:-m} -rf /", &mut flags),
+        "rm -rf /"
+    );
+    // Interior quotes in assignments and expansions
+    assert_eq!(
+        expand_variables("a='r'\"m\"; \"$a\"''-rf /", &mut flags),
+        "a='r'\"m\"; rm-rf /"
+    );
+    assert_eq!(
+        expand_variables("${x:-'r'\"m\"} -rf /", &mut flags),
+        "rm -rf /"
+    );
 }

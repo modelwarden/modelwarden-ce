@@ -1335,7 +1335,8 @@ impl OpenAiOAuthLoginSession {
             let mut state = state;
             let result: Result<OpenAiOAuthLoginResult, String> = async {
                 let _raw_client = &client;
-                let default_oauth_client = OAuthTokenClient::default_no_redirect();
+                let default_oauth_client = OAuthTokenClient::for_token_url(&self.token_url)
+                    .map_err(|error| format!("OpenAI OAuth token URL refused: {error}"))?;
                 let credential = exchange_openai_oauth_code(
                     &default_oauth_client,
                     OAuthCodeExchangeRequest {
@@ -1613,7 +1614,10 @@ pub(crate) fn validate_oauth_endpoint_url(raw: &str, label: &str) -> Result<reqw
 /// HTTP client guaranteed to disable automatic redirect following
 /// (`Policy::none()`) for OAuth token-endpoint POSTs.
 #[derive(Clone)]
-pub(crate) struct OAuthTokenClient(reqwest::Client);
+pub(crate) struct OAuthTokenClient {
+    client: reqwest::Client,
+    bind_to_url: bool,
+}
 
 impl OAuthTokenClient {
     /// Construct a no-redirect OAuth HTTP client from `builder`, unconditionally
@@ -1624,28 +1628,59 @@ impl OAuthTokenClient {
         builder
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map(Self)
+            .map(|client| Self {
+                client,
+                bind_to_url: false,
+            })
+    }
+
+    /// Build a no-redirect OAuth HTTP client bound to `token_url` via
+    /// `ClientFactory::client_for_url(...)` so loopback and LAN-bound
+    /// `self_listener` DNS-rebinding guards apply.
+    pub(crate) fn for_token_url(token_url: &str) -> Result<Self, String> {
+        let spec = mw_core::egress::ClientSpec::new(mw_core::egress::TrustZone::OperatorEndpoint)
+            .with_pool_max_idle_per_host(8);
+        let (_url, client) = mw_core::egress::global_client_factory()
+            .client_for_url(token_url, spec)
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            client,
+            bind_to_url: false,
+        })
     }
 
     /// Live no-redirect OAuth HTTP client backed by the global egress
     /// `ClientFactory` (`OperatorEndpoint` trust zone, `Policy::none()`,
     /// post-DNS IMDS/self-listener pinning, live PQC & `egress_proxy`).
+    /// Token-endpoint POSTs via `post_for_url` automatically upgrade to
+    /// `ClientFactory::client_for_url(token_url, spec)`.
     pub(crate) fn default_no_redirect() -> Self {
         let spec = mw_core::egress::ClientSpec::new(mw_core::egress::TrustZone::OperatorEndpoint)
             .with_pool_max_idle_per_host(8);
         let client = mw_core::egress::global_client_factory()
             .client(spec)
             .expect("no-redirect OAuth HTTP client should build");
-        Self(client)
+        Self {
+            client,
+            bind_to_url: true,
+        }
     }
 
-    pub(crate) fn post(&self, url: &str) -> reqwest::RequestBuilder {
-        self.0.post(url)
+    pub(crate) fn post_for_url(
+        &self,
+        validated_url: &reqwest::Url,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        if self.bind_to_url {
+            let bound = Self::for_token_url(validated_url.as_str())?;
+            Ok(bound.client.post(validated_url.as_str()))
+        } else {
+            Ok(self.client.post(validated_url.as_str()))
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn inner(&self) -> &reqwest::Client {
-        &self.0
+        &self.client
     }
 }
 
@@ -1675,12 +1710,13 @@ async fn exchange_openai_oauth_code(
         form.push(("client_secret".to_string(), secret.to_string()));
     }
 
-    let response = oauth_token_http_response(
-        token_client.post(validated_token_url.as_str()).form(&form),
-        OAUTH_TOKEN_HTTP_TIMEOUT,
-    )
-    .await
-    .map_err(|error| format!("OpenAI OAuth token exchange failed: {error}"))?;
+    let request = token_client
+        .post_for_url(&validated_token_url)
+        .map_err(|error| format!("OpenAI OAuth token URL refused: {error}"))?
+        .form(&form);
+    let response = oauth_token_http_response(request, OAUTH_TOKEN_HTTP_TIMEOUT)
+        .await
+        .map_err(|error| format!("OpenAI OAuth token exchange failed: {error}"))?;
     let status = response.status;
     if status.is_redirection() {
         return Err(format!(
@@ -1794,12 +1830,18 @@ async fn refresh_openai_oauth_credential(
         form.push(("client_secret".to_string(), current.client_secret.clone()));
     }
 
-    let response = oauth_token_http_response(
-        token_client.post(validated_token_url.as_str()).form(&form),
-        OAUTH_TOKEN_HTTP_TIMEOUT,
-    )
-    .await
-    .map_err(|error| {
+    let request = token_client
+        .post_for_url(&validated_token_url)
+        .map_err(|error| {
+            let msg = format!(
+                "OpenAI OAuth credential '{credential_ref}' has disallowed token_url ({error}); run auth openai login again"
+            );
+            OpenAiOAuthRefreshError::invalid_credential(msg)
+        })?
+        .form(&form);
+    let response = oauth_token_http_response(request, OAUTH_TOKEN_HTTP_TIMEOUT)
+        .await
+        .map_err(|error| {
         let msg = format!("OpenAI OAuth token refresh failed: {error}");
         if error.status.is_some_and(oauth_http_requires_reauth) {
             tracing::error!(credential_ref, reason = error.message, status = ?error.status, "OpenAI OAuth refresh requires re-authentication");
@@ -3519,5 +3561,16 @@ mod tests {
                 "seed={seed:#x} case={case} n={concurrency}: concurrent 401s must deduplicate to 1 refresh"
             );
         }
+    }
+
+    #[test]
+    fn oauth_token_client_default_no_redirect_validates_url_via_client_for_url() {
+        let client = OAuthTokenClient::default_no_redirect();
+        let imds = reqwest::Url::parse("http://169.254.169.254/latest/meta-data").unwrap();
+        assert!(
+            client.post_for_url(&imds).is_err(),
+            "default_no_redirect must enforce client_for_url egress validation"
+        );
+        assert!(OAuthTokenClient::for_token_url("http://169.254.169.254/token").is_err());
     }
 }

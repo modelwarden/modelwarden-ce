@@ -441,6 +441,8 @@ const HOOK_OUTPUT_REDACTED_NOTICE: &str =
 const HOOK_OUTPUT_BLOCKED_REASON: &str =
     "ModelWarden blocked this tool result because it contained sensitive credentials or secrets.";
 const HOOK_OUTPUT_OVERSIZE_BLOCK_REASON: &str = "ModelWarden blocked this tool result because it exceeded the 512 KiB redaction inspection limit under fail-closed policy.";
+const HOOK_OUTPUT_DEPTH_BLOCK_REASON: &str = "ModelWarden blocked this tool result because JSON nesting exceeded the 64-level redaction inspection depth limit.";
+const HOOK_OUTPUT_EXTENSION_SHAPE_BLOCK_REASON: &str = "ModelWarden blocked this tool result because extension redaction returned invalid JSON or altered the result shape.";
 
 struct ParsedOutcome {
     client: String,
@@ -585,14 +587,17 @@ pub(crate) async fn handle_hook_tool_outcome(
         );
     }
     let builtin_redaction = if config.enabled
-        && parsed.outcome == Outcome::Ran
+        && matches!(parsed.outcome, Outcome::Ran | Outcome::Failed)
         && config.hooks.output_redaction != mw_core::config::HookOutputRedactionMode::Off
         && let Some(raw_val) = parsed.tool_result_raw.as_ref()
     {
-        let serialized_len = serde_json::to_vec(raw_val)
-            .map(|b| b.len())
-            .unwrap_or(usize::MAX);
-        if serialized_len > MAX_TOOL_RESULT_REDACT_BYTES {
+        let payload_len = match raw_val {
+            Value::String(s) => s.len(),
+            other => serde_json::to_vec(other)
+                .map(|b| b.len())
+                .unwrap_or(usize::MAX),
+        };
+        if payload_len > MAX_TOOL_RESULT_REDACT_BYTES {
             if config.hooks.output_redaction_fail_policy
                 == mw_core::config::HookOutputRedactionFailPolicy::FailClosed
             {
@@ -607,14 +612,18 @@ pub(crate) async fn handle_hook_tool_outcome(
             let keys = mw_core::redaction::effective_redact_keys_cow(&config.redact_keys);
             let include_pii = config.dlp.enabled
                 && config.dlp.actions.pii != mw_core::config::dlp::DlpAction::Off;
-            let (redacted_val, modified) = redact_hook_tool_result(
+            let scan = redact_hook_tool_result(
                 raw_val,
                 parsed.tool_name.as_deref(),
                 keys.as_ref(),
                 dlp.as_ref(),
                 include_pii,
             );
-            if modified {
+            if scan.depth_exceeded {
+                Some(BuiltinRedactionOutcome::Block {
+                    reason: HOOK_OUTPUT_DEPTH_BLOCK_REASON.to_string(),
+                })
+            } else if scan.modified {
                 let should_block = config.hooks.output_redaction
                     == mw_core::config::HookOutputRedactionMode::Block
                     || (parsed.client == "codex" && config.hooks.codex_block_on_secret_leak);
@@ -624,7 +633,7 @@ pub(crate) async fn handle_hook_tool_outcome(
                     })
                 } else {
                     Some(BuiltinRedactionOutcome::Redact {
-                        content: redacted_val,
+                        content: scan.value,
                         notice: HOOK_OUTPUT_REDACTED_NOTICE.to_string(),
                     })
                 }
@@ -637,7 +646,7 @@ pub(crate) async fn handle_hook_tool_outcome(
     };
 
     let post_tool_outcome = if config.enabled
-        && parsed.outcome == Outcome::Ran
+        && matches!(parsed.outcome, Outcome::Ran | Outcome::Failed)
         && !matches!(
             builtin_redaction,
             Some(BuiltinRedactionOutcome::Block { .. })
@@ -664,7 +673,7 @@ pub(crate) async fn handle_hook_tool_outcome(
                         tool_name,
                         parsed.tool_use_id.as_deref(),
                         result_text,
-                        false,
+                        parsed.outcome == Outcome::Failed,
                     )
                     .await,
             )
@@ -988,6 +997,17 @@ impl CombinedPostToolOutcome {
             if self.builtin_triggered {
                 event.decision_source = format!("hook_output_redaction+{}", event.decision_source);
             }
+            if self.action == crate::extensions::policy::PostToolAction::Block
+                && ext.action != crate::extensions::policy::PostToolAction::Block
+            {
+                event.final_action = format!(
+                    "Deny ({})",
+                    self.block_reason
+                        .as_deref()
+                        .unwrap_or("hook output blocked")
+                );
+                event.risk_level = "high".into();
+            }
             return event;
         }
         unmatched_builtin_redaction_event(parsed, self.action, client_context)
@@ -1125,24 +1145,43 @@ fn combine_post_tool_outcomes(
                     builtin_triggered: true,
                     extension: Some(ext),
                 }),
-                PostToolAction::Redact => {
-                    let chosen = match raw_input {
-                        Some(Value::String(_)) => Value::String(ext.content.clone()),
-                        Some(orig) => serde_json::from_str::<Value>(&ext.content)
-                            .ok()
-                            .filter(|parsed| json_same_shape(orig, parsed))
-                            .unwrap_or(content),
-                        None => Value::String(ext.content.clone()),
-                    };
-                    Some(CombinedPostToolOutcome {
+                PostToolAction::Redact => match raw_input {
+                    Some(Value::String(_)) | None => Some(CombinedPostToolOutcome {
                         action: PostToolAction::Redact,
                         notice: ext.notice.clone().or(Some(notice)),
                         block_reason: None,
-                        redacted_content: Some(chosen),
+                        redacted_content: Some(Value::String(ext.content.clone())),
                         builtin_triggered: true,
                         extension: Some(ext),
-                    })
-                }
+                    }),
+                    // Compare against the built-in redacted value (the exact
+                    // shape fed to the extension, including any redacted object
+                    // keys). If the extension returns invalid JSON or alters
+                    // shape, fail closed by escalating to Block.
+                    Some(_) => match serde_json::from_str::<Value>(&ext.content)
+                        .ok()
+                        .filter(|parsed| json_same_shape(&content, parsed))
+                    {
+                        Some(parsed) => Some(CombinedPostToolOutcome {
+                            action: PostToolAction::Redact,
+                            notice: ext.notice.clone().or(Some(notice)),
+                            block_reason: None,
+                            redacted_content: Some(parsed),
+                            builtin_triggered: true,
+                            extension: Some(ext),
+                        }),
+                        None => Some(CombinedPostToolOutcome {
+                            action: PostToolAction::Block,
+                            notice: ext.notice.clone().or(Some(notice)),
+                            block_reason: Some(
+                                HOOK_OUTPUT_EXTENSION_SHAPE_BLOCK_REASON.to_string(),
+                            ),
+                            redacted_content: None,
+                            builtin_triggered: true,
+                            extension: Some(ext),
+                        }),
+                    },
+                },
                 PostToolAction::Warn | PostToolAction::Allow => Some(CombinedPostToolOutcome {
                     action: PostToolAction::Redact,
                     notice: Some(match &ext.notice {
@@ -1176,6 +1215,280 @@ fn is_file_read_tool(tool_name: Option<&str>) -> bool {
     )
 }
 
+static CANONICAL_TOKEN_MATCHERS: std::sync::LazyLock<Vec<(&'static str, regex::Regex)>> =
+    std::sync::LazyLock::new(|| {
+        mw_core::secret_corpus::CANONICAL_TOKEN_RULES
+            .iter()
+            .map(|&(name, pat)| {
+                (
+                    name,
+                    regex::Regex::new(pat).expect("static canonical token regex"),
+                )
+            })
+            .collect()
+    });
+
+/// Stripped view over `input` removing zero-width invisibles, NUL bytes, ANSI
+/// CSI SGR sequences (`\x1b\[[0-9;]*m`), and optionally CR/LF line breaks,
+/// keeping exact per-byte original UTF-8 spans.
+struct StrippedScanView {
+    text: String,
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+impl StrippedScanView {
+    fn build(input: &str, strip_newlines: bool) -> Option<Self> {
+        let bytes = input.as_bytes();
+        let has_nul = bytes.contains(&0);
+        let has_esc = bytes.contains(&0x1b);
+        let has_nl = strip_newlines && (bytes.contains(&b'\r') || bytes.contains(&b'\n'));
+        let has_zw = !input.is_ascii() && input.chars().any(mw_core::secret_corpus::is_zero_width);
+        if !has_nul && !has_esc && !has_nl && !has_zw {
+            return None;
+        }
+        let mut text = String::with_capacity(input.len());
+        let mut starts = Vec::with_capacity(input.len());
+        let mut ends = Vec::with_capacity(input.len());
+        let mut stripped_any = false;
+        let mut idx = 0;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b == 0 || (strip_newlines && matches!(b, b'\r' | b'\n')) {
+                stripped_any = true;
+                idx += 1;
+                continue;
+            }
+            if b == 0x1b
+                && let Some(esc_len) = mw_core::secret_corpus::ansi_csi_sgr_len(bytes, idx)
+            {
+                stripped_any = true;
+                idx += esc_len;
+                continue;
+            }
+            let ch = input[idx..].chars().next().expect("idx < input.len()");
+            let len = ch.len_utf8();
+            if mw_core::secret_corpus::is_zero_width(ch) {
+                stripped_any = true;
+                idx += len;
+                continue;
+            }
+            let end = idx + len;
+            text.push(ch);
+            for _ in 0..len {
+                starts.push(idx);
+                ends.push(end);
+            }
+            idx = end;
+        }
+        stripped_any.then_some(Self { text, starts, ends })
+    }
+
+    fn orig_span(&self, start: usize, end: usize) -> (usize, usize) {
+        if start >= end || start >= self.starts.len() || end > self.ends.len() {
+            return (0, 0);
+        }
+        (self.starts[start], self.ends[end - 1])
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_plausible_cross_break_token(name: &str, token: &str) -> bool {
+    if name != "openai_api_key" {
+        return true;
+    }
+    if !mw_core::secret_corpus::is_plausible_sk_token(token) {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("sk-proj-")
+        || lower.starts_with("sk-ant-")
+        || lower.starts_with("sk-svcacct-")
+        || lower.starts_with("sk-live-")
+        || lower.starts_with("sk-test-")
+    {
+        return true;
+    }
+    let body = &token[3..];
+    let has_digit = body.bytes().any(|b| b.is_ascii_digit());
+    let has_upper = body.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = body.bytes().any(|b| b.is_ascii_lowercase());
+    has_digit || (has_upper && has_lower)
+}
+
+fn find_canonical_spans(
+    haystack: &str,
+    cross_break_strict: bool,
+    boundary_ok: &dyn Fn(usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for m in mw_core::secret_corpus::PASSWORD_HASH_RE.find_iter(haystack) {
+        if boundary_ok(m.start()) {
+            spans.push((m.start(), m.end()));
+        }
+    }
+    for &(name, ref re) in CANONICAL_TOKEN_MATCHERS.iter() {
+        for m in re.find_iter(haystack) {
+            if !boundary_ok(m.start()) {
+                continue;
+            }
+            let ok = if cross_break_strict {
+                is_plausible_cross_break_token(name, m.as_str())
+            } else if name == "openai_api_key" {
+                mw_core::secret_corpus::is_plausible_sk_token(m.as_str())
+            } else {
+                true
+            };
+            if ok {
+                spans.push((m.start(), m.end()));
+            }
+        }
+    }
+    spans
+}
+
+fn replace_byte_spans(text: &str, mut spans: Vec<(usize, usize)>, replacement: &str) -> String {
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in spans {
+        if start >= end || end > text.len() {
+            continue;
+        }
+        if start < cursor {
+            cursor = cursor.max(end);
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn redact_invisible_and_wrapped_tokens(input: &str) -> String {
+    let mut out = input.to_owned();
+    // Pass A (R1-F3): strip zero-width invisibles, NUL bytes, and ANSI CSI SGR
+    // via `CleanScanView` (works even when the ASCII fast-path precheck in
+    // `mw_core::redaction::redact_text_inner` skipped the string).
+    let view = mw_core::secret_corpus::CleanScanView::new(&out);
+    if view.is_modified() {
+        let clean = view.as_str();
+        let bytes = clean.as_bytes();
+        let spans: Vec<(usize, usize)> = find_canonical_spans(clean, false, &|start| {
+            start == 0 || !is_ident_byte(bytes[start - 1])
+        })
+        .into_iter()
+        .map(|(s, e)| view.orig_span(s, e))
+        .filter(|(s, e)| s < e)
+        .collect();
+        if !spans.is_empty() {
+            out = replace_byte_spans(&out, spans, mw_core::secret_corpus::MASK);
+        }
+    }
+    // Pass B (R1-F2): catch canonical tokens broken across CR/LF line breaks
+    // (including when combined with NUL/ANSI/zero-width invisibles).
+    if let Some(nl_view) = StrippedScanView::build(&out, true) {
+        let bytes = nl_view.text.as_bytes();
+        let spans: Vec<(usize, usize)> = find_canonical_spans(&nl_view.text, true, &|start| {
+            start == 0 || !is_ident_byte(bytes[start - 1])
+        })
+        .into_iter()
+        .filter_map(|(s, e)| {
+            let (orig_s, orig_e) = nl_view.orig_span(s, e);
+            (orig_s < orig_e && out[orig_s..orig_e].contains(['\r', '\n']))
+                .then_some((orig_s, orig_e))
+        })
+        .collect();
+        if !spans.is_empty() {
+            out = replace_byte_spans(&out, spans, mw_core::secret_corpus::MASK);
+        }
+    }
+    out
+}
+
+/// R1-F2: detect canonical secrets split across adjacent `Value::String`
+/// elements in an array (e.g. `["sk-proj-AbCdEf", "GhIjKlMnOpQrStUvWxYz012345"]`)
+/// and redact the contributing slices in place while preserving array length.
+fn redact_split_array_strings(items: &mut [Value]) -> bool {
+    let mut modified = false;
+    let mut run_start = 0;
+    while run_start < items.len() {
+        if !items[run_start].is_string() {
+            run_start += 1;
+            continue;
+        }
+        let mut run_end = run_start;
+        while run_end < items.len() && items[run_end].is_string() {
+            run_end += 1;
+        }
+        if run_end - run_start >= 2 {
+            let mut joined = String::new();
+            let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(run_end - run_start);
+            for (idx, item) in items.iter().enumerate().take(run_end).skip(run_start) {
+                let s = item.as_str().expect("string checked above");
+                let clean_start = joined.len();
+                if let Some(stripped) = StrippedScanView::build(s, true) {
+                    joined.push_str(&stripped.text);
+                } else {
+                    joined.push_str(s);
+                }
+                let clean_end = joined.len();
+                ranges.push((idx, clean_start, clean_end));
+            }
+            let joined_bytes = joined.as_bytes();
+            let matches = find_canonical_spans(&joined, true, &|start| {
+                start == 0
+                    || !is_ident_byte(joined_bytes[start - 1])
+                    || ranges.iter().any(|&(_, cs, _)| cs == start)
+            });
+            let mut per_elem: std::collections::BTreeMap<usize, Vec<(usize, usize)>> =
+                std::collections::BTreeMap::new();
+            for (m_start, m_end) in matches {
+                let touched: Vec<(usize, usize, usize)> = ranges
+                    .iter()
+                    .copied()
+                    .filter(|&(_, cs, ce)| cs < ce && cs < m_end && ce > m_start)
+                    .collect();
+                if touched.len() < 2 {
+                    continue;
+                }
+                for (item_idx, cs, ce) in touched {
+                    let sub_s = m_start.max(cs) - cs;
+                    let sub_e = m_end.min(ce) - cs;
+                    let raw = items[item_idx].as_str().expect("string checked above");
+                    let (orig_s, orig_e) =
+                        if let Some(stripped) = StrippedScanView::build(raw, true) {
+                            stripped.orig_span(sub_s, sub_e)
+                        } else {
+                            (sub_s, sub_e)
+                        };
+                    if orig_s < orig_e {
+                        per_elem.entry(item_idx).or_default().push((orig_s, orig_e));
+                    }
+                }
+            }
+            for (item_idx, spans) in per_elem {
+                let raw = items[item_idx].as_str().expect("string checked above");
+                let next = replace_byte_spans(raw, spans, mw_core::secret_corpus::MASK);
+                if next != raw {
+                    items[item_idx] = Value::String(next);
+                    modified = true;
+                }
+            }
+        }
+        run_start = run_end;
+    }
+    modified
+}
+
 fn redact_leaf_string(
     input: &str,
     file_read: bool,
@@ -1188,7 +1501,34 @@ fn redact_leaf_string(
     if file_read {
         out = mw_core::redaction::redact_file_text_with_keys(&out, keys);
     }
-    out
+    redact_invisible_and_wrapped_tokens(&out)
+}
+
+pub(crate) struct RedactionScanResult {
+    pub(crate) value: Value,
+    pub(crate) modified: bool,
+    pub(crate) depth_exceeded: bool,
+}
+
+fn insert_redacted_key(
+    original: &serde_json::Map<String, Value>,
+    out: &mut serde_json::Map<String, Value>,
+    redacted_key: String,
+    value: Value,
+) {
+    if !out.contains_key(&redacted_key) {
+        out.insert(redacted_key, value);
+        return;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{redacted_key}#{suffix}");
+        if !original.contains_key(&candidate) && !out.contains_key(&candidate) {
+            out.insert(candidate, value);
+            return;
+        }
+        suffix += 1;
+    }
 }
 
 fn redact_value_preserving_shape(
@@ -1198,21 +1538,30 @@ fn redact_value_preserving_shape(
     dlp: &mw_core::dlp::DlpEngine,
     include_pii: bool,
     depth: usize,
-) -> (Value, bool) {
+) -> RedactionScanResult {
     if depth > MAX_REDACT_JSON_DEPTH {
-        return (value.clone(), false);
+        return RedactionScanResult {
+            value: value.clone(),
+            modified: false,
+            depth_exceeded: true,
+        };
     }
     match value {
         Value::String(s) => {
             let redacted = redact_leaf_string(s, file_read, keys, dlp, include_pii);
-            let changed = redacted != *s;
-            (Value::String(redacted), changed)
+            let modified = redacted != *s;
+            RedactionScanResult {
+                value: Value::String(redacted),
+                modified,
+                depth_exceeded: false,
+            }
         }
         Value::Array(items) => {
-            let mut changed = false;
+            let mut modified = false;
+            let mut depth_exceeded = false;
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                let (next, item_changed) = redact_value_preserving_shape(
+                let next = redact_value_preserving_shape(
                     item,
                     file_read,
                     keys,
@@ -1220,36 +1569,56 @@ fn redact_value_preserving_shape(
                     include_pii,
                     depth + 1,
                 );
-                changed |= item_changed;
-                out.push(next);
+                modified |= next.modified;
+                depth_exceeded |= next.depth_exceeded;
+                out.push(next.value);
             }
-            (Value::Array(out), changed)
+            modified |= redact_split_array_strings(&mut out);
+            RedactionScanResult {
+                value: Value::Array(out),
+                modified,
+                depth_exceeded,
+            }
         }
         Value::Object(map) => {
-            let mut changed = false;
+            let mut modified = false;
+            let mut depth_exceeded = false;
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                let (next, val_changed) =
+                let redacted_key = redact_leaf_string(k, file_read, keys, dlp, include_pii);
+                let key_changed = redacted_key != *k;
+                let next =
                     redact_value_preserving_shape(v, file_read, keys, dlp, include_pii, depth + 1);
-                changed |= val_changed;
-                out.insert(k.clone(), next);
+                modified |= key_changed | next.modified;
+                depth_exceeded |= next.depth_exceeded;
+                insert_redacted_key(map, &mut out, redacted_key, next.value);
             }
-            (Value::Object(out), changed)
+            RedactionScanResult {
+                value: Value::Object(out),
+                modified,
+                depth_exceeded,
+            }
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => (value.clone(), false),
+        Value::Null | Value::Bool(_) | Value::Number(_) => RedactionScanResult {
+            value: value.clone(),
+            modified: false,
+            depth_exceeded: false,
+        },
     }
 }
 
-/// Shape-preserving built-in secret redaction for `PostToolUse` `tool_result`
-/// payloads. Walks only `Value::String` leaves so object keys, array lengths,
+/// Built-in secret redaction for `PostToolUse` `tool_result` payloads. Walks
+/// `Value::String` leaves and object keys so array lengths, object entry counts,
 /// and non-string primitives stay identical for strict host schema validators.
+/// Nesting beyond `MAX_REDACT_JSON_DEPTH` sets `depth_exceeded` so callers can
+/// fail closed instead of passing uninspected JSON through.
 pub(crate) fn redact_hook_tool_result(
     value: &Value,
     tool_name: Option<&str>,
     keys: &[String],
     dlp: &mw_core::dlp::DlpEngine,
     include_pii: bool,
-) -> (Value, bool) {
+) -> RedactionScanResult {
     redact_value_preserving_shape(
         value,
         is_file_read_tool(tool_name),
@@ -1291,9 +1660,10 @@ mod redaction_tests {
                 "content": format!("OPENAI={fake_openai}\nGH={fake_gh}\n{fake_env}")
             }
         });
-        let (redacted, modified) =
-            redact_hook_tool_result(&payload, Some("Read"), keys, &dlp, false);
-        assert!(modified);
+        let scan = redact_hook_tool_result(&payload, Some("Read"), keys, &dlp, false);
+        assert!(scan.modified);
+        assert!(!scan.depth_exceeded);
+        let redacted = scan.value;
         assert!(json_same_shape(&payload, &redacted));
         assert_eq!(redacted["type"], "text");
         assert_eq!(redacted["file"]["filePath"], "/home/user/app/.env");
@@ -1316,10 +1686,10 @@ mod redaction_tests {
                 "content": "fn main() {\n    println!(\"hello world\");\n}\n"
             }
         });
-        let (redacted, modified) =
-            redact_hook_tool_result(&payload, Some("Read"), keys, &dlp, false);
-        assert!(!modified);
-        assert_eq!(redacted, payload);
+        let scan = redact_hook_tool_result(&payload, Some("Read"), keys, &dlp, false);
+        assert!(!scan.modified);
+        assert!(!scan.depth_exceeded);
+        assert_eq!(scan.value, payload);
     }
 
     #[test]
@@ -1347,11 +1717,63 @@ mod redaction_tests {
         assert!(event.final_action.starts_with("Deny ("));
     }
 
+    fn json_same_structure(original: &Value, candidate: &Value) -> bool {
+        match (original, candidate) {
+            (Value::Null, Value::Null)
+            | (Value::Bool(_), Value::Bool(_))
+            | (Value::Number(_), Value::Number(_))
+            | (Value::String(_), Value::String(_)) => true,
+            (Value::Array(a), Value::Array(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| json_same_structure(x, y))
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                // Match identical keys first, then match renamed secret keys
+                // bijectively against remaining entries so map ordering changes
+                // cannot mask or falsely fail a structural mismatch.
+                let mut unmatched_orig = Vec::new();
+                let mut used_cand = std::collections::HashSet::new();
+                for (k, v) in a {
+                    if let Some(w) = b.get(k) {
+                        if !json_same_structure(v, w) {
+                            return false;
+                        }
+                        used_cand.insert(k.as_str());
+                    } else {
+                        unmatched_orig.push(v);
+                    }
+                }
+                let mut unmatched_cand: Vec<&Value> = b
+                    .iter()
+                    .filter(|(k, _)| !used_cand.contains(k.as_str()))
+                    .map(|(_, v)| v)
+                    .collect();
+                for v in unmatched_orig {
+                    let Some(pos) = unmatched_cand
+                        .iter()
+                        .position(|w| json_same_structure(v, w))
+                    else {
+                        return false;
+                    };
+                    unmatched_cand.swap_remove(pos);
+                }
+                unmatched_cand.is_empty()
+            }
+            _ => false,
+        }
+    }
+
     #[test]
     fn seeded_property_preserves_shape_and_is_idempotent() {
         let dlp = test_dlp();
         let keys = test_keys();
-        let mut seed: u64 = 0x5EED_2986_9001_CAFE;
+        const SEED: u64 = 0x5EED_2986_9001_CAFE;
+        let mut seed: u64 = SEED;
         let mut next_u64 = || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -1400,16 +1822,267 @@ mod redaction_tests {
             } else {
                 Some("Bash")
             };
-            let (once, _) = redact_hook_tool_result(&input, tool, keys, &dlp, false);
+            let once = redact_hook_tool_result(&input, tool, keys, &dlp, false);
+            assert!(!once.depth_exceeded, "seed={SEED:#x} case={case_idx}");
             assert!(
-                json_same_shape(&input, &once),
-                "shape mismatch on seed case {case_idx}: in={input} out={once}"
+                json_same_shape(&input, &once.value),
+                "shape mismatch on seed={SEED:#x} case={case_idx}: in={input} out={}",
+                once.value
             );
-            let (twice, modified_twice) = redact_hook_tool_result(&once, tool, keys, &dlp, false);
+            let twice = redact_hook_tool_result(&once.value, tool, keys, &dlp, false);
             assert!(
-                !modified_twice && once == twice,
-                "not idempotent on seed case {case_idx}: once={once} twice={twice}"
+                !twice.modified && !twice.depth_exceeded && once.value == twice.value,
+                "not idempotent on seed={SEED:#x} case={case_idx}: once={} twice={}",
+                once.value,
+                twice.value
             );
         }
+    }
+
+    #[test]
+    fn seeded_property_depth_60_to_80_and_object_keys() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+        const SEED: u64 = 0x5EED_0001_0006_0080;
+        let mut state: u64 = SEED;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let secret_openai = format!("sk-proj-{}", "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV");
+        let secret_openai_2 = format!("sk-proj-{}", "zY9xW8vU7tS6rQ5pO4nM3lK2jI1hG0fE");
+        let secret_gh = format!("ghp_{}", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let secret_aws = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+        let raw_secrets = [
+            secret_openai.as_str(),
+            secret_openai_2.as_str(),
+            secret_gh.as_str(),
+            secret_aws.as_str(),
+        ];
+
+        // Object keys containing colliding secrets never drop entries and never leak.
+        let mut colliding = serde_json::Map::new();
+        colliding.insert(secret_openai.clone(), Value::from(1));
+        colliding.insert(secret_openai_2.clone(), Value::from(2));
+        colliding.insert("safe_key".into(), Value::String("ok".into()));
+        let colliding_val = Value::Object(colliding);
+        let colliding_scan =
+            redact_hook_tool_result(&colliding_val, Some("Bash"), keys, &dlp, false);
+        assert!(colliding_scan.modified);
+        assert!(!colliding_scan.depth_exceeded);
+        let colliding_obj = colliding_scan.value.as_object().unwrap();
+        assert_eq!(
+            colliding_obj.len(),
+            3,
+            "colliding keys must not drop entries: {colliding_obj:?}"
+        );
+        let serialized_colliding = serde_json::to_string(&colliding_scan.value).unwrap();
+        assert!(
+            !serialized_colliding.contains(&secret_openai),
+            "{serialized_colliding}"
+        );
+        assert!(
+            !serialized_colliding.contains(&secret_openai_2),
+            "{serialized_colliding}"
+        );
+
+        // Depth sweep 60..=80 with mixed object/array shapes and secret keys & values.
+        for case_idx in 0..84 {
+            let target_depth = 60 + (case_idx % 21); // 60..=80
+            let use_secret_key = (next_u64() & 1) == 0;
+            let secret = raw_secrets[(next_u64() as usize) % raw_secrets.len()];
+            let mut node = Value::String(format!("val={secret}"));
+            // Build `target_depth` container layers so the leaf string sits at depth `target_depth`.
+            for level in 0..target_depth {
+                match (next_u64() + level as u64) % 3 {
+                    0 => node = Value::Array(vec![node]),
+                    1 => {
+                        let mut m = serde_json::Map::new();
+                        let key = if level == 0 && use_secret_key {
+                            secret.to_string()
+                        } else {
+                            format!("l{level}")
+                        };
+                        m.insert(key, node);
+                        node = Value::Object(m);
+                    }
+                    _ => {
+                        let mut m = serde_json::Map::new();
+                        m.insert("safe".into(), Value::Bool((level & 1) == 0));
+                        m.insert("next".into(), node);
+                        node = Value::Object(m);
+                    }
+                }
+            }
+            let tool = if (case_idx & 1) == 0 {
+                Some("Read")
+            } else {
+                Some("Bash")
+            };
+            let scan = redact_hook_tool_result(&node, tool, keys, &dlp, false);
+            if target_depth > MAX_REDACT_JSON_DEPTH {
+                assert!(
+                    scan.depth_exceeded,
+                    "expected depth_exceeded for seed={SEED:#x} case={case_idx} depth={target_depth}"
+                );
+            } else {
+                assert!(
+                    !scan.depth_exceeded,
+                    "unexpected depth_exceeded for seed={SEED:#x} case={case_idx} depth={target_depth}"
+                );
+                assert!(
+                    scan.modified,
+                    "expected modification for seed={SEED:#x} case={case_idx} depth={target_depth}"
+                );
+                assert!(
+                    json_same_structure(&node, &scan.value),
+                    "structure mismatch for seed={SEED:#x} case={case_idx} depth={target_depth}"
+                );
+                let serialized = serde_json::to_string(&scan.value).unwrap();
+                for s in raw_secrets {
+                    assert!(
+                        !serialized.contains(s),
+                        "secret leaked for seed={SEED:#x} case={case_idx} depth={target_depth}: {serialized}"
+                    );
+                }
+                let second = redact_hook_tool_result(&scan.value, tool, keys, &dlp, false);
+                assert!(
+                    !second.modified && !second.depth_exceeded && scan.value == second.value,
+                    "not idempotent for seed={SEED:#x} case={case_idx} depth={target_depth}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn combine_post_tool_outcomes_escalates_on_extension_parse_or_shape_failure() {
+        use crate::extensions::policy::PostToolAction;
+        use crate::extensions::post_tool::PostToolResultOutcome;
+
+        let orig = json!({
+            "type": "text",
+            "file": { "content": "KEY=sk-proj-aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV" }
+        });
+        let redacted = json!({
+            "type": "text",
+            "file": { "content": "KEY=[REDACTED]" }
+        });
+        let make_ext = |content: &str| PostToolResultOutcome {
+            action: PostToolAction::Redact,
+            content: content.to_string(),
+            notice: Some("ext".into()),
+            block_reason: None,
+            decision_source: Some("extension:test".into()),
+            annotations: Vec::new(),
+        };
+
+        // Invalid JSON from extension escalates to Block.
+        let bad_json = combine_post_tool_outcomes(
+            Some(BuiltinRedactionOutcome::Redact {
+                content: redacted.clone(),
+                notice: "builtin".into(),
+            }),
+            Some(make_ext("{not-json")),
+            Some(&orig),
+        )
+        .unwrap();
+        assert_eq!(bad_json.action, PostToolAction::Block);
+        assert!(bad_json.redacted_content.is_none());
+        assert!(bad_json.block_reason.is_some());
+
+        // Altered JSON shape from extension escalates to Block.
+        let bad_shape = combine_post_tool_outcomes(
+            Some(BuiltinRedactionOutcome::Redact {
+                content: redacted.clone(),
+                notice: "builtin".into(),
+            }),
+            Some(make_ext(r#"{"type":"text"}"#)),
+            Some(&orig),
+        )
+        .unwrap();
+        assert_eq!(bad_shape.action, PostToolAction::Block);
+        assert!(bad_shape.redacted_content.is_none());
+
+        // Built-in key redaction + extension preserving redacted key shape succeeds.
+        let key_orig = json!({ "sk-proj-aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV": "v" });
+        let key_builtin = json!({ "[REDACTED]": "v" });
+        let key_ext = json!({ "[REDACTED]": "[EXT]" });
+        let ok = combine_post_tool_outcomes(
+            Some(BuiltinRedactionOutcome::Redact {
+                content: key_builtin,
+                notice: "builtin".into(),
+            }),
+            Some(make_ext(&key_ext.to_string())),
+            Some(&key_orig),
+        )
+        .unwrap();
+        assert_eq!(ok.action, PostToolAction::Redact);
+        assert_eq!(ok.redacted_content, Some(key_ext));
+    }
+
+    #[test]
+    fn redacts_split_array_elements_crlf_wraps_nul_and_ansi_secrets() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+
+        // R1-F2: split across adjacent array elements.
+        let arr = json!(["sk-proj-AbCdEf", "GhIjKlMnOpQrStUvWxYz012345"]);
+        let arr_scan = redact_hook_tool_result(&arr, Some("Bash"), keys, &dlp, false);
+        assert!(arr_scan.modified);
+        assert!(json_same_shape(&arr, &arr_scan.value));
+        let arr_str = arr_scan.value.to_string();
+        assert!(!arr_str.contains("sk-proj-AbCdEf"), "{arr_str}");
+        assert!(!arr_str.contains("GhIjKlMnOpQrStUvWxYz012345"), "{arr_str}");
+        let arr_again = redact_hook_tool_result(&arr_scan.value, Some("Bash"), keys, &dlp, false);
+        assert!(!arr_again.modified);
+
+        // R1-F2: split across adjacent elements with surrounding prose preserved.
+        let arr_prose = json!([
+            "prefix sk-proj-AbCdEf",
+            "GhIjKlMnOpQrStUvWxYz012345 suffix",
+            "clean"
+        ]);
+        let arr_prose_scan = redact_hook_tool_result(&arr_prose, Some("Bash"), keys, &dlp, false);
+        assert!(arr_prose_scan.modified);
+        assert_eq!(arr_prose_scan.value[0], "prefix <redacted>");
+        assert_eq!(arr_prose_scan.value[1], "<redacted> suffix");
+        assert_eq!(arr_prose_scan.value[2], "clean");
+
+        // R1-F2: CRLF and LF wrapped inside a single string.
+        let crlf = json!("sk-proj-AbCdEf\r\nGhIjKlMnOpQrStUvWxYz012345");
+        let crlf_scan = redact_hook_tool_result(&crlf, Some("Bash"), keys, &dlp, false);
+        assert!(crlf_scan.modified);
+        assert_eq!(crlf_scan.value, "<redacted>");
+
+        let lf_wrap = json!("head sk-proj-AbCd\nEfGhIjKlMnOpQrStUvWxYz012345 tail");
+        let lf_scan = redact_hook_tool_result(&lf_wrap, Some("Bash"), keys, &dlp, false);
+        assert!(lf_scan.modified);
+        assert_eq!(lf_scan.value, "head <redacted> tail");
+
+        // R1-F2 negative controls: prose across lines/elements stays untouched.
+        let benign_wrap = json!("disk-\nconfiguration and task-\nmanager-service-v2");
+        assert!(!redact_hook_tool_result(&benign_wrap, Some("Bash"), keys, &dlp, false).modified);
+        let benign_arr = json!(["disk-", "configuration-value-long", "hello ", "world"]);
+        assert!(!redact_hook_tool_result(&benign_arr, Some("Bash"), keys, &dlp, false).modified);
+
+        // R1-F3: NUL byte and ANSI CSI SGR escape sequences.
+        let ansi = json!("sk-proj-\x1b[31mAbCdEfGhIjKlMnOpQrStUvWxYz012345\x1b[0m");
+        let ansi_scan = redact_hook_tool_result(&ansi, Some("Bash"), keys, &dlp, false);
+        assert!(ansi_scan.modified);
+        let ansi_out = ansi_scan.value.as_str().unwrap();
+        assert!(!ansi_out.contains("AbCdEf"), "{ansi_out}");
+        assert!(!ansi_out.contains("012345"), "{ansi_out}");
+        assert!(ansi_out.contains("<redacted>"), "{ansi_out}");
+
+        let nul = json!("sk-proj-AbCd\0EfGhIjKlMnOpQrStUvWxYz012345");
+        let nul_scan = redact_hook_tool_result(&nul, Some("Bash"), keys, &dlp, false);
+        assert!(nul_scan.modified);
+        assert_eq!(nul_scan.value, "<redacted>");
+
+        // Benign ANSI colored output stays untouched.
+        let benign_ansi = json!("\x1b[32mPASS\x1b[0m 42 tests passed");
+        assert!(!redact_hook_tool_result(&benign_ansi, Some("Bash"), keys, &dlp, false).modified);
     }
 }

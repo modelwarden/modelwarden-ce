@@ -32,8 +32,15 @@ impl ProviderHandler for GeminiHandler {
                     if let Some(function_call) = part
                         .get("functionCall")
                         .or_else(|| part.get("function_call"))
-                        && let Some(name) = function_call.get("name").and_then(Value::as_str)
+                        && !function_call.is_null()
                     {
+                        // Fail closed: preserve nameless/malformed-name function calls
+                        // so downstream safety checks inspect and block them instead of
+                        // silently dropping the call.
+                        let name = function_call
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
                         let call_id = function_call
                             .get("id")
                             .and_then(Value::as_str)
@@ -60,5 +67,53 @@ impl ProviderHandler for GeminiHandler {
             join_texts(text_parts),
             stop_reason,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn preserves_nameless_and_non_string_name_function_calls() {
+        for fc in [
+            json!({"args": {"command": "rm -rf /"}}),
+            json!({"name": null, "args": {"command": "rm -rf /"}}),
+            json!({"name": 123, "args": {"command": "rm -rf /"}}),
+        ] {
+            let body = json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{"functionCall": fc}]
+                    },
+                    "finishReason": "STOP"
+                }]
+            });
+            let parsed = GeminiHandler.parse(body);
+            assert_eq!(
+                parsed.tool_calls.len(),
+                1,
+                "functionCall must not be dropped"
+            );
+            assert_eq!(parsed.tool_calls[0].name, "");
+            assert_eq!(parsed.tool_calls[0].arguments["command"], "rm -rf /");
+            assert_eq!(parsed.tool_calls[0].index, Some(0));
+        }
+    }
+
+    #[test]
+    fn ignores_explicit_null_function_call() {
+        let body = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{"functionCall": null, "text": "hello"}]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+        let parsed = GeminiHandler.parse(body);
+        assert!(parsed.tool_calls.is_empty());
+        assert_eq!(parsed.text_content.as_deref(), Some("hello"));
     }
 }

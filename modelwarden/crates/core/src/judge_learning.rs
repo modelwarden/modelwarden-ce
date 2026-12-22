@@ -48,6 +48,13 @@ const OVERRIDE_ERROR_REGRESSION: u32 = 3;
 /// resets the streak counter.
 pub const RE_PROBE_EVERY_N_SUCCESSES: u32 = 10;
 
+/// Minimum completion budget allowed for a manual judge override.
+pub const MIN_OVERRIDE_MAX_TOKENS: u32 = 256;
+/// Maximum byte length allowed for each override key component (`endpoint`, `model`).
+pub const MAX_LEARNING_KEY_BYTES: usize = 512;
+/// Maximum number of learned slots accepted via manual overrides.
+pub const MAX_LEARNED_ENTRIES: usize = 256;
+
 /// Sentinel for [`LearnedAdaptation::effective_max_tokens`]: the fact-set
 /// carries shape/reasoning knowledge but NO proven completion budget yet
 /// (created via transport-shape or reasoning marks without a successful
@@ -435,6 +442,54 @@ impl JudgeLearnedStore {
 
     /// Apply a dashboard manual override (plan T12): pins trust at 95 and sets
     /// the given facts; cleared back to organic learning after 3 errors.
+    ///
+    /// Enforces key-length bounds, map capacity for new entries, and
+    /// [`MIN_OVERRIDE_MAX_TOKENS`].
+    pub fn try_apply_user_override(
+        &self,
+        endpoint: &str,
+        model: &str,
+        max_tokens: Option<u32>,
+        transport: Option<ProviderTransport>,
+        now: i64,
+    ) -> Result<(), &'static str> {
+        if endpoint.is_empty() || endpoint.len() > MAX_LEARNING_KEY_BYTES {
+            return Err("endpoint must be between 1 and 512 bytes");
+        }
+        if model.is_empty() || model.len() > MAX_LEARNING_KEY_BYTES {
+            return Err("model must be between 1 and 512 bytes");
+        }
+        if let Some(tokens) = max_tokens
+            && tokens < MIN_OVERRIDE_MAX_TOKENS
+        {
+            return Err("max_tokens must be at least 256");
+        }
+        let key = Self::key(endpoint, model);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !entries.contains_key(&key) && entries.len() >= MAX_LEARNED_ENTRIES {
+            return Err("learned override store is at capacity");
+        }
+        self.touch();
+        let entry = entries
+            .entry(key)
+            .or_insert_with(|| LearnedAdaptation::fresh(now, BUDGET_UNKNOWN));
+        entry.user_override = true;
+        entry.override_errors = 0;
+        entry.confidence = MAX_ORGANIC_CONFIDENCE;
+        if let Some(max_tokens) = max_tokens {
+            entry.effective_max_tokens = max_tokens;
+        }
+        if let Some(transport) = transport {
+            entry.transport = Some(transport);
+        }
+        Ok(())
+    }
+
+    /// Apply a dashboard manual override (plan T12): pins trust at 95 and sets
+    /// the given facts; cleared back to organic learning after 3 errors.
     pub fn apply_user_override(
         &self,
         endpoint: &str,
@@ -443,23 +498,8 @@ impl JudgeLearnedStore {
         transport: Option<ProviderTransport>,
         now: i64,
     ) {
-        self.touch();
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = entries
-            .entry(Self::key(endpoint, model))
-            .or_insert_with(|| LearnedAdaptation::fresh(now, BUDGET_UNKNOWN));
-        entry.user_override = true;
-        entry.override_errors = 0;
-        entry.confidence = MAX_ORGANIC_CONFIDENCE;
-        if let Some(max_tokens) = max_tokens {
-            entry.effective_max_tokens = max_tokens.max(1);
-        }
-        if let Some(transport) = transport {
-            entry.transport = Some(transport);
-        }
+        let clamped = max_tokens.map(|tokens| tokens.max(MIN_OVERRIDE_MAX_TOKENS));
+        let _ = self.try_apply_user_override(endpoint, model, clamped, transport, now);
     }
 
     /// Clear one slot's learned facts entirely (dashboard reset action).
@@ -1273,5 +1313,67 @@ mod setting_floor_tests {
         let store = JudgeLearnedStore::new();
         store.apply_user_override(EP, "pinned", Some(1024), None, NOW);
         assert_eq!(store.effective_budget_for(EP, "pinned", 16_172, NOW), 1024);
+    }
+
+    #[test]
+    fn override_enforces_key_length_min_tokens_and_capacity() {
+        const ENDPOINT_A: &str = "https://judge.example.test/v1";
+        const MODEL_1: &str = "judge-model";
+        let store = JudgeLearnedStore::new();
+        let long_key = "a".repeat(MAX_LEARNING_KEY_BYTES + 1);
+        assert!(
+            store
+                .try_apply_user_override("", "m", Some(512), None, 0)
+                .is_err()
+        );
+        assert!(
+            store
+                .try_apply_user_override(ENDPOINT_A, "", Some(512), None, 0)
+                .is_err()
+        );
+        assert!(
+            store
+                .try_apply_user_override(&long_key, "m", Some(512), None, 0)
+                .is_err()
+        );
+        assert!(
+            store
+                .try_apply_user_override(ENDPOINT_A, &long_key, Some(512), None, 0)
+                .is_err()
+        );
+        assert!(
+            store
+                .try_apply_user_override(
+                    ENDPOINT_A,
+                    MODEL_1,
+                    Some(MIN_OVERRIDE_MAX_TOKENS - 1),
+                    None,
+                    0
+                )
+                .is_err()
+        );
+        // Legacy wrapper clamps up to the minimum floor instead of storing 1.
+        store.apply_user_override(ENDPOINT_A, MODEL_1, Some(1), None, 0);
+        assert_eq!(
+            store.get(ENDPOINT_A, MODEL_1).unwrap().effective_max_tokens,
+            MIN_OVERRIDE_MAX_TOKENS
+        );
+        for i in 1..MAX_LEARNED_ENTRIES {
+            let model = format!("m-{i}");
+            store
+                .try_apply_user_override(ENDPOINT_A, &model, Some(MIN_OVERRIDE_MAX_TOKENS), None, 0)
+                .unwrap();
+        }
+        assert!(
+            store
+                .try_apply_user_override(ENDPOINT_A, "overflow", Some(512), None, 0)
+                .is_err()
+        );
+        // Updating an existing entry still succeeds at capacity.
+        assert!(
+            store
+                .try_apply_user_override(ENDPOINT_A, MODEL_1, Some(1024), None, 1)
+                .is_ok()
+        );
     }
 }

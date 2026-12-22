@@ -348,7 +348,7 @@ async fn post_http_drain(
     let destination = credentials
         .resolve_http(drain)
         .map_err(|_| failure(drain, LogDrainFailure::Configuration))?;
-    let require_https = !destination.headers.is_empty() || destination.endpoint.query().is_some();
+    let require_https = true;
     let addrs = policy
         .resolve_http_url(&destination.endpoint, require_https)
         .await
@@ -461,6 +461,27 @@ fn resolve_confined_under_root(candidate: &Path, root: &Path) -> std::io::Result
         )
     })?;
     ensure_no_symlink_prefix(parent)?;
+    if candidate.is_absolute() {
+        // Verify the deepest existing ancestor resides under `canon_root`
+        // BEFORE creating any directory tree, so absolute paths outside a
+        // confined root can never trigger side-effect mkdir calls.
+        let mut ancestor = parent;
+        while !ancestor.exists() {
+            ancestor = ancestor.parent().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "file drain path escapes configured root",
+                )
+            })?;
+        }
+        let canon_ancestor = std::fs::canonicalize(ancestor)?;
+        if !canon_ancestor.starts_with(&canon_root) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file drain path escapes configured root",
+            ));
+        }
+    }
     if !parent.exists() {
         crate::sensitive_file::create_private_directory_tree(parent)?;
     }
@@ -1304,5 +1325,42 @@ mod tests {
                 errors[0]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn confined_root_rejects_outside_absolute_path_before_creating_directories() {
+        let root_dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let outside_dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let uncreated_subdir = outside_dir.path().join("must-not-be-created");
+        let target = uncreated_subdir.join("escape.jsonl");
+        let mut cfg = drain(LogDrainKind::File);
+        cfg.path = target.to_string_lossy().into_owned();
+        let errs = LogDrainDispatcher::new(vec![cfg])
+            .with_file_drain_root(root_dir.path())
+            .dispatch(json!({"msg": "blocked"}))
+            .await;
+        assert_eq!(errs.len(), 1);
+        assert!(
+            !uncreated_subdir.exists(),
+            "must not create dirs outside confined root"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_drain_always_requires_https_without_explicit_plaintext_opt_in() {
+        let mut cfg = drain(LogDrainKind::Http);
+        cfg.endpoint = "http://93.184.216.34/drain".into();
+        let errors = LogDrainDispatcher::new(vec![cfg])
+            .with_egress_policy(EgressPolicy::strict_public())
+            .dispatch(json!({"event": "plaintext-check"}))
+            .await;
+        assert_eq!(errors.len(), 1);
+        assert!(matches!(
+            errors[0],
+            LogDrainError::Delivery {
+                failure: LogDrainFailure::Configuration,
+                ..
+            }
+        ));
     }
 }

@@ -28,6 +28,7 @@ const MAX_ARG_NODES: usize = 1024;
 const MAX_GIT_WALK_DEPTH: usize = 64;
 const MAX_GIT_FILE_BYTES: u64 = 4096;
 const MAX_WORKTREE_ENTRIES: usize = 64;
+const MAX_DIR_STACK: usize = 32;
 
 const NATIVE_WRITE_TOOLS: &[&str] = &[
     "apply_diff",
@@ -244,11 +245,11 @@ impl WorkspaceRoots {
         let mut roots = Vec::new();
         push_unique_root(&mut roots, cwd_norm.clone());
 
-        if let Some(boundary) = explicit_boundary {
-            let b_norm = normalize_with_existing_ancestor(boundary);
-            if is_safe_workspace_root(&b_norm, home.as_deref(), home_canonical.as_deref()) {
-                push_unique_root(&mut roots, b_norm);
-            }
+        if let Some(boundary) = explicit_boundary
+            && let Some(b_norm) = normalize_checked(boundary)
+            && is_safe_workspace_root(&b_norm, home.as_deref(), home_canonical.as_deref())
+        {
+            push_unique_root(&mut roots, b_norm);
         }
 
         discover_git_roots(
@@ -266,18 +267,21 @@ impl WorkspaceRoots {
                 push_unique_root(&mut temp_dirs, canon);
             }
         }
-        let std_tmp = std::env::temp_dir();
-        push_unique_root(&mut temp_dirs, lexical_normalize(&std_tmp));
-        if let Ok(canon) = std_tmp.canonicalize() {
-            push_unique_root(&mut temp_dirs, canon);
-        }
+        push_safe_env_dir(
+            &mut temp_dirs,
+            &std::env::temp_dir(),
+            home.as_deref(),
+            home_canonical.as_deref(),
+        );
         if let Some(tmpdir) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()) {
             let p = PathBuf::from(tmpdir);
             if p.is_absolute() {
-                push_unique_root(&mut temp_dirs, lexical_normalize(&p));
-                if let Ok(canon) = p.canonicalize() {
-                    push_unique_root(&mut temp_dirs, canon);
-                }
+                push_safe_env_dir(
+                    &mut temp_dirs,
+                    &p,
+                    home.as_deref(),
+                    home_canonical.as_deref(),
+                );
             }
         }
 
@@ -293,10 +297,12 @@ impl WorkspaceRoots {
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
             let p = PathBuf::from(xdg);
             if p.is_absolute() {
-                push_unique_root(&mut cache_dirs, lexical_normalize(&p));
-                if let Ok(canon) = p.canonicalize() {
-                    push_unique_root(&mut cache_dirs, canon);
-                }
+                push_safe_env_dir(
+                    &mut cache_dirs,
+                    &p,
+                    home.as_deref(),
+                    home_canonical.as_deref(),
+                );
             }
         }
 
@@ -389,12 +395,12 @@ impl WorkspaceRoots {
             base.join(raw_path)
         };
         let lexical = lexical_normalize(&joined);
-        let canonical = resolve_existing_ancestor(&lexical);
-
         let lexical_ok = self.is_allowed_resolved(&lexical);
-        let canonical_ok = canonical
-            .as_deref()
-            .is_none_or(|c| self.is_allowed_resolved(c));
+        let canonical_ok = match resolve_existing_ancestor(&lexical) {
+            ResolvedAncestor::Resolved(c) => self.is_allowed_resolved(&c),
+            ResolvedAncestor::NotFound => true,
+            ResolvedAncestor::Unresolved => false,
+        };
         !(lexical_ok && canonical_ok)
     }
 
@@ -529,29 +535,39 @@ fn shell_outside_write(text: &str, roots: &WorkspaceRoots, cache: &FactsCache) -
     let parsed = cache.get(Dialect::PosixShell, text);
 
     let mut stack_unknown = false;
-    let mut stack_candidate: Option<PathBuf> = None;
+    let mut dir_stack: Vec<PathBuf> = vec![roots.cwd.clone()];
 
     for execution in parsed.executions.iter().filter(|e| e.local) {
         if execution.cd_base == CdBase::Start {
             stack_unknown = false;
-            stack_candidate = None;
+            dir_stack.clear();
+            dir_stack.push(roots.cwd.clone());
         }
-        let base =
-            resolve_execution_base(execution, roots, stack_unknown, stack_candidate.as_deref());
+        let base = resolve_execution_base(execution, roots, stack_unknown, &dir_stack);
         let scoped_facts = cache.get(Dialect::PosixShell, &execution.scope_text);
 
         if let Some(ref here) = base {
-            if check_execution_write(execution, here, roots, &scoped_facts) {
+            if check_execution_write(execution, here, roots, &scoped_facts, false) {
                 return true;
             }
-            if check_wrapper_chdir(execution, here, roots, cache, true) {
+            if check_wrapper_chdir(execution, here, roots, cache, true, false) {
+                return true;
+            }
+        } else {
+            // Even when cwd is unknown (`cd "$UNSET"`, stack underflow, etc.),
+            // still check literal absolute/`~`/`$HOME` targets against `roots.cwd`.
+            if check_execution_write(execution, &roots.cwd, roots, &scoped_facts, true) {
+                return true;
+            }
+            if check_wrapper_chdir(execution, &roots.cwd, roots, cache, true, true) {
                 return true;
             }
         }
-        if let Some(candidate) = stack_candidate.as_deref()
+        if !stack_unknown
+            && let Some(candidate) = dir_stack.last().map(PathBuf::as_path)
             && Some(candidate) != base.as_deref()
-            && (check_execution_write(execution, candidate, roots, &scoped_facts)
-                || check_wrapper_chdir(execution, candidate, roots, cache, true))
+            && (check_execution_write(execution, candidate, roots, &scoped_facts, false)
+                || check_wrapper_chdir(execution, candidate, roots, cache, true, false))
         {
             return true;
         }
@@ -561,39 +577,54 @@ fn shell_outside_write(text: &str, roots: &WorkspaceRoots, cache: &FactsCache) -
             roots,
             base.as_deref(),
             &mut stack_unknown,
-            &mut stack_candidate,
+            &mut dir_stack,
         );
     }
 
-    // Check top-level write redirections against cwd (when no cd/pushd moved the base).
+    // Check top-level write redirections against cwd; when a command changes cwd,
+    // still check literal absolute/`~`/`$HOME` targets against `roots.cwd`.
     let changes_cwd = parsed.executions.iter().any(|e| {
         e.local
             && (["cd", "pushd", "popd"].contains(&e.program.normalized.as_str())
                 || e.cd_base != CdBase::Start)
     });
-    if !changes_cwd {
-        for target in file_effects(&parsed) {
-            if matches!(target.effect, FileEffect::CopiedFrom { .. }) {
-                if roots.is_outside(&target.path, &roots.cwd)
-                    || target
-                        .destination
-                        .as_deref()
-                        .is_some_and(|d| roots.is_outside(d, &roots.cwd))
-                {
-                    return true;
-                }
-            } else if roots.is_outside(&target.path, &roots.cwd)
-                || target
-                    .destination
-                    .as_deref()
-                    .is_some_and(|d| roots.is_outside(d, &roots.cwd))
-            {
-                return true;
-            }
+    for target in file_effects(&parsed) {
+        let is_out = |p: &str| {
+            (!changes_cwd || is_cwd_independent_target(p)) && roots.is_outside(p, &roots.cwd)
+        };
+        if is_out(&target.path) || target.destination.as_deref().is_some_and(is_out) {
+            return true;
         }
+    }
+    if has_outside_raw_write_redirect(&parsed, &roots.cwd, roots, changes_cwd) {
+        return true;
     }
 
     false
+}
+
+fn has_outside_raw_write_redirect(
+    facts: &crate::command_facts::CommandFacts,
+    here: &Path,
+    roots: &WorkspaceRoots,
+    absolute_only: bool,
+) -> bool {
+    facts.derived.write_redirects.iter().any(|wr| {
+        if wr.literal {
+            return false;
+        }
+        let target = wr.target_value.as_str();
+        let is_unquoted_tilde = wr.raw_target == "~" || wr.raw_target.starts_with("~/");
+        let is_home_or_abs = target == "$HOME"
+            || target.starts_with("$HOME/")
+            || target == "${HOME}"
+            || target.starts_with("${HOME}/")
+            || target.starts_with('/');
+        if !(is_unquoted_tilde || is_home_or_abs) {
+            return false;
+        }
+        (!absolute_only || is_cwd_independent_target(target)) && roots.is_outside(target, here)
+    })
 }
 
 fn check_execution_write(
@@ -601,26 +632,19 @@ fn check_execution_write(
     here: &Path,
     roots: &WorkspaceRoots,
     scoped_facts: &crate::command_facts::CommandFacts,
+    absolute_only: bool,
 ) -> bool {
+    let is_out =
+        |p: &str| (!absolute_only || is_cwd_independent_target(p)) && roots.is_outside(p, here);
+
     // 1. Mutating file effects (redirects + writers/movers/deleters).
     for target in file_effects(scoped_facts) {
-        if matches!(target.effect, FileEffect::CopiedFrom { .. }) {
-            if roots.is_outside(&target.path, here)
-                || target
-                    .destination
-                    .as_deref()
-                    .is_some_and(|d| roots.is_outside(d, here))
-            {
-                return true;
-            }
-        } else if roots.is_outside(&target.path, here)
-            || target
-                .destination
-                .as_deref()
-                .is_some_and(|d| roots.is_outside(d, here))
-        {
+        if is_out(&target.path) || target.destination.as_deref().is_some_and(is_out) {
             return true;
         }
+    }
+    if has_outside_raw_write_redirect(scoped_facts, here, roots, absolute_only) {
+        return true;
     }
 
     let program = execution.program.normalized.as_str();
@@ -631,7 +655,7 @@ fn check_execution_write(
         if matches!(program, "chmod" | "chown" | "chgrp") && !pos.is_empty() {
             pos.remove(0);
         }
-        if pos.iter().any(|p| roots.is_outside(p, here)) {
+        if pos.iter().any(|p| is_out(p)) {
             return true;
         }
     }
@@ -640,7 +664,7 @@ fn check_execution_write(
     if program == "git"
         && let Some((git_dir, subcmd)) = git_dash_c_subcommand(&execution.argv)
         && MUTATING_GIT_SUBCOMMANDS.contains(&subcmd)
-        && roots.is_outside(git_dir, here)
+        && is_out(git_dir)
     {
         return true;
     }
@@ -652,10 +676,7 @@ fn check_execution_write(
             .any(|code| {
                 crate::python_hazards::literal_file_accesses(code)
                     .iter()
-                    .any(|access| {
-                        (access.writes || access.changes_tree)
-                            && roots.is_outside(&access.path, here)
-                    })
+                    .any(|access| (access.writes || access.changes_tree) && is_out(&access.path))
             })
     {
         return true;
@@ -668,7 +689,7 @@ fn shell_outside_read(text: &str, roots: &WorkspaceRoots, cache: &FactsCache) ->
     let parsed = cache.get(Dialect::PosixShell, text);
 
     let mut stack_unknown = false;
-    let mut stack_candidate: Option<PathBuf> = None;
+    let mut dir_stack: Vec<PathBuf> = vec![roots.cwd.clone()];
 
     let changes_cwd = parsed.executions.iter().any(|e| {
         e.local
@@ -676,37 +697,44 @@ fn shell_outside_read(text: &str, roots: &WorkspaceRoots, cache: &FactsCache) ->
                 || e.cd_base != CdBase::Start)
     });
 
-    if !changes_cwd {
-        for redirect in &parsed.derived.redirect_targets {
-            if matches!(redirect.kind, RedirectionKind::Input)
-                && roots.is_outside(&redirect.target, &roots.cwd)
-            {
-                return true;
-            }
+    for redirect in &parsed.derived.redirect_targets {
+        if matches!(redirect.kind, RedirectionKind::Input)
+            && (!changes_cwd || is_cwd_independent_target(&redirect.target))
+            && roots.is_outside(&redirect.target, &roots.cwd)
+        {
+            return true;
         }
     }
 
     for execution in parsed.executions.iter().filter(|e| e.local) {
         if execution.cd_base == CdBase::Start {
             stack_unknown = false;
-            stack_candidate = None;
+            dir_stack.clear();
+            dir_stack.push(roots.cwd.clone());
         }
-        let base =
-            resolve_execution_base(execution, roots, stack_unknown, stack_candidate.as_deref());
+        let base = resolve_execution_base(execution, roots, stack_unknown, &dir_stack);
         let scoped_facts = cache.get(Dialect::PosixShell, &execution.scope_text);
 
         if let Some(ref here) = base {
-            if check_execution_read(execution, here, roots, &scoped_facts) {
+            if check_execution_read(execution, here, roots, &scoped_facts, false) {
                 return true;
             }
-            if check_wrapper_chdir(execution, here, roots, cache, false) {
+            if check_wrapper_chdir(execution, here, roots, cache, false, false) {
+                return true;
+            }
+        } else {
+            if check_execution_read(execution, &roots.cwd, roots, &scoped_facts, true) {
+                return true;
+            }
+            if check_wrapper_chdir(execution, &roots.cwd, roots, cache, false, true) {
                 return true;
             }
         }
-        if let Some(candidate) = stack_candidate.as_deref()
+        if !stack_unknown
+            && let Some(candidate) = dir_stack.last().map(PathBuf::as_path)
             && Some(candidate) != base.as_deref()
-            && (check_execution_read(execution, candidate, roots, &scoped_facts)
-                || check_wrapper_chdir(execution, candidate, roots, cache, false))
+            && (check_execution_read(execution, candidate, roots, &scoped_facts, false)
+                || check_wrapper_chdir(execution, candidate, roots, cache, false, false))
         {
             return true;
         }
@@ -716,7 +744,7 @@ fn shell_outside_read(text: &str, roots: &WorkspaceRoots, cache: &FactsCache) ->
             roots,
             base.as_deref(),
             &mut stack_unknown,
-            &mut stack_candidate,
+            &mut dir_stack,
         );
     }
 
@@ -728,17 +756,19 @@ fn check_execution_read(
     here: &Path,
     roots: &WorkspaceRoots,
     scoped_facts: &crate::command_facts::CommandFacts,
+    absolute_only: bool,
 ) -> bool {
+    let is_out =
+        |p: &str| (!absolute_only || is_cwd_independent_target(p)) && roots.is_outside(p, here);
+
     for redirect in &scoped_facts.derived.redirect_targets {
-        if matches!(redirect.kind, RedirectionKind::Input)
-            && roots.is_outside(&redirect.target, here)
-        {
+        if matches!(redirect.kind, RedirectionKind::Input) && is_out(&redirect.target) {
             return true;
         }
     }
     for target in file_effects(scoped_facts) {
         if let FileEffect::CopiedFrom { source } = target.effect
-            && roots.is_outside(&source, here)
+            && is_out(&source)
         {
             return true;
         }
@@ -807,12 +837,12 @@ fn check_execution_read(
             }
             find_roots.push(word.as_str());
         }
-        return find_roots.iter().any(|p| roots.is_outside(p, here));
+        return find_roots.iter().any(|p| is_out(p));
     }
 
     pos.iter().any(|word| {
         if looks_like_path_operand(word) {
-            roots.is_outside(word, here)
+            is_out(word)
         } else {
             false
         }
@@ -825,6 +855,7 @@ fn check_wrapper_chdir(
     roots: &WorkspaceRoots,
     cache: &FactsCache,
     is_write: bool,
+    absolute_only: bool,
 ) -> bool {
     let program = execution.program.normalized.as_str();
     let dir_opts: &[&str] = match program {
@@ -870,6 +901,9 @@ fn check_wrapper_chdir(
             }
         });
         if let Some((dir, next)) = dir_opt {
+            if absolute_only && target_dir.is_none() && !is_cwd_independent_target(dir) {
+                return false;
+            }
             let resolver = target_dir.as_deref().unwrap_or(here);
             target_dir = roots.resolve_dir(dir, resolver);
             i = next;
@@ -895,14 +929,36 @@ fn check_wrapper_chdir(
     for inner_exec in inner.executions.iter().filter(|e| e.local) {
         let inner_facts = cache.get(Dialect::PosixShell, &inner_exec.scope_text);
         if is_write {
-            if check_execution_write(inner_exec, &dir, roots, &inner_facts) {
+            if check_execution_write(inner_exec, &dir, roots, &inner_facts, false) {
                 return true;
             }
-        } else if check_execution_read(inner_exec, &dir, roots, &inner_facts) {
+        } else if check_execution_read(inner_exec, &dir, roots, &inner_facts, false) {
             return true;
         }
     }
     false
+}
+
+fn is_cwd_independent_target(raw: &str) -> bool {
+    let cleaned = strip_wrapping(raw);
+    let target = if let Some(uri_path) = extract_file_uri_path(cleaned) {
+        percent_decode_once(uri_path)
+    } else {
+        Cow::Borrowed(cleaned)
+    };
+    let t = target.as_ref();
+    t.starts_with('/')
+        || t == "~"
+        || t.starts_with("~/")
+        || (t.starts_with('~') && !t.starts_with("~/"))
+        || t == "$HOME"
+        || t.starts_with("$HOME/")
+        || t == "${HOME}"
+        || t.starts_with("${HOME}/")
+        || t == "$TMPDIR"
+        || t.starts_with("$TMPDIR/")
+        || t == "${TMPDIR}"
+        || t.starts_with("${TMPDIR}/")
 }
 
 fn windows_outside_write(text: &str, roots: &WorkspaceRoots) -> bool {
@@ -926,17 +982,17 @@ fn resolve_execution_base(
     execution: &Execution,
     roots: &WorkspaceRoots,
     stack_unknown: bool,
-    stack_candidate: Option<&Path>,
+    dir_stack: &[PathBuf],
 ) -> Option<PathBuf> {
     if stack_unknown {
-        return stack_candidate.map(Path::to_path_buf);
+        return None;
     }
     match &execution.cd_base {
         CdBase::Start => Some(roots.cwd.clone()),
         CdBase::Proved(path) | CdBase::Assumed(path) | CdBase::AssumedAfterChanges(path) => {
             roots.resolve_dir(path, &roots.cwd)
         }
-        CdBase::Unknown => None,
+        CdBase::Unknown => dir_stack.last().cloned(),
     }
 }
 
@@ -945,37 +1001,98 @@ fn update_cd_stack(
     roots: &WorkspaceRoots,
     base: Option<&Path>,
     stack_unknown: &mut bool,
-    stack_candidate: &mut Option<PathBuf>,
+    dir_stack: &mut Vec<PathBuf>,
 ) {
     match execution.program.normalized.as_str() {
         "pushd" => {
-            *stack_unknown = true;
-            let resolver = base.unwrap_or(&roots.cwd);
-            *stack_candidate = execution
+            let has_stack_index = execution.argv.iter().any(|w| {
+                w.starts_with('+')
+                    || (w.starts_with('-')
+                        && w.len() > 1
+                        && w[1..].bytes().all(|b| b.is_ascii_digit()))
+            });
+            if has_stack_index {
+                *stack_unknown = true;
+                return;
+            }
+            let Some(arg) = execution
                 .argv
                 .iter()
-                .filter(|w| !w.starts_with('-'))
-                .find_map(|w| roots.resolve_dir(w, resolver));
+                .find(|w| !w.starts_with('-') && !w.starts_with('+'))
+            else {
+                let len = dir_stack.len();
+                if len >= 2 {
+                    dir_stack.swap(len - 1, len - 2);
+                } else {
+                    *stack_unknown = true;
+                }
+                return;
+            };
+            let resolver = base
+                .or_else(|| dir_stack.last().map(PathBuf::as_path))
+                .unwrap_or(&roots.cwd);
+            if let Some(dir) = roots.resolve_dir(arg, resolver) {
+                if dir_stack.len() >= MAX_DIR_STACK {
+                    *stack_unknown = true;
+                    dir_stack.remove(0);
+                }
+                dir_stack.push(dir);
+            } else {
+                *stack_unknown = true;
+            }
         }
         "popd" => {
-            *stack_unknown = true;
-            *stack_candidate = None;
+            let has_stack_index = execution.argv.iter().any(|w| {
+                w.starts_with('+')
+                    || (w.starts_with('-')
+                        && w.len() > 1
+                        && w[1..].bytes().all(|b| b.is_ascii_digit()))
+            });
+            if has_stack_index || dir_stack.len() <= 1 {
+                *stack_unknown = true;
+                return;
+            }
+            dir_stack.pop();
         }
         "cd" => {
-            let resolver = stack_candidate.as_deref().or(base).unwrap_or(&roots.cwd);
-            let candidate = execution
+            let resolver = base
+                .or_else(|| dir_stack.last().map(PathBuf::as_path))
+                .unwrap_or(&roots.cwd);
+            let Some(arg) = execution
                 .argv
                 .iter()
-                .filter(|w| !w.starts_with('-'))
-                .find_map(|w| roots.resolve_dir(w, resolver));
-            if execution
-                .argv
-                .iter()
-                .any(|w| w.starts_with('/') && !w.contains('$'))
-            {
-                *stack_unknown = false;
+                .find(|w| w.as_str() != "--" && (w.as_str() == "-" || !w.starts_with('-')))
+            else {
+                if let Some(home) = roots.home.as_ref().or(roots.home_canonical.as_ref()) {
+                    *stack_unknown = false;
+                    if let Some(top) = dir_stack.last_mut() {
+                        *top = home.clone();
+                    } else {
+                        dir_stack.push(home.clone());
+                    }
+                } else {
+                    *stack_unknown = true;
+                }
+                return;
+            };
+            if arg == "-" {
+                *stack_unknown = true;
+                return;
             }
-            *stack_candidate = candidate;
+            if let Some(candidate) = roots.resolve_dir(arg, resolver) {
+                let is_literal_abs = (arg.starts_with('/') || arg == "~" || arg.starts_with("~/"))
+                    && !arg.contains('$');
+                if is_literal_abs {
+                    *stack_unknown = false;
+                }
+                if let Some(top) = dir_stack.last_mut() {
+                    *top = candidate;
+                } else {
+                    dir_stack.push(candidate);
+                }
+            } else {
+                *stack_unknown = true;
+            }
         }
         _ => {}
     }
@@ -1208,11 +1325,16 @@ fn discover_git_roots(
         }
         let dot_git = dir.join(".git");
         if dot_git.is_dir() {
-            push_unique_root(roots, normalize_with_existing_ancestor(dir));
+            if let Some(root) = normalize_checked(dir) {
+                push_unique_root(roots, root);
+            }
             break;
         }
         if dot_git.is_file() {
-            push_unique_root(roots, normalize_with_existing_ancestor(dir));
+            let Some(dir_norm) = normalize_checked(dir) else {
+                break;
+            };
+            push_unique_root(roots, dir_norm);
             if let Some(raw) = read_bounded_text(&dot_git)
                 && let Some(gitdir_raw) = raw.lines().find_map(|line| {
                     line.trim()
@@ -1220,19 +1342,47 @@ fn discover_git_roots(
                         .map(|rest| rest.trim().to_string())
                 })
             {
-                let gitdir_path = resolve_rel(dir, Path::new(&gitdir_raw));
+                let Some(gitdir_path) = resolve_rel_checked(dir, Path::new(&gitdir_raw)) else {
+                    break;
+                };
+                if !is_safe_workspace_root(&gitdir_path, home, home_canonical) {
+                    break;
+                }
+                // Verify bidirectional worktree linkage (`gitdir_path/gitdir` -> `dir/.git`)
+                // before trusting `gitdir_path`, `commondir`, or sibling worktrees.
+                let Some(dir_dot_git) = normalize_checked(&dot_git) else {
+                    break;
+                };
+                let backlink_file = gitdir_path.join("gitdir");
+                let backlink_ok = backlink_file.is_file()
+                    && read_bounded_text(&backlink_file)
+                        .and_then(|back_raw| {
+                            resolve_rel_checked(&gitdir_path, Path::new(back_raw.trim()))
+                        })
+                        .is_some_and(|resolved| resolved == dir_dot_git);
+                if !backlink_ok {
+                    break;
+                }
                 push_unique_root(roots, gitdir_path.clone());
                 let commondir_file = gitdir_path.join("commondir");
                 if commondir_file.is_file()
                     && let Some(common_raw) = read_bounded_text(&commondir_file)
                 {
-                    let common_dir = resolve_rel(&gitdir_path, Path::new(common_raw.trim()));
+                    let Some(common_dir) =
+                        resolve_rel_checked(&gitdir_path, Path::new(common_raw.trim()))
+                    else {
+                        break;
+                    };
+                    if !is_safe_workspace_root(&common_dir, home, home_canonical) {
+                        break;
+                    }
                     push_unique_root(roots, common_dir.clone());
                     if common_dir.file_name().and_then(|n| n.to_str()) == Some(".git")
                         && let Some(main_repo) = common_dir.parent()
-                        && is_safe_workspace_root(main_repo, home, home_canonical)
+                        && let Some(main_repo_norm) = normalize_checked(main_repo)
+                        && is_safe_workspace_root(&main_repo_norm, home, home_canonical)
                     {
-                        push_unique_root(roots, normalize_with_existing_ancestor(main_repo));
+                        push_unique_root(roots, main_repo_norm);
                     }
                     let worktrees_dir = common_dir.join("worktrees");
                     if let Ok(entries) = std::fs::read_dir(&worktrees_dir) {
@@ -1241,16 +1391,17 @@ fn discover_git_roots(
                             if wt_gitdir.is_file()
                                 && let Some(wt_raw) = read_bounded_text(&wt_gitdir)
                             {
-                                let wt_dot_git =
-                                    resolve_rel(&entry.path(), Path::new(wt_raw.trim()));
+                                let Some(wt_dot_git) =
+                                    resolve_rel_checked(&entry.path(), Path::new(wt_raw.trim()))
+                                else {
+                                    continue;
+                                };
                                 if wt_dot_git.file_name().and_then(|n| n.to_str()) == Some(".git")
                                     && let Some(wt_root) = wt_dot_git.parent()
-                                    && is_safe_workspace_root(wt_root, home, home_canonical)
+                                    && let Some(wt_root_norm) = normalize_checked(wt_root)
+                                    && is_safe_workspace_root(&wt_root_norm, home, home_canonical)
                                 {
-                                    push_unique_root(
-                                        roots,
-                                        normalize_with_existing_ancestor(wt_root),
-                                    );
+                                    push_unique_root(roots, wt_root_norm);
                                 }
                             }
                         }
@@ -1287,13 +1438,42 @@ fn read_bounded_text(path: &Path) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-fn resolve_rel(base: &Path, target: &Path) -> PathBuf {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedAncestor {
+    Resolved(PathBuf),
+    NotFound,
+    Unresolved,
+}
+
+fn push_safe_env_dir(
+    out: &mut Vec<PathBuf>,
+    raw: &Path,
+    home: Option<&Path>,
+    home_canonical: Option<&Path>,
+) {
+    let lex = lexical_normalize(raw);
+    if !is_safe_workspace_root(&lex, home, home_canonical) {
+        return;
+    }
+    match resolve_existing_ancestor(&lex) {
+        ResolvedAncestor::Resolved(canon) => {
+            if is_safe_workspace_root(&canon, home, home_canonical) {
+                push_unique_root(out, lex);
+                push_unique_root(out, canon);
+            }
+        }
+        ResolvedAncestor::NotFound => push_unique_root(out, lex),
+        ResolvedAncestor::Unresolved => {}
+    }
+}
+
+fn resolve_rel_checked(base: &Path, target: &Path) -> Option<PathBuf> {
     let joined = if target.is_absolute() {
         target.to_path_buf()
     } else {
         base.join(target)
     };
-    normalize_with_existing_ancestor(&joined)
+    normalize_checked(&joined)
 }
 
 fn push_unique_root(roots: &mut Vec<PathBuf>, root: PathBuf) {
@@ -1302,46 +1482,72 @@ fn push_unique_root(roots: &mut Vec<PathBuf>, root: PathBuf) {
     }
 }
 
-fn normalize_with_existing_ancestor(path: &Path) -> PathBuf {
+fn normalize_checked(path: &Path) -> Option<PathBuf> {
     let lex = lexical_normalize(path);
-    resolve_existing_ancestor(&lex).unwrap_or(lex)
+    match resolve_existing_ancestor(&lex) {
+        ResolvedAncestor::Resolved(canon) => Some(canon),
+        ResolvedAncestor::NotFound => Some(lex),
+        ResolvedAncestor::Unresolved => None,
+    }
 }
 
-fn resolve_existing_ancestor(lexical: &Path) -> Option<PathBuf> {
+fn normalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    let lex = lexical_normalize(path);
+    match resolve_existing_ancestor(&lex) {
+        ResolvedAncestor::Resolved(canon) => canon,
+        ResolvedAncestor::NotFound | ResolvedAncestor::Unresolved => lex,
+    }
+}
+
+fn resolve_existing_ancestor(lexical: &Path) -> ResolvedAncestor {
     const MAX_SYMLINK_HOPS: usize = 16;
     let mut path = lexical.to_path_buf();
     'hop: for _ in 0..MAX_SYMLINK_HOPS {
         let mut tail: Vec<std::ffi::OsString> = Vec::new();
         let mut current: &Path = &path;
         loop {
-            if let Ok(meta) = std::fs::symlink_metadata(current) {
-                if meta.file_type().is_symlink() {
-                    let target = std::fs::read_link(current).ok()?;
-                    let parent = current.parent().unwrap_or_else(|| Path::new("/"));
-                    let mut next = if target.is_absolute() {
-                        target
-                    } else {
-                        parent.join(target)
+            match std::fs::symlink_metadata(current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        let Ok(target) = std::fs::read_link(current) else {
+                            return ResolvedAncestor::Unresolved;
+                        };
+                        let parent = current.parent().unwrap_or_else(|| Path::new("/"));
+                        let mut next = if target.is_absolute() {
+                            target
+                        } else {
+                            parent.join(target)
+                        };
+                        for comp in tail.into_iter().rev() {
+                            next.push(comp);
+                        }
+                        path = lexical_normalize(&next);
+                        continue 'hop;
+                    }
+                    let Ok(mut canon) = current.canonicalize() else {
+                        return ResolvedAncestor::Unresolved;
                     };
                     for comp in tail.into_iter().rev() {
-                        next.push(comp);
+                        canon.push(comp);
                     }
-                    path = lexical_normalize(&next);
-                    continue 'hop;
+                    return ResolvedAncestor::Resolved(lexical_normalize(&canon));
                 }
-                let mut canon = current.canonicalize().ok()?;
-                for comp in tail.into_iter().rev() {
-                    canon.push(comp);
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let mut comps = current.components();
+                    let Some(last) = comps.next_back() else {
+                        return ResolvedAncestor::NotFound;
+                    };
+                    tail.push(last.as_os_str().to_os_string());
+                    let Some(parent) = current.parent() else {
+                        return ResolvedAncestor::NotFound;
+                    };
+                    current = parent;
                 }
-                return Some(lexical_normalize(&canon));
+                Err(_) => return ResolvedAncestor::Unresolved,
             }
-            let mut comps = current.components();
-            let last = comps.next_back()?;
-            tail.push(last.as_os_str().to_os_string());
-            current = current.parent()?;
         }
     }
-    Some(path)
+    ResolvedAncestor::Unresolved
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -1475,5 +1681,292 @@ mod tests {
         let sibling_file = temp.path().join("other-repo/src/lib.rs");
         assert!(!roots.is_outside(&main_file.to_string_lossy(), &wt_canon));
         assert!(roots.is_outside(&sibling_file.to_string_lossy(), &wt_canon));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_hop_cap_cycles_and_dangling_targets_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let ws_canon = ws.canonicalize().unwrap();
+        let outside_canon = outside.canonicalize().unwrap();
+
+        // 17-hop symlink chain ending inside workspace still exceeds cap -> Unresolved -> fail closed.
+        let final_inside = ws_canon.join("real.txt");
+        std::fs::write(&final_inside, "ok").unwrap();
+        let mut prev = final_inside.clone();
+        for i in 0..17 {
+            let link = ws_canon.join(format!("hop_{i}"));
+            std::os::unix::fs::symlink(&prev, &link).unwrap();
+            prev = link;
+        }
+        assert_eq!(
+            resolve_existing_ancestor(&prev),
+            ResolvedAncestor::Unresolved
+        );
+
+        // ELOOP cycle: a -> b, b -> a, and self_loop -> self_loop.
+        let cyc_a = ws_canon.join("cyc_a");
+        let cyc_b = ws_canon.join("cyc_b");
+        std::os::unix::fs::symlink(&cyc_b, &cyc_a).unwrap();
+        std::os::unix::fs::symlink(&cyc_a, &cyc_b).unwrap();
+        assert_eq!(
+            resolve_existing_ancestor(&cyc_a),
+            ResolvedAncestor::Unresolved
+        );
+        assert_eq!(
+            resolve_existing_ancestor(&cyc_a.join("child.txt")),
+            ResolvedAncestor::Unresolved
+        );
+
+        let self_loop = ws_canon.join("self_loop");
+        std::os::unix::fs::symlink(&self_loop, &self_loop).unwrap();
+        assert_eq!(
+            resolve_existing_ancestor(&self_loop),
+            ResolvedAncestor::Unresolved
+        );
+
+        // Dangling symlinks: inside-pointing allowed, outside-pointing flagged.
+        let dangling_in = ws_canon.join("dangling_in");
+        std::os::unix::fs::symlink(ws_canon.join("future/inside.txt"), &dangling_in).unwrap();
+        let dangling_out = ws_canon.join("dangling_out");
+        std::os::unix::fs::symlink(outside_canon.join("future/escape.txt"), &dangling_out).unwrap();
+        let outside_dangling = outside_canon.join("dangling_outside");
+        std::os::unix::fs::symlink(ws_canon.join("ok.txt"), &outside_dangling).unwrap();
+
+        let mut roots = WorkspaceRoots::from_context(&ws_canon, None);
+        roots.temp_dirs.clear();
+        assert!(roots.is_outside(&prev.to_string_lossy(), &ws_canon));
+        assert!(roots.is_outside(&cyc_a.to_string_lossy(), &ws_canon));
+        assert!(roots.is_outside(&cyc_a.join("child.txt").to_string_lossy(), &ws_canon));
+        assert!(roots.is_outside(&self_loop.to_string_lossy(), &ws_canon));
+        assert!(!roots.is_outside(&dangling_in.to_string_lossy(), &ws_canon));
+        assert!(roots.is_outside(&dangling_out.to_string_lossy(), &ws_canon));
+        assert!(roots.is_outside(&outside_dangling.to_string_lossy(), &ws_canon));
+
+        // Unresolved directory entries are skipped during git root discovery.
+        let mut discovered = Vec::new();
+        discover_git_roots(&cyc_a, None, None, &mut discovered);
+        assert!(
+            discovered.is_empty(),
+            "expected empty roots for cycle dir, got {discovered:?}"
+        );
+    }
+
+    #[test]
+    fn malicious_git_links_commondir_and_env_dirs_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let ssh_dir = home.join(".ssh");
+        let repo = home.join("work/evil-repo");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let home_canon = home.canonicalize().unwrap();
+        let ssh_canon = ssh_dir.canonicalize().unwrap();
+        let repo_canon = repo.canonicalize().unwrap();
+
+        // `.git` -> `~/.ssh` (no backlink).
+        std::fs::write(
+            repo_canon.join(".git"),
+            format!("gitdir: {}\n", ssh_canon.display()),
+        )
+        .unwrap();
+        let mut roots = Vec::new();
+        discover_git_roots(
+            &repo_canon,
+            Some(&home_canon),
+            Some(&home_canon),
+            &mut roots,
+        );
+        assert!(
+            !roots.contains(&ssh_canon),
+            "must not trust ~/.ssh: {roots:?}"
+        );
+
+        // `.git` -> `/`.
+        std::fs::write(repo_canon.join(".git"), "gitdir: /\n").unwrap();
+        let mut roots_slash = Vec::new();
+        discover_git_roots(
+            &repo_canon,
+            Some(&home_canon),
+            Some(&home_canon),
+            &mut roots_slash,
+        );
+        assert!(
+            !roots_slash.contains(&PathBuf::from("/")),
+            "must not trust /: {roots_slash:?}"
+        );
+
+        // Worktree with valid backlink whose `commondir` escapes to `../../../..` (above HOME and /).
+        let wt_meta = repo_canon.join("fake-meta");
+        std::fs::create_dir_all(&wt_meta).unwrap();
+        std::fs::write(
+            wt_meta.join("gitdir"),
+            format!("{}\n", repo_canon.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(wt_meta.join("commondir"), "../../../../../../../..\n").unwrap();
+        std::fs::write(
+            repo_canon.join(".git"),
+            format!("gitdir: {}\n", wt_meta.display()),
+        )
+        .unwrap();
+        let mut roots_wt = Vec::new();
+        discover_git_roots(
+            &repo_canon,
+            Some(&home_canon),
+            Some(&home_canon),
+            &mut roots_wt,
+        );
+        assert!(
+            !roots_wt.contains(&PathBuf::from("/")),
+            "must not trust escaping commondir /: {roots_wt:?}"
+        );
+        assert!(
+            !roots_wt.contains(&home_canon),
+            "must not trust HOME from escaping commondir: {roots_wt:?}"
+        );
+
+        // `push_safe_env_dir` refuses `/`, `home`, and strict ancestors of `home`.
+        let mut env_dirs = Vec::new();
+        push_safe_env_dir(
+            &mut env_dirs,
+            Path::new("/"),
+            Some(&home_canon),
+            Some(&home_canon),
+        );
+        push_safe_env_dir(
+            &mut env_dirs,
+            &home_canon,
+            Some(&home_canon),
+            Some(&home_canon),
+        );
+        if let Some(parent) = home_canon.parent() {
+            push_safe_env_dir(&mut env_dirs, parent, Some(&home_canon), Some(&home_canon));
+        }
+        assert!(
+            env_dirs.is_empty(),
+            "unsafe env dirs accepted: {env_dirs:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_to_root = temp.path().join("tmp-link-to-root");
+            std::os::unix::fs::symlink("/", &link_to_root).unwrap();
+            push_safe_env_dir(
+                &mut env_dirs,
+                &link_to_root,
+                Some(&home_canon),
+                Some(&home_canon),
+            );
+            assert!(
+                env_dirs.is_empty(),
+                "symlink env dir targeting / must be rejected: {env_dirs:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn property_symlink_and_traversal_invariants_fail_closed() {
+        const SEED: u64 = 0x5EED_B1A5_C0DE_0001;
+        let mut state = SEED;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path().join("ws");
+        let outside = temp.path().join("outside");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let ws_canon = ws.canonicalize().unwrap();
+        let outside_canon = outside.canonicalize().unwrap();
+        let home_canon = home.canonicalize().unwrap();
+
+        let mut roots = WorkspaceRoots::from_context(&ws_canon, None);
+        roots.temp_dirs.clear();
+        roots.cache_dirs.clear();
+        roots.home = Some(home_canon.clone());
+        roots.home_canonical = Some(home_canon.clone());
+
+        for trial in 0..64u64 {
+            let trial_dir = ws_canon.join(format!("t{trial}"));
+            std::fs::create_dir_all(&trial_dir).unwrap();
+            let hops = (next_u64() % 20) as usize + 1;
+            let escape = (next_u64() & 1) == 1;
+            let make_cycle = (next_u64() % 5) == 0;
+
+            if make_cycle {
+                let a = trial_dir.join("a");
+                let b = trial_dir.join("b");
+                std::os::unix::fs::symlink(&b, &a).unwrap();
+                std::os::unix::fs::symlink(&a, &b).unwrap();
+                assert!(
+                    roots.is_outside(&a.to_string_lossy(), &ws_canon),
+                    "seed={SEED:#x} trial={trial}: cycle failed open"
+                );
+                continue;
+            }
+
+            let target = if escape {
+                outside_canon.join(format!("f{trial}.txt"))
+            } else {
+                ws_canon.join(format!("sub/f{trial}.txt"))
+            };
+            let mut prev = target;
+            for h in 0..hops {
+                let link = trial_dir.join(format!("h{h}"));
+                std::os::unix::fs::symlink(&prev, &link).unwrap();
+                prev = link;
+            }
+            let got = roots.is_outside(&prev.to_string_lossy(), &ws_canon);
+            if hops >= 16 || escape {
+                assert!(
+                    got,
+                    "seed={SEED:#x} trial={trial} hops={hops} escape={escape}: expected fail-closed outside"
+                );
+            } else {
+                assert!(
+                    !got,
+                    "seed={SEED:#x} trial={trial} hops={hops} escape={escape}: expected allowed inside"
+                );
+            }
+
+            // Traversal invariant: `..` escaping workspace must never be allowed.
+            let depth = (next_u64() % 3) as usize + 2;
+            let rel_escape = format!("{}outside/p{trial}", "../".repeat(depth));
+            assert!(
+                roots.is_outside(&rel_escape, &trial_dir),
+                "seed={SEED:#x} trial={trial} rel={rel_escape}: traversal failed open"
+            );
+
+            // Root safety invariant: `/`, home, and strict ancestors of home are always rejected.
+            assert!(!is_safe_workspace_root(
+                Path::new("/"),
+                Some(&home_canon),
+                Some(&home_canon)
+            ));
+            assert!(!is_safe_workspace_root(
+                &home_canon,
+                Some(&home_canon),
+                Some(&home_canon)
+            ));
+            if let Some(anc) = home_canon.parent() {
+                assert!(!is_safe_workspace_root(
+                    anc,
+                    Some(&home_canon),
+                    Some(&home_canon)
+                ));
+            }
+        }
     }
 }

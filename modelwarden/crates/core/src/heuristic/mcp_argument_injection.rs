@@ -335,24 +335,13 @@ fn is_metadata_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn ipv6_embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    let s = v6.segments();
-    // 6to4 (2002::/16): embedded IPv4 sits in segments 1 and 2.
-    if s[0] == 0x2002 {
-        let [a, b] = s[1].to_be_bytes();
-        let [c, d] = s[2].to_be_bytes();
-        return Some(Ipv4Addr::new(a, b, c, d));
+    if let std::net::IpAddr::V4(v4) = crate::egress::canonicalize_ip(std::net::IpAddr::V6(v6)) {
+        return Some(v4);
     }
-    // IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d),
-    // RFC 2765 SIIT IPv4-translated (::ffff:0:a.b.c.d),
-    // NAT64 well-known prefix (64:ff9b::a.b.c.d), or RFC 8215 local-use NAT64
-    // prefix (64:ff9b:1::a.b.c.d).
-    if (s[0..5] == [0, 0, 0, 0, 0] && (s[5] == 0xffff || s[5] == 0))
-        || (s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0)
-        || (s[0] == 0x0064
-            && s[1] == 0xff9b
-            && (s[2] == 0 || s[2] == 0x0001)
-            && s[3..6] == [0, 0, 0])
-    {
+    // RFC 2765 SIIT IPv4-translated (::ffff:0:a.b.c.d) is not folded by
+    // `egress::canonicalize_ip`.
+    let s = v6.segments();
+    if s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
         let [a, b] = s[6].to_be_bytes();
         let [c, d] = s[7].to_be_bytes();
         Some(Ipv4Addr::new(a, b, c, d))
@@ -570,7 +559,7 @@ fn classify_ssrf_host(
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if matches!(lower.as_str(), "metadata.google.internal" | "metadata.goog") {
+    if crate::egress::is_imds_hostname(&lower) {
         return Some(SsrfHitKind::CloudMetadata);
     }
     let no_zone = lower.split('%').next().unwrap_or(&lower);
@@ -1639,6 +1628,7 @@ fn inspect_mcp_arguments_detailed(
         &mut hard_block,
     );
     if let Some(field_path) = truncated_at {
+        hard_block = true;
         hits.push(McpArgInjectionHit {
             field_path,
             rule_id: "mcp_arg_structure_limit_exceeded",
@@ -1723,6 +1713,12 @@ mod tests {
             json!({"url": "http://[::a9fe:a9fe]/latest/meta-data/"}),
             json!({"url": "http://[64:ff9b::169.254.169.254]/latest/meta-data/"}),
             json!({"url": "http://[64:ff9b:1::169.254.169.254]/latest/meta-data/"}),
+            json!({"url": "http://[64:ff9b:1:cafe::169.254.169.254]/latest/meta-data/"}),
+            // Teredo embedding bitwise-inverted 169.254.169.254 (0x56015601)
+            json!({"url": "http://[2001:0000:4136:e378:8000:63bf:5601:5601]/latest/meta-data/"}),
+            // AWS/Azure IMDS hostnames from egress::is_imds_hostname
+            json!({"url": "http://instance-data.ec2.internal/latest/meta-data/"}),
+            json!({"url": "http://metadata.azure.internal/metadata/instance"}),
             // WHATWG/IDNA Unicode dots and fullwidth ASCII digits
             json!({"url": "http://169\u{3002}254\u{3002}169\u{3002}254/latest/meta-data/"}),
             json!({"url": "http://\u{FF11}\u{FF16}\u{FF19}\u{FF0E}\u{FF12}\u{FF15}\u{FF14}\u{FF0E}\u{FF11}\u{FF16}\u{FF19}\u{FF0E}\u{FF12}\u{FF15}\u{FF14}/latest/meta-data/"}),
@@ -1739,6 +1735,20 @@ mod tests {
                 "expected SSRF hit for {payload}, got {hits:?}"
             );
         }
+
+        // Truncated MCP arguments must fail closed as hard_block = true.
+        let mut padded = serde_json::Map::new();
+        for idx in 0..=MAX_MCP_ARG_NODES {
+            padded.insert(format!("k{idx}"), json!("ok"));
+        }
+        let (trunc_hits, trunc_hard_block) =
+            inspect_mcp_arguments_detailed(&Value::Object(padded), None);
+        assert!(
+            trunc_hits
+                .iter()
+                .any(|h| h.rule_id == "mcp_arg_structure_limit_exceeded")
+        );
+        assert!(trunc_hard_block);
 
         // Obfuscated inet_aton / IPv6-embedded / IDNA-fullwidth loopback SSRF
         // (never canonical ASCII 127.0.0.1 / [::1])

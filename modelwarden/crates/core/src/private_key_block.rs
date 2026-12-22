@@ -39,11 +39,13 @@ pub enum PemMaskStyle {
 }
 
 static BEGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----").expect("static pem begin regex")
+    Regex::new(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----")
+        .expect("static pem begin regex")
 });
 
 static END_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----").expect("static pem end regex")
+    Regex::new(r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----")
+        .expect("static pem end regex")
 });
 
 static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -53,18 +55,15 @@ static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static pem header regex")
 });
 
-/// How many backslashes directly precede `index`.
-fn backslashes_before(bytes: &[u8], index: usize) -> usize {
-    bytes[..index]
-        .iter()
-        .rev()
-        .take_while(|b| **b == b'\\')
-        .count()
+#[inline]
+fn has_private_key_marker(text: &str) -> bool {
+    text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY BLOCK-----")
 }
 
 /// Match a raw (`\r?\n`) or JSON-escaped (`(?:\\r)?\\n`) line break starting
-/// at `pos` (after optional horizontal whitespace). Returns `(break_start,
-/// break_end, is_escaped)` if a break begins at `pos`.
+/// at `pos` (after optional horizontal whitespace; `pos` always immediately
+/// follows a `BEGIN ...-----` marker so zero backslashes precede it). Returns
+/// `(break_start, break_end, is_escaped)` if a break begins at `pos`.
 fn parse_line_break_at(text: &str, pos: usize) -> Option<(usize, usize, bool)> {
     let bytes = text.as_bytes();
     let mut i = pos;
@@ -88,7 +87,7 @@ fn parse_line_break_at(text: &str, pos: usize) -> Option<(usize, usize, bool)> {
         }
         return Some((pos, end, false));
     }
-    if bytes[i] == b'\\' && backslashes_before(bytes, i).is_multiple_of(2) {
+    if bytes[i] == b'\\' {
         if bytes.get(i + 1..i + 4) == Some(b"r\\n") {
             let mut end = i + 4;
             while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
@@ -113,6 +112,7 @@ fn parse_line_break_at(text: &str, pos: usize) -> Option<(usize, usize, bool)> {
 fn next_pem_line(text: &str, pos: usize) -> (usize, usize, usize, bool, bool) {
     let bytes = text.as_bytes();
     let mut i = pos;
+    let mut backslashes = 0usize;
     while i < bytes.len() {
         if matches!(bytes[i], b'\r' | b'\n') {
             let break_end = if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
@@ -122,13 +122,18 @@ fn next_pem_line(text: &str, pos: usize) -> (usize, usize, usize, bool, bool) {
             };
             return (pos, i, break_end, true, false);
         }
-        if bytes[i] == b'\\' && backslashes_before(bytes, i).is_multiple_of(2) {
-            if bytes.get(i + 1..i + 4) == Some(b"r\\n") {
-                return (pos, i, i + 4, true, true);
+        if bytes[i] == b'\\' {
+            if backslashes.is_multiple_of(2) {
+                if bytes.get(i + 1..i + 4) == Some(b"r\\n") {
+                    return (pos, i, i + 4, true, true);
+                }
+                if bytes.get(i + 1) == Some(&b'n') {
+                    return (pos, i, i + 2, true, true);
+                }
             }
-            if bytes.get(i + 1) == Some(&b'n') {
-                return (pos, i, i + 2, true, true);
-            }
+            backslashes += 1;
+        } else {
+            backslashes = 0;
         }
         i += 1;
     }
@@ -610,7 +615,7 @@ fn format_placeholder(style: PemMaskStyle, rep: &PemReplacement) -> String {
 /// partial/mixed blocks) without ever swallowing non-PEM commands, paths, or
 /// prompt injections.
 pub(crate) fn mask_private_key_blocks(text: &str, style: PemMaskStyle) -> String {
-    if !text.contains("PRIVATE KEY-----") {
+    if !has_private_key_marker(text) {
         return text.to_owned();
     }
     let mut replacements: Vec<PemReplacement> = Vec::new();
@@ -647,7 +652,7 @@ pub(crate) fn mask_private_key_blocks(text: &str, style: PemMaskStyle) -> String
 /// - For bare `BEGIN` headers or mixed fake PEM blocks, the `BEGIN` header
 ///   span PLUS each valid PEM body run (never swallowing non-PEM commands).
 pub(crate) fn find_pem_spans(text: &str) -> Vec<(usize, usize)> {
-    if !text.contains("PRIVATE KEY-----") {
+    if !has_private_key_marker(text) {
         return Vec::new();
     }
     let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -721,6 +726,40 @@ mod tests {
                 "fake PEM zero-leak swallowed {payload:?}: {masked_zero}"
             );
         }
+    }
+
+    #[test]
+    fn pgp_private_key_blocks_are_masked_and_spanned() {
+        let dash = "-----";
+        let pgp = format!(
+            "{dash}BEGIN PGP PRIVATE KEY BLOCK{dash}\nlQdGBGRkYWtaBBACx9y3\nAT8wggE7AgEAAkEAq7BFUpkGp3XQ\n{dash}END PGP PRIVATE KEY BLOCK{dash}"
+        );
+        assert_eq!(
+            mask_private_key_blocks(&pgp, PemMaskStyle::TypedJudge),
+            "<redacted:pem-block lines=2>"
+        );
+        assert_eq!(
+            mask_private_key_blocks(&pgp, PemMaskStyle::ZeroLeak),
+            "<redacted>"
+        );
+        assert_eq!(find_pem_spans(&pgp), vec![(0, pgp.len())]);
+    }
+
+    #[test]
+    fn next_pem_line_tracks_long_backslash_runs_linearly() {
+        let even_bs = "\\".repeat(4000);
+        let (s, e, next, has_break, escaped) = next_pem_line(&format!("{even_bs}\\nnext"), 0);
+        assert_eq!(
+            (s, e, next, has_break, escaped),
+            (0, 4000, 4002, true, true)
+        );
+
+        let odd_bs = "\\".repeat(4001);
+        let (s, e, next, has_break, escaped) = next_pem_line(&format!("{odd_bs}\\nnext"), 0);
+        assert_eq!(
+            (s, e, next, has_break, escaped),
+            (0, 4007, 4007, false, false)
+        );
     }
 
     #[test]

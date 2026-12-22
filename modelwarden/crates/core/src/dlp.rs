@@ -113,12 +113,12 @@ const EXTRA_SECRET_RULES: &[(&str, &str, usize)] = &[
     ),
     (
         "aws_secret_key",
-        r#"(?i)\baws[a-z0-9_-]{0,24}(?:secret|access|key)[a-z0-9_-]{0,16}["']?[ \t]*[=:][ \t]*['"]([A-Za-z0-9/+=]{40})['"]"#,
+        r#"(?i)\baws[a-z0-9_-]{0,24}(?:secret|access|key)[a-z0-9_-]{0,16}["']?[ \t]*[=:][ \t]*['"]?([A-Za-z0-9/+=]{40})(?:['"]|[^A-Za-z0-9/+=]|$)"#,
         1,
     ),
     (
         "password_literal_json",
-        r#"(?i)"(?:password|passwd|api[_-]?key|access[_-]?key|secret|client[_-]?secret|token|credential)"[ \t]*:[ \t]*"((?:\\[^\r\n\s]|[^"\\\r\n\s]){8,})""#,
+        r#"(?i)"(?:(?:[a-z0-9_-]*[_-])?(?:password|passwd|passphrase|api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|jwt[_-]?secret|app[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|csrf[_-]?token|reset[_-]?token|api[_-]?token|secret|credential|credentials)|token)"[ \t]*:[ \t]*"((?:\\[^\r\n\s]|[^"\\\r\n\s]){8,})""#,
         1,
     ),
     (
@@ -582,7 +582,10 @@ fn accept_match(rule_name: &str, matched: &str) -> bool {
         "aws_secret_key" => {
             !is_git_sha1_hex(matched) && !is_template_or_redacted_placeholder(matched)
         }
-        "password_literal_json" => !is_template_or_redacted_placeholder(matched),
+        "password_literal_json" => {
+            !is_template_or_redacted_placeholder(matched)
+                && !crate::secret_corpus::looks_like_path_or_url(matched)
+        }
         "url_credentials" => {
             let pass = matched.split_once(':').map_or(matched, |(_, p)| p);
             !pass.is_empty() && !is_template_or_redacted_placeholder(pass)
@@ -896,6 +899,23 @@ mod tests {
                 "zero_width_obfuscated",
                 "key sk\u{200B}-proj-abcdefghijklmnopqrstuv",
             ),
+            (
+                "paddle_api_key",
+                "PADDLE=pdl_live_apikey_0123456789abcdefghijkl",
+            ),
+            (
+                "aws_secret_unquoted",
+                "aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+            (
+                "compound_json_db_password",
+                r#"{"db_password":"supersecretpassword1"}"#,
+            ),
+            (
+                "compound_json_auth_token",
+                r#"{"auth_token":"myauthtokenvalue1234"}"#,
+            ),
+            ("pgp_private_key", "-----BEGIN PGP PRIVATE KEY BLOCK-----"),
         ];
         for (name, text) in specimens {
             let result = engine.scan_subject(text, false, &default_actions());
@@ -924,6 +944,7 @@ mod tests {
             r#"{"password":"<redacted>","api_key":"[redacted]","secret":"${API_KEY}","token":"{{TOKEN}}"}"#,
             r#"draws = "da39a3ee5e6b4b0d3255bfef95601890afd80709""#,
             r#"aws_commit = "da39a3ee5e6b4b0d3255bfef95601890afd80709""#,
+            r#"{"page_token":"cursor123456789","private_key":"/etc/ssl/private.pem"}"#,
             "sk-learn-classifier https://example.test/sk-deployment-scripts SK-PRODUCTION-CLUSTER",
         ] {
             let result = engine.scan_subject(benign, false, &default_actions());

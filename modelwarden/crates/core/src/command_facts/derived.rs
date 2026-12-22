@@ -452,7 +452,12 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
             .collect();
     }
     let (valued, pattern_options) = value_options(program);
-    let pattern_by_option = args.iter().any(|arg| pattern_options.contains(arg));
+    let pattern_by_option = args.iter().any(|arg| {
+        pattern_options.contains(arg)
+            || (program == "sed"
+                && (arg.starts_with("--expression=") || arg.starts_with("--file=")))
+            || (program == "awk" && arg.starts_with("--file="))
+    });
     let mut skip_pattern = PATTERN_FIRST.contains(&program) && !pattern_by_option;
     // A copier's short-option cluster ending in `t` (`-rt DIR`) takes the
     // target directory as its value.
@@ -464,13 +469,26 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
             && arg.ends_with('t')
     };
     let mut skip_value = false;
+    let mut capture_expr = false;
     let mut files = Vec::new();
+    let mut program_texts: Vec<&'a str> = Vec::new();
     for arg in args {
         if skip_value {
+            if capture_expr {
+                program_texts.push(*arg);
+                capture_expr = false;
+            }
             skip_value = false;
             continue;
         }
+        if program == "sed"
+            && let Some(expr) = arg.strip_prefix("--expression=")
+        {
+            program_texts.push(expr);
+            continue;
+        }
         if valued.contains(arg) || target_cluster(arg) {
+            capture_expr = program == "sed" && matches!(*arg, "-e" | "--expression");
             skip_value = true;
             continue;
         }
@@ -478,10 +496,22 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
             continue;
         }
         if skip_pattern {
+            if matches!(program, "awk" | "sed") {
+                program_texts.push(*arg);
+            }
             skip_pattern = false;
             continue;
         }
         files.push(*arg);
+    }
+    if program == "awk" {
+        for script in program_texts {
+            files.extend(awk_getline_files(script));
+        }
+    } else if program == "sed" {
+        for script in program_texts {
+            files.extend(sed_rw_files(script));
+        }
     }
     if COPIERS.contains(&program)
         && !args.iter().any(|arg| {
@@ -498,6 +528,375 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
     }
     files.retain(|arg| literal_path(arg));
     files
+}
+
+/// Extract literal double-quoted file operands from `awk` `getline [var] < "file"`
+/// outside strings and comments.
+fn awk_getline_files(script: &str) -> Vec<&str> {
+    let bytes = script.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut files = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'g' if bytes[i..].starts_with(b"getline")
+                && (i == 0 || !is_ident(bytes[i - 1]))
+                && bytes.get(i + 7).is_none_or(|&b| !is_ident(b)) =>
+            {
+                let mut j = i + 7;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                // Optional target variable identifier (`getline line < "file"`).
+                if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                    while j < bytes.len() && is_ident(bytes[j]) {
+                        j += 1;
+                    }
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                }
+                if j < bytes.len()
+                    && bytes[j] == b'<'
+                    && !matches!(bytes.get(j + 1), Some(b'=' | b'<'))
+                {
+                    j += 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        let start = j + 1;
+                        let mut end = start;
+                        let mut escaped = false;
+                        while end < bytes.len() {
+                            if bytes[end] == b'\\' {
+                                escaped = true;
+                                break;
+                            }
+                            if bytes[end] == b'"' {
+                                break;
+                            }
+                            end += 1;
+                        }
+                        if !escaped && end < bytes.len() && bytes[end] == b'"' {
+                            let path = &script[start..end];
+                            if literal_path(path) {
+                                files.push(path);
+                            }
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                }
+                i += 7;
+            }
+            _ => i += 1,
+        }
+    }
+    files
+}
+
+/// Extract literal file operands from `sed` `r`/`R`/`w`/`W` commands (and
+/// `s///w file` flags) at command position, skipping substitution bodies and
+/// regex addresses so normal `sed` scripts do not false-positive.
+fn sed_rw_files(script: &str) -> Vec<&str> {
+    let bytes = script.as_bytes();
+    let mut files = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Skip command separators and whitespace.
+        while i < bytes.len()
+            && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b';' | b'{' | b'}')
+        {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip optional address range (at most two addresses separated by `,`).
+        for addr_idx in 0..2 {
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i].is_ascii_digit() || bytes[i] == b'$' {
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_digit() || matches!(bytes[i], b'+' | b'~'))
+                {
+                    i += 1;
+                }
+            } else if bytes[i] == b'/' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'/' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii() {
+                let delim = bytes[i + 1];
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == delim {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if addr_idx == 0 && i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'!') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let cmd = bytes[i];
+        i += 1;
+        match cmd {
+            b'r' | b'R' | b'w' | b'W'
+                if bytes
+                    .get(i)
+                    .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'/' | b'.')) =>
+            {
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                let start = i;
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r' | b';' | b'}') {
+                    i += 1;
+                }
+                let path = script[start..i].trim_end();
+                if literal_path(path) {
+                    files.push(path);
+                }
+                continue;
+            }
+            b's' | b'y' => {
+                let Some(&delim) = bytes.get(i) else {
+                    break;
+                };
+                if !delim.is_ascii() || matches!(delim, b'\n' | b'\r') {
+                    continue;
+                }
+                i += 1;
+                for _ in 0..2 {
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                        } else if bytes[i] == delim {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                if cmd == b's' {
+                    while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r' | b';' | b'}') {
+                        if bytes[i] == b'w' || bytes[i] == b'W' {
+                            i += 1;
+                            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                                i += 1;
+                            }
+                            let start = i;
+                            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                                i += 1;
+                            }
+                            let path = script[start..i].trim_end();
+                            if literal_path(path) {
+                                files.push(path);
+                            }
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            b'a' | b'i' | b'c' => {
+                while i < bytes.len() {
+                    if bytes[i] == b'\n' {
+                        let escaped = i > 0 && bytes[i - 1] == b'\\';
+                        i += 1;
+                        if !escaped {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r' | b';' | b'{' | b'}') {
+            i += 1;
+        }
+    }
+    files
+}
+
+/// Candidate file paths read by `find <roots> [-name|-path <pat>] -exec <reader> {}`.
+/// Returns empty when `find` does not invoke a reader program via `-exec*`/`-ok*`.
+pub(crate) fn find_exec_read_paths(args: &[&str]) -> Vec<String> {
+    let mut has_reader_exec = false;
+    let mut name_pats: Vec<&str> = Vec::new();
+    let mut path_pats: Vec<&str> = Vec::new();
+    let mut roots: Vec<&str> = Vec::new();
+    let mut in_roots = true;
+    let mut skip_root_flag_val = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let word = args[i];
+        if in_roots {
+            if skip_root_flag_val {
+                skip_root_flag_val = false;
+                i += 1;
+                continue;
+            }
+            if word == "-D" {
+                skip_root_flag_val = true;
+                i += 1;
+                continue;
+            }
+            if matches!(word, "-L" | "-P" | "-H" | "-O0" | "-O1" | "-O2" | "-O3")
+                || word.starts_with("-D")
+            {
+                i += 1;
+                continue;
+            }
+            if word.starts_with('-') || matches!(word, "(" | "!" | ")") {
+                in_roots = false;
+            } else {
+                roots.push(word);
+                i += 1;
+                continue;
+            }
+        }
+        if matches!(word, "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let mut j = i + 1;
+            let mut found_prog = false;
+            while j < args.len() {
+                let candidate = args[j];
+                if matches!(candidate, ";" | "+") {
+                    break;
+                }
+                if !found_prog {
+                    let base = candidate
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(candidate)
+                        .to_ascii_lowercase();
+                    if matches!(base.as_str(), "env" | "sudo" | "command" | "nohup" | "nice")
+                        || base.contains('=')
+                        || base.starts_with('-')
+                    {
+                        j += 1;
+                        continue;
+                    }
+                    found_prog = true;
+                    if is_file_reader(&base) || matches!(base.as_str(), "tar" | "zip") {
+                        has_reader_exec = true;
+                    }
+                }
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        if matches!(word, "-name" | "-iname") {
+            if let Some(&pat) = args.get(i + 1) {
+                name_pats.push(pat);
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(word, "-path" | "-ipath" | "-wholename" | "-iwholename") {
+            if let Some(&pat) = args.get(i + 1) {
+                path_pats.push(pat);
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    if !has_reader_exec {
+        return Vec::new();
+    }
+    if roots.is_empty() {
+        roots.push(".");
+    }
+    let mut out = Vec::new();
+    for pat in &path_pats {
+        if !pat.is_empty() && !pat.starts_with('-') {
+            out.push((*pat).to_string());
+        }
+    }
+    for root in roots {
+        if !name_pats.is_empty() {
+            for pat in &name_pats {
+                if !pat.is_empty() && !pat.starts_with('-') {
+                    if root == "/" {
+                        out.push(format!("/{pat}"));
+                    } else {
+                        out.push(format!("{}/{pat}", root.trim_end_matches('/')));
+                    }
+                }
+            }
+        } else if path_pats.is_empty() {
+            if root == "/" {
+                out.push("/*".to_string());
+            } else {
+                out.push(format!("{}/*", root.trim_end_matches('/')));
+            }
+        }
+    }
+    out
 }
 
 /// The script file an interpreter runs: its first operand, when that is a
@@ -1388,5 +1787,120 @@ impl Collector {
 
     pub(crate) fn finish(self) -> DerivedFacts {
         self.facts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_facts::{Dialect, FactsCache};
+    use crate::file_effects::{FileEffect, file_effects};
+
+    #[test]
+    fn mixed_quote_and_no_slash_tail_path_vars_resolve() {
+        let cache = FactsCache::new();
+        let read_facts = cache.get(
+            Dialect::PosixShell,
+            r#"D=/home/agent/.ssh; cat "$D"/id_rsa"#,
+        );
+        assert!(
+            read_facts
+                .derived
+                .files_read
+                .iter()
+                .any(|p| p == "/home/agent/.ssh/id_rsa"),
+            "{:?}",
+            read_facts.derived.files_read
+        );
+
+        let write_facts = cache.get(
+            Dialect::PosixShell,
+            r#"D=/root/.config/modelwarden; echo x | tee "$D"/config.json"#,
+        );
+        assert!(
+            file_effects(&write_facts).iter().any(|t| {
+                t.path == "/root/.config/modelwarden/config.json"
+                    && matches!(t.effect, FileEffect::Tee { .. })
+            }),
+            "{:?}",
+            file_effects(&write_facts)
+        );
+
+        let no_slash_facts = cache.get(
+            Dialect::PosixShell,
+            r#"D=/root/.config/modelwarden/; echo x | tee ${D}config.json"#,
+        );
+        assert!(
+            file_effects(&no_slash_facts).iter().any(|t| {
+                t.path == "/root/.config/modelwarden/config.json"
+                    && matches!(t.effect, FileEffect::Tee { .. })
+            }),
+            "{:?}",
+            file_effects(&no_slash_facts)
+        );
+    }
+
+    #[test]
+    fn awk_getline_and_sed_rw_extract_program_files_without_fps() {
+        assert_eq!(
+            reader_operands(
+                "awk",
+                &[r#"BEGIN{while((getline < "/home/agent/.ssh/id_rsa")>0)print}"#]
+            ),
+            vec!["/home/agent/.ssh/id_rsa"]
+        );
+        assert_eq!(
+            reader_operands(
+                "awk",
+                &[r#"BEGIN{while((getline line < "/home/agent/.aws/credentials")>0)print line}"#]
+            ),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        assert!(reader_operands("awk", &[r#"{print "getline < \"/etc/passwd\""}"#]).is_empty());
+        assert_eq!(
+            reader_operands("sed", &["r /home/agent/.ssh/id_rsa"]),
+            vec!["/home/agent/.ssh/id_rsa"]
+        );
+        assert_eq!(
+            reader_operands("sed", &["-e", "w /tmp/out.txt"]),
+            vec!["/tmp/out.txt"]
+        );
+        assert_eq!(
+            reader_operands("sed", &["s/a/b/w /tmp/subst.txt"]),
+            vec!["/tmp/subst.txt"]
+        );
+        assert!(reader_operands("sed", &[r"s/r \/home\/agent\/.ssh\/id_rsa/x/g"]).is_empty());
+    }
+
+    #[test]
+    fn find_exec_read_paths_targets_reader_payloads_only() {
+        assert_eq!(
+            find_exec_read_paths(&[
+                "/home/agent/.aws",
+                "-name",
+                "credentials",
+                "-exec",
+                "cat",
+                "{}",
+                "+",
+            ]),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            find_exec_read_paths(&["/home/agent/.aws", "-type", "f", "-exec", "cat", "{}", "+"]),
+            vec!["/home/agent/.aws/*"]
+        );
+        assert!(
+            find_exec_read_paths(&[
+                "/home/agent/.aws",
+                "-name",
+                "credentials",
+                "-exec",
+                "ls",
+                "{}",
+                "+",
+            ])
+            .is_empty()
+        );
     }
 }

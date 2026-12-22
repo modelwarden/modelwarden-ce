@@ -483,6 +483,18 @@ impl DelegationRegistry {
             return None;
         }
         if s.used.len() >= 8192 {
+            if superseded {
+                if let Some(grant) = s.grants.get_mut(&c.grant_id) {
+                    grant.remaining = 0;
+                }
+                drop(s);
+                self.audit_for_call(
+                    "delegation_delivery_superseded",
+                    c.delivery_id,
+                    Some(c.grant_id),
+                    Some((target.audit_session, target.call_id)),
+                );
+            }
             return None;
         }
         let grant = s.grants.get_mut(&c.grant_id)?;
@@ -588,3 +600,112 @@ impl DelegationRegistry {
 
 #[cfg(all(test, not(windows)))]
 mod tests;
+
+#[cfg(all(test, not(windows)))]
+mod cap_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use proof::DeliveryClaims;
+
+    #[derive(Default)]
+    struct TestSink(Mutex<Vec<AuditEvent>>);
+    impl DecisionEventSink for TestSink {
+        fn record(&self, event: AuditEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn supersede_at_used_cap_revokes_grant_remaining() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("report.txt"), "ok").unwrap();
+        let scope = Scope {
+            working_directory: root.to_str().unwrap().into(),
+            tool: "Read".into(),
+            arguments: json!({"file_path": "report.txt"}),
+        };
+        let sink = Arc::new(TestSink::default());
+        let registry = DelegationRegistry::new(sink.clone());
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let issuer_id = registry
+            .enroll(
+                NewIssuer {
+                    delegate: "agent-b".into(),
+                    public_key: key.verifying_key().to_bytes(),
+                    max_grant_seconds: 86_400,
+                    max_receipt_seconds: 900,
+                },
+                100,
+            )
+            .unwrap();
+        let grant_id = registry
+            .grant(
+                NewGrant {
+                    issuer_id,
+                    client: "claude_code".into(),
+                    recipient_session: "sess-r".into(),
+                    scope: scope.clone(),
+                    expires_at: 200,
+                    uses: 2,
+                },
+                101,
+            )
+            .unwrap();
+        {
+            let mut s = registry.state.lock().unwrap();
+            for _ in 0..8192 {
+                s.used.insert(
+                    Uuid::new_v4(),
+                    DeliveryUse {
+                        grant: Uuid::new_v4(),
+                        expires_at: 200,
+                        superseded: false,
+                    },
+                );
+            }
+        }
+        let text = "delegated note";
+        let claims = DeliveryClaims {
+            issuer_id,
+            grant_id,
+            delivery_id: Uuid::new_v4(),
+            delegate: "agent-b".into(),
+            client: "claude_code".into(),
+            recipient_session: "sess-r".into(),
+            message_sha256: Sha256::digest(text.as_bytes()).into(),
+            action_sha256: call_digest(&scope.tool, &scope.arguments),
+            issued_at: 102,
+            expires_at: 195,
+        };
+        let signature = key.sign(&claims.signing_bytes()).to_bytes().to_vec();
+        let receipt = SignedDelivery { claims, signature };
+        let target = DeliveryTarget {
+            client: "claude_code",
+            recipient_session: "sess-r",
+            audit_session: "sess-r",
+            call_id: "c1",
+            working_directory: &scope.working_directory,
+            tool: &scope.tool,
+            arguments: &scope.arguments,
+        };
+        registry.supersede(&receipt, text, target, 103);
+        let remaining = registry.state.lock().unwrap().grants[&grant_id].remaining;
+        assert_eq!(remaining, 0);
+        assert!(registry.used_len_for_test() <= 8192);
+        assert!(
+            sink.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.final_action == "delegation_delivery_superseded")
+        );
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+impl DelegationRegistry {
+    fn used_len_for_test(&self) -> usize {
+        self.state.lock().unwrap().used.len()
+    }
+}

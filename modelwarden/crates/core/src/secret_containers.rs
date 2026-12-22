@@ -173,69 +173,75 @@ fn mask_bracketed(
     out
 }
 
-/// How many backslashes directly precede `index`.
-fn backslashes_before(bytes: &[u8], index: usize) -> usize {
-    bytes[..index]
-        .iter()
-        .rev()
-        .take_while(|byte| **byte == b'\\')
-        .count()
-}
-
 /// Whether `index` starts a raw line break (`\n`, `\r`) or a JSON-escaped line
 /// break (`\n`, `\r` preceded by an even number of earlier backslashes, i.e.,
 /// an unescaped `\`).
-fn is_line_break_at(bytes: &[u8], index: usize, escaped: bool) -> bool {
+fn is_line_break_with_backslashes(
+    bytes: &[u8],
+    index: usize,
+    backslashes: usize,
+    escaped: bool,
+) -> bool {
     if matches!(bytes[index], b'\n' | b'\r') {
         return true;
     }
-    if escaped
+    escaped
         && bytes[index] == b'\\'
         && matches!(bytes.get(index + 1), Some(b'n' | b'r'))
-        && backslashes_before(bytes, index).is_multiple_of(2)
-    {
-        return true;
-    }
-    false
+        && backslashes.is_multiple_of(2)
 }
 
-/// Whether the quote at `index` delimits a string. In raw text a quote
-/// preceded by an even number of backslashes does. In escaped JSON a `"`
-/// delimits when one backslash precedes it (three is a quote inside the
-/// escaped string); a `'` is never escaped by the outer layer.
-fn is_delimiter(bytes: &[u8], index: usize, escaped: bool) -> bool {
-    let backslashes = backslashes_before(bytes, index);
-    if escaped && bytes[index] == b'"' {
+/// Whether a quote byte directly preceded by `backslashes` backslashes delimits
+/// a string. In raw text a quote preceded by an even number of backslashes
+/// does. In escaped JSON a `"` delimits when one backslash precedes it (three
+/// is a quote inside the escaped string); a `'` is never escaped by the outer
+/// layer.
+fn is_delimiter_with_backslashes(quote: u8, backslashes: usize, escaped: bool) -> bool {
+    if escaped && quote == b'"' {
         backslashes % 4 == 1
     } else {
         backslashes.is_multiple_of(2)
     }
 }
 
-/// Result of scanning for a string's end: the byte offset after the closing
-/// delimiter (or line break / EOF if unclosed) and whether it actually closed.
-fn string_end(bytes: &[u8], open: usize, escaped: bool, policy: UnclosedPolicy) -> (usize, bool) {
+/// Result of scanning for a string's end: `(end_offset, closed, trailing_backslashes)`
+/// where `end_offset` is the byte offset after the closing delimiter (or line
+/// break / EOF if unclosed) and `trailing_backslashes` is the count of `\`
+/// directly preceding `end_offset`.
+fn string_end(
+    bytes: &[u8],
+    open: usize,
+    escaped: bool,
+    policy: UnclosedPolicy,
+) -> (usize, bool, usize) {
     let quote = bytes[open];
     let mut index = open + 1;
-    let mut first_line_break: Option<usize> = None;
+    let mut backslashes = 0usize;
+    let mut first_line_break: Option<(usize, usize)> = None;
     while index < bytes.len() {
-        if bytes[index] == quote && is_delimiter(bytes, index, escaped) {
-            return (index + 1, true);
+        let b = bytes[index];
+        if b == quote && is_delimiter_with_backslashes(b, backslashes, escaped) {
+            return (index + 1, true, 0);
         }
-        if first_line_break.is_none() && is_line_break_at(bytes, index, escaped) {
-            first_line_break = Some(index);
+        if first_line_break.is_none()
+            && is_line_break_with_backslashes(bytes, index, backslashes, escaped)
+        {
+            first_line_break = Some((index, backslashes));
+        }
+        if b == b'\\' {
+            backslashes += 1;
+        } else {
+            backslashes = 0;
         }
         index += 1;
     }
     match policy {
-        UnclosedPolicy::ToEndOfText => (bytes.len(), false),
-        UnclosedPolicy::SingleLine => (first_line_break.unwrap_or(bytes.len()), false),
+        UnclosedPolicy::ToEndOfText => (bytes.len(), false, backslashes),
+        UnclosedPolicy::SingleLine => {
+            let (end, end_bs) = first_line_break.unwrap_or((bytes.len(), backslashes));
+            (end, false, end_bs)
+        }
     }
-}
-
-/// Whether a string delimiter opens at `index`.
-fn opens_string(bytes: &[u8], index: usize, escaped: bool) -> bool {
-    matches!(bytes[index], b'"' | b'\'') && is_delimiter(bytes, index, escaped)
 }
 
 /// Whether an unquoted line inside an unclosed Judge container still looks like
@@ -267,17 +273,24 @@ fn is_container_continuation_line(line: &str, escaped: bool) -> bool {
     let bytes = trimmed.as_bytes();
     let mut i = 0;
     let mut in_quote: Option<u8> = None;
+    let mut backslashes = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = in_quote {
-            if b == q && is_delimiter(bytes, i, escaped) {
+            if b == q && is_delimiter_with_backslashes(b, backslashes, escaped) {
                 in_quote = None;
+            }
+            if b == b'\\' {
+                backslashes += 1;
+            } else {
+                backslashes = 0;
             }
             i += 1;
             continue;
         }
-        if matches!(b, b'"' | b'\'') && is_delimiter(bytes, i, escaped) {
+        if matches!(b, b'"' | b'\'') && is_delimiter_with_backslashes(b, backslashes, escaped) {
             in_quote = Some(b);
+            backslashes = 0;
             i += 1;
             continue;
         }
@@ -286,6 +299,11 @@ fn is_container_continuation_line(line: &str, escaped: bool) -> bool {
             || (b == b'$' && bytes.get(i + 1) == Some(&b'('))
         {
             return false;
+        }
+        if b == b'\\' {
+            backslashes += 1;
+        } else {
+            backslashes = 0;
         }
         i += 1;
     }
@@ -308,7 +326,15 @@ fn bounded_unclosed_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
         // Find end of current logical line (raw `\n`/`\r` or JSON-escaped `\n`/`\r`).
         let line_start = index;
         let mut line_end = index;
-        while line_end < bytes.len() && !is_line_break_at(bytes, line_end, escaped) {
+        let mut line_bs = 0usize;
+        while line_end < bytes.len()
+            && !is_line_break_with_backslashes(bytes, line_end, line_bs, escaped)
+        {
+            if bytes[line_end] == b'\\' {
+                line_bs += 1;
+            } else {
+                line_bs = 0;
+            }
             line_end += 1;
         }
         let line = &text[line_start..line_end];
@@ -319,17 +345,24 @@ fn bounded_unclosed_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
             let lb = line.as_bytes();
             let mut k = 0;
             let mut in_q: Option<u8> = None;
+            let mut k_bs = 0usize;
             while k < lb.len() {
                 let b = lb[k];
                 if let Some(q) = in_q {
-                    if b == q && is_delimiter(lb, k, escaped) {
+                    if b == q && is_delimiter_with_backslashes(b, k_bs, escaped) {
                         in_q = None;
+                    }
+                    if b == b'\\' {
+                        k_bs += 1;
+                    } else {
+                        k_bs = 0;
                     }
                     k += 1;
                     continue;
                 }
-                if matches!(b, b'"' | b'\'') && is_delimiter(lb, k, escaped) {
+                if matches!(b, b'"' | b'\'') && is_delimiter_with_backslashes(b, k_bs, escaped) {
                     in_q = Some(b);
+                    k_bs = 0;
                     k += 1;
                     continue;
                 }
@@ -338,6 +371,11 @@ fn bounded_unclosed_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
                     || (b == b'$' && lb.get(k + 1) == Some(&b'('))
                 {
                     return line_start + k;
+                }
+                if b == b'\\' {
+                    k_bs += 1;
+                } else {
+                    k_bs = 0;
                 }
                 k += 1;
             }
@@ -376,26 +414,34 @@ fn bounded_unclosed_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
 fn container_end(bytes: &[u8], open: usize, escaped: bool, policy: UnclosedPolicy) -> usize {
     let mut depth = 0usize;
     let mut index = open;
+    let mut backslashes = 0usize;
     while index < bytes.len() {
-        if opens_string(bytes, index, escaped) {
-            let (next, closed) = string_end(bytes, index, escaped, policy);
+        let b = bytes[index];
+        if matches!(b, b'"' | b'\'') && is_delimiter_with_backslashes(b, backslashes, escaped) {
+            let (next, closed, next_bs) = string_end(bytes, index, escaped, policy);
             if !closed && policy == UnclosedPolicy::SingleLine {
                 // An unclosed quote inside a Judge container cannot swallow
                 // later lines or later commands.
                 return next;
             }
             index = next;
+            backslashes = next_bs;
             continue;
         }
-        match bytes[index] {
-            b'[' | b'{' => depth += 1,
+        match b {
+            b'[' | b'{' => {
+                depth += 1;
+                backslashes = 0;
+            }
             b']' | b'}' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return index + 1;
                 }
+                backslashes = 0;
             }
-            _ => {}
+            b'\\' => backslashes += 1,
+            _ => backslashes = 0,
         }
         index += 1;
     }
@@ -449,13 +495,15 @@ fn mask_values(
     let mut out = String::with_capacity(container.len());
     let mut cursor = 0;
     let mut index = 0;
+    let mut backslashes = 0usize;
     while index < bytes.len() {
-        if opens_string(bytes, index, escaped) {
-            let quote = bytes[index];
+        let b = bytes[index];
+        if matches!(b, b'"' | b'\'') && is_delimiter_with_backslashes(b, backslashes, escaped) {
+            let quote = b;
             // An escaped `"` delimiter is `\"`: its backslash belongs to it.
             let delimiter_len = if escaped && quote == b'"' { 2 } else { 1 };
             let inner_start = index + 1;
-            let (close, closed) = string_end(bytes, index, escaped, policy);
+            let (close, closed, close_bs) = string_end(bytes, index, escaped, policy);
             let inner_end = if closed {
                 (close - delimiter_len).max(inner_start)
             } else {
@@ -475,29 +523,35 @@ fn mask_values(
                 cursor = inner_end;
             }
             index = close;
+            backslashes = close_bs;
             continue;
         }
-        if bytes[index] == b'\\' {
+        if b == b'\\' {
             // The backslash of an escaped delimiter: the quote is next. In
             // escaped text any other backslash escapes the *full UTF-8 scalar*
             // following it (never `index += 2`, which slices mid-codepoint on
             // multi-byte scalars like `\é` — BUG-014-01).
-            let delimiter_next =
-                bytes.get(index + 1) == Some(&b'"') && is_delimiter(bytes, index + 1, escaped);
+            let delimiter_next = bytes.get(index + 1) == Some(&b'"')
+                && is_delimiter_with_backslashes(b'"', backslashes + 1, escaped);
             // The pair is the backslash and the whole next character, which
             // can be 2 to 4 bytes: a fixed 2-byte step could land inside it,
             // and the token slice below would then panic.
-            index += if delimiter_next || !escaped {
-                1
+            if delimiter_next || !escaped {
+                index += 1;
+                backslashes += 1;
             } else {
-                1 + container[index + 1..]
-                    .chars()
-                    .next()
-                    .map_or(0, char::len_utf8)
-            };
+                let next_ch = container[index + 1..].chars().next();
+                let step = 1 + next_ch.map_or(0, char::len_utf8);
+                if next_ch == Some('\\') {
+                    backslashes += 2;
+                } else {
+                    backslashes = 0;
+                }
+                index += step;
+            }
             continue;
         }
-        if is_bare_token_byte(bytes[index]) {
+        if is_bare_token_byte(b) {
             let end = index
                 + bytes[index..]
                     .iter()
@@ -526,9 +580,11 @@ fn mask_values(
                 cursor = end;
             }
             index = end;
+            backslashes = 0;
             continue;
         }
         index += container[index..].chars().next().map_or(1, char::len_utf8);
+        backslashes = 0;
     }
     out.push_str(&container[cursor..]);
     out
@@ -541,33 +597,44 @@ fn split_yaml_lines(text: &str) -> Vec<(&str, &str, bool)> {
     let mut lines = Vec::new();
     let mut line_start = 0;
     let mut i = 0;
+    let mut backslashes = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
             lines.push((&text[line_start..i], &text[i..i + 2], false));
             i += 2;
             line_start = i;
+            backslashes = 0;
             continue;
         }
         if bytes[i] == b'\n' {
             lines.push((&text[line_start..i], &text[i..i + 1], false));
             i += 1;
             line_start = i;
+            backslashes = 0;
             continue;
         }
-        if bytes[i] == b'\\' && backslashes_before(bytes, i).is_multiple_of(2) {
-            if bytes.get(i + 1..i + 4) == Some(b"r\\n") {
-                lines.push((&text[line_start..i], &text[i..i + 4], true));
-                i += 4;
-                line_start = i;
-                continue;
+        if bytes[i] == b'\\' {
+            if backslashes.is_multiple_of(2) {
+                if bytes.get(i + 1..i + 4) == Some(b"r\\n") {
+                    lines.push((&text[line_start..i], &text[i..i + 4], true));
+                    i += 4;
+                    line_start = i;
+                    backslashes = 0;
+                    continue;
+                }
+                if bytes.get(i + 1) == Some(&b'n') {
+                    lines.push((&text[line_start..i], &text[i..i + 2], true));
+                    i += 2;
+                    line_start = i;
+                    backslashes = 0;
+                    continue;
+                }
             }
-            if bytes.get(i + 1) == Some(&b'n') {
-                lines.push((&text[line_start..i], &text[i..i + 2], true));
-                i += 2;
-                line_start = i;
-                continue;
-            }
+            backslashes += 1;
+            i += 1;
+            continue;
         }
+        backslashes = 0;
         i += 1;
     }
     if line_start < bytes.len() {
@@ -761,6 +828,38 @@ mod tests {
             // Idempotent
             assert_eq!(mask_all(&masked), masked);
         }
+    }
+
+    #[test]
+    fn long_backslash_run_splits_and_masks_linearly() {
+        // Odd and even backslash runs preceding escaped newlines and quotes must match exact parity.
+        let even_bs = "\\".repeat(4000);
+        let odd_bs = "\\".repeat(4001);
+        let yaml_even = format!("k:{even_bs}\\n- {A}");
+        let yaml_lines = split_yaml_lines(&yaml_even);
+        assert_eq!(
+            yaml_lines.len(),
+            2,
+            "even backslash run precedes escaped newline"
+        );
+        let yaml_odd = format!("k:{odd_bs}\\n- {A}");
+        let yaml_lines_odd = split_yaml_lines(&yaml_odd);
+        assert_eq!(
+            yaml_lines_odd.len(),
+            1,
+            "odd backslash run escapes the backslash"
+        );
+        let container = format!(r#"{{"api_keys":["{even_bs}","{A}"],"note":"{even_bs}"}}"#);
+        let masked = mask_all(&container);
+        assert!(!masked.contains(A), "{masked}");
+        assert!(
+            masked.contains(r#""api_keys":["<redacted>","<redacted>"]"#),
+            "{masked}"
+        );
+        assert!(
+            masked.contains(&format!(r#""note":"{even_bs}""#)),
+            "{masked}"
+        );
     }
 
     #[test]

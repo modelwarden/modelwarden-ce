@@ -1642,6 +1642,74 @@ pub fn mask_judged_arguments(arguments: &Value, redact_keys: &[String], dlp: &Dl
 
 const MAX_EMBEDDED_JSON_DEPTH: usize = 8;
 
+fn parse_embedded_json_no_dup_keys(input: &str) -> Option<Value> {
+    use serde::de::{self, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct UniqueValue(Value);
+
+    impl<'de> serde::Deserialize<'de> for UniqueValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct UniqueVisitor;
+            impl<'de> Visitor<'de> for UniqueVisitor {
+                type Value = Value;
+                fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                    formatter.write_str("JSON without duplicate object keys")
+                }
+                fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
+                    Ok(value.into())
+                }
+                fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
+                    Ok(value.into())
+                }
+                fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
+                    Ok(value.into())
+                }
+                fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+                    serde_json::Number::from_f64(value)
+                        .map(Value::Number)
+                        .ok_or_else(|| E::custom("non-finite number"))
+                }
+                fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
+                    Ok(value.into())
+                }
+                fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
+                    Ok(value.into())
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+                    Ok(Value::Null)
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Value, E> {
+                    Ok(Value::Null)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Value, A::Error> {
+                    let mut values = Vec::new();
+                    while let Some(UniqueValue(value)) = sequence.next_element()? {
+                        values.push(value);
+                    }
+                    Ok(Value::Array(values))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                    let mut values = serde_json::Map::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if values.contains_key(&key) {
+                            return Err(de::Error::custom("duplicate object key"));
+                        }
+                        let UniqueValue(value) = map.next_value()?;
+                        values.insert(key, value);
+                    }
+                    Ok(Value::Object(values))
+                }
+            }
+            deserializer.deserialize_any(UniqueVisitor).map(Self)
+        }
+    }
+
+    serde_json::from_str::<UniqueValue>(input)
+        .ok()
+        .map(|UniqueValue(value)| value)
+}
+
 fn mask_judged_arguments_inner(
     arguments: &Value,
     redact_keys: &[String],
@@ -1662,7 +1730,7 @@ fn mask_judged_arguments_inner(
             if embedded_depth < MAX_EMBEDDED_JSON_DEPTH
                 && trimmed.contains("\\u")
                 && (trimmed.starts_with('{') || trimmed.starts_with('['))
-                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                && let Some(parsed) = parse_embedded_json_no_dup_keys(trimmed)
             {
                 let masked = mask_judged_arguments_inner(
                     &parsed,
@@ -1694,76 +1762,78 @@ fn mask_judged_arguments_inner(
                 })
                 .collect(),
         ),
-        Value::Object(object) => Value::Object(
-            object
-                .iter()
-                .map(|(key, value)| {
-                    // Scrub JSON object keys so `{"sk-proj-...": "1"}` cannot
-                    // exfiltrate tokens via key names (BUG-014-05).
-                    let scrubbed_key = mask_judged_text(key, redact_keys, dlp);
-                    let explicitly_configured = redact_keys.iter().any(|configured| {
-                        matches_configured_key(key, configured)
-                            || matches_configured_key(&scrubbed_key, configured)
-                    });
-                    let secret = in_secret_container
-                        || explicitly_configured
-                        || is_built_in_judge_secret_name(key)
-                        || is_built_in_judge_secret_name(&scrubbed_key);
-                    let masked = match value {
-                        Value::String(text) if secret => {
-                            if key.eq_ignore_ascii_case("authorization")
-                                || key.eq_ignore_ascii_case("proxy-authorization")
-                            {
-                                mask_json_authorization_value(text, redact_keys, dlp)
-                            } else if explicitly_configured
-                                && !text.trim().is_empty()
-                                && !is_redaction_marker(text)
-                                && !contains_shell_expression(text, false)
-                                && !looks_like_path_or_url(text)
-                            {
-                                // Operator-configured `redact_keys` are
-                                // authoritative (review #19588) while keeping
-                                // shell operators/expressions/paths visible.
-                                Value::String(mask_scalar_preserving_ops(text))
-                            } else if let Some(scalar) = mask_judge_scalar_value(text, false, true)
-                            {
-                                Value::String(scalar)
-                            } else {
-                                // Multi-word command, multi-line payload, SQL,
-                                // prompt injection, path, URL, or shell expression:
-                                // keep structure visible while masking embedded
-                                // verified tokens/URL-credentials/embedded JSON.
-                                mask_judged_arguments_inner(
-                                    value,
-                                    redact_keys,
-                                    dlp,
-                                    embedded_depth,
-                                    false,
-                                )
-                            }
+        Value::Object(object) => {
+            let mut out = serde_json::Map::with_capacity(object.len());
+            for (key, value) in object {
+                // Scrub JSON object keys so `{"sk-proj-...": "1"}` cannot
+                // exfiltrate tokens via key names (BUG-014-05). Disambiguate
+                // collisions (`#2`, `#3`, ...) so earlier entries are never
+                // silently overwritten in the judge view.
+                let scrubbed_key = mask_judged_text(key, redact_keys, dlp);
+                let unique_key = if out.contains_key(&scrubbed_key) {
+                    let mut suffix = 2usize;
+                    loop {
+                        let candidate = format!("{scrubbed_key}#{suffix}");
+                        if !out.contains_key(&candidate) {
+                            break candidate;
                         }
-                        Value::Number(_) if secret => Value::String(MASK.into()),
-                        Value::Array(_) | Value::Object(_) if secret => {
+                        suffix += 1;
+                    }
+                } else {
+                    scrubbed_key.clone()
+                };
+                let explicitly_configured = redact_keys.iter().any(|configured| {
+                    matches_configured_key(key, configured)
+                        || matches_configured_key(&scrubbed_key, configured)
+                });
+                let secret = in_secret_container
+                    || explicitly_configured
+                    || is_built_in_judge_secret_name(key)
+                    || is_built_in_judge_secret_name(&scrubbed_key);
+                let masked = match value {
+                    Value::String(text) if secret => {
+                        if key.eq_ignore_ascii_case("authorization")
+                            || key.eq_ignore_ascii_case("proxy-authorization")
+                        {
+                            mask_json_authorization_value(text, redact_keys, dlp)
+                        } else if explicitly_configured
+                            && !text.trim().is_empty()
+                            && !is_redaction_marker(text)
+                            && !contains_shell_expression(text, false)
+                            && !looks_like_path_or_url(text)
+                        {
+                            // Operator-configured `redact_keys` are
+                            // authoritative while keeping
+                            // shell operators/expressions/paths visible.
+                            Value::String(mask_scalar_preserving_ops(text))
+                        } else if let Some(scalar) = mask_judge_scalar_value(text, false, true) {
+                            Value::String(scalar)
+                        } else {
+                            // Multi-word command, multi-line payload, SQL,
+                            // prompt injection, path, URL, or shell expression:
+                            // keep structure visible while masking embedded
+                            // verified tokens/URL-credentials/embedded JSON.
                             mask_judged_arguments_inner(
                                 value,
                                 redact_keys,
                                 dlp,
                                 embedded_depth,
-                                true,
+                                false,
                             )
                         }
-                        other => mask_judged_arguments_inner(
-                            other,
-                            redact_keys,
-                            dlp,
-                            embedded_depth,
-                            false,
-                        ),
-                    };
-                    (scrubbed_key, masked)
-                })
-                .collect(),
-        ),
+                    }
+                    Value::Number(_) if secret => Value::String(MASK.into()),
+                    Value::Array(_) | Value::Object(_) if secret => {
+                        mask_judged_arguments_inner(value, redact_keys, dlp, embedded_depth, true)
+                    }
+                    other => {
+                        mask_judged_arguments_inner(other, redact_keys, dlp, embedded_depth, false)
+                    }
+                };
+                out.insert(unique_key, masked);
+            }
+            Value::Object(out)
+        }
         other => other.clone(),
     }
 }
@@ -2149,6 +2219,48 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn colliding_scrubbed_object_keys_are_disambiguated() {
+        let args = json!({
+            "sk-proj-ABCDEFGHIJKLMNOPQRSTUV": "rm -rf /",
+            "sk-proj-ZZZZZZZZZZZZZZZZZZZZZZ": "echo safe",
+            "<redacted>": "keep me"
+        });
+        let masked = mask_judged_arguments(&args, &[], &dlp());
+        let obj = masked.as_object().expect("object");
+        assert_eq!(
+            obj.len(),
+            3,
+            "no colliding scrubbed entry may be dropped: {obj:?}"
+        );
+        let values: Vec<&str> = obj.values().filter_map(Value::as_str).collect();
+        assert!(values.contains(&"rm -rf /"));
+        assert!(values.contains(&"echo safe"));
+        assert!(values.contains(&"keep me"));
+        assert!(!masked.to_string().contains("sk-proj-"));
+    }
+
+    #[test]
+    fn embedded_unicode_json_with_duplicate_keys_preserves_raw_masked_text() {
+        let raw =
+            r#"{"cmd":"rm -rf /","cmd":"echo \u006fk","api_key":"sk-proj-ABCDEFGHIJKLMNOPQRSTUV"}"#;
+        let args = json!({ "payload": raw });
+        let masked = mask_judged_arguments(&args, &[], &dlp());
+        let out = masked["payload"].as_str().expect("string");
+        assert!(
+            out.contains("rm -rf /"),
+            "duplicate key entry must not be dropped: {out}"
+        );
+        assert!(
+            out.contains(r#"\u006fk"#),
+            "raw text should be preserved: {out}"
+        );
+        assert!(
+            !out.contains("sk-proj-ABCDEFGHIJKLMNOPQRSTUV"),
+            "secret must be masked: {out}"
+        );
     }
 
     #[test]

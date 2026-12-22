@@ -10,19 +10,50 @@ use regex::Regex;
 /// Default placeholder written by Zone 2/3 text redactors.
 pub const MASK: &str = "<redacted>";
 
-/// Zero-width / soft-hyphen invisibles stripped from scan views so obfuscated
-/// tokens like `sk\u{200B}-proj-...` cannot bypass secret or DLP matching.
+/// Zero-width, soft-hyphen, bidi, format, and Unicode tag invisibles stripped
+/// from scan views so obfuscated tokens like `sk\u{200B}-proj-...` or
+/// `sk\u{2060}-proj-...` cannot bypass secret or DLP matching.
 #[inline]
 pub fn is_zero_width(c: char) -> bool {
     matches!(
         c,
-        '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
-/// A zero-width-stripped view over an input `&str` with O(1) mapping of any
-/// non-empty byte span in the cleaned text back to exact UTF-8 character
-/// boundaries in the original text.
+/// If `bytes[start..]` begins with an ANSI CSI SGR escape sequence
+/// (`\x1b\[[0-9;]*m`), return its byte length.
+#[inline]
+pub fn ansi_csi_sgr_len(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&0x1b) || bytes.get(start + 1) != Some(&b'[') {
+        return None;
+    }
+    let mut i = start + 2;
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_digit() || b == b';' {
+            i += 1;
+            continue;
+        }
+        if b == b'm' {
+            return Some(i + 1 - start);
+        }
+        return None;
+    }
+    None
+}
+
+/// A view over an input `&str` with zero-width characters, NUL bytes (`\0`),
+/// and ANSI CSI SGR escape sequences (`\x1b\[[0-9;]*m`) stripped, with O(1)
+/// mapping of any non-empty byte span in the cleaned text back to exact UTF-8
+/// character boundaries in the original text.
 pub struct CleanScanView<'a> {
     pub text: Cow<'a, str>,
     byte_starts: Option<Vec<usize>>,
@@ -31,9 +62,14 @@ pub struct CleanScanView<'a> {
 
 impl<'a> CleanScanView<'a> {
     /// Build a scan view. Allocates only when `input` actually contains a
-    /// zero-width character (fast path is zero-copy `Cow::Borrowed`).
+    /// stripped zero-width character, NUL byte, or ANSI CSI SGR sequence (fast
+    /// path is zero-copy `Cow::Borrowed`).
     pub fn new(input: &'a str) -> Self {
-        if input.is_ascii() || !input.chars().any(is_zero_width) {
+        let bytes = input.as_bytes();
+        let has_nul = bytes.contains(&0);
+        let has_esc = bytes.contains(&0x1b);
+        let has_zw = !input.is_ascii() && input.chars().any(is_zero_width);
+        if !has_nul && !has_esc && !has_zw {
             return Self {
                 text: Cow::Borrowed(input),
                 byte_starts: None,
@@ -43,17 +79,43 @@ impl<'a> CleanScanView<'a> {
         let mut cleaned = String::with_capacity(input.len());
         let mut byte_starts = Vec::with_capacity(input.len());
         let mut byte_ends = Vec::with_capacity(input.len());
-        for (idx, ch) in input.char_indices() {
-            if is_zero_width(ch) {
+        let mut stripped_any = false;
+        let mut idx = 0;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b == 0 {
+                stripped_any = true;
+                idx += 1;
                 continue;
             }
+            if b == 0x1b
+                && let Some(esc_len) = ansi_csi_sgr_len(bytes, idx)
+            {
+                stripped_any = true;
+                idx += esc_len;
+                continue;
+            }
+            let ch = input[idx..].chars().next().expect("idx < input.len()");
             let len = ch.len_utf8();
+            if is_zero_width(ch) {
+                stripped_any = true;
+                idx += len;
+                continue;
+            }
             let end = idx + len;
             cleaned.push(ch);
             for _ in 0..len {
                 byte_starts.push(idx);
                 byte_ends.push(end);
             }
+            idx = end;
+        }
+        if !stripped_any {
+            return Self {
+                text: Cow::Borrowed(input),
+                byte_starts: None,
+                byte_ends: None,
+            };
         }
         Self {
             text: Cow::Owned(cleaned),
@@ -167,6 +229,11 @@ pub const CANONICAL_TOKEN_RULES: &[(&str, &str)] = &[
     ("huggingface_token", r"hf_[A-Za-z0-9]{20,}"),
     ("npm_token", r"npm_[A-Za-z0-9]{20,}"),
     ("pypi_token", r"pypi-[A-Za-z0-9_-]{20,}"),
+    (
+        "paddle_api_key",
+        r"pdl_(?:live|sdbx)_apikey_[A-Za-z0-9_]{20,}",
+    ),
+    ("paddle_webhook_secret", r"pdl_ntfset_[A-Za-z0-9_]{20,}"),
     (
         "jsonwebtoken",
         r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
@@ -339,7 +406,10 @@ pub fn contains_canonical_secret(text: &str) -> bool {
             .map(|&(name, pat)| (name, Regex::new(pat).expect("static canonical token regex")))
             .collect()
     });
-    if text.contains("PRIVATE KEY-----") || PASSWORD_HASH_RE.is_match(text) {
+    if text.contains("PRIVATE KEY-----")
+        || text.contains("PRIVATE KEY BLOCK-----")
+        || PASSWORD_HASH_RE.is_match(text)
+    {
         return true;
     }
     for &(name, ref re) in CANONICAL_CHECKERS.iter() {
@@ -958,6 +1028,102 @@ mod tests {
             &raw[orig_start..orig_end],
             "sk\u{200B}-proj-ABCDEFGHIJKLMNOPQRST"
         );
+    }
+
+    #[test]
+    fn clean_scan_view_strips_nul_and_ansi_sgr_with_exact_span_mapping() {
+        let ansi = "pre \x1b[31msk-proj-\x1b[1;33mABCDEFGHIJKLMNOPQRST\x1b[0m post";
+        let view = CleanScanView::new(ansi);
+        assert!(view.is_modified());
+        assert_eq!(view.as_str(), "pre sk-proj-ABCDEFGHIJKLMNOPQRST post");
+        let start = view.as_str().find("sk-proj-").unwrap();
+        let end = start + "sk-proj-ABCDEFGHIJKLMNOPQRST".len();
+        assert_eq!(
+            &ansi[view.orig_span(start, end).0..view.orig_span(start, end).1],
+            "sk-proj-\x1b[1;33mABCDEFGHIJKLMNOPQRST"
+        );
+
+        let nul = "pre sk-proj-ABCD\0EFGHIJKLMNOPQRST post";
+        let nul_view = CleanScanView::new(nul);
+        assert!(nul_view.is_modified());
+        assert_eq!(nul_view.as_str(), "pre sk-proj-ABCDEFGHIJKLMNOPQRST post");
+        let ns = nul_view.as_str().find("sk-proj-").unwrap();
+        let ne = ns + "sk-proj-ABCDEFGHIJKLMNOPQRST".len();
+        let (os, oe) = nul_view.orig_span(ns, ne);
+        assert_eq!(&nul[os..oe], "sk-proj-ABCD\0EFGHIJKLMNOPQRST");
+
+        // Non-SGR CSI and lone ESC stay untouched (zero-FP).
+        let non_sgr = "clear \x1b[2J screen \x1bZ end";
+        let non_sgr_view = CleanScanView::new(non_sgr);
+        assert!(!non_sgr_view.is_modified());
+        assert_eq!(non_sgr_view.as_str(), non_sgr);
+        assert!(CleanScanView::new("plain ascii text").text == "plain ascii text");
+        assert!(!CleanScanView::new("plain ascii text").is_modified());
+
+        // Empty SGR reset `\x1b[m` is stripped and UTF-8 boundaries stay exact.
+        let mixed = "hé \x1b[msk-\0proj-\x1b[mABCDEFGHIJKLMNOPQRST 漢";
+        let mixed_view = CleanScanView::new(mixed);
+        assert!(mixed_view.is_modified());
+        assert_eq!(mixed_view.as_str(), "hé sk-proj-ABCDEFGHIJKLMNOPQRST 漢");
+        let ms = mixed_view.as_str().find("sk-proj-").unwrap();
+        let me = ms + "sk-proj-ABCDEFGHIJKLMNOPQRST".len();
+        let (mos, moe) = mixed_view.orig_span(ms, me);
+        assert_eq!(&mixed[mos..moe], "sk-\0proj-\x1b[mABCDEFGHIJKLMNOPQRST");
+    }
+
+    #[test]
+    fn zero_width_strips_bidi_format_and_tag_invisibles_without_touching_printable_text() {
+        for invisible in [
+            '\u{00AD}',
+            '\u{034F}',
+            '\u{061C}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{200E}',
+            '\u{200F}',
+            '\u{202A}',
+            '\u{202E}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{206F}',
+            '\u{FEFF}',
+            '\u{E0001}',
+            '\u{E007F}',
+        ] {
+            assert!(
+                is_zero_width(invisible),
+                "missing invisible U+{:04X}",
+                invisible as u32
+            );
+        }
+        for printable in ['a', 'Z', '0', '-', '_', ' ', 'é', '漢', '😀'] {
+            assert!(
+                !is_zero_width(printable),
+                "must keep printable {printable:?}"
+            );
+        }
+        let obfuscated = "sk\u{202E}-proj\u{2066}-\u{E0020}ABCDEFGHIJKLMNOPQRST";
+        let view = CleanScanView::new(obfuscated);
+        assert_eq!(view.as_str(), "sk-proj-ABCDEFGHIJKLMNOPQRST");
+        assert!(contains_canonical_secret(view.as_str()));
+    }
+
+    #[test]
+    fn paddle_and_pgp_headers_are_canonical_secrets() {
+        assert!(contains_canonical_secret(
+            "pdl_live_apikey_0123456789abcdefghijkl"
+        ));
+        assert!(contains_canonical_secret(
+            "pdl_sdbx_apikey_0123456789abcdefghijkl"
+        ));
+        assert!(contains_canonical_secret(
+            "pdl_ntfset_0123456789abcdefghijkl"
+        ));
+        assert!(contains_canonical_secret(
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----"
+        ));
+        assert!(!contains_canonical_secret("paddle_live_docs_example"));
     }
 
     #[test]

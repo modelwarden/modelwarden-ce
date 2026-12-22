@@ -29,6 +29,8 @@ import { dirname, join, posix, win32 } from "node:path";
 
 const NATIVE_FETCH = globalThis.fetch;
 const MAX_HOOK_RESPONSE_BYTES = 64 * 1024;
+/** Larger response ceiling solely for `/v1/hooks/tool-outcome` redaction responses (JSON-escaped 512 KiB + envelope). */
+const MAX_OUTCOME_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024;
 const HEADER_ROOT_LOOKUP_MS = 100;
 const GATEWAY_LABEL = /^[A-Za-z0-9._-]+$/;
@@ -1764,25 +1766,60 @@ function normalizeOutputRedaction(value) {
         codex_block_on_secret_leak: value.codex_block_on_secret_leak === true,
     };
 }
-function rememberOutputRedaction(origin, value) {
+function sessionStateKey(origin, sessionId) {
+    if (typeof sessionId !== "string" || sessionId === "") return origin;
+    return `${origin}\0${createHash("sha256").update(sessionId, "utf8").digest("hex").slice(0, 32)}`;
+}
+function rememberOutputRedaction(origin, value, sessionId) {
     const policies = outputRedactionPolicies();
     const parsed = normalizeOutputRedaction(value);
+    const hasSession = typeof sessionId === "string" && sessionId !== "";
+    const key = sessionStateKey(origin, hasSession ? sessionId : undefined);
     if (!parsed) {
-        policies.delete(origin);
+        if (hasSession && policies.has(origin)) {
+            // Explicit off/cleared for this session must shadow any origin-wide fallback.
+            policies.delete(key);
+            policies.set(key, null);
+            if (policies.size > 64) policies.delete(policies.keys().next().value);
+        } else {
+            policies.delete(key);
+        }
         return;
     }
-    policies.delete(origin);
-    policies.set(origin, parsed);
-    if (policies.size > 16) policies.delete(policies.keys().next().value);
+    policies.delete(key);
+    policies.set(key, parsed);
+    if (policies.size > 64) policies.delete(policies.keys().next().value);
+}
+function lookupOutputRedaction(origin, sessionId) {
+    const policies = outputRedactionPolicies();
+    if (typeof sessionId === "string" && sessionId !== "") {
+        const key = sessionStateKey(origin, sessionId);
+        if (policies.has(key)) return policies.get(key) ?? undefined;
+        const root = cachedRootSession(sessionId);
+        if (typeof root === "string" && root !== "" && root !== sessionId) {
+            const rootKey = sessionStateKey(origin, root);
+            if (policies.has(rootKey)) return policies.get(rootKey) ?? undefined;
+        }
+    }
+    return policies.get(origin) ?? undefined;
 }
 // Keep the T a proxy said (in a verdict or /health); anything else changes nothing.
-function rememberHookBudget(origin, value) {
+function rememberHookBudget(origin, value, sessionId) {
     const budget = validHookBudget(value);
     if (budget === undefined) return;
     const budgets = hookBudgets();
-    budgets.delete(origin);
-    budgets.set(origin, budget);
-    if (budgets.size > 16) budgets.delete(budgets.keys().next().value);
+    const key = sessionStateKey(origin, sessionId);
+    budgets.delete(key);
+    budgets.set(key, budget);
+    if (budgets.size > 64) budgets.delete(budgets.keys().next().value);
+}
+function lookupHookBudget(origin, sessionId) {
+    const budgets = hookBudgets();
+    if (typeof sessionId === "string" && sessionId !== "") {
+        const key = sessionStateKey(origin, sessionId);
+        if (budgets.has(key)) return budgets.get(key);
+    }
+    return budgets.get(origin);
 }
 function hookTimeoutMs(env = process.env, budgetMs = undefined) {
     const configured = env.MODELWARDEN_HOLD_SECS ? holdSeconds(env) : undefined;
@@ -2196,6 +2233,13 @@ async function updateJudgeInstructions(client, sessionID, args) {
     const directive = parseJudgeDirective(args);
     if (directive.error) return { ok: false, message: directive.error };
     const root = await rootSessionOf(client, sessionID);
+    const info = sessionInfos.get(sessionID)
+        ?? (typeof client?.session?.get === "function"
+            ? await byDeadline(sessionInfoOf(client, sessionID), Date.now() + ROOT_LOOKUP_MS)
+            : null);
+    if (root !== sessionID || (typeof info?.parentID === "string" && info.parentID !== "")) {
+        return { ok: false, message: "ModelWarden: subagent sessions cannot change judge instructions; run this command in the root session." };
+    }
     const body = {
         client: HOOK_CLIENT,
         session_id: root,
@@ -3206,7 +3250,7 @@ async function checkToolCall(context, input, output) {
     }
     let response;
     const proxy = resolveProxy();
-    const hookTimeout = hookTimeoutMs(process.env, hookBudgets().get(proxy.origin));
+    const hookTimeout = hookTimeoutMs(process.env, lookupHookBudget(proxy.origin, payload.session_id));
     const waiting = setTimeout(() => {
         notify(context.client, `ModelWarden is still checking a ${tool} call. `
             + "If it needs your approval, decide via the ModelWarden approvals CLI (mw-proxy approvals).", "info").catch(() => {});
@@ -3227,8 +3271,32 @@ async function checkToolCall(context, input, output) {
     let verdict;
     try { verdict = JSON.parse(response.body); } catch { return cannotCheck("ModelWarden returned an unreadable verdict", context.client); }
     const activeOrigin = response.proxy?.origin ?? proxy.origin;
-    rememberHookBudget(activeOrigin, verdict?.hook_budget_ms);
-    rememberOutputRedaction(activeOrigin, verdict?.output_redaction);
+    rememberHookBudget(activeOrigin, verdict?.hook_budget_ms, payload.session_id);
+    if (proxy.origin !== activeOrigin) {
+        rememberHookBudget(proxy.origin, verdict?.hook_budget_ms, payload.session_id);
+    }
+    // Only update or clear output_redaction when the verdict explicitly carries
+    // the field (omitted/malformed fields from try_read contention or older peers
+    // preserve the last known policy). Store per-session on both activeOrigin
+    // and primary proxy.origin so failover never loses or cross-clobbers policy.
+    if (isPlainRecord(verdict) && Object.hasOwn(verdict, "output_redaction")) {
+        const rawRedaction = verdict.output_redaction;
+        const parsedRedaction = normalizeOutputRedaction(rawRedaction);
+        const explicitOff = rawRedaction === null || (isPlainRecord(rawRedaction) && rawRedaction.mode === "off");
+        if (parsedRedaction !== undefined || explicitOff) {
+            const storeValue = parsedRedaction ?? undefined;
+            rememberOutputRedaction(activeOrigin, storeValue, payload.session_id);
+            if (proxy.origin !== activeOrigin) {
+                rememberOutputRedaction(proxy.origin, storeValue, payload.session_id);
+            }
+            if (typeof sessionID === "string" && sessionID !== "" && sessionID !== payload.session_id) {
+                rememberOutputRedaction(activeOrigin, storeValue, sessionID);
+                if (proxy.origin !== activeOrigin) {
+                    rememberOutputRedaction(proxy.origin, storeValue, sessionID);
+                }
+            }
+        }
+    }
     if (verdict?.decision === "deny" && LICENSE_REFUSAL_CODES.includes(verdict.code)) {
         throw new Error(typeof verdict.reason === "string" && verdict.reason.trim() !== ""
             ? verdict.reason : "ModelWarden needs a valid licence before it can check tool calls.");
@@ -3920,10 +3988,16 @@ async function registerV2SessionModes(ctx) {
 }
 
 // Opt-in post-tool secret output redaction. Inert when off/absent.
-async function requestOutputRedaction(sessionID, toolCallID, toolName, payload, redaction) {
+async function requestOutputRedaction(sessionID, toolCallID, toolName, payload, redaction, outcome = "ran") {
     const failClosed = redaction.fail_policy === "fail_closed";
     let encodedBytes = Infinity;
-    try { encodedBytes = Buffer.byteLength(JSON.stringify(payload), "utf8"); } catch { encodedBytes = Infinity; }
+    try {
+        encodedBytes = typeof payload === "string"
+            ? Buffer.byteLength(payload, "utf8")
+            : Buffer.byteLength(JSON.stringify(payload), "utf8");
+    } catch {
+        encodedBytes = Infinity;
+    }
     if (encodedBytes > OUTPUT_REDACTION_MAX_BYTES) {
         return failClosed
             ? { action: "block", reason: "ModelWarden blocked this tool output: exceeded 512 KiB redaction inspection limit under fail-closed policy." }
@@ -3943,11 +4017,11 @@ async function requestOutputRedaction(sessionID, toolCallID, toolName, payload, 
                 session_id: safeSession,
                 ...(safeCallId ? { tool_use_id: safeCallId } : {}),
                 ...(safeTool ? { tool_name: safeTool } : {}),
-                outcome: "ran",
+                outcome,
                 tool_result: payload,
             }),
             signal: AbortSignal.timeout(OUTCOME_TIMEOUT_MS),
-        }, proxy, { sessionId: safeSession }));
+        }, proxy, { sessionId: safeSession, maxBytes: MAX_OUTCOME_RESPONSE_BYTES }));
     } catch {
         return failClosed
             ? { action: "block", reason: "ModelWarden output redaction failed closed: local proxy could not be reached." }
@@ -3960,7 +4034,7 @@ async function requestOutputRedaction(sessionID, toolCallID, toolName, payload, 
     }
     let answer;
     try { answer = await res.json(); } catch { answer = null; }
-    if (!answer || typeof answer !== "object") {
+    if (!isPlainRecord(answer)) {
         return failClosed
             ? { action: "block", reason: "ModelWarden output redaction failed closed: unreadable proxy response." }
             : { action: "allow" };
@@ -3973,65 +4047,105 @@ async function requestOutputRedaction(sessionID, toolCallID, toolName, payload, 
                 : "ModelWarden blocked this tool output because it contained sensitive credentials.",
         };
     }
-    if (answer.extension_action === "redact" && answer.redacted_content && typeof answer.redacted_content === "object") {
-        return { action: "redact", content: answer.redacted_content };
+    if (answer.extension_action === "redact") {
+        if (isPlainRecord(answer.redacted_content)) {
+            return { action: "redact", content: answer.redacted_content };
+        }
+        if (failClosed) {
+            return { action: "block", reason: "ModelWarden output redaction failed closed: invalid redacted proxy response." };
+        }
     }
     return { action: "allow" };
 }
 
 async function handleToolExecuteAfterV1(_context, input, output) {
-    const redaction = outputRedactionPolicies().get(resolveProxy().origin);
+    const redaction = lookupOutputRedaction(resolveProxy().origin, input?.sessionID);
     if (!redaction || !output || typeof output !== "object") return;
-    const payload = {};
-    if (typeof output.output === "string") payload.output = output.output;
-    if (output.metadata !== undefined) payload.metadata = output.metadata;
-    if (Object.keys(payload).length === 0) return;
-    const verdict = await requestOutputRedaction(input?.sessionID, input?.callID, input?.tool, payload, redaction);
-    if (verdict.action === "block") {
-        output.output = verdict.reason;
-        if (output.metadata !== undefined) output.metadata = {};
-    } else if (verdict.action === "redact") {
-        if (typeof verdict.content.output === "string") output.output = verdict.content.output;
-        if ("metadata" in verdict.content && output.metadata !== undefined) output.metadata = verdict.content.metadata;
+    const failClosed = redaction.fail_policy === "fail_closed";
+    try {
+        const payload = {};
+        if (typeof output.output === "string") payload.output = output.output;
+        if (output.metadata !== undefined) payload.metadata = output.metadata;
+        if (Object.keys(payload).length === 0) return;
+        const outcome = input?.isError === true || input?.status === "error" || input?.status === "failed" ? "failed" : "ran";
+        const verdict = await requestOutputRedaction(input?.sessionID, input?.callID, input?.tool, payload, redaction, outcome);
+        if (verdict.action === "block") {
+            output.output = verdict.reason;
+            if (output.metadata !== undefined) output.metadata = {};
+        } else if (verdict.action === "redact") {
+            if (typeof verdict.content.output === "string") output.output = verdict.content.output;
+            if ("metadata" in verdict.content && output.metadata !== undefined) output.metadata = verdict.content.metadata;
+        }
+    } catch {
+        if (failClosed) {
+            output.output = "ModelWarden output redaction failed closed: internal hook error.";
+            if (output.metadata !== undefined) output.metadata = {};
+        }
     }
 }
 
 async function handleToolExecuteAfterV2(_context, event) {
-    const redaction = outputRedactionPolicies().get(resolveProxy().origin);
-    if (!redaction || !event || event.status !== "completed" || !event.result || typeof event.result !== "object") return;
-    const result = event.result;
-    const payload = {};
-    if (typeof result.output === "string") payload.output = result.output;
-    const contentArr = Array.isArray(result.content) ? result.content : null;
-    const textIndices = [];
-    const texts = [];
-    if (contentArr) {
-        for (let i = 0; i < contentArr.length; i += 1) {
-            const item = contentArr[i];
-            if (item && item.type === "text" && typeof item.text === "string") {
-                textIndices.push(i);
-                texts.push(item.text);
-            }
-        }
-        if (texts.length > 0) payload.texts = texts;
-    }
-    if (result.metadata !== undefined) payload.metadata = result.metadata;
-    if (Object.keys(payload).length === 0) return;
-    const verdict = await requestOutputRedaction(event.sessionID, event.id, event.tool, payload, redaction);
-    if (verdict.action === "block") {
-        result.output = verdict.reason;
-        if (contentArr) result.content = [{ type: "text", text: verdict.reason }];
-        if (result.metadata !== undefined) result.metadata = {};
-    } else if (verdict.action === "redact") {
-        if (typeof verdict.content.output === "string") result.output = verdict.content.output;
-        if (contentArr && Array.isArray(verdict.content.texts) && verdict.content.texts.length === textIndices.length) {
-            for (let k = 0; k < textIndices.length; k += 1) {
-                if (typeof verdict.content.texts[k] === "string") {
-                    contentArr[textIndices[k]] = { ...contentArr[textIndices[k]], text: verdict.content.texts[k] };
+    const redaction = lookupOutputRedaction(resolveProxy().origin, event?.sessionID);
+    if (!redaction || !event || typeof event !== "object") return;
+    const failClosed = redaction.fail_policy === "fail_closed";
+    const isCompleted = event.status === "completed";
+    const outcome = isCompleted ? "ran" : "failed";
+    const result = event.result && typeof event.result === "object" ? event.result : null;
+    const hasStringError = !isCompleted && typeof event.error === "string" && event.error !== "";
+    if (!result && !hasStringError) return;
+    try {
+        const payload = {};
+        const contentArr = result && Array.isArray(result.content) ? result.content : null;
+        const textIndices = [];
+        const texts = [];
+        if (result) {
+            if (typeof result.output === "string") payload.output = result.output;
+            if (contentArr) {
+                for (let i = 0; i < contentArr.length; i += 1) {
+                    const item = contentArr[i];
+                    if (item && item.type === "text" && typeof item.text === "string") {
+                        textIndices.push(i);
+                        texts.push(item.text);
+                    }
                 }
+                if (texts.length > 0) payload.texts = texts;
             }
+            if (result.metadata !== undefined) payload.metadata = result.metadata;
         }
-        if ("metadata" in verdict.content && result.metadata !== undefined) result.metadata = verdict.content.metadata;
+        if (hasStringError) payload.error = event.error;
+        if (Object.keys(payload).length === 0) return;
+        const verdict = await requestOutputRedaction(event.sessionID, event.id, event.tool, payload, redaction, outcome);
+        if (verdict.action === "block") {
+            if (result) {
+                result.output = verdict.reason;
+                if (contentArr) result.content = [{ type: "text", text: verdict.reason }];
+                if (result.metadata !== undefined) result.metadata = {};
+            }
+            if (hasStringError) event.error = verdict.reason;
+        } else if (verdict.action === "redact") {
+            if (result) {
+                if (typeof verdict.content.output === "string") result.output = verdict.content.output;
+                if (contentArr && Array.isArray(verdict.content.texts) && verdict.content.texts.length === textIndices.length) {
+                    for (let k = 0; k < textIndices.length; k += 1) {
+                        if (typeof verdict.content.texts[k] === "string") {
+                            contentArr[textIndices[k]] = { ...contentArr[textIndices[k]], text: verdict.content.texts[k] };
+                        }
+                    }
+                }
+                if ("metadata" in verdict.content && result.metadata !== undefined) result.metadata = verdict.content.metadata;
+            }
+            if (hasStringError && typeof verdict.content.error === "string") event.error = verdict.content.error;
+        }
+    } catch {
+        if (failClosed) {
+            const msg = "ModelWarden output redaction failed closed: internal hook error.";
+            if (result) {
+                result.output = msg;
+                if (Array.isArray(result.content)) result.content = [{ type: "text", text: msg }];
+                if (result.metadata !== undefined) result.metadata = {};
+            }
+            if (hasStringError) event.error = msg;
+        }
     }
 }
 
@@ -4048,6 +4162,9 @@ ModelWardenPlugin._contract = {
     parseJudgeDirective,
     updateJudgeInstructions,
     rememberOutputRedaction,
+    lookupOutputRedaction,
+    rememberHookBudget,
+    lookupHookBudget,
     handleToolExecuteAfterV1,
     handleToolExecuteAfterV2,
     fnv1a32,

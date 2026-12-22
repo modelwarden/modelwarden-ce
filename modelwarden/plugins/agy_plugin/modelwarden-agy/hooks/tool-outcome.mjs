@@ -21,21 +21,20 @@ import {
   resolveSettings,
   sanitizeLabel,
   validSessionId,
-  writeJson,
 } from "./common.mjs";
 
 let written = false;
 function finish() {
-  if (!written) {
-    written = true;
-    try {
-      writeJson({});
-    } catch {
-      // ignore
-    }
+  if (written) return;
+  written = true;
+  try {
+    process.stdout.write("{}\n", () => process.exit(0));
+  } catch {
+    process.exit(0);
   }
-  process.exit(0);
 }
+
+process.stdout.on("error", () => {});
 
 async function main() {
   const input = JSON.parse(readFileSync(0, "utf8"));

@@ -7884,3 +7884,215 @@ async fn output_redaction_capability_and_tool_outcome_enforcement() {
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn output_redaction_wave1_regressions() {
+    let fx = fixture(|cfg| {
+        cfg.hooks.output_redaction = mw_core::config::HookOutputRedactionMode::Redact;
+        cfg.hooks.output_redaction_fail_policy =
+            mw_core::config::HookOutputRedactionFailPolicy::FailOpen;
+    })
+    .await;
+    let session = unique_session();
+    let secret = format!("sk-proj-{}", "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV");
+
+    // W1-5: Outcome::Failed runs output redaction; Outcome::Denied never does.
+    let (status, body) = post_outcome(
+        &fx,
+        json!({
+            "client": "vibe",
+            "session_id": session,
+            "tool_use_id": "c_fail",
+            "tool_name": "Bash",
+            "outcome": "failed",
+            "tool_result": format!("stderr: OPENAI_API_KEY={secret}")
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["extension_action"], "redact", "{body}");
+    assert!(
+        !body["redacted_content"].as_str().unwrap().contains(&secret),
+        "{body}"
+    );
+
+    let (status, body) = post_outcome(
+        &fx,
+        json!({
+            "client": "vibe",
+            "session_id": session,
+            "tool_use_id": "c_denied",
+            "tool_name": "Bash",
+            "outcome": "denied",
+            "tool_result": format!("OPENAI_API_KEY={secret}")
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("extension_action").is_none(), "{body}");
+
+    // W1-6: Depth > 64 fails closed (Block) even under Redact + FailOpen.
+    let mut deep = Value::String(format!("secret={secret}"));
+    for i in 0..65 {
+        let mut obj = serde_json::Map::new();
+        obj.insert(format!("d{i}"), deep);
+        deep = Value::Object(obj);
+    }
+    let (status, body) = post_outcome(
+        &fx,
+        json!({
+            "client": "claude-code",
+            "session_id": session,
+            "tool_use_id": "c_deep",
+            "tool_name": "Bash",
+            "outcome": "ran",
+            "tool_result": deep
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["extension_action"], "block", "{body}");
+    assert!(
+        body["extension_block_reason"]
+            .as_str()
+            .unwrap()
+            .contains("64-level"),
+        "{body}"
+    );
+
+    // W1-6: Object keys containing secrets are redacted in Redact mode.
+    let mut key_obj = serde_json::Map::new();
+    key_obj.insert(secret.clone(), json!("v"));
+    let (status, body) = post_outcome(
+        &fx,
+        json!({
+            "client": "claude-code",
+            "session_id": session,
+            "tool_use_id": "c_key_redact",
+            "tool_name": "Bash",
+            "outcome": "ran",
+            "tool_result": Value::Object(key_obj.clone())
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["extension_action"], "redact", "{body}");
+    assert!(
+        !serde_json::to_string(&body["redacted_content"])
+            .unwrap()
+            .contains(&secret),
+        "{body}"
+    );
+
+    // W1-6: Object keys containing secrets block in Block mode.
+    {
+        let mut cfg = fx.state.config.write().await;
+        cfg.hooks.output_redaction = mw_core::config::HookOutputRedactionMode::Block;
+        cfg.hooks.output_redaction_fail_policy =
+            mw_core::config::HookOutputRedactionFailPolicy::FailClosed;
+    }
+    let (status, body) = post_outcome(
+        &fx,
+        json!({
+            "client": "claude-code",
+            "session_id": session,
+            "tool_use_id": "c_key_block",
+            "tool_name": "Bash",
+            "outcome": "ran",
+            "tool_result": Value::Object(key_obj)
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["extension_action"], "block", "{body}");
+
+    // W1-7: 400 KiB raw UTF-8 string whose JSON-escaped form exceeds 512 KiB
+    // is inspected (not falsely rejected as oversize).
+    let raw_400k_newlines = "\n".repeat(400 * 1024);
+    assert!(serde_json::to_vec(&json!(raw_400k_newlines)).unwrap().len() > 512 * 1024);
+    let (status, body) = post_outcome(
+        &fx,
+        json!({
+            "client": "vibe",
+            "session_id": session,
+            "tool_use_id": "c_400k_nl",
+            "tool_name": "Bash",
+            "outcome": "ran",
+            "tool_result": raw_400k_newlines
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("extension_action").is_none(), "{body}");
+
+    // W1-7: 512 KiB + 1 raw UTF-8 bytes triggers oversize block under FailClosed.
+    let (status, body) = post_outcome(
+        &fx,
+        json!({
+            "client": "vibe",
+            "session_id": session,
+            "tool_use_id": "c_512k_plus1",
+            "tool_name": "Bash",
+            "outcome": "ran",
+            "tool_result": "x".repeat(512 * 1024 + 1)
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["extension_action"], "block", "{body}");
+
+    // W1-12: Real server router enforces 4 MiB body limit on /v1/hooks/tool-outcome
+    // (accepts worst-case JSON-escaped 512 KiB control chars ~3 MiB, rejects 9 MiB).
+    let test_key = "mw-test-key";
+    let tmp_dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let mut cfg = ModelWardenConfig::default_valid();
+    cfg.enabled = true;
+    cfg.heuristics_only = true;
+    cfg.audit.persist_enabled = false;
+    cfg.audit.log_dir = tmp_dir.path().join("audit").display().to_string();
+    cfg.logging.folder = tmp_dir.path().join("logs").display().to_string();
+    cfg.api_key = test_key.to_string();
+    cfg.hooks.output_redaction = mw_core::config::HookOutputRedactionMode::Redact;
+    cfg.hooks.output_redaction_fail_policy =
+        mw_core::config::HookOutputRedactionFailPolicy::FailClosed;
+    let router = crate::server::build_router(Arc::new(RwLock::new(cfg)));
+    let escaped_512k = serde_json::to_vec(&json!({
+        "client": "vibe",
+        "session_id": session,
+        "tool_use_id": "c_ctrl_512k",
+        "tool_name": "Bash",
+        "outcome": "ran",
+        "tool_result": "\u{0001}".repeat(512 * 1024)
+    }))
+    .unwrap();
+    assert!(escaped_512k.len() > 3 * 1024 * 1024 && escaped_512k.len() < 4 * 1024 * 1024);
+    let resp_ok = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/hooks/tool-outcome")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {test_key}"))
+                .body(Body::from(escaped_512k))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+
+    let dos_9m = vec![b'a'; 9 * 1024 * 1024];
+    let resp_dos = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/hooks/tool-outcome")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {test_key}"))
+                .body(Body::from(dos_9m))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_dos.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}

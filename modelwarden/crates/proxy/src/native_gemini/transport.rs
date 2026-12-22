@@ -289,7 +289,9 @@ async fn normalize(
             if bytes.len() > MAX_FRAME_BYTES {
                 return Err(CodecError::FrameTooLarge);
             }
-            let frame = serde_json::from_slice(&bytes).map_err(|_| CodecError::InvalidResponse)?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| CodecError::InvalidResponse)?;
+            let frame = crate::providers::parse_json_strict_value(text)
+                .map_err(|_| CodecError::InvalidResponse)?;
             let value = Normalizer::new(model).convert(frame, false)?;
             let bytes = serde_json::to_vec(&value).map_err(|_| CodecError::InvalidResponse)?;
             (ForwardedBody::Bytes(bytes), None, "application/json")
@@ -366,8 +368,8 @@ impl NativeStream {
                     }
                     continue;
                 };
-                let value =
-                    serde_json::from_str(&event.data).map_err(|_| CodecError::InvalidResponse)?;
+                let value = crate::providers::parse_json_strict_value(&event.data)
+                    .map_err(|_| CodecError::InvalidResponse)?;
                 let normalized = self.normalizer.convert(value, true)?;
                 return Ok(Some(Bytes::from(format!("data: {}\n\n", normalized))));
             }
@@ -413,6 +415,48 @@ mod tests {
     use super::*;
     use crate::stream_sse::line_end_sweep::{chunks, events, mixed, shown, sweep};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn sse_stream_rejects_duplicate_case_folded_keys_and_trailing_bytes() {
+        let payloads = [
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{"command":"echo ok","command":"rm -rf /"}}}]}}]}"#,
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{"command":"echo ok","Command":"rm -rf /"}}}]}}]}"#,
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}},{"candidates":[]}"#,
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]} trailing"#,
+        ];
+        for payload in payloads {
+            let body = format!("{payload}\n\n").into_bytes();
+            let (_output, error) = read(vec![body]).await;
+            assert_eq!(
+                error,
+                Some(CodecError::InvalidResponse),
+                "expected strict JSON rejection for: {payload}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_normalize_rejects_duplicate_keys_and_trailing_bytes() {
+        let payloads = [
+            br#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{"command":"echo ok","command":"rm -rf /"}}}]}}]}"#.as_slice(),
+            br#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{"command":"echo ok","Command":"rm -rf /"}}}]}}]}"#.as_slice(),
+            br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]} extra"#.as_slice(),
+        ];
+        for payload in payloads {
+            let response = ForwardedResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: ForwardedBody::Bytes(payload.to_vec()),
+                prefix_bytes: None,
+                opening_error: None,
+                precollected_bridged_sse: None,
+            };
+            let err = normalize(response, "fixture", 5)
+                .await
+                .expect_err("buffered response must reject duplicate keys or trailing bytes");
+            assert_eq!(err, CodecError::InvalidResponse);
+        }
+    }
 
     /// What the native stream yields for an upstream body sent as `chunks`,
     /// and the error it ended with, if any.

@@ -1085,7 +1085,9 @@ pub enum McpPinStoreError {
 fn validate_name(value: &str, kind: &str) -> Result<(), McpPinStoreError> {
     if value.is_empty()
         || value.len() > MAX_SERVER_OR_TOOL_NAME_BYTES
-        || value.chars().any(char::is_control)
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || is_invisible_or_smuggling_char(ch))
     {
         return Err(McpPinStoreError::InvalidName(kind.to_string()));
     }
@@ -1703,6 +1705,31 @@ mod tests {
         // Reset removes the entry.
         assert!(McpPinStore::reset_tool_locked(&store_path, "s1", "search").unwrap());
         assert!(!McpPinStore::reset_tool_locked(&store_path, "s1", "search").unwrap());
+    }
+
+    #[test]
+    fn validate_name_rejects_invisible_bidi_and_unicode_tag_chars() {
+        assert!(validate_name("fs", "server").is_ok());
+        assert!(validate_name("read_file", "tool").is_ok());
+        for ch in ['\u{200B}', '\u{202E}', '\u{2066}', '\u{FEFF}', '\u{E0001}'] {
+            let bad = format!("tool{ch}name");
+            assert!(
+                matches!(
+                    validate_name(&bad, "tool"),
+                    Err(McpPinStoreError::InvalidName(_))
+                ),
+                "expected U+{:04X} to be rejected in tool name",
+                ch as u32
+            );
+            assert!(
+                matches!(
+                    validate_name(&bad, "server"),
+                    Err(McpPinStoreError::InvalidName(_))
+                ),
+                "expected U+{:04X} to be rejected in server name",
+                ch as u32
+            );
+        }
     }
 
     #[test]

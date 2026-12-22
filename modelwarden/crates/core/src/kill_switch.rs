@@ -2,6 +2,7 @@ use crate::config::KillSwitchConfig;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
@@ -130,6 +131,10 @@ impl KillSwitchInner {
 #[derive(Debug, Clone)]
 pub struct KillSwitchState {
     inner: Arc<RwLock<KillSwitchInner>>,
+    /// Lock-free mirror of `sources.values().any(|&v| v)`, updated under the
+    /// write lock with `Ordering::Release` so `is_active_blocking()` never
+    /// fails open during writer contention.
+    active: Arc<AtomicBool>,
     /// Startup snapshot for callers using the legacy polling API.
     pub sentinel_path: PathBuf,
     /// Startup snapshot; the proxy's runtime manager owns reloadable polling.
@@ -178,33 +183,29 @@ impl KillSwitchState {
             .map(|(source, _)| *source)
             .collect();
         initial.sort_by_key(|source| source.rank());
+        let initial_active = !initial.is_empty();
         for source in initial {
             inner.record(source, true, at_unix);
         }
 
         Self {
             inner: Arc::new(RwLock::new(inner)),
+            active: Arc::new(AtomicBool::new(initial_active)),
             sentinel_path,
             poll_interval: Duration::from_millis(config.poll_interval_ms),
         }
     }
 
-    /// Async fast-path used on the request hot path. Holds the read lock
-    /// only long enough to scan the (small) sources map.
+    /// Lock-free fast-path used on the request hot path.
     pub async fn is_active(&self) -> bool {
-        let inner = self.inner.read().await;
-        inner.sources.values().any(|active| *active)
+        self.active.load(Ordering::Acquire)
     }
 
-    /// Synchronous best-effort variant for non-async call sites (templates,
-    /// `Drop` impls, etc.). Returns `false` if the lock is currently held by
-    /// a writer rather than spinning. Prefer `is_active().await` everywhere
-    /// else so contention can never starve a worker thread.
+    /// Synchronous lock-free variant for non-async call sites (templates,
+    /// `Drop` impls, streaming gates). Reads the `AtomicBool` mirror with
+    /// `Ordering::Acquire` so writer contention can never fail open.
     pub fn is_active_blocking(&self) -> bool {
-        match self.inner.try_read() {
-            Ok(inner) => inner.sources.values().any(|active| *active),
-            Err(_) => false,
-        }
+        self.active.load(Ordering::Acquire)
     }
 
     pub async fn set_source(&self, source: KillSwitchSource, active: bool) {
@@ -223,6 +224,8 @@ impl KillSwitchState {
         if inner.sources.insert(source, active) == Some(active) {
             return;
         }
+        let any_active = inner.sources.values().any(|v| *v);
+        self.active.store(any_active, Ordering::Release);
         inner.record(source, active, at_unix);
     }
 
@@ -232,9 +235,6 @@ impl KillSwitchState {
     /// Each source that actually changes is recorded. Sources turning on are
     /// applied and recorded before sources turning off, so a hand-over from
     /// Config to Sentinel is never recorded as an inactive switch either.
-    /// The write section holds only the inserts and the in-memory records:
-    /// no I/O and no `.await`, because `is_active_blocking` reads false while
-    /// a writer holds the lock.
     pub async fn set_config_sources(&self, active: bool, sentinel: bool) {
         let at_unix = now_unix();
         let mut inner = self.inner.write().await;
@@ -247,6 +247,8 @@ impl KillSwitchState {
                     continue;
                 }
                 inner.sources.insert(source, next);
+                let any_active = inner.sources.values().any(|v| *v);
+                self.active.store(any_active, Ordering::Release);
                 inner.record(source, next, at_unix);
             }
         }
@@ -607,5 +609,19 @@ mod tests {
         let read = busy.changes_since(10_000).await;
         assert_eq!(read.changes.len(), MAX_RECORDED_CHANGES);
         assert_eq!((read.missed, read.next), (6, total as u64));
+    }
+
+    #[tokio::test]
+    async fn is_active_blocking_remains_true_while_write_lock_is_held() {
+        let state = KillSwitchState::new(&KillSwitchConfig::default());
+        state.set_source(KillSwitchSource::Dashboard, true).await;
+        assert!(state.is_active_blocking());
+
+        // Hold the write lock directly to simulate writer contention.
+        let _guard = state.inner.write().await;
+        assert!(
+            state.is_active_blocking(),
+            "is_active_blocking must read the atomic mirror and never fail open on contention"
+        );
     }
 }

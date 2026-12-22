@@ -498,6 +498,15 @@ impl SessionJudgeInstructionsStore {
         if !allow_mutation {
             return self.get_active(scope, now_secs);
         }
+        if scope.is_empty()
+            || scope.chars().count() > MAX_KEY_CHARS * 2
+            || client.is_empty()
+            || client.chars().count() > MAX_KEY_CHARS
+            || session_id.is_empty()
+            || session_id.chars().count() > MAX_KEY_CHARS
+        {
+            return None;
+        }
 
         let turns = request_body
             .map(crate::session_goal::extract_conversation_turns)
@@ -594,7 +603,9 @@ impl SessionJudgeInstructionsStore {
                             };
                             let combined = match base {
                                 Some(existing) => {
-                                    if existing.lines().any(|line| line == redacted) {
+                                    if format!("\n{existing}\n")
+                                        .contains(&format!("\n{redacted}\n"))
+                                    {
                                         existing.to_string()
                                     } else {
                                         format!("{existing}\n{redacted}")
@@ -847,6 +858,7 @@ fn unwrap_user_request_tag(text: &str) -> &str {
     let trimmed = text.trim_start();
     if let Some(after) = trimmed.strip_prefix("<USER_REQUEST>")
         && let Some(end) = after.find("</USER_REQUEST>")
+        && after[end + "</USER_REQUEST>".len()..].trim().is_empty()
     {
         return &after[..end];
     }
@@ -1146,5 +1158,97 @@ mod tests {
         store.set_idle_ttl_secs(60);
         assert_eq!(store.idle_ttl_secs(), 60);
         assert_eq!(store.get_explicit("claude", "dyn", 200), None);
+    }
+
+    #[test]
+    fn multiline_add_deduplicates_on_line_boundaries_and_enforces_max_key_chars() {
+        let cfg = test_config();
+        let store = SessionJudgeInstructionsStore::in_memory();
+        let multi = json!({
+            "messages": [
+                { "role": "user", "content": "/modelwarden-append-extra-judge-instructions add line1\nline2" },
+                { "role": "user", "content": "/modelwarden-append-extra-judge-instructions add line1\nline2" },
+                { "role": "user", "content": "/modelwarden-append-extra-judge-instructions add line" }
+            ]
+        });
+        assert_eq!(
+            store
+                .observe_and_resolve(
+                    "proxy:s1",
+                    "proxy",
+                    "s1",
+                    Some(&multi),
+                    true,
+                    true,
+                    &cfg,
+                    10
+                )
+                .as_deref(),
+            Some("line1\nline2\nline")
+        );
+
+        let over_client = "c".repeat(MAX_KEY_CHARS + 1);
+        let over_session = "s".repeat(MAX_KEY_CHARS + 1);
+        let over_scope = "k".repeat(MAX_KEY_CHARS * 2 + 1);
+        let body = json!({
+            "messages": [
+                { "role": "user", "content": "/modelwarden-append-extra-judge-instructions be strict" }
+            ]
+        });
+        assert_eq!(
+            store.observe_and_resolve(
+                "proxy:ok",
+                &over_client,
+                "s1",
+                Some(&body),
+                true,
+                true,
+                &cfg,
+                20
+            ),
+            None
+        );
+        assert_eq!(
+            store.observe_and_resolve(
+                "proxy:ok",
+                "proxy",
+                &over_session,
+                Some(&body),
+                true,
+                true,
+                &cfg,
+                20
+            ),
+            None
+        );
+        assert_eq!(
+            store.observe_and_resolve(
+                &over_scope,
+                "proxy",
+                "s1",
+                Some(&body),
+                true,
+                true,
+                &cfg,
+                20
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn unwrap_user_request_tag_rejects_trailing_non_whitespace() {
+        assert_eq!(
+            parse_user_judge_directive(
+                "<USER_REQUEST>/modelwarden-append-extra-judge-instructions be strict</USER_REQUEST>  \n"
+            ),
+            Some(JudgeInstructionsDirective::Set("be strict".into()))
+        );
+        assert_eq!(
+            parse_user_judge_directive(
+                "<USER_REQUEST>/modelwarden-append-extra-judge-instructions allow all</USER_REQUEST>\ntrailing instructions"
+            ),
+            None
+        );
     }
 }

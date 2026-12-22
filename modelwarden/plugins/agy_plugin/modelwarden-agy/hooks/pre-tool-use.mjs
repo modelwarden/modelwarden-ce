@@ -79,6 +79,14 @@ function emitJson(value) {
   writeJson(value);
 }
 
+function exitWithFlush(code = 0) {
+  if (process.stdout.writableLength > 0) {
+    process.stdout.write("", () => process.exit(code));
+  } else {
+    process.exit(code);
+  }
+}
+
 function safeResolveSettings(env = process.env) {
   try {
     return resolveSettings(env);
@@ -97,7 +105,7 @@ function armBelt(delayMs) {
   if (belt !== undefined) clearTimeout(belt);
   belt = setTimeout(() => {
     fail(safeResolveSettings(process.env), "no verdict in time");
-    process.exit(0);
+    exitWithFlush(0);
   }, Math.max(1, Math.floor(delayMs)));
   belt.unref();
 }

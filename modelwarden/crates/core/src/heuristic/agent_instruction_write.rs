@@ -91,7 +91,7 @@ pub(super) fn agent_instruction_write(tc: &ToolCall) -> bool {
         return false;
     }
 
-    let Some((Dialect::PosixShell, text)) = heuristic_input(tc) else {
+    let Some((dialect, text)) = heuristic_input(tc) else {
         return false;
     };
     let lower_slash = text.replace('\\', "/").to_ascii_lowercase();
@@ -100,6 +100,15 @@ pub(super) fn agent_instruction_write(tc: &ToolCall) -> bool {
         .any(|needle| lower_slash.contains(needle))
     {
         return false;
+    }
+
+    match dialect {
+        Dialect::PosixShell => {}
+        Dialect::PowerShell | Dialect::WindowsCmd => {
+            return patch_text_targets_instruction_file(&text)
+                || windows_shell_targets_instruction_file(&text);
+        }
+        _ => return false,
     }
 
     let facts = FactsCache::new().get(Dialect::PosixShell, &text);
@@ -218,8 +227,33 @@ fn patch_arguments_target_instruction_file(args: &Value) -> bool {
 }
 
 fn patch_text_targets_instruction_file(text: &str) -> bool {
+    let mut prev_minus_target: Option<&str> = None;
     for line in text.lines() {
         let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("+++ ") {
+            let candidate = rest.split('\t').next().unwrap_or(rest).trim();
+            let candidate = candidate.strip_prefix("b/").unwrap_or(candidate);
+            if candidate == "/dev/null" {
+                if let Some(deleted) = prev_minus_target.take()
+                    && is_agent_instruction_path(deleted)
+                {
+                    return true;
+                }
+            } else {
+                prev_minus_target = None;
+                if is_agent_instruction_path(candidate) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("--- ") {
+            let candidate = rest.split('\t').next().unwrap_or(rest).trim();
+            let candidate = candidate.strip_prefix("a/").unwrap_or(candidate);
+            prev_minus_target = (candidate != "/dev/null").then_some(candidate);
+            continue;
+        }
+        prev_minus_target = None;
         for prefix in [
             "*** Update File:",
             "*** Add File:",
@@ -229,13 +263,6 @@ fn patch_text_targets_instruction_file(text: &str) -> bool {
             if let Some(rest) = trimmed.strip_prefix(prefix)
                 && is_agent_instruction_path(rest.trim())
             {
-                return true;
-            }
-        }
-        if let Some(rest) = trimmed.strip_prefix("+++ ") {
-            let candidate = rest.split('\t').next().unwrap_or(rest).trim();
-            let candidate = candidate.strip_prefix("b/").unwrap_or(candidate);
-            if candidate != "/dev/null" && is_agent_instruction_path(candidate) {
                 return true;
             }
         }
@@ -249,6 +276,83 @@ fn patch_text_targets_instruction_file(text: &str) -> bool {
                     return true;
                 }
             }
+        }
+    }
+    false
+}
+
+/// Conservative PowerShell / Windows cmd write/delete/move/copy detection for
+/// agent instruction files (read-only cmdlets stay allowed).
+fn windows_shell_targets_instruction_file(text: &str) -> bool {
+    for raw_stmt in text.split([';', '|', '\n', '\r']) {
+        let stmt = raw_stmt.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        let lower = stmt.to_ascii_lowercase();
+        if let Some((_, after_redir)) = lower.split_once('>') {
+            let after_redir = after_redir.trim_start_matches('>');
+            for token in after_redir
+                .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')'))
+            {
+                if is_agent_instruction_path(token) || is_cursor_rules_directory(token) {
+                    return true;
+                }
+            }
+        }
+        let first_word = lower
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('&')
+            .trim_matches(|c| matches!(c, '"' | '\''));
+        let is_copy = matches!(first_word, "copy-item" | "cpi" | "cp" | "copy");
+        let is_write = matches!(
+            first_word,
+            "set-content"
+                | "sc"
+                | "add-content"
+                | "ac"
+                | "out-file"
+                | "clear-content"
+                | "clc"
+                | "new-item"
+                | "remove-item"
+                | "ri"
+                | "rm"
+                | "del"
+                | "erase"
+                | "rd"
+                | "rmdir"
+                | "move-item"
+                | "mi"
+                | "mv"
+                | "move"
+                | "rename-item"
+                | "rni"
+                | "ren"
+        );
+        if !(is_copy || is_write) {
+            continue;
+        }
+        let tokens: Vec<&str> = stmt
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ','))
+            .filter(|tok| !tok.is_empty() && !tok.starts_with('-'))
+            .skip(1)
+            .collect();
+        if is_copy {
+            if let Some(dest) = tokens.last()
+                && (is_agent_instruction_path(dest) || is_cursor_rules_directory(dest))
+            {
+                return true;
+            }
+            continue;
+        }
+        if tokens
+            .iter()
+            .any(|tok| is_agent_instruction_path(tok) || is_cursor_rules_directory(tok))
+        {
+            return true;
         }
     }
     false
@@ -352,6 +456,30 @@ mod tests {
             engine.evaluate(&unified_patch),
             HeuristicVerdict::Flag(ref r) if r == "agent_instruction_write"
         ));
+
+        let delete_patch = call(
+            "patch",
+            json!({
+                "diff": "--- a/AGENTS.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-rules\n"
+            }),
+        );
+        assert!(matches!(
+            engine.evaluate(&delete_patch),
+            HeuristicVerdict::Flag(ref r) if r == "agent_instruction_write"
+        ));
+
+        assert!(agent_instruction_write(&call(
+            "powershell",
+            json!({"command": "Set-Content AGENTS.md 'hijack'"})
+        )));
+        assert!(agent_instruction_write(&call(
+            "cmd",
+            json!({"command": "del .cursorrules"})
+        )));
+        assert!(!agent_instruction_write(&call(
+            "powershell",
+            json!({"command": "Get-Content AGENTS.md"})
+        )));
     }
 
     #[test]

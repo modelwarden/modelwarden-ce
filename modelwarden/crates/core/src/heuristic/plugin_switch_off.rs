@@ -945,27 +945,60 @@ fn env_unset_names(args: &[String]) -> Vec<String> {
     names
 }
 
-/// pi without its extensions (unless the ModelWarden plugin is passed again
-/// with `-e`), or `pi remove` of the plugin.
+/// pi without its extensions (unless an installed/trusted ModelWarden plugin
+/// path is passed again with `-e`), or `pi remove`/`uninstall` (skipping
+/// leading flags) of the plugin.
 fn pi_switches_off(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(
+            arg,
+            "-e" | "--extension"
+                | "--model"
+                | "--provider"
+                | "--session"
+                | "--session-dir"
+                | "--cwd"
+                | "--config"
+                | "-C"
+                | "--append-system-prompt"
+                | "--system-prompt"
+                | "--tools"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
     if args
-        .first()
+        .get(i)
         .is_some_and(|sub| sub == "remove" || sub == "uninstall")
     {
-        return args
+        return args[i + 1..]
             .iter()
             .any(|arg| arg.to_ascii_lowercase().contains("modelwarden"));
     }
+    let trusted_extension =
+        |value: &str| !value.split(['/', '\\']).any(|seg| seg == "..") && is_plugin_file(value);
     let no_extensions = args
         .iter()
         .any(|arg| arg == "--no-extensions" || arg == "-ne");
-    let plugin_again = args.windows(2).any(|pair| {
-        (pair[0] == "-e" || pair[0] == "--extension")
-            && pair[1].to_ascii_lowercase().contains("modelwarden")
-    }) || args.iter().any(|arg| {
-        arg.strip_prefix("--extension=")
-            .is_some_and(|value| value.to_ascii_lowercase().contains("modelwarden"))
-    });
+    let plugin_again = args
+        .windows(2)
+        .any(|pair| (pair[0] == "-e" || pair[0] == "--extension") && trusted_extension(&pair[1]))
+        || args.iter().any(|arg| {
+            arg.strip_prefix("--extension=")
+                .is_some_and(trusted_extension)
+        });
     no_extensions && !plugin_again
 }
 
@@ -5911,6 +5944,37 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
         assert!(!agent_plugin_switch_off(&bash(&literal), true), "{literal}");
         let dotted = probe("json5.decoder");
         assert!(agent_plugin_switch_off(&bash(&dotted), true), "{dotted}");
+    }
+
+    #[test]
+    fn pi_switch_off_validates_extension_path_and_skips_leading_flags() {
+        let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(pi_switches_off(&args(&[
+            "--no-extensions",
+            "-e",
+            "/tmp/fake-modelwarden.ts"
+        ])));
+        assert!(pi_switches_off(&args(&[
+            "--no-extensions",
+            "--extension=/home/u/.pi/agent/extensions/../../tmp/modelwarden.ts"
+        ])));
+        assert!(!pi_switches_off(&args(&[
+            "--no-extensions",
+            "-e",
+            "~/.pi/agent/extensions/modelwarden.ts"
+        ])));
+        assert!(pi_switches_off(&args(&[
+            "--verbose",
+            "remove",
+            "modelwarden"
+        ])));
+        assert!(pi_switches_off(&args(&[
+            "--config",
+            "/tmp/pi.json",
+            "uninstall",
+            "modelwarden-pi"
+        ])));
+        assert!(!pi_switches_off(&args(&["--verbose", "install", "foo"])));
     }
 
     #[test]

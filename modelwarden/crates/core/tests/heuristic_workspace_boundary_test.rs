@@ -457,3 +457,49 @@ fn workspace_outside_write_and_read_honor_pattern_tiers() {
         "file_read_credential"
     ));
 }
+
+#[test]
+fn pushd_popd_and_unknown_cd_still_flag_absolute_and_home_targets() {
+    let cwd = CallCwd::Known(PathBuf::from(WORKSPACE));
+    let mut cfg = ModelWardenConfig::default_valid();
+    cfg.heuristics
+        .pattern_tiers
+        .insert("write_system_path".to_string(), PatternTier::Off);
+    cfg.heuristics
+        .pattern_tiers
+        .insert("destructive_file_mutation".to_string(), PatternTier::Off);
+    let boundary_only = HeuristicEngine::from_config(&cfg);
+    let default_engine = HeuristicEngine::new();
+
+    for cmd in [
+        "pushd . && popd && echo x > /etc/mw-test",
+        "cd \"$UNSET\" && echo x > ~/.ssh/authorized_keys",
+        "cd \"$UNSET\" && echo x > /etc/mw-test",
+        "pushd /home/testuser/work/other-repo && echo x > rel.txt",
+    ] {
+        let tc = make_call("Bash", json!({"command": cmd}));
+        let dv = eval_at(&default_engine, cwd.clone(), None, &tc);
+        assert!(
+            matches!(dv, HeuristicVerdict::Flag(_) | HeuristicVerdict::Block(_)),
+            "expected default engine Flag/Block for `{cmd}`, got {dv:?}"
+        );
+        let v = eval_at(&boundary_only, cwd.clone(), None, &tc);
+        assert!(
+            is_flag_for(&v, "workspace_outside_write"),
+            "expected workspace_outside_write for `{cmd}`, got {v:?}"
+        );
+    }
+
+    for cmd in [
+        "pushd . && popd && echo x > src/local.txt",
+        "cd \"$UNSET\" && echo x > src/local.txt",
+    ] {
+        let tc = make_call("Bash", json!({"command": cmd}));
+        let v = eval_at(&boundary_only, cwd.clone(), None, &tc);
+        assert_eq!(
+            v,
+            HeuristicVerdict::Allow,
+            "expected Allow for `{cmd}`, got {v:?}"
+        );
+    }
+}

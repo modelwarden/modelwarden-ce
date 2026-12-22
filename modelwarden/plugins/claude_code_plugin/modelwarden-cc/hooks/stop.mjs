@@ -25,7 +25,6 @@ import {
   requestWithFailover,
   resolveSettings,
   sanitizeLabel,
-  writeJson,
 } from "./common.mjs";
 
 export const STOP_HTTP_TIMEOUT_MS = 10_000;
@@ -156,7 +155,17 @@ async function main() {
     typeof answer.challenge === "string" &&
     answer.challenge.trim() !== ""
   ) {
-    writeJson({ decision: "block", reason: answer.challenge.trim() });
+    await new Promise((resolve) => {
+      process.stdout.write(`${JSON.stringify({ decision: "block", reason: answer.challenge.trim() })}\n`, resolve);
+    });
+  }
+}
+
+function exitWithFlush(code = 0) {
+  if (process.stdout.writableLength > 0) {
+    process.stdout.write("", () => process.exit(code));
+  } else {
+    process.exit(code);
   }
 }
 
@@ -169,10 +178,11 @@ function isEntryModule() {
 }
 
 if (isEntryModule()) {
+  process.stdout.on("error", () => {});
   const stopTimeoutMs = resolveStopTimeoutMs(process.env);
-  setTimeout(() => process.exit(0), stopTimeoutMs + 500).unref();
+  setTimeout(() => exitWithFlush(0), stopTimeoutMs + 500).unref();
   main().then(
-    () => process.exit(0),
-    () => process.exit(0),
+    () => exitWithFlush(0),
+    () => exitWithFlush(0),
   );
 }

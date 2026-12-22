@@ -63,6 +63,7 @@
 //    applied first.
 
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import {
   CONTEXT_LATEST_REQUESTS_MARK,
   CONTEXT_RECORDS_MARK,
@@ -86,8 +87,8 @@ import {
   displayProxyAddress,
   fitContextToBody,
   hookBudgetFile,
+  isPlainObject,
   keepHookBudgetLater,
-  keepOutputRedactionLater,
   normalizeOutputRedaction,
   outputRedactionFile,
   preToolUseWaitMs,
@@ -105,6 +106,7 @@ import {
   validHookBudget,
   writeAskMarker,
   writeJson,
+  writeOutputRedactionFile,
 } from "./common.mjs";
 
 const BELT_GRACE_MS = 5_000;
@@ -116,6 +118,14 @@ function emitJson(value) {
   if (emitted) return;
   emitted = true;
   writeJson(value);
+}
+
+function exitWithFlush(code = 0) {
+  if (process.stdout.writableLength > 0) {
+    process.stdout.write("", () => process.exit(code));
+  } else {
+    process.exit(code);
+  }
 }
 
 function safeResolveSettings(env = process.env) {
@@ -136,7 +146,7 @@ function armBelt(delayMs) {
   if (belt !== undefined) clearTimeout(belt);
   belt = setTimeout(() => {
     fail(safeResolveSettings(process.env), "no verdict in time");
-    process.exit(0);
+    exitWithFlush(0);
   }, Math.max(1, Math.floor(delayMs)));
   belt.unref();
 }
@@ -346,15 +356,34 @@ async function main() {
   // The proxy's time for a call, kept for this session's next check once the
   // answer is written (below main), never before it.
   // The proxy's time for a call and optional output-redaction capability,
-  // kept for this session's next check once the answer is written (below main).
+  // kept for this session's next check. Only update or clear output_redaction
+  // when the verdict explicitly carries the field (omitted fields from
+  // config.try_read() contention or older peers preserve the last known policy).
   const keptRedaction = readOutputRedaction(input.session_id);
-  const nextRedaction = normalizeOutputRedaction(verdict?.output_redaction);
+  const hasExplicitRedaction = isPlainObject(verdict) && Object.hasOwn(verdict, "output_redaction");
+  const isExplicitRedactionOff = hasExplicitRedaction
+    && (verdict.output_redaction === null
+      || (isPlainObject(verdict.output_redaction) && verdict.output_redaction.mode === "off"));
+  const parsedRedaction = hasExplicitRedaction ? normalizeOutputRedaction(verdict.output_redaction) : undefined;
+  const shouldUpdateRedaction = parsedRedaction !== undefined || isExplicitRedactionOff;
+  if (shouldUpdateRedaction && !sameOutputRedaction(keptRedaction, parsedRedaction)) {
+    // Persist synchronously (atomic temp+rename, no directory sweep) before
+    // emitting stdout so an immediate back-to-back PostToolUse never races to
+    // a stale policy.
+    const redactionFile = outputRedactionFile(input.session_id);
+    if (redactionFile) {
+      writeOutputRedactionFile(
+        path.dirname(redactionFile),
+        path.basename(redactionFile, ".json"),
+        parsedRedaction,
+        { sweep: false },
+      );
+    }
+  }
   received = {
     sessionId: input.session_id,
     budget: verdict?.hook_budget_ms,
     kept,
-    outputRedaction: nextRedaction,
-    keptRedaction,
   };
   // `details` is optional (older proxies send none): without it the dialog shows
   // the verdict's `reason` exactly as before.
@@ -434,10 +463,6 @@ main().then(() => {
   const budget = validHookBudget(received.budget);
   const file = hookBudgetFile(received.sessionId);
   if (budget !== undefined && budget !== received.kept && file) keepHookBudgetLater(file, budget);
-  if (!sameOutputRedaction(received.keptRedaction, received.outputRedaction)) {
-    const redactionFile = outputRedactionFile(received.sessionId);
-    if (redactionFile) keepOutputRedactionLater(redactionFile, received.outputRedaction);
-  }
 }, (error) => {
   if (belt !== undefined) clearTimeout(belt);
   // Last resort: an unexpected exception must still honour the fail policy.

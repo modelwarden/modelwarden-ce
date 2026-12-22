@@ -214,4 +214,89 @@ describe("claude-code PostToolUse output redaction", () => {
     assert.equal(common.writeOutputRedaction("ses-clear", undefined, env), true);
     assert.equal(common.readOutputRedaction("ses-clear", env), undefined);
   });
+
+  test("W5-1/W5-2/W5-5/W5-6: >64 KiB response flushes whole, failed output scans, omitted policy preserves cache, and fail_closed catches invalid answers", async () => {
+    const PRE_SCRIPT = path.join(HOOKS, "pre-tool-use.mjs");
+    const runScript = (script, payload, env) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [script], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("script timed out")); }, 8000);
+      child.stdout.on("data", (c) => { stdout += c; });
+      child.stderr.on("data", (c) => { stderr += c; });
+      child.on("error", (err) => { clearTimeout(timer); reject(err); });
+      child.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+      child.stdin.end(JSON.stringify(payload));
+    });
+
+    // W5-1: > 64 KiB raw string with newlines (JSON > 512 KiB) returns full redacted output without truncation.
+    const bigText = `${"a".repeat(200 * 1024)}${"\n".repeat(120 * 1024)}`;
+    let nextReply = (_body) => ({
+      recorded: true,
+      extension_action: "redact",
+      redacted_content: bigText.replace("aaa", "RED"),
+    });
+    const srv = await startServer((req, res, body) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(req.url === "/v1/hooks/tool-call" ? nextReply(body) : nextReply(body)));
+    });
+    const dataDir = mkdtempSync(path.join(TMP, "w5-"));
+    const env = baseEnv(srv.url, dataDir);
+    try {
+      // W5-2: pre-tool-use writes synchronously, preserves on omitted/malformed, clears on off/null.
+      nextReply = () => ({ decision: "none", output_redaction: { mode: "redact", fail_policy: "fail_closed", codex_block_on_secret_leak: true } });
+      const r1 = await runScript(PRE_SCRIPT, { hook_event_name: "PreToolUse", session_id: "ses-w5", tool_name: "Bash", tool_input: { command: "echo hi" } }, env);
+      assert.equal(r1.status, 0);
+      assert.deepEqual(common.readOutputRedaction("ses-w5", env), { mode: "redact", fail_policy: "fail_closed", codex_block_on_secret_leak: true });
+
+      nextReply = () => ({ decision: "none" });
+      await runScript(PRE_SCRIPT, { hook_event_name: "PreToolUse", session_id: "ses-w5", tool_name: "Bash", tool_input: { command: "echo hi" } }, env);
+      assert.ok(common.readOutputRedaction("ses-w5", env), "omitted output_redaction must preserve cache");
+
+      nextReply = () => ({ decision: "none", output_redaction: "garbage" });
+      await runScript(PRE_SCRIPT, { hook_event_name: "PreToolUse", session_id: "ses-w5", tool_name: "Bash", tool_input: { command: "echo hi" } }, env);
+      assert.ok(common.readOutputRedaction("ses-w5", env), "malformed output_redaction must preserve cache");
+
+      // W5-1: large redacted response flushes intact.
+      const expectedRedacted = "R".repeat(300 * 1024);
+      nextReply = () => ({ recorded: true, extension_action: "redact", redacted_content: expectedRedacted });
+      const rBig = await runOutcome({
+        hook_event_name: "PostToolUse",
+        session_id: "ses-w5",
+        tool_name: "Read",
+        tool_response: bigText,
+      }, env);
+      assert.equal(rBig.status, 0);
+      const parsedBig = JSON.parse(rBig.stdout);
+      assert.equal(parsedBig.hookSpecificOutput.updatedToolOutput.length, expectedRedacted.length);
+
+      // W5-5: PostToolUseFailure scans error/output and blocks secret leak.
+      nextReply = () => ({ recorded: true, extension_action: "block", extension_block_reason: "secret in error" });
+      const rFail = await runOutcome({
+        hook_event_name: "PostToolUseFailure",
+        session_id: "ses-w5",
+        tool_name: "Bash",
+        error: "TOKEN=leaked",
+      }, env);
+      assert.equal(rFail.status, 0);
+      assert.deepEqual(JSON.parse(rFail.stdout), { decision: "block", reason: "secret in error" });
+      assert.equal(srv.requests.at(-1).body.outcome, "failed");
+      assert.equal(srv.requests.at(-1).body.tool_result, "TOKEN=leaked");
+
+      // W5-6: non-object JSON and invalid redact payload fail closed.
+      nextReply = () => [];
+      const rArr = await runOutcome({ hook_event_name: "PostToolUse", session_id: "ses-w5", tool_name: "Bash", tool_response: "ok" }, env);
+      assert.equal(JSON.parse(rArr.stdout).decision, "block");
+      nextReply = () => ({ recorded: true, extension_action: "redact" });
+      const rBadRed = await runOutcome({ hook_event_name: "PostToolUse", session_id: "ses-w5", tool_name: "Bash", tool_response: "ok" }, env);
+      assert.equal(JSON.parse(rBadRed.stdout).decision, "block");
+
+      // Explicit off / null clears cache.
+      nextReply = () => ({ decision: "none", output_redaction: { mode: "off" } });
+      await runScript(PRE_SCRIPT, { hook_event_name: "PreToolUse", session_id: "ses-w5", tool_name: "Bash", tool_input: { command: "echo hi" } }, env);
+      assert.equal(common.readOutputRedaction("ses-w5", env), undefined);
+    } finally {
+      await srv.close();
+    }
+  });
 });

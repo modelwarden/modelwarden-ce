@@ -28,7 +28,6 @@ import {
   resolveSettings,
   sanitizeLabel,
   validSessionId,
-  writeJson,
 } from "./common.mjs";
 
 export const STOP_HTTP_TIMEOUT_MS = 10_000;
@@ -107,16 +106,16 @@ function latestUserMessage(messages) {
 
 let written = false;
 function finish(output = {}) {
-  if (!written) {
-    written = true;
-    try {
-      writeJson(output);
-    } catch {
-      // ignore
-    }
+  if (written) return;
+  written = true;
+  try {
+    process.stdout.write(`${JSON.stringify(output)}\n`, () => process.exit(0));
+  } catch {
+    process.exit(0);
   }
-  process.exit(0);
 }
+
+process.stdout.on("error", () => {});
 
 async function main() {
   const input = JSON.parse(readFileSync(0, "utf8"));

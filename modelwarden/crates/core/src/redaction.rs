@@ -183,6 +183,8 @@ static FAST_REPLAY_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
 /// full structural redaction).
 pub fn may_contain_sensitive_content(text: &str, keys: &[String]) -> bool {
     if text.contains("\\u")
+        || text.contains('\0')
+        || text.contains("\x1b[")
         || (!text.is_ascii() && text.chars().any(crate::secret_corpus::is_zero_width))
     {
         return true;
@@ -740,8 +742,10 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
     } else {
         Cow::Borrowed(input)
     };
-    // Fast path when no content rule can match and no zero-width obfuscation exists.
-    let has_zw = !text.is_ascii() && text.chars().any(crate::secret_corpus::is_zero_width);
+    // Fast path when no content rule can match and no zero-width/NUL/ANSI obfuscation exists.
+    let has_zw = text.contains('\0')
+        || text.contains("\x1b[")
+        || (!text.is_ascii() && text.chars().any(crate::secret_corpus::is_zero_width));
     if !has_zw && !FAST_CONTENT_PRECHECK.is_match(&text) {
         return text.into_owned();
     }
