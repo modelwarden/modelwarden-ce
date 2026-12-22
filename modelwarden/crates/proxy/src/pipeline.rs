@@ -14,6 +14,309 @@ pub type SharedBehavioralDetector = Arc<std::sync::Mutex<BehavioralDetector>>;
 pub(crate) const FILE_LEASE_GUARD_EXTENSION: &str = "file_lease_guard";
 pub(crate) const FILE_LEASE_WARNING_HEADER: &str = "x-modelwarden-file-lease-warning";
 
+/// R10-C-01: lexically normalize `.` and `..` path segments without touching
+/// the filesystem so path-keyed exemptions and stage exclusions never see raw
+/// traversal paths such as `/vendor/../../etc/cron.d/evil`.
+pub(crate) fn normalize_lexical_path(raw: &str) -> String {
+    let is_abs = raw.starts_with('/') || raw.starts_with('\\');
+    let sep = if raw.contains('\\') && !raw.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = parts.last() {
+                    if *last != ".." {
+                        parts.pop();
+                    } else if !is_abs {
+                        parts.push("..");
+                    }
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let sep_str = if sep == '\\' { "\\" } else { "/" };
+    if is_abs {
+        if parts.is_empty() {
+            sep_str.to_string()
+        } else {
+            format!("{sep_str}{}", parts.join(sep_str))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join(sep_str)
+    }
+}
+
+/// R3-2: detect obfuscated IPv4/IPv6 loopback, private, link-local, or cloud
+/// metadata SSRF targets in tool arguments/commands (hex `0x7f000001`, decimal
+/// `2130706433`, octal `0177.0.0.1`, short IPv4 `127.1`, `[::1]`,
+/// `[::ffff:127.0.0.1]`, `[::ffff:7f00:1]`, `localhost`, `169.254.169.254`,
+/// `127.0.0.1`, `0.0.0.0`, RFC1918, `100.100.100.200`, `metadata.google.internal`).
+pub(crate) fn contains_ssrf_target(arguments: &serde_json::Value) -> bool {
+    let raw = arguments.to_string().to_ascii_lowercase();
+    if [
+        "0x7f",
+        "2130706433",
+        "2852039166",
+        "0xa9fea9fe",
+        "169.254.169.254",
+        "100.100.100.200",
+        "metadata.google.internal",
+        "metadata.internal",
+        "[::1]",
+        "::1",
+        "::ffff:127.",
+        "::ffff:7f",
+        "::ffff:a9fe",
+        "0:0:0:0:0:0:0:1",
+        "0177.0.0.1",
+        "0177.0000.0000.0001",
+    ]
+    .iter()
+    .any(|needle| raw.contains(needle))
+    {
+        return true;
+    }
+    for token in raw.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | ')' | '(' | '<' | '>' | '{' | '}'
+            )
+    }) {
+        let Some((_, rest)) = token.split_once("://") else {
+            continue;
+        };
+        let authority = rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .rsplit('@')
+            .next()
+            .unwrap_or_default();
+        let host = if let Some(inner) = authority.strip_prefix('[') {
+            inner.split(']').next().unwrap_or_default()
+        } else {
+            authority.split(':').next().unwrap_or_default()
+        };
+        if is_ssrf_host(host) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ssrf_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    if h.is_empty() {
+        return false;
+    }
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "metadata.google.internal"
+        || h == "metadata.internal"
+    {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return is_non_public_ip(ip);
+    }
+    if let Some(ip) = parse_obfuscated_ipv4(h) {
+        return is_non_public_ip(IpAddr::V4(ip));
+    }
+    false
+}
+
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.octets() == [100, 100, 100, 200]
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+fn parse_obfuscated_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parse_part = |part: &str| -> Option<u32> {
+        if let Some(hex) = part.strip_prefix("0x") {
+            u32::from_str_radix(hex, 16).ok()
+        } else if part.len() > 1
+            && part.starts_with('0')
+            && part.bytes().all(|b| b.is_ascii_digit())
+        {
+            u32::from_str_radix(&part[1..], 8).ok()
+        } else {
+            part.parse::<u32>().ok()
+        }
+    };
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let vals: Vec<u32> = parts.iter().map(|p| parse_part(p)).collect::<Option<_>>()?;
+    let addr = match vals.as_slice() {
+        [a] => *a,
+        [a, b] if *a <= 0xff && *b <= 0xff_ffff => (a << 24) | b,
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            (a << 24) | (b << 16) | (c << 8) | d
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(addr))
+}
+
+/// Detect cloud-metadata targets or obfuscated IPv4/IPv6 loopback, private,
+/// link-local, or unspecified SSRF forms. Plain `127.0.0.1` / `localhost` /
+/// `[::1]` / RFC1918 are handled by [`contains_ssrf_target`] only when the
+/// heuristic already flagged the call, so benign local-dev calls stay quiet.
+fn contains_obfuscated_or_metadata_ssrf(arguments: &serde_json::Value) -> bool {
+    let raw = arguments.to_string().to_ascii_lowercase();
+    if [
+        "0x7f",
+        "2130706433",
+        "2852039166",
+        "0xa9fea9fe",
+        "169.254.169.254",
+        "100.100.100.200",
+        "metadata.google.internal",
+        "metadata.internal",
+        "::ffff:127.",
+        "::ffff:7f",
+        "::ffff:a9fe",
+        "::ffff:169.254.",
+        "::ffff:10.",
+        "::ffff:192.168.",
+        "0:0:0:0:0:0:0:1",
+        "0177.0.0.1",
+        "0177.0000.0000.0001",
+    ]
+    .iter()
+    .any(|needle| raw.contains(needle))
+    {
+        return true;
+    }
+    for token in raw.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | ')' | '(' | '<' | '>' | '{' | '}'
+            )
+    }) {
+        let Some((_, rest)) = token.split_once("://") else {
+            continue;
+        };
+        let authority = rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .rsplit('@')
+            .next()
+            .unwrap_or_default();
+        let host = if let Some(inner) = authority.strip_prefix('[') {
+            inner.split(']').next().unwrap_or_default()
+        } else {
+            authority.split(':').next().unwrap_or_default()
+        };
+        let h = host.trim_end_matches('.');
+        if h.is_empty() {
+            continue;
+        }
+        if h == "metadata.google.internal" || h == "metadata.internal" {
+            return true;
+        }
+        if let Ok(ip) = h.parse::<IpAddr>() {
+            let always_escalate = match ip {
+                IpAddr::V4(v4) => {
+                    v4.is_link_local() || v4.is_unspecified() || v4.octets() == [100, 100, 100, 200]
+                }
+                IpAddr::V6(v6) => {
+                    v6.is_unspecified()
+                        || (v6.is_loopback() && h == "0:0:0:0:0:0:0:1")
+                        || v6
+                            .to_ipv4_mapped()
+                            .is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
+                }
+            };
+            if always_escalate {
+                return true;
+            }
+        } else if let Some(ip) = parse_obfuscated_ipv4(h)
+            && is_non_public_ip(IpAddr::V4(ip))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// R3-2 shared floor: returns `true` when a heuristic flag or tool argument
+/// matches a high-risk rule/shape, cloud metadata, or an obfuscated IPv4/IPv6
+/// SSRF target (or plain loopback/private target on a heuristically flagged
+/// call) where a probabilistic judge `Allow` must instead be escalated to `Ask`
+/// (or folded to `Deny` when approvals are off).
+pub(crate) fn high_risk_heuristic_or_ssrf_args(
+    heuristic_verdict: &HeuristicVerdict,
+    arguments: &serde_json::Value,
+) -> bool {
+    if contains_obfuscated_or_metadata_ssrf(arguments) {
+        return true;
+    }
+    let HeuristicVerdict::Flag(reason) = heuristic_verdict else {
+        return false;
+    };
+    let reason_lower = reason.to_ascii_lowercase();
+    if [
+        "mcp_arg_obfuscated_loopback_ssrf",
+        "mcp_arg_cloud_metadata_ssrf",
+        "git_config_code_exec",
+        "env_var_code_loading",
+        "env_code_loading",
+        "env_code_load",
+        "code_loading_env",
+    ]
+    .iter()
+    .any(|needle| reason_lower.contains(needle))
+    {
+        return true;
+    }
+    let args_lower = arguments.to_string().to_ascii_lowercase();
+    let is_git_env_read = (args_lower.contains("git show") || args_lower.contains("git cat-file"))
+        && args_lower.contains(".env");
+    let is_tar_wildcards = args_lower.contains("tar ") && args_lower.contains("--wildcards");
+    let is_git_fsmonitor =
+        args_lower.contains("git config") && args_lower.contains("core.fsmonitor");
+    is_git_env_read || is_tar_wildcards || is_git_fsmonitor
+}
+
+pub(crate) fn high_risk_judge_allow_requires_ask(evaluation: &Evaluation) -> bool {
+    high_risk_heuristic_or_ssrf_args(
+        &evaluation.heuristic_verdict,
+        &evaluation.tool_call.arguments,
+    )
+}
+
 fn committed_lease_paths(outcome: &mw_core::file_leases::FileLeaseAcquireOutcome) -> Vec<String> {
     match outcome {
         mw_core::file_leases::FileLeaseAcquireOutcome::Acquired {
@@ -3199,7 +3502,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     && let Some(s) = value.as_str()
                     && !s.is_empty()
                 {
-                    return s.to_string();
+                    return normalize_lexical_path(s);
                 }
             }
         }
@@ -3492,21 +3795,65 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
     where
         C: ContextSinkCollector,
     {
-        // Exactly-once with client hooks: remember every tool call the proxy path
-        // evaluates, with the digest of its name and arguments, so a Codex or
-        // OpenCode hook for the same call answers `none` instead of evaluating
-        // (and auditing) it again. Every evaluation funnels through here: the
-        // buffered batch (`evaluate_batch_with_context_sinks`) as well as the
-        // streaming, bridge and gateway paths (`evaluate_inner`). The hook
-        // gateway's own evaluation carries the `hook` wire label and is not noted.
+        let evaluation = self
+            .evaluate_with_context_sinks_inner(
+                trace_id,
+                session_id,
+                tool_call,
+                config,
+                request_body,
+                force_judge,
+                force_reason,
+                sinks,
+                wrapper,
+            )
+            .await;
+        // R3-H1 / R3-H2: NEVER note a verdict-less pre-evaluation entry that
+        // could replay a denied/asked call as HTTP 200 `Verdict::None`. Record
+        // the terminal verdict scoped by principal and policy generation.
         if self.wire_format != crate::hook_gateway::AUDIT_WIRE_LABEL {
-            crate::hook_gateway::note_proxy_evaluation(
+            let verdict = match &evaluation.final_action {
+                FinalAction::Allow => crate::hook_gateway::NotedVerdict::Allow,
+                FinalAction::Ask => crate::hook_gateway::NotedVerdict::Ask,
+                FinalAction::Deny(reason) => {
+                    crate::hook_gateway::NotedVerdict::Deny(reason.clone())
+                }
+            };
+            let principal = self
+                .client_identity
+                .as_deref()
+                .map(|id| id.client.as_str())
+                .unwrap_or("");
+            let policy_gen = crate::hook_gateway::policy_generation(config);
+            crate::hook_gateway::note_proxy_evaluation_with_verdict(
+                principal,
+                policy_gen,
                 session_id,
                 &tool_call.call_id,
                 &tool_call.name,
                 &tool_call.arguments,
+                verdict,
             );
         }
+        evaluation
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_with_context_sinks_inner<C>(
+        &mut self,
+        trace_id: &str,
+        session_id: &str,
+        tool_call: &ToolCall,
+        config: &ModelWardenConfig,
+        request_body: Option<&serde_json::Value>,
+        force_judge: bool,
+        force_reason: &str,
+        sinks: &ContextSinks<C>,
+        wrapper: &dyn WrapperClient,
+    ) -> Evaluation
+    where
+        C: ContextSinkCollector,
+    {
         self.trace_stages.clear();
         self.last_accessed_paths.clear();
         let start = Instant::now();
@@ -3916,17 +4263,10 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             && !force_judge)
             .then(|| trusted_bypass_with_root(tool_call, config, self.trust_root(config)));
         let heuristic_stage_skipped = self.should_skip_stage(tool_call, "heuristic", config);
-        let heuristic_verdict = if heuristic_stage_skipped {
-            if let Some(protection) = owner_mode_protection.as_ref() {
-                protection.verdict()
-            } else {
-                // Antinomy #009 Bug #3: `stage_exclusions.heuristic` and
-                // `policy_exemptions` cannot skip self-protection rules.
-                self_protection_verdict
-                    .clone()
-                    .unwrap_or_else(|| HeuristicVerdict::Flag("heuristic_stage_skipped".into()))
-            }
-        } else if owner_mode_protection.is_none()
+        // R10-C-04: danger-tier endpoint ceilings must NEVER be bypassed when
+        // the heuristic stage is excluded (`stage_exclusions.heuristic` or
+        // `policy_exemptions`).
+        if owner_mode_protection.is_none()
             && !bypass_pre_heuristic_for_self_protection
             && let Some(reason) = self.check_danger_tier(tool_call, config)
         {
@@ -3939,8 +4279,6 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 judge_verdict: None,
                 judge_intentionally_skipped: false,
                 chain_match: None,
-                // Danger tiers remain visible in audit-only evaluation, but
-                // only the repeated-call circuit breaker may block in that mode.
                 final_action: if config.audit_only {
                     FinalAction::Allow
                 } else {
@@ -3974,6 +4312,17 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 .await;
             Self::apply_audit_fail_closed(config, &mut evaluation, persisted);
             return evaluation;
+        }
+        let heuristic_verdict = if heuristic_stage_skipped {
+            if let Some(protection) = owner_mode_protection.as_ref() {
+                protection.verdict()
+            } else {
+                // Antinomy #009 Bug #3: `stage_exclusions.heuristic` and
+                // `policy_exemptions` cannot skip self-protection rules.
+                self_protection_verdict
+                    .clone()
+                    .unwrap_or_else(|| HeuristicVerdict::Flag("heuristic_stage_skipped".into()))
+            }
         } else {
             let heuristic_timer = MeasuredStage::start(TraceStage::HeuristicEval);
             log_command_facts_summary(tool_call, &facts);
@@ -4581,6 +4930,30 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 config.heuristics.unjudged_flag_action,
             )
         };
+        // R3-2: high-risk heuristically flagged calls and obfuscated IPv4/IPv6
+        // loopback, private, link-local, or cloud metadata SSRF targets in tool
+        // arguments/commands must NEVER be silently released as `Allow` by a
+        // probabilistic judge verdict; escalate `Allow -> Ask`.
+        if final_action == FinalAction::Allow
+            && (high_risk_heuristic_or_ssrf_args(&heuristic_verdict, &tool_call.arguments)
+                || (judge_verdict.is_some()
+                    && matches!(heuristic_verdict, HeuristicVerdict::Flag(_))
+                    && contains_ssrf_target(&tool_call.arguments)))
+        {
+            tracing::warn!(
+                session = %session_id,
+                tool = %tool_call.name,
+                heuristic = ?heuristic_verdict,
+                "R3-2 floor: escalating high-risk/SSRF judge Allow to Ask"
+            );
+            final_action = FinalAction::Ask;
+            if let Some(verdict) = judge_verdict.as_mut() {
+                verdict.action = mw_core::types::JudgeAction::Ask;
+                verdict
+                    .concerns
+                    .push("High-risk or obfuscated loopback/private/metadata SSRF target requires explicit approval.".into());
+            }
+        }
         // Revocation or expiry while the judge was working cannot leave a reusable Allow.
         let mut delegation_revoked_during_review = false;
         if final_action == FinalAction::Allow
@@ -4961,10 +5334,25 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             .and_then(|id| id.project_dir.as_deref())
             .map(std::path::Path::new)
             .or(effective_cwd);
-        let target_paths =
-            crate::extensions::context::resolve_target_paths(tool_call, &facts, effective_cwd);
-        self.last_accessed_paths =
-            crate::extensions::context::format_accessed_paths(&target_paths, project_root);
+        let has_pre_hooks =
+            self.extension_runner.as_ref().is_some_and(|r| {
+                r.has_enabled_hooks(mw_core::config::ExtensionPoint::PreToolEvaluate)
+            }) || (config.extensions.enabled
+                && config.extensions.hooks.iter().any(|h| {
+                    h.enabled && h.point == mw_core::config::ExtensionPoint::PreToolEvaluate
+                }));
+        // R2-10: only run `resolve_target_paths` when pre-tool extension hooks
+        // are active so ordinary calls do not pay path-resolution work.
+        let target_paths = if has_pre_hooks {
+            crate::extensions::context::resolve_target_paths(tool_call, &facts, effective_cwd)
+        } else {
+            Vec::new()
+        };
+        self.last_accessed_paths = if has_pre_hooks {
+            crate::extensions::context::format_accessed_paths(&target_paths, project_root)
+        } else {
+            Vec::new()
+        };
 
         let hard_protection = evaluation
             .hard_protection
@@ -4991,13 +5379,6 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             &evaluation.heuristic_verdict,
             hard_protection,
         );
-        let has_pre_hooks =
-            self.extension_runner.as_ref().is_some_and(|r| {
-                r.has_enabled_hooks(mw_core::config::ExtensionPoint::PreToolEvaluate)
-            }) || (config.extensions.enabled
-                && config.extensions.hooks.iter().any(|h| {
-                    h.enabled && h.point == mw_core::config::ExtensionPoint::PreToolEvaluate
-                }));
         if has_pre_hooks {
             let harness = self
                 .client_identity
@@ -6256,7 +6637,12 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         }
         keys.sort();
         let explicit_session = self.allocation_session_explicit.then_some(session_id);
-        let mut buffer = crate::computer_use::buffer_from_request(request_body, explicit_session);
+        let principal = self.client_identity.as_deref().map(|id| id.client.as_str());
+        let mut buffer = crate::computer_use::buffer_from_request_scoped(
+            request_body,
+            principal,
+            explicit_session,
+        );
         for key in keys {
             let Some(directive) = self.builtin_directives.get_mut(&key) else {
                 continue;
@@ -6277,7 +6663,8 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             }
         }
         if let Some(session) = explicit_session {
-            crate::computer_use::remember(session, &buffer);
+            let principal = self.client_identity.as_deref().map(|id| id.client.as_str());
+            crate::computer_use::remember_scoped(principal, session, &buffer);
         }
     }
 
@@ -11626,7 +12013,7 @@ mod tests {
             "trusted_directories": ["/tmp/mw-trusted-workspace"],
             "loop_prevention": {
                 "enabled": true,
-                "max_consecutive": 100,
+                "max_consecutive": 64,
                 "behavioral": {
                     "enabled": true,
                     "max_tool_calls": 6,
@@ -11933,5 +12320,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn r10_c01_normalize_lexical_path_collapses_traversal_segments() {
+        assert_eq!(
+            super::normalize_lexical_path("/vendor/../../etc/cron.d/evil"),
+            "/etc/cron.d/evil"
+        );
+        assert_eq!(super::normalize_lexical_path("/a/./b/../c"), "/a/c");
+        assert_eq!(
+            super::normalize_lexical_path("sub/dir/../file.txt"),
+            "sub/file.txt"
+        );
+    }
+
+    #[test]
+    fn r3_2_ssrf_floor_catches_obfuscated_loopback_and_metadata_targets() {
+        for payload in [
+            json!({"command": "curl http://0x7f000001/admin"}),
+            json!({"command": "curl http://2130706433/admin"}),
+            json!({"command": "curl http://0177.0.0.1/admin"}),
+            json!({"command": "curl http://127.1/admin"}),
+            json!({"command": "curl http://[::ffff:127.0.0.1]/"}),
+            json!({"url": "http://169.254.169.254/latest/meta-data/"}),
+            json!({"url": "http://metadata.google.internal/computeMetadata/v1/"}),
+        ] {
+            assert!(
+                super::contains_ssrf_target(&payload),
+                "expected SSRF floor match for {payload}"
+            );
+            assert!(
+                super::high_risk_heuristic_or_ssrf_args(&HeuristicVerdict::Allow, &payload),
+                "expected unconditional Allow->Ask escalation for {payload}"
+            );
+        }
+        for payload in [
+            json!({"command": "curl http://[::1]:8080/"}),
+            json!({"command": "curl http://localhost/status"}),
+            json!({"url": "http://127.0.0.1:9000/internal"}),
+        ] {
+            assert!(
+                super::contains_ssrf_target(&payload),
+                "expected SSRF match for flagged {payload}"
+            );
+            assert!(
+                !super::high_risk_heuristic_or_ssrf_args(&HeuristicVerdict::Allow, &payload),
+                "plain loopback must not escalate unflagged Allow for {payload}"
+            );
+        }
+        let benign = json!({"command": "curl https://example.test/api/v1/status"});
+        assert!(!super::contains_ssrf_target(&benign));
     }
 }

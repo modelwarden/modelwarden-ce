@@ -117,6 +117,80 @@ pub fn mask_secret_containers_bounded(
 
 /// Mask every value of every list or map under a name `is_secret_name`
 /// accepts under an explicit [`UnclosedPolicy`].
+fn fold_confusables_for_containers(text: &str) -> Option<(String, Vec<usize>, Vec<usize>)> {
+    if text.is_ascii() {
+        return None;
+    }
+    let mut folded = String::with_capacity(text.len());
+    let mut starts = Vec::with_capacity(text.len());
+    let mut ends = Vec::with_capacity(text.len());
+    let mut changed = false;
+    for (orig_start, ch) in text.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        let mapped = crate::redaction::fold_confusable_char(ch);
+        if mapped != ch {
+            changed = true;
+        }
+        let mut buf = [0u8; 4];
+        let encoded = mapped.encode_utf8(&mut buf);
+        folded.push_str(encoded);
+        for _ in 0..encoded.len() {
+            starts.push(orig_start);
+            ends.push(orig_end);
+        }
+    }
+    changed.then_some((folded, starts, ends))
+}
+
+fn mask_homoglyph_bracketed(
+    text: &str,
+    mask: &str,
+    policy: UnclosedPolicy,
+    is_secret_name: &impl Fn(&str) -> bool,
+) -> String {
+    let Some((folded, starts, ends)) = fold_confusables_for_containers(text) else {
+        return text.to_owned();
+    };
+    if !folded.contains(['[', '{']) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while search < folded.len()
+        && let Some(found) = CONTAINER_FIELD.captures_at(&folded, search)
+    {
+        let key_m = found.get(2).expect("container key");
+        let open_folded = found.get(3).expect("container bracket").start();
+        let orig_k_s = starts[key_m.start()];
+        let orig_k_e = ends[key_m.end() - 1];
+        if &text[orig_k_s..orig_k_e] == key_m.as_str() || !is_secret_name(key_m.as_str()) {
+            search = open_folded + 1;
+            continue;
+        }
+        let escaped = found[1].starts_with('\\');
+        let end_folded = container_end(folded.as_bytes(), open_folded, escaped, policy);
+        if folded[open_folded..end_folded].eq_ignore_ascii_case("[REDACTED]") {
+            search = end_folded;
+            continue;
+        }
+        if end_folded <= open_folded {
+            search = open_folded + 1;
+            continue;
+        }
+        let orig_open = starts[open_folded];
+        let orig_end = ends[end_folded - 1];
+        if orig_open >= cursor && orig_end <= text.len() {
+            out.push_str(&text[cursor..orig_open]);
+            out.push_str(mask);
+            cursor = orig_end;
+        }
+        search = end_folded.max(open_folded + 1);
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 pub fn mask_secret_containers_with_policy(
     text: &str,
     mask: &str,
@@ -125,6 +199,7 @@ pub fn mask_secret_containers_with_policy(
     mask_value: impl Fn(&str) -> Option<String>,
 ) -> String {
     let text = mask_bracketed(text, mask, policy, &is_secret_name, &mask_value);
+    let text = mask_homoglyph_bracketed(&text, mask, policy, &is_secret_name);
     let text = mask_yaml_blocks(&text, mask, &is_secret_name, &mask_value);
     mask_comma_runs(&text, &is_secret_name, &mask_value)
 }

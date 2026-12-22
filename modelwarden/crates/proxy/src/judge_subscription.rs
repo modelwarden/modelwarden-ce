@@ -285,11 +285,15 @@ pub(crate) fn effort_rejection_retry_body(
     }
     let store = mw_core::thinking_learned::global_learned_thinking_store();
     let parsed_profile = crate::thinking_profiles::parse_supported_levels(error_body);
-    let learned = parsed_profile
-        .as_ref()
-        .is_some_and(|profile| store.learn(&resolved.model, profile.clone()));
+    let learned = parsed_profile.as_ref().is_some_and(|profile| {
+        store.learn_scoped(&resolved.endpoint, &resolved.model, profile.clone())
+    });
     let mut rebuilt = stripped.clone();
-    if parsed_profile.is_some() && store.lookup(&resolved.model).is_some() {
+    if parsed_profile.is_some()
+        && store
+            .lookup_scoped(&resolved.endpoint, &resolved.model)
+            .is_some()
+    {
         crate::judge_effort::apply_judge_reasoning_effort(
             config,
             resolved,

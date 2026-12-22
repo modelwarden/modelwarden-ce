@@ -113,6 +113,8 @@ fn names_for_detail(names: &[String]) -> String {
     }
 }
 
+const MAX_CONCURRENT_ALERT_DISPATCHES: usize = 16;
+
 pub struct AlertEvaluator {
     alert_store: Arc<std::sync::RwLock<AlertStore>>,
     observability_store: Arc<RwLock<ObservabilityStore>>,
@@ -123,6 +125,7 @@ pub struct AlertEvaluator {
     cached_dispatcher: Arc<RwLock<Option<CachedNotificationDispatcher>>>,
     error_store: Option<Arc<std::sync::Mutex<ErrorStore>>>,
     entitled_channels: Arc<std::sync::RwLock<Vec<AlertChannel>>>,
+    dispatch_sem: Arc<tokio::sync::Semaphore>,
     poll_interval: Duration,
     kill_switch_cursor: std::sync::Mutex<KillSwitchCursor>,
     last_config_version: std::sync::Mutex<u64>,
@@ -152,6 +155,7 @@ impl AlertEvaluator {
             cached_dispatcher: Arc::new(RwLock::new(None)),
             error_store: None,
             entitled_channels,
+            dispatch_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ALERT_DISPATCHES)),
             poll_interval: Duration::from_secs(60),
             kill_switch_cursor: std::sync::Mutex::new(KillSwitchCursor::default()),
             last_config_version: std::sync::Mutex::new(initial_config_version),
@@ -232,7 +236,15 @@ impl AlertEvaluator {
         if entitled.is_empty() {
             return;
         }
+        let Ok(permit) = self.dispatch_sem.clone().try_acquire_owned() else {
+            tracing::warn!(
+                rule_id = %event.rule_id,
+                "alert dispatch concurrency cap reached; dropping overflow notification dispatch"
+            );
+            return;
+        };
         tokio::spawn(async move {
+            let _permit = permit;
             let config_snapshot = if let Some(config) = config_source {
                 let config = config.read().await;
                 if !config.alerting.enabled {
@@ -1595,5 +1607,51 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_concurrency_is_bounded_by_semaphore() {
+        let alert_store = Arc::new(std::sync::RwLock::new(AlertStore::new()));
+        let obs_store = Arc::new(RwLock::new(ObservabilityStore::new()));
+        let evaluator = AlertEvaluator::new(
+            alert_store,
+            obs_store,
+            AlertMetricSources {
+                kill_switch: Arc::new(KillSwitchState::new(&Default::default())),
+                health_history: Arc::new(RwLock::new(HealthHistory::new())),
+                config_version: Arc::new(AtomicU64::new(0)),
+                circuit_breaker_trip_count: Arc::new(AtomicU64::new(0)),
+            },
+            Arc::new(NotificationDispatcher::empty()),
+            Arc::new(std::sync::RwLock::new(vec![AlertChannel::Webhook])),
+        );
+        // Saturate all dispatch permits and verify overflow returns immediately.
+        let held: Vec<_> = (0..MAX_CONCURRENT_ALERT_DISPATCHES)
+            .map(|_| evaluator.dispatch_sem.clone().try_acquire_owned().unwrap())
+            .collect();
+        assert_eq!(evaluator.dispatch_sem.available_permits(), 0);
+        evaluator.dispatch_event_with_channels(
+            AlertEvent {
+                id: "overflow-1".into(),
+                rule_id: "r1".into(),
+                rule_name: "r1".into(),
+                metric_type: AlertMetricType::BlockRate,
+                metric_value: 1.0,
+                threshold: 0.5,
+                comparison: "GreaterThan".into(),
+                triggered_at: 1,
+                resolved_at: None,
+                status: AlertStatus::Firing,
+                message: "overflow".into(),
+                subject: None,
+            },
+            vec![AlertChannel::Webhook],
+        );
+        assert_eq!(evaluator.dispatch_sem.available_permits(), 0);
+        drop(held);
+        assert_eq!(
+            evaluator.dispatch_sem.available_permits(),
+            MAX_CONCURRENT_ALERT_DISPATCHES
+        );
     }
 }

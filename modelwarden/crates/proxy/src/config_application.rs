@@ -465,20 +465,63 @@ pub(crate) async fn finish_config_publication(
         effective.proxy.tls.post_quantum_key_exchange,
         effective.proxy.egress_proxy.clone(),
     );
-    if effective.proxy.tls.enabled
-        && let Some(dynamic_acceptor) = state.tls_acceptor_handle()
-    {
-        match crate::tls_listener::build_tls_acceptor(&effective.proxy.tls).await {
-            Ok(acceptor) => {
-                dynamic_acceptor.replace(acceptor);
-                tracing::info!(
-                    post_quantum_key_exchange = effective.proxy.tls.post_quantum_key_exchange,
-                    "reloaded live TLS acceptor after config update"
+    if let Some(dynamic_acceptor) = state.tls_acceptor_handle() {
+        if effective.proxy.tls.enabled {
+            match crate::tls_listener::build_tls_acceptor(&effective.proxy.tls).await {
+                Ok(acceptor) => {
+                    dynamic_acceptor.replace(acceptor);
+                    tracing::info!(
+                        post_quantum_key_exchange = effective.proxy.tls.post_quantum_key_exchange,
+                        "reloaded live TLS acceptor after config update"
+                    );
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        "failed to rebuild live TLS acceptor on config update; keeping previous acceptor"
+                    );
+                    state
+                        .error_store
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(
+                            mw_core::observability::error_monitoring::ErrorReport::new(
+                                mw_core::observability::error_monitoring::ErrorCategory::ConfigError,
+                                mw_core::observability::error_monitoring::ErrorSeverity::Error,
+                                "Live TLS acceptor reload failed; restart required to apply certificate or key changes."
+                                    .to_string(),
+                                String::new(),
+                            )
+                            .with_fingerprint("config:tls_reload_failed")
+                            .with_metadata(serde_json::json!({
+                                "classification": "tls_reload_failed",
+                                "terminal": false,
+                            })),
+                        );
+                }
+            }
+        } else {
+            tracing::error!(
+                "proxy.tls.enabled is now false while a TLS listener is active; restart required to disable TLS (running acceptor cannot downgrade to plaintext in place)"
+            );
+            state
+                .error_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(
+                    mw_core::observability::error_monitoring::ErrorReport::new(
+                        mw_core::observability::error_monitoring::ErrorCategory::ConfigError,
+                        mw_core::observability::error_monitoring::ErrorSeverity::Error,
+                        "proxy.tls.enabled was set to false while the TLS listener is running; restart required because the live acceptor cannot downgrade in place."
+                            .to_string(),
+                        String::new(),
+                    )
+                    .with_fingerprint("config:tls_disable_restart_required")
+                    .with_metadata(serde_json::json!({
+                        "classification": "tls_disable_restart_required",
+                        "terminal": false,
+                    })),
                 );
-            }
-            Err(error) => {
-                tracing::error!(%error, "failed to rebuild live TLS acceptor on config update; keeping previous acceptor");
-            }
         }
     }
     state

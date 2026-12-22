@@ -56,6 +56,8 @@ pub const MAX_EXTENSION_TEXT_BYTES: usize = 512;
 const MAX_ERROR_STORE_TEXT_BYTES: usize = 1024;
 /// Maximum entries kept in the `post_tool_result` turn-deduplication cache.
 const MAX_POST_TOOL_DEDUPE_ENTRIES: usize = 4096;
+/// Maximum total approximate bytes kept in the `post_tool_result` turn-deduplication cache (16 MiB).
+const MAX_POST_TOOL_DEDUPE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 struct RunnerSnapshot {
@@ -69,12 +71,17 @@ enum AuditSinkJob {
         event: Box<AuditEvent>,
         accessed_paths: Vec<String>,
         redact_keys: Vec<String>,
+        enqueued_gen: u64,
     },
-    SessionHealth(Box<SessionHealthEvent>),
+    SessionHealth {
+        event: Box<SessionHealthEvent>,
+        enqueued_gen: u64,
+    },
 }
 
 struct PerHookAuditItem {
     payload: Arc<Value>,
+    generation: u64,
 }
 
 /// Cached `post_tool_result` decision for historical turn deduplication.
@@ -89,13 +96,27 @@ type PostToolDedupeKey = (String, String, [u8; 32], u64);
 
 #[derive(Default)]
 struct PostToolDedupeInner {
-    entries: HashMap<PostToolDedupeKey, CachedPostToolEntry>,
+    entries: HashMap<PostToolDedupeKey, (CachedPostToolEntry, usize)>,
     order: VecDeque<PostToolDedupeKey>,
+    total_bytes: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct PostToolDedupeCache {
     inner: Mutex<PostToolDedupeInner>,
+}
+
+fn post_tool_entry_bytes(key: &PostToolDedupeKey, value: &CachedPostToolEntry) -> usize {
+    let val_bytes = match value {
+        CachedPostToolEntry::Allow => 0,
+        CachedPostToolEntry::Warn { notice } => notice.as_deref().map_or(0, str::len),
+        CachedPostToolEntry::Redact { redacted_content } => redacted_content.len(),
+    };
+    key.0
+        .len()
+        .saturating_add(key.1.len())
+        .saturating_add(40)
+        .saturating_add(val_bytes)
 }
 
 impl PostToolDedupeCache {
@@ -105,33 +126,51 @@ impl PostToolDedupeCache {
             .unwrap_or_else(|e| e.into_inner())
             .entries
             .get(key)
-            .cloned()
+            .map(|(entry, _)| entry.clone())
     }
 
     pub(crate) fn insert(&self, key: PostToolDedupeKey, value: CachedPostToolEntry) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let std::collections::hash_map::Entry::Occupied(mut entry) =
-            inner.entries.entry(key.clone())
-        {
-            entry.insert(value);
+        let new_bytes = post_tool_entry_bytes(&key, &value);
+        if new_bytes > MAX_POST_TOOL_DEDUPE_BYTES {
+            // Never cache a single entry larger than the total cache byte cap.
             return;
         }
-        while inner.entries.len() >= MAX_POST_TOOL_DEDUPE_ENTRIES {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, old_bytes)) = inner.entries.remove(&key) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(old_bytes);
+            inner.order.retain(|existing| existing != &key);
+        }
+        while inner.entries.len() >= MAX_POST_TOOL_DEDUPE_ENTRIES
+            || inner.total_bytes.saturating_add(new_bytes) > MAX_POST_TOOL_DEDUPE_BYTES
+        {
             if let Some(old_key) = inner.order.pop_front() {
-                inner.entries.remove(&old_key);
+                if let Some((_, old_bytes)) = inner.entries.remove(&old_key) {
+                    inner.total_bytes = inner.total_bytes.saturating_sub(old_bytes);
+                }
             } else {
                 inner.entries.clear();
+                inner.total_bytes = 0;
                 break;
             }
         }
-        inner.entries.insert(key.clone(), value);
+        inner.entries.insert(key.clone(), (value, new_bytes));
         inner.order.push_back(key);
+        inner.total_bytes = inner.total_bytes.saturating_add(new_bytes);
     }
 
     pub(crate) fn clear(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.entries.clear();
         inner.order.clear();
+        inner.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_bytes
     }
 }
 
@@ -465,6 +504,7 @@ impl ExtensionRunner {
             event: Box::new(event.clone()),
             accessed_paths,
             redact_keys: redact_keys.to_vec(),
+            enqueued_gen: self.hooks_generation(),
         };
         self.in_flight_audit_jobs.fetch_add(1, Ordering::AcqRel);
         if self.audit_tx.try_send(job).is_err() {
@@ -483,7 +523,10 @@ impl ExtensionRunner {
         self.in_flight_audit_jobs.fetch_add(1, Ordering::AcqRel);
         if self
             .audit_tx
-            .try_send(AuditSinkJob::SessionHealth(Box::new(event)))
+            .try_send(AuditSinkJob::SessionHealth {
+                event: Box::new(event),
+                enqueued_gen: self.hooks_generation(),
+            })
             .is_err()
         {
             self.finish_in_flight_audit_job();
@@ -509,6 +552,18 @@ impl ExtensionRunner {
         handle.spawn(async move {
             let mut hook_queues: HashMap<String, mpsc::Sender<PerHookAuditItem>> = HashMap::new();
             while let Some(job) = rx.recv().await {
+                let current_gen = runner.hooks_generation();
+                let enqueued_gen = match &job {
+                    AuditSinkJob::AuditEvent { enqueued_gen, .. }
+                    | AuditSinkJob::SessionHealth { enqueued_gen, .. } => *enqueued_gen,
+                };
+                if enqueued_gen != current_gen {
+                    // Drop payloads queued before a hot reload / transport replacement.
+                    hook_queues.clear();
+                    runner.finish_in_flight_audit_job();
+                    runner.dropped_audit_events.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 let snap = runner
                     .snapshot
                     .read()
@@ -526,6 +581,7 @@ impl ExtensionRunner {
                         event,
                         accessed_paths,
                         redact_keys,
+                        ..
                     } => {
                         let effective_keys = if redact_keys.is_empty() {
                             &snap.redact_keys
@@ -536,7 +592,7 @@ impl ExtensionRunner {
                             build_audit_sink_payload(&event, &accessed_paths, effective_keys, &dlp);
                         (Some(event.tool_name), Arc::new(payload))
                     }
-                    AuditSinkJob::SessionHealth(health) => {
+                    AuditSinkJob::SessionHealth { event: health, .. } => {
                         let payload =
                             build_session_health_payload(&health, &snap.redact_keys, &dlp);
                         (None, Arc::new(payload))
@@ -568,6 +624,14 @@ impl ExtensionRunner {
                         let worker_key = key.clone();
                         rt_handle.spawn(async move {
                             while let Some(item) = hrx.recv().await {
+                                // Drop stale payloads if config/transport reloaded after enqueue.
+                                if item.generation != worker_runner.hooks_generation() {
+                                    worker_runner
+                                        .dropped_audit_events
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    worker_runner.finish_in_flight_audit_job();
+                                    continue;
+                                }
                                 // Resolve active hook config at send time (zero hot-reload leaks!).
                                 if let Some((active, max_payload_bytes, default_timeout_ms)) =
                                     worker_runner
@@ -603,6 +667,7 @@ impl ExtensionRunner {
                     if tx
                         .try_send(PerHookAuditItem {
                             payload: Arc::clone(&payload),
+                            generation: current_gen,
                         })
                         .is_err()
                     {
@@ -1354,13 +1419,20 @@ impl ExtensionRunner {
                 }
                 Err(err) => {
                     self.record_extension_error(&hook.name, ExtensionPoint::StopEvaluate, &err);
-                    // On stop-hook failure, record an annotation and keep completion
-                    // safe without causing an infinite bounce loop.
+                    // Fail closed on `on_error: deny` so a broken stop guard cannot
+                    // silently pass completion as a receipt.
                     let fallback = match hook.on_error {
                         mw_core::config::ExtensionOnError::Allow => StopGuardAction::Allow,
-                        mw_core::config::ExtensionOnError::Flag
-                        | mw_core::config::ExtensionOnError::Deny => StopGuardAction::RecordReceipt,
+                        mw_core::config::ExtensionOnError::Flag => StopGuardAction::RecordReceipt,
+                        mw_core::config::ExtensionOnError::Deny => StopGuardAction::Bounce,
                     };
+                    if fallback == StopGuardAction::Bounce {
+                        challenges.push(format!(
+                            "stop_evaluate extension '{}' failed ({}); completion held fail-closed",
+                            hook.name,
+                            err.safe_public_category()
+                        ));
+                    }
                     let rank = |a: StopGuardAction| match a {
                         StopGuardAction::Allow => 0,
                         StopGuardAction::RecordReceipt => 1,
@@ -1723,5 +1795,148 @@ mod tests {
                 .action,
             PostToolAction::Redact
         );
+    }
+
+    #[test]
+    fn post_tool_dedupe_cache_enforces_total_byte_cap() {
+        let cache = PostToolDedupeCache::default();
+        let chunk = "x".repeat(5 * 1024 * 1024);
+        for idx in 0..4u8 {
+            cache.insert(
+                (format!("sess-{idx}"), "item".into(), [idx; 32], 1),
+                CachedPostToolEntry::Redact {
+                    redacted_content: chunk.clone(),
+                },
+            );
+        }
+        assert!(cache.total_bytes() <= MAX_POST_TOOL_DEDUPE_BYTES);
+        assert!(
+            cache
+                .get(&("sess-0".into(), "item".into(), [0; 32], 1))
+                .is_none(),
+            "oldest large entry must be evicted under byte cap"
+        );
+        assert!(
+            cache
+                .get(&("sess-3".into(), "item".into(), [3; 32], 1))
+                .is_some()
+        );
+        cache.insert(
+            ("huge".into(), "item".into(), [9; 32], 1),
+            CachedPostToolEntry::Redact {
+                redacted_content: "y".repeat(MAX_POST_TOOL_DEDUPE_BYTES + 1),
+            },
+        );
+        assert!(
+            cache
+                .get(&("huge".into(), "item".into(), [9; 32], 1))
+                .is_none()
+        );
+        assert!(cache.total_bytes() <= MAX_POST_TOOL_DEDUPE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn stop_evaluate_on_error_deny_bounces_fail_closed() {
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.extensions.enabled = true;
+        cfg.extensions.hooks.push(ExtensionHookConfig {
+            name: "broken-stop".into(),
+            enabled: true,
+            point: ExtensionPoint::StopEvaluate,
+            transport: mw_core::config::ExtensionTransport::Http {
+                url: "http://public.example.test/stop".into(),
+                headers_refs: std::collections::BTreeMap::new(),
+            },
+            timeout_ms: 500,
+            on_error: mw_core::config::ExtensionOnError::Deny,
+            tool_filter: vec![],
+            callback_secret_ref: None,
+            require_distinct_actor_session: false,
+            expires_at: None,
+            max_decisions_per_hour: None,
+            deny_floored: None,
+            allowed_workdirs: vec![],
+            denied_paths: vec![],
+            denied_target_sessions: vec![],
+        });
+        let runner = ExtensionRunner::ephemeral(&cfg);
+        let ledger = mw_core::session_ledger::SessionLedgerSnapshot {
+            client: "codex".into(),
+            session_id: "sess-1".into(),
+            task_epoch: 1,
+            active_task_summary: None,
+            files_read: vec![],
+            files_edited: vec![],
+            tests_run: 0,
+            tests_after_last_edit: 0,
+            builds_after_last_edit: 0,
+            failed_commands: 0,
+            unresolved_failed_commands: 0,
+            blocked_calls: 0,
+            total_tool_calls: 0,
+            bounces_used_in_task: 0,
+            recent_entries: vec![],
+            completed_tasks: vec![],
+            ongoing_owner_stops: vec![],
+            context_telemetry: None,
+        };
+        let policy = mw_core::session_ledger::CompletionGatePolicy::default();
+        let outcome = runner
+            .run_stop_evaluate(
+                "codex",
+                "sess-1",
+                Some("hi"),
+                "done",
+                &ledger,
+                &policy,
+                None,
+            )
+            .await;
+        assert_eq!(
+            outcome.action,
+            mw_core::session_ledger::StopGuardAction::Bounce
+        );
+        assert!(outcome.challenge.is_some());
+    }
+
+    #[tokio::test]
+    async fn audit_dispatcher_drops_stale_generation_jobs() {
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.extensions.enabled = true;
+        cfg.extensions.hooks.push(ExtensionHookConfig {
+            name: "sink-a".into(),
+            enabled: true,
+            point: ExtensionPoint::AuditSink,
+            transport: mw_core::config::ExtensionTransport::Http {
+                url: "http://127.0.0.1:1/audit".into(),
+                headers_refs: std::collections::BTreeMap::new(),
+            },
+            timeout_ms: 500,
+            on_error: mw_core::config::ExtensionOnError::Flag,
+            tool_filter: vec![],
+            callback_secret_ref: None,
+            require_distinct_actor_session: false,
+            expires_at: None,
+            max_decisions_per_hour: None,
+            deny_floored: None,
+            allowed_workdirs: vec![],
+            denied_paths: vec![],
+            denied_target_sessions: vec![],
+        });
+        let (tx, rx) = mpsc::channel(4);
+        let mut runner_val = ExtensionRunner::ephemeral(&cfg);
+        runner_val.audit_tx = tx;
+        let runner = Arc::new(runner_val);
+        // Enqueue at generation 1, then reload to generation 2 before starting dispatcher.
+        runner.try_enqueue_audit_event(&AuditEvent::default(), &[]);
+        runner.apply_config(&cfg);
+        ExtensionRunner::spawn_audit_dispatcher_on(
+            Arc::clone(&runner),
+            rx,
+            &tokio::runtime::Handle::current(),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(runner.dropped_audit_events.load(Ordering::Relaxed) >= 1);
+        assert_eq!(runner.in_flight_audit_jobs.load(Ordering::Acquire), 0);
     }
 }

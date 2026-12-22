@@ -154,6 +154,11 @@ pub fn classify_action_kind(tool_call: &ToolCall) -> ActionKind {
     ActionKind::Other
 }
 
+/// Hard cap on raw structured path elements extracted from tool arguments.
+const MAX_RAW_ARG_PATHS: usize = 128;
+/// Hard cap on `canonicalize_target_path` filesystem calls per tool call.
+const MAX_CANONICALIZE_CALLS: usize = 64;
+
 /// Extract pre-resolved canonical target paths from a [`ToolCall`] using
 /// ModelWarden's existing command facts and file-effect analysis plus structured
 /// tool path arguments (resolved against `cwd` when relative, lexically
@@ -169,29 +174,44 @@ pub fn resolve_target_paths(
     extract_arg_paths(&tool_call.arguments, &mut raw_paths);
 
     // 2. Shell command facts (write targets, moves/deletes, redirects, readers).
-    if let Some((dialect, text)) = heuristic_input(tool_call) {
+    if raw_paths.len() < MAX_RAW_ARG_PATHS
+        && let Some((dialect, text)) = heuristic_input(tool_call)
+    {
         let cmd_facts = facts.get(dialect, &text);
         for target in file_effects(&cmd_facts) {
+            if raw_paths.len() >= MAX_RAW_ARG_PATHS {
+                break;
+            }
             if !target.path.trim().is_empty() {
                 raw_paths.push(target.path);
             }
-            if let Some(dest) = target.destination
+            if raw_paths.len() < MAX_RAW_ARG_PATHS
+                && let Some(dest) = target.destination
                 && !dest.trim().is_empty()
             {
                 raw_paths.push(dest);
             }
         }
         for read_path in &cmd_facts.derived.files_read {
+            if raw_paths.len() >= MAX_RAW_ARG_PATHS {
+                break;
+            }
             if !read_path.trim().is_empty() {
                 raw_paths.push(read_path.clone());
             }
         }
         for script in &cmd_facts.derived.script_files_executed {
+            if raw_paths.len() >= MAX_RAW_ARG_PATHS {
+                break;
+            }
             if !script.trim().is_empty() {
                 raw_paths.push(script.clone());
             }
         }
         for redirect in &cmd_facts.derived.redirect_targets {
+            if raw_paths.len() >= MAX_RAW_ARG_PATHS {
+                break;
+            }
             if !redirect.target.trim().is_empty()
                 && redirect.target != "-"
                 && !redirect.target.bytes().all(|b| b.is_ascii_digit())
@@ -201,8 +221,10 @@ pub fn resolve_target_paths(
         }
     }
 
+    let mut raw_seen = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut resolved = Vec::new();
+    let mut canonicalize_calls = 0usize;
     for raw in raw_paths {
         let trimmed = raw.trim();
         if trimmed.is_empty()
@@ -212,11 +234,18 @@ pub fn resolve_target_paths(
         {
             continue;
         }
+        if !raw_seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        if canonicalize_calls >= MAX_CANONICALIZE_CALLS {
+            break;
+        }
+        canonicalize_calls += 1;
         let canonical = canonicalize_target_path(trimmed, cwd);
         if seen.insert(canonical.clone()) {
             resolved.push(canonical);
         }
-        if resolved.len() >= 64 {
+        if resolved.len() >= MAX_CANONICALIZE_CALLS {
             break;
         }
     }
@@ -246,11 +275,17 @@ fn extract_arg_paths(args: &Value, out: &mut Vec<String>) {
         return;
     };
     for key in PATH_KEYS {
+        if out.len() >= MAX_RAW_ARG_PATHS {
+            return;
+        }
         if let Some(val) = obj.get(*key) {
             match val {
                 Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
                 Value::Array(items) => {
                     for item in items {
+                        if out.len() >= MAX_RAW_ARG_PATHS {
+                            return;
+                        }
                         if let Some(s) = item.as_str()
                             && !s.trim().is_empty()
                         {
@@ -264,6 +299,9 @@ fn extract_arg_paths(args: &Value, out: &mut Vec<String>) {
     }
     if let Some(Value::Array(paths)) = obj.get("paths") {
         for item in paths {
+            if out.len() >= MAX_RAW_ARG_PATHS {
+                return;
+            }
             if let Some(s) = item.as_str()
                 && !s.trim().is_empty()
             {
@@ -446,5 +484,31 @@ pub fn classify_upstream_health_failure(
         Some(SessionHealthKind::AuthExpired)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extract_arg_paths_and_resolve_target_paths_are_strictly_capped() {
+        let many: Vec<String> = (0..500)
+            .map(|i| format!("/nonexistent/mw-cap-{i}.txt"))
+            .collect();
+        let mut raw = Vec::new();
+        extract_arg_paths(&json!({ "paths": many }), &mut raw);
+        assert_eq!(raw.len(), MAX_RAW_ARG_PATHS);
+
+        let tool_call = ToolCall {
+            provider: "test".into(),
+            call_id: "c1".into(),
+            name: "read_file".into(),
+            arguments: json!({ "paths": many }),
+            index: None,
+        };
+        let resolved = resolve_target_paths(&tool_call, &FactsCache::new(), None);
+        assert_eq!(resolved.len(), MAX_CANONICALIZE_CALLS);
     }
 }

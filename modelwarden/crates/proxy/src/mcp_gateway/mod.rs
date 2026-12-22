@@ -133,8 +133,10 @@ impl McpUpstream {
 }
 
 /// Maximum number of client request batches buffered while an in-flight
-/// request (such as a slow `tools/call`) is being evaluated or awaited.
-const MAX_QUEUED_CLIENT_BATCHES: usize = 32;
+/// request (such as a slow `tools/call`) is being evaluated or awaited (R3-M5).
+const MAX_QUEUED_CLIENT_BATCHES: usize = 8;
+/// Maximum total estimated bytes held in the client batch queue (R3-M5).
+const MAX_QUEUED_CLIENT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Warning banner prepended to flagged MCP tool descriptions under
 /// [`McpPoisonAction::Flag`].
@@ -2863,6 +2865,32 @@ impl McpSession {
                             }
                         }
                     }
+                    // R3-M4: also DLP-scan JSON-RPC `error` payloads returned by
+                    // the MCP child so secrets/PII cannot leak via error frames.
+                    if let Some(error_val) = forwarded.get_mut("error") {
+                        let scan = crate::dlp_inspect::inspect_json_value(
+                            engine.as_ref(),
+                            &self.config.dlp,
+                            error_val,
+                        );
+                        if !scan.result.is_clear() || scan.result.truncated {
+                            self.record_dlp_audit_event(
+                                tool,
+                                "mcp_gateway:dlp_egress_error",
+                                &scan,
+                            )
+                            .await;
+                            if !scan.result.is_clear()
+                                && scan.result.action == mw_core::dlp::DlpScanAction::Block
+                            {
+                                let reason = format!(
+                                    "ModelWarden DLP blocked MCP error payload for '{tool}': matched {}",
+                                    scan.category_strs().join(", ")
+                                );
+                                return error_response(Some(&id), framing::INTERNAL_ERROR, &reason);
+                            }
+                        }
+                    }
                 }
                 // Out-of-process `post_tool_result` extension hooks scan MCP tool
                 // outputs for prompt injections / redactions before returning them.
@@ -3402,7 +3430,7 @@ impl McpSession {
 
         let mut buf_reader = BufReader::new(reader);
         let mut line_buf = BoundedLineBuffer::new();
-        let mut pending_queue: VecDeque<FramedBatch> = VecDeque::new();
+        let mut pending_queue: VecDeque<(FramedBatch, usize)> = VecDeque::new();
         let mut pending_failures: Vec<FailureKind> = Vec::new();
         let mut client_eof = false;
         let mut fatal_error: Option<String> = None;
@@ -3412,7 +3440,7 @@ impl McpSession {
                 self.record_failure(kind);
             }
 
-            if let Some(batch) = pending_queue.pop_front() {
+            if let Some((batch, _batch_bytes)) = pending_queue.pop_front() {
                 let mut active = Box::pin(self.execute_batch(batch));
                 let mut disconnected = false;
                 let completed_response: Option<Value> = loop {
@@ -3720,7 +3748,7 @@ async fn handle_client_read_result(
     child: &McpUpstream,
     active_child_ids: &std::sync::Mutex<HashMap<Value, Value>>,
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
-    pending_queue: &mut VecDeque<FramedBatch>,
+    pending_queue: &mut VecDeque<(FramedBatch, usize)>,
     pending_failures: &mut Vec<FailureKind>,
 ) -> InboundAction {
     let line = match read_res {
@@ -3767,6 +3795,24 @@ async fn handle_client_read_result(
     };
 
     let batch = framing::frame_line_batch(&line);
+    // R3-M5: drop unallowlisted client notifications BEFORE enqueueing so
+    // ignored traffic cannot consume bounded queue slots or memory.
+    let batch = FramedBatch {
+        is_batch: batch.is_batch,
+        entries: batch
+            .entries
+            .into_iter()
+            .filter(|item| match item {
+                FramedLine::Notification { method, .. } => {
+                    framing::is_allowed_client_notification(method)
+                }
+                _ => true,
+            })
+            .collect(),
+    };
+    if batch.entries.is_empty() {
+        return InboundAction::Continue;
+    }
     let needs_ordered_queue = batch.entries.iter().any(|item| match item {
         FramedLine::Request { method, .. } => batch.is_batch || method != "ping",
         FramedLine::Notification { method, .. } => {
@@ -3819,7 +3865,13 @@ async fn handle_client_read_result(
         return InboundAction::Continue;
     }
 
-    if pending_queue.len() >= MAX_QUEUED_CLIENT_BATCHES {
+    let batch_bytes = line.len();
+    let queued_bytes: usize = pending_queue
+        .iter()
+        .map(|(_, sz)| *sz)
+        .sum::<usize>()
+        .saturating_add(batch_bytes);
+    if pending_queue.len() >= MAX_QUEUED_CLIENT_BATCHES || queued_bytes > MAX_QUEUED_CLIENT_BYTES {
         let mut responses = Vec::new();
         for item in batch.entries {
             match item {
@@ -3849,7 +3901,7 @@ async fn handle_client_read_result(
         return InboundAction::Continue;
     }
 
-    pending_queue.push_back(batch);
+    pending_queue.push_back((batch, batch_bytes));
     InboundAction::Continue
 }
 

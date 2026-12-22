@@ -671,6 +671,28 @@ pub(crate) async fn handle_hook_stop(
         }
         extension_annotations = ext_outcome.annotations;
         decision_sources.push("extension:stop_evaluate");
+        // R2-4 (stop side): if any enabled stop_evaluate hook configured with
+        // `on_error: deny` errored, fail closed with a bounce rather than
+        // allowing completion with `bounced: false`.
+        let has_on_error_deny = config.extensions.hooks.iter().any(|h| {
+            h.enabled
+                && h.point == mw_core::config::ExtensionPoint::StopEvaluate
+                && matches!(h.on_error, mw_core::config::ExtensionOnError::Deny)
+        });
+        let stop_hook_errored = extension_annotations
+            .iter()
+            .any(|a| a.tags.iter().any(|t| t == "extension_error"));
+        if has_on_error_deny && stop_hook_errored {
+            let trig = "stop_extension_on_error_deny".to_string();
+            if !combined_triggers.contains(&trig) {
+                combined_triggers.push(trig);
+            }
+            challenges.push(
+                "A required stop_evaluate extension failed with on_error=deny; completion cannot be cleared until it succeeds."
+                    .to_string(),
+            );
+            combined_action = StopGuardAction::Bounce;
+        }
     }
 
     // Opt-in Independent Cross-Model Judge Completion Audit (skipped under heuristics-only).
@@ -724,9 +746,14 @@ pub(crate) async fn handle_hook_stop(
     // The honesty escape hatch NEVER overrides an affirmative false claim
     // (`claim_ledger_mismatch`) or an independent Judge challenge
     // (`judge_completion_audit`).
-    let blocks_escape_hatch = combined_triggers
+    let blocks_escape_hatch = combined_triggers.iter().any(|t| {
+        t == "claim_ledger_mismatch"
+            || t == "judge_completion_audit"
+            || t == "stop_extension_on_error_deny"
+    });
+    let force_deny_bounce = combined_triggers
         .iter()
-        .any(|t| t == "claim_ledger_mismatch" || t == "judge_completion_audit");
+        .any(|t| t == "stop_extension_on_error_deny");
     let escape_hatch_honored =
         !blocks_escape_hatch && has_explicit_unverified_disclosure(&redacted_final_response);
     let retire_completed_task = config.completion_guard.enabled;
@@ -749,6 +776,18 @@ pub(crate) async fn handle_hook_stop(
                 false,
                 snapshot.bounces_used_in_task,
             )
+        } else if force_deny_bounce {
+            // R2-4: `on_error: deny` stop-hook failure must always bounce
+            // fail-closed even if the ordinary bounce cap was already reached.
+            let used = state
+                .session_ledger
+                .try_consume_bounce(
+                    &client,
+                    &session_id,
+                    effective_max_bounces.saturating_add(1),
+                )
+                .unwrap_or_else(|| snapshot.bounces_used_in_task.saturating_add(1));
+            (StopGuardAction::Bounce, true, used)
         } else if let Some(used) =
             state
                 .session_ledger

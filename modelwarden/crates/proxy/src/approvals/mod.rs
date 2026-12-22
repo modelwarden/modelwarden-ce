@@ -332,6 +332,8 @@ pub struct ApprovalsAuditSink {
     /// The runtime the sink was built on.
     runtime: Option<tokio::runtime::Handle>,
     ordered_tx: Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<AuditEvent>>>,
+    fallback_sem: Arc<tokio::sync::Semaphore>,
+    dropped_audit_events: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ApprovalsAuditSink {
@@ -349,6 +351,29 @@ impl ApprovalsAuditSink {
             extension_runner: None,
             runtime: tokio::runtime::Handle::try_current().ok(),
             ordered_tx: Arc::new(std::sync::OnceLock::new()),
+            fallback_sem: Arc::new(tokio::sync::Semaphore::new(16)),
+            dropped_audit_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    pub fn dropped_audit_events(&self) -> u64 {
+        self.dropped_audit_events
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn surface_audit_sink_failure(&self, detail: &str) {
+        let total = self
+            .dropped_audit_events
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::error!(dropped_total = total, "{detail}");
+        if let Ok(mut errors) = self.error_store.lock() {
+            errors.push(mw_core::observability::error_monitoring::ErrorReport::new(
+                mw_core::observability::error_monitoring::ErrorCategory::InternalError,
+                mw_core::observability::error_monitoring::ErrorSeverity::Error,
+                format!("approvals_audit_sink: {detail}"),
+                String::new(),
+            ));
         }
     }
 
@@ -468,7 +493,48 @@ impl DecisionEventSink for ApprovalsAuditSink {
             tx
         });
         if let Err(error) = tx.try_send(event) {
-            tracing::warn!(%error, "approvals ordered audit queue full or closed; dropping lifecycle audit persistence");
+            let fallback_event = error.into_inner();
+            if let Ok(permit) = self.fallback_sem.clone().try_acquire_owned() {
+                tracing::error!(
+                    "approvals ordered audit queue full or closed; falling back to bounded direct persistence"
+                );
+                let config = self.config.clone();
+                let error_store = self.error_store.clone();
+                let logging = self.logging.clone();
+                let dropped = self.dropped_audit_events.clone();
+                runtime.spawn(async move {
+                    let _permit = permit;
+                    let (cfg, logging_snap) = {
+                        let cfg = config.read().await;
+                        (cfg.clone(), logging.snapshot())
+                    };
+                    if !cfg.audit.enabled {
+                        return;
+                    }
+                    if let Err(persist_err) = crate::audit_runtime::record_with_shared_error_sink(
+                        &cfg,
+                        &fallback_event,
+                        Some(&error_store),
+                        "approval_fallback",
+                        &logging_snap,
+                    )
+                    .await
+                    {
+                        let total = dropped
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            .saturating_add(1);
+                        tracing::error!(
+                            %persist_err,
+                            dropped_total = total,
+                            "fallback persistence for approvals decision event failed"
+                        );
+                    }
+                });
+            } else {
+                self.surface_audit_sink_failure(
+                    "approvals audit queue and bounded fallback saturated; decision audit persistence dropped",
+                );
+            }
         }
     }
 }
@@ -1067,6 +1133,35 @@ mod tests {
             registry.operator_decide(&after_ack.token, OperatorDecision::Deny),
             DecideOutcome::Resolved(TerminalStatus::Denied)
         );
+    }
+
+    #[tokio::test]
+    async fn approvals_audit_sink_surfaces_overflow_instead_of_silent_drop() {
+        let store = Arc::new(InMemoryAuditStore::new(16));
+        let config = Arc::new(RwLock::new(ModelWardenConfig::default_valid()));
+        let error_store = Arc::new(std::sync::Mutex::new(ErrorStore::with_capacity(16)));
+        let sink = ApprovalsAuditSink::new(
+            store,
+            config,
+            mw_core::logging_runtime::LoggingState::new(
+                mw_core::logging_runtime::PreparedLogging::unavailable(),
+            ),
+            error_store.clone(),
+        );
+        // Install a full closed/saturated channel and exhaust fallback permits.
+        let (tx, _rx) = tokio::sync::mpsc::channel::<AuditEvent>(1);
+        tx.try_send(AuditEvent::default()).unwrap();
+        let _ = sink.ordered_tx.set(tx);
+        let held_permits: Vec<_> = (0..16)
+            .map(|_| sink.fallback_sem.clone().try_acquire_owned().unwrap())
+            .collect();
+        sink.record(AuditEvent::default());
+        assert_eq!(sink.dropped_audit_events(), 1);
+        assert!(
+            !error_store.lock().unwrap().is_empty(),
+            "overflow must be recorded in ErrorStore"
+        );
+        drop(held_permits);
     }
 }
 

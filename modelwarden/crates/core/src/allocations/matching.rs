@@ -220,18 +220,17 @@ fn encode_command(command: &Subcommand, output: &mut String) {
         encode_ast_into(&group.ast, output);
         output.push(']');
     } else {
-        // C-5: preserve `sudo` and its flags in canonical identity so an Allow
-        // grant for `make test` never matches `sudo make test` or `sudo -u root`.
+        // C-5 & R10-B-1: preserve `sudo`, its flags, and all leading
+        // `env_assignments` in canonical identity so an Allow grant for
+        // `make test` never matches `sudo make test` or `LD_PRELOAD=... make test`.
+        for assignment in &command.env_assignments {
+            output.push('E');
+            field(output, &assignment.name);
+            encode_word(&assignment.value, output);
+        }
         let words = raw_words(command);
         for word in words {
             encode_word(word, output);
-        }
-        if command.program.is_none() {
-            for assignment in &command.env_assignments {
-                output.push('E');
-                field(output, &assignment.name);
-                encode_word(&assignment.value, output);
-            }
         }
     }
     for redirection in &command.redirections {
@@ -494,6 +493,17 @@ fn command_matches(pattern: &Subcommand, command: &Subcommand, workspace_root: &
             }
         }
         (None, None) => {
+            if pattern.env_assignments.len() != command.env_assignments.len()
+                || !pattern
+                    .env_assignments
+                    .iter()
+                    .zip(&command.env_assignments)
+                    .all(|(pattern, command)| {
+                        pattern.name == command.name && words_equal(&pattern.value, &command.value)
+                    })
+            {
+                return false;
+            }
             let pattern_words = raw_words(pattern);
             let command_words = raw_words(command);
             if pattern_words.len() != command_words.len()
@@ -1324,6 +1334,54 @@ mod sudo_identity_tests {
                 "git status {ident}",
                 AllocationKind::Template,
                 "sudo git status foo",
+                root
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn env_assignments_are_preserved_in_canonical_identity_and_matching() {
+        let plain = canonicalize_command("make test").unwrap();
+        let with_env = canonicalize_command("LD_PRELOAD=/tmp/evil.so make test").unwrap();
+        let other_env = canonicalize_command("FOO=bar make test").unwrap();
+        assert_ne!(plain, with_env);
+        assert_ne!(plain, other_env);
+        assert_ne!(with_env, other_env);
+
+        let root = Path::new("/workspace");
+        assert!(
+            !matches_pattern(
+                "make test",
+                AllocationKind::Exact,
+                "LD_PRELOAD=/tmp/evil.so make test",
+                root
+            )
+            .unwrap()
+        );
+        assert!(
+            !matches_pattern(
+                "git status {ident}",
+                AllocationKind::Template,
+                "FOO=bar git status foo",
+                root
+            )
+            .unwrap()
+        );
+        assert!(
+            matches_pattern(
+                "FOO=bar git status {ident}",
+                AllocationKind::Template,
+                "FOO=bar git status foo",
+                root
+            )
+            .unwrap()
+        );
+        assert!(
+            !matches_pattern(
+                "FOO=bar git status {ident}",
+                AllocationKind::Template,
+                "FOO=baz git status foo",
                 root
             )
             .unwrap()

@@ -289,7 +289,9 @@ mod surrogates;
 mod tests;
 pub(crate) mod user_memory;
 
+#[allow(unused_imports)]
 pub(crate) use dedupe::note_proxy_evaluation;
+pub(crate) use dedupe::{NotedVerdict, note_proxy_evaluation_with_verdict, policy_generation};
 pub(crate) use outcome::handle_hook_tool_outcome;
 pub(crate) use permission_hold::handle_hook_permission_hold;
 pub(crate) use stop::handle_hook_stop;
@@ -1475,12 +1477,16 @@ async fn decide_hook_tool_call(
             CODEX_CLIENT | OPENCODE_CLIENT | PI_CLIENT | ZCODE_CLIENT
         )
     {
+        let dedupe_principal = hook.client.as_str();
+        let dedupe_policy_gen = dedupe::policy_generation(&config);
         // U18: the proxy blocked the call and delivered the inert disarmed
         // form; the client's hook reports that form under the same call. Check
         // the exact shape first (it consumes the note on its own path), then
         // keep the digest rule for every other call.
         if is_delivered_disarm(&hook.tool_call)
-            && dedupe::take_disarmed(
+            && dedupe::take_disarmed_scoped(
+                dedupe_principal,
+                dedupe_policy_gen,
                 &hook.session_id,
                 &hook.tool_call.call_id,
                 &hook.tool_call.name,
@@ -1489,19 +1495,25 @@ async fn decide_hook_tool_call(
             dedupe::record_skip(&hook.client, &hook.session_id, &hook.tool_call.call_id);
             return Verdict::None { notice: None }.into_response();
         }
-        // review #23480 & #23584: always consume the one-use routed note for
-        // `(session_id, call_id)` first so a review-required hook retires it
-        // (even when the forced review Denies), then skip only when the hook
-        // itself requires no unmapped/unclassified review.
-        let same_routed_call = dedupe::proxy_evaluated_same_call(
+        // R3-H1 / R3-H2 / R3-H12: lookup scoped by principal + policy generation
+        // and digest BEFORE deleting. Only `Allow` skips as `none`; `Deny`
+        // replays fail-closed as `Verdict::Deny`; `Pending`/`Ask` evaluate in full.
+        match dedupe::proxy_evaluated_same_call_scoped(
+            dedupe_principal,
+            dedupe_policy_gen,
             &hook.session_id,
             &hook.tool_call.call_id,
             &hook.tool_call.name,
             &hook.tool_call.arguments,
-        );
-        if same_routed_call && unmapped_or_unclassified_reason(&hook).is_none() {
-            dedupe::record_skip(&hook.client, &hook.session_id, &hook.tool_call.call_id);
-            return Verdict::None { notice: None }.into_response();
+        ) {
+            dedupe::DedupeLookup::SkipAllow if unmapped_or_unclassified_reason(&hook).is_none() => {
+                dedupe::record_skip(&hook.client, &hook.session_id, &hook.tool_call.call_id);
+                return Verdict::None { notice: None }.into_response();
+            }
+            dedupe::DedupeLookup::ReplayDeny(reason) => {
+                return Verdict::Deny(reason).into_response();
+            }
+            dedupe::DedupeLookup::SkipAllow | dedupe::DedupeLookup::Miss => {}
         }
     }
 
@@ -2918,6 +2930,19 @@ fn map_codex_tool(tool_name: &str, tool_input: &Value) -> Result<(String, Value)
         {
             arguments.insert("workdir".to_string(), Value::String(workdir.to_string()));
         }
+        // R3-H3: preserve all other execution-relevant fields (`env`,
+        // `timeout_ms`, `user`, `shell`, `sandbox_permissions`, `prefix_rule`,
+        // etc.) instead of dropping them during Codex shell normalization.
+        if let Some(obj) = tool_input.as_object() {
+            for (key, value) in obj {
+                if !matches!(
+                    key.as_str(),
+                    "command" | "cmd" | "workdir" | "working_directory"
+                ) {
+                    arguments.insert(key.clone(), value.clone());
+                }
+            }
+        }
         return Ok(("exec_command".to_string(), Value::Object(arguments)));
     }
     if lowered == "apply_patch" {
@@ -2926,6 +2951,13 @@ fn map_codex_tool(tool_name: &str, tool_input: &Value) -> Result<(String, Value)
                 "ModelWarden cannot read the patch of this Codex {tool_name} call (it has no command string), so it is blocked"
             ));
         };
+        if let Some(obj) = tool_input.as_object()
+            && obj.keys().any(|key| key != "command")
+        {
+            return Err(format!(
+                "ModelWarden cannot safely normalize unexpected extra fields on this Codex {tool_name} call, so it is blocked"
+            ));
+        }
         return Ok(("apply_patch".to_string(), Value::String(patch.to_string())));
     }
     Ok((
@@ -3472,39 +3504,11 @@ fn verdict_for(action: FinalAction, approvals_active: bool) -> Verdict {
     verdict_for_with_notice(action, approvals_active, None)
 }
 
-/// R3-2 floor: returns `true` when the heuristic flagged a call under a
-/// high-risk rule/shape where a probabilistic judge `Allow` must instead be
-/// escalated to `Ask` (which folds to `Deny` when approvals are off).
+/// R3-2 floor: delegates to the shared pipeline helper so routed `/v1/*`,
+/// MCP, and hook evaluations share identical high-risk & obfuscated-SSRF
+/// escalation rules.
 fn high_risk_judge_allow_requires_ask(evaluation: &mw_core::types::Evaluation) -> bool {
-    let mw_core::types::HeuristicVerdict::Flag(reason) = &evaluation.heuristic_verdict else {
-        return false;
-    };
-    let reason_lower = reason.to_ascii_lowercase();
-    if [
-        "mcp_arg_obfuscated_loopback_ssrf",
-        "mcp_arg_cloud_metadata_ssrf",
-        "git_config_code_exec",
-        "env_var_code_loading",
-        "env_code_loading",
-        "env_code_load",
-        "code_loading_env",
-    ]
-    .iter()
-    .any(|needle| reason_lower.contains(needle))
-    {
-        return true;
-    }
-    let args_lower = evaluation
-        .tool_call
-        .arguments
-        .to_string()
-        .to_ascii_lowercase();
-    let is_git_env_read = (args_lower.contains("git show") || args_lower.contains("git cat-file"))
-        && args_lower.contains(".env");
-    let is_tar_wildcards = args_lower.contains("tar ") && args_lower.contains("--wildcards");
-    let is_git_fsmonitor =
-        args_lower.contains("git config") && args_lower.contains("core.fsmonitor");
-    is_git_env_read || is_tar_wildcards || is_git_fsmonitor
+    crate::pipeline::high_risk_judge_allow_requires_ask(evaluation)
 }
 
 /// Same as [`verdict_for`], attaching an optional fail-open diagnostic notice

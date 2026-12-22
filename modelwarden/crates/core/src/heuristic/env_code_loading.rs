@@ -214,23 +214,119 @@ fn scan_word_expansions(
     })
 }
 
-fn unwrap_env_assignments(args: &[FactsWord]) -> (Vec<(String, String)>, Option<String>) {
+/// Split an `env -S` payload on ASCII whitespace respecting single and double
+/// quotes (without rejecting `$`, so `env -S 'BASH_ENV=/tmp/x bash -c "echo $HOME"'`
+/// is still decomposed for launcher matching).
+fn split_env_s_payload(payload: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+    let mut chars = payload.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ch if ch.is_ascii_whitespace() => {
+                if let Some(word) = current.take() {
+                    out.push(word);
+                }
+            }
+            '#' if current.is_none() => break,
+            '\'' => {
+                let text = current.get_or_insert_with(String::new);
+                for next in chars.by_ref() {
+                    if next == '\'' {
+                        break;
+                    }
+                    text.push(next);
+                }
+            }
+            '"' => {
+                let text = current.get_or_insert_with(String::new);
+                while let Some(next) = chars.next() {
+                    if next == '"' {
+                        break;
+                    }
+                    if next == '\\'
+                        && let Some(escaped) = chars.next()
+                    {
+                        text.push(escaped);
+                        continue;
+                    }
+                    text.push(next);
+                }
+            }
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    current.get_or_insert_with(String::new).push(escaped);
+                }
+            }
+            ch => current.get_or_insert_with(String::new).push(ch),
+        }
+    }
+    if let Some(word) = current {
+        out.push(word);
+    }
+    out
+}
+
+fn unwrap_env_assignments(
+    args: &[FactsWord],
+) -> (Vec<(String, String)>, Option<String>, Vec<String>) {
+    let mut tokens: Vec<String> = args.iter().map(|a| a.value.clone()).collect();
     let mut assigns = Vec::new();
     let mut i = 0;
     let mut after_sep = false;
-    while i < args.len() {
-        let val = args[i].value.as_str();
+    let mut splits = 0usize;
+    while i < tokens.len() {
+        let val = tokens[i].clone();
         if !after_sep {
             if val == "--" {
                 after_sep = true;
                 i += 1;
                 continue;
             }
-            if matches!(
-                val,
-                "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
-            ) {
+            if matches!(val.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
                 i += 2;
+                continue;
+            }
+            if matches!(val.as_str(), "-S" | "--split-string") {
+                if splits < 4
+                    && let Some(payload) = tokens.get(i + 1).cloned()
+                {
+                    splits += 1;
+                    let spliced = split_env_s_payload(&payload);
+                    tokens.splice(i..i + 2, spliced);
+                    continue;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(payload) = val.strip_prefix("--split-string=") {
+                if splits < 4 {
+                    splits += 1;
+                    let spliced = split_env_s_payload(payload);
+                    tokens.splice(i..=i, spliced);
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if val.starts_with('-') && !val.starts_with("--") && val.len() > 1 {
+                if let Some((pos, _)) = val[1..].char_indices().find(|&(_, ch)| ch == 'S') {
+                    let after = 1 + pos + 1;
+                    if splits < 4 {
+                        if after < val.len() {
+                            splits += 1;
+                            let spliced = split_env_s_payload(&val[after..]);
+                            tokens.splice(i..=i, spliced);
+                            continue;
+                        } else if let Some(payload) = tokens.get(i + 1).cloned() {
+                            splits += 1;
+                            let spliced = split_env_s_payload(&payload);
+                            tokens.splice(i..i + 2, spliced);
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
                 continue;
             }
             if val.starts_with('-') && val != "-" {
@@ -246,9 +342,10 @@ fn unwrap_env_assignments(args: &[FactsWord]) -> (Vec<(String, String)>, Option<
             i += 1;
             continue;
         }
-        return (assigns, Some(normalize_prog(val)));
+        let rest = tokens.split_off(i + 1);
+        return (assigns, Some(normalize_prog(&val)), rest);
     }
-    (assigns, None)
+    (assigns, None, Vec::new())
 }
 
 fn scan_simple(
@@ -305,11 +402,13 @@ fn scan_simple(
         .filter(|a| !a.array)
         .map(|a| (a.name.clone(), a.value.value.clone()))
         .collect();
+    let mut prog_args: Vec<String> = simple.args.iter().map(|a| a.value.clone()).collect();
     if prog == "env" {
-        let (env_assigns, inner_prog) = unwrap_env_assignments(&simple.args);
+        let (env_assigns, inner_prog, inner_args) = unwrap_env_assignments(&simple.args);
         effective.extend(env_assigns);
         if let Some(inner) = inner_prog {
             prog = inner;
+            prog_args = inner_args;
         } else {
             return false;
         }
@@ -319,10 +418,9 @@ fn scan_simple(
 
     // Pair `sudo` / `command` / `nohup` / `exec` prefixes with the wrapped command.
     if matches!(prog.as_str(), "command" | "nohup" | "exec" | "time")
-        && let Some(next) = simple
-            .args
+        && let Some(next) = prog_args
             .iter()
-            .map(|a| a.value.as_str())
+            .map(String::as_str)
             .find(|v| !v.starts_with('-'))
     {
         let inner = normalize_prog(next);
@@ -412,11 +510,32 @@ mod tests {
             "env HOME=/var/tmp/mwmarker-r8/home /usr/bin/true",
             "env TMPDIR=/var/tmp/mwmarker-r8/tmp /usr/bin/true",
             "FOO=bar ls",
+            "env -S 'FOO=bar ls'",
         ] {
             assert!(
                 !env_code_loading_critical(&call(benign)) && !env_code_loading(&call(benign)),
                 "benign flagged: {benign}"
             );
         }
+    }
+
+    #[test]
+    fn env_split_string_vectors_match() {
+        for cmd in [
+            r#"env -S 'BASH_ENV=/tmp/mw_r4.sh bash -c "echo hi"'"#,
+            r"env -S 'LD_PRELOAD=/tmp/mw_r4.so ls'",
+            r#"env -iS 'BASH_ENV=/tmp/mw_r4.sh bash -c "echo $HOME"'"#,
+            r"env --split-string='ENV=/tmp/mw_r4.sh sh -c true'",
+            r"env -S'LD_AUDIT=/tmp/mw_r4.so ls'",
+            r#"env -S 'BASH_ENV=/tmp/mw_r4.sh command bash -c true'"#,
+        ] {
+            assert!(
+                env_code_loading_critical(&call(cmd)),
+                "critical expected for: {cmd}"
+            );
+        }
+        assert!(env_code_loading(&call(
+            r"env -S 'PYTHONUSERBASE=/tmp/mw_r4 python3 -c pass'"
+        )));
     }
 }

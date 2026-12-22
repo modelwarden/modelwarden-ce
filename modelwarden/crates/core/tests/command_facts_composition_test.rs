@@ -93,7 +93,9 @@ fn form(spec: &WrapperSpec, spelling: Spelling) -> Option<Form> {
         | Rule::Busybox
         | Rule::Toybox
         | Rule::Gdb
-        | Rule::Repeat => (
+        | Rule::Repeat
+        | Rule::Nsenter
+        | Rule::Bwrap => (
             joined(&[name, spec.minimal, marker, "--go"]),
             Shape::Argv {
                 via: vec![name.to_string()],

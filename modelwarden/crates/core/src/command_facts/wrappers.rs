@@ -157,6 +157,10 @@ pub enum Rule {
     Toybox,
     /// `gdb --args PROG …`.
     Gdb,
+    /// `nsenter`: `-r`/`--root` take optional attached/`=` directory args.
+    Nsenter,
+    /// `bwrap`: handles 0-, 1-, and 2-argument mount/namespace options.
+    Bwrap,
     /// Source in another language.
     Interpreter,
     /// Prints about its operands.
@@ -942,7 +946,7 @@ pub const REGISTRY: &[WrapperSpec] = &[
         "nsenter",
         "PD, WT, SRP",
         Transparent,
-        Rule::Argv { positionals: 0 },
+        Rule::Nsenter,
         &[
             "-t", "--target", "-S", "--setuid", "-G", "--setgid", "-w", "--wd",
         ],
@@ -965,14 +969,118 @@ pub const REGISTRY: &[WrapperSpec] = &[
             "--cgroup",
             "-T",
             "--time",
-            "-r",
-            "--root",
             "-F",
             "--no-fork",
             "--preserve-credentials",
         ],
         VERSION_HELP,
         "-t 1 -m",
+    ),
+    row(
+        "numactl",
+        "EA-6 (transparent execution wrapper)",
+        Transparent,
+        Rule::Argv { positionals: 0 },
+        &[
+            "-C",
+            "--physcpubind",
+            "-m",
+            "--membind",
+            "-N",
+            "--cpunodebind",
+            "-i",
+            "--interleave",
+            "-p",
+            "--preferred",
+            "-w",
+            "--preferred-many",
+            "--cpubind",
+            "--offset",
+            "--length",
+            "--shm",
+            "--shmid",
+            "--file",
+        ],
+        &[
+            "-l",
+            "--localalloc",
+            "-a",
+            "--all",
+            "--strict",
+            "--local",
+            "--balancing",
+            "--huge",
+            "--verify",
+        ],
+        &[
+            "-s",
+            "--show",
+            "-H",
+            "--hardware",
+            "-V",
+            "--version",
+            "-h",
+            "--help",
+        ],
+        "-m 0",
+    ),
+    row(
+        "bwrap",
+        "EA-6 (bubblewrap transparent sandbox wrapper)",
+        Transparent,
+        Rule::Bwrap,
+        &[
+            "--chdir",
+            "--proc",
+            "--dev",
+            "--tmpfs",
+            "--mqueue",
+            "--dir",
+            "--remount-ro",
+            "--unsetenv",
+            "--hostname",
+            "--uid",
+            "--gid",
+            "--info-fd",
+            "--json-status-fd",
+            "--sync-fd",
+            "--seccomp",
+            "--add-seccomp-fd",
+            "--block-fd",
+            "--userns-block-fd",
+            "--lock-file",
+            "--args",
+            "--perms",
+            "--size",
+            "--cap-add",
+            "--cap-drop",
+            "--userns",
+            "--userns2",
+            "--pidns",
+            "--exec-label",
+            "--file-label",
+            "--argv0",
+        ],
+        &[
+            "--unshare-all",
+            "--unshare-user",
+            "--unshare-user-try",
+            "--unshare-ipc",
+            "--unshare-pid",
+            "--unshare-net",
+            "--unshare-uts",
+            "--unshare-cgroup",
+            "--unshare-cgroup-try",
+            "--share-net",
+            "--die-with-parent",
+            "--new-session",
+            "--clearenv",
+            "--as-pid-1",
+            "--disable-userns",
+            "--assert-userns-disabled",
+        ],
+        VERSION_HELP,
+        "--ro-bind / /",
     ),
     row(
         "unshare",
@@ -2717,6 +2825,165 @@ fn step(spec: &WrapperSpec, words: &[WordView], at: usize) -> Step {
             }
             Some(_) => incomplete(start),
         },
+        Rule::Nsenter => {
+            let mut index = start;
+            while let Some(word) = words.get(index) {
+                if !word.literal {
+                    return incomplete(index);
+                }
+                let value = word.value;
+                if value == "--" {
+                    index += 1;
+                    break;
+                }
+                if value.len() <= 1 || !value.starts_with('-') {
+                    break;
+                }
+                if spec.informational.contains(&value) {
+                    return done(Payload::NoExecution);
+                }
+                if value == "--root" || value.starts_with("--root=") {
+                    if let Some(dir) = value.strip_prefix("--root=")
+                        && dir.is_empty()
+                    {
+                        return incomplete(index);
+                    }
+                    index += 1;
+                    continue;
+                }
+                if spec.value_options.contains(&value) {
+                    if index + 1 >= words.len() || !words[index + 1].literal {
+                        return incomplete(index + 1);
+                    }
+                    index += 2;
+                    continue;
+                }
+                if spec.flag_options.contains(&value) {
+                    index += 1;
+                    continue;
+                }
+                if let Some((name, _)) = value.split_once('=')
+                    && name.starts_with("--")
+                {
+                    if spec.informational.contains(&name) {
+                        return done(Payload::NoExecution);
+                    }
+                    if spec.value_options.contains(&name) {
+                        index += 1;
+                        continue;
+                    }
+                    return incomplete(index);
+                }
+                if !value.starts_with("--") {
+                    let mut consumed_next = false;
+                    let mut ok = true;
+                    for (offset, flag) in value[1..].char_indices() {
+                        let option = format!("-{flag}");
+                        if spec.informational.contains(&option.as_str()) {
+                            return done(Payload::NoExecution);
+                        }
+                        // `-r` takes an optional attached directory (`-r/mwroot`),
+                        // never a separate space-delimited argument.
+                        if flag == 'r' {
+                            break;
+                        }
+                        if spec.value_options.contains(&option.as_str()) {
+                            let rest = &value[1 + offset + flag.len_utf8()..];
+                            if rest.is_empty() {
+                                if index + 1 >= words.len() || !words[index + 1].literal {
+                                    return incomplete(index + 1);
+                                }
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        if spec.flag_options.contains(&option.as_str()) {
+                            continue;
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if !ok {
+                        return incomplete(index);
+                    }
+                    index += if consumed_next { 2 } else { 1 };
+                    continue;
+                }
+                return incomplete(index);
+            }
+            if index < words.len() {
+                Step::Next(index)
+            } else {
+                done(Payload::NoExecution)
+            }
+        }
+        Rule::Bwrap => {
+            const TWO_ARG_OPTS: &[&str] = &[
+                "--bind",
+                "--bind-try",
+                "--dev-bind",
+                "--dev-bind-try",
+                "--ro-bind",
+                "--ro-bind-try",
+                "--symlink",
+                "--setenv",
+                "--file",
+                "--bind-data",
+                "--ro-bind-data",
+                "--chmod",
+            ];
+            let mut index = start;
+            while let Some(word) = words.get(index) {
+                if !word.literal {
+                    return incomplete(index);
+                }
+                let value = word.value;
+                if value == "--" {
+                    index += 1;
+                    break;
+                }
+                if !value.starts_with('-') || value == "-" {
+                    break;
+                }
+                if spec.informational.contains(&value) {
+                    return done(Payload::NoExecution);
+                }
+                if TWO_ARG_OPTS.contains(&value) {
+                    if index + 2 >= words.len()
+                        || !words[index + 1].literal
+                        || !words[index + 2].literal
+                    {
+                        return incomplete((index + 1).min(words.len()));
+                    }
+                    index += 3;
+                    continue;
+                }
+                if spec.value_options.contains(&value) {
+                    if index + 1 >= words.len() || !words[index + 1].literal {
+                        return incomplete(index + 1);
+                    }
+                    index += 2;
+                    continue;
+                }
+                if spec.flag_options.contains(&value) {
+                    index += 1;
+                    continue;
+                }
+                if let Some((name, _)) = value.split_once('=')
+                    && name.starts_with("--")
+                    && spec.value_options.contains(&name)
+                {
+                    index += 1;
+                    continue;
+                }
+                return incomplete(index);
+            }
+            if index < words.len() {
+                Step::Next(index)
+            } else {
+                done(Payload::NoExecution)
+            }
+        }
         Rule::Gdb => match words.get(start) {
             Some(word) if word.literal && word.value == "--args" => {
                 if start + 1 < words.len() {

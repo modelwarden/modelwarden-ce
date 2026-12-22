@@ -820,6 +820,13 @@ pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
                 || (seg[0] & 0xffc0) == 0xfe80 // unicast link-local fe80::/10
                 || (seg[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001) // RFC 8215 NAT64 local-use 64:ff9b:1::/48
+                || (seg[0] == 0x0064
+                    && seg[1] == 0xff9b
+                    && seg[2] == 0
+                    && seg[3] == 0
+                    && seg[4] == 0
+                    && seg[5] == 0) // RFC 6052 NAT64 well-known 64:ff9b::/96
         }
     }
 }
@@ -963,7 +970,10 @@ mod tests {
             "::ffff:168.63.129.16",
             "::169.254.169.254",
             "64:ff9b::169.254.169.254",
+            "64:ff9b::8.8.8.8",
             "64:ff9b:1::169.254.169.254",
+            "64:ff9b:1::10.1.2.3",
+            "64:ff9b:1::8.8.8.8",
             "64:ff9b:1:abcd:1234:5678:169.254.169.254",
             "2002:a9fe:a9fe::1",
             "fe80::1",

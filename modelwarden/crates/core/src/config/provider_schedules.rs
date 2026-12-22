@@ -202,26 +202,147 @@ fn remap_dow_number(token: &str) -> String {
     }
 }
 
-/// Rewrites every numeric token in a day-of-week field to crate numbering,
-/// preserving separators (``,`` `-` `/` ``*`` `?`) and weekday names as-is.
+/// Rewrites every numeric token in the range/list portion of a day-of-week
+/// field to crate numbering (`0`/`7` -> `1`, `1..=6` -> `2..=7`), while
+/// preserving step denominators after `/` verbatim (so `*/2` stays `*/2` and
+/// `*/0` stays `*/0` and is rejected).
 fn remap_dow_field_to_crate(field: &str) -> String {
-    let mut out = String::with_capacity(field.len());
-    let mut token = String::new();
-    for character in field.chars() {
-        if character.is_ascii_digit() {
-            token.push(character);
-            continue;
-        }
-        if !token.is_empty() {
-            out.push_str(&remap_dow_number(&token));
-            token.clear();
-        }
-        out.push(character);
+    field
+        .split(',')
+        .map(|item| {
+            let (base, step) = match item.split_once('/') {
+                Some((base, step)) => (base, Some(step)),
+                None => (item, None),
+            };
+            let mut out = String::with_capacity(item.len());
+            let mut token = String::new();
+            for character in base.chars() {
+                if character.is_ascii_digit() {
+                    token.push(character);
+                    continue;
+                }
+                if !token.is_empty() {
+                    out.push_str(&remap_dow_number(&token));
+                    token.clear();
+                }
+                out.push(character);
+            }
+            if !token.is_empty() {
+                out.push_str(&remap_dow_number(&token));
+            }
+            if let Some(step) = step {
+                out.push('/');
+                out.push_str(step);
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn parse_cron_month_value(token: &str) -> Option<u32> {
+    if let Ok(n) = token.parse::<u32>() {
+        return (1..=12).contains(&n).then_some(n);
     }
-    if !token.is_empty() {
-        out.push_str(&remap_dow_number(&token));
+    match token.to_ascii_uppercase().as_str() {
+        "JAN" => Some(1),
+        "FEB" => Some(2),
+        "MAR" => Some(3),
+        "APR" => Some(4),
+        "MAY" => Some(5),
+        "JUN" => Some(6),
+        "JUL" => Some(7),
+        "AUG" => Some(8),
+        "SEP" => Some(9),
+        "OCT" => Some(10),
+        "NOV" => Some(11),
+        "DEC" => Some(12),
+        _ => None,
     }
-    out
+}
+
+fn parse_cron_field_values(
+    field: &str,
+    min: u32,
+    max: u32,
+    parse_token: fn(&str) -> Option<u32>,
+) -> Option<Vec<u32>> {
+    let mut values = BTreeSet::new();
+    for item in field.split(',') {
+        let (base, step) = match item.split_once('/') {
+            Some((b, s)) => {
+                let step = s.parse::<u32>().ok()?;
+                if step == 0 {
+                    return None;
+                }
+                (b, step)
+            }
+            None => (item, 1),
+        };
+        let (start, end) = if base == "*" || base == "?" {
+            (min, max)
+        } else if let Some((lo, hi)) = base.split_once('-') {
+            let lo = parse_token(lo)?;
+            let hi = parse_token(hi)?;
+            if lo > hi {
+                return None;
+            }
+            (lo, hi)
+        } else {
+            let single = parse_token(base)?;
+            if step == 1 {
+                values.insert(single);
+                continue;
+            }
+            (single, max)
+        };
+        let mut current = start;
+        while current <= end {
+            values.insert(current);
+            current = match current.checked_add(step) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    }
+    (!values.is_empty()).then(|| values.into_iter().collect())
+}
+
+fn max_days_in_month_any_year(month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 29, // allow Feb 29 (leap years)
+        _ => 0,
+    }
+}
+
+/// Reject cron expressions whose day-of-month and month fields can never match
+/// any calendar date in any year (e.g. Feb 30, Feb 31, Apr 31).
+fn validate_dom_month_satisfiability(dom_field: &str, month_field: &str) -> Result<(), String> {
+    let parse_dom = |tok: &str| tok.parse::<u32>().ok().filter(|n| (1..=31).contains(n));
+    let Some(doms) = parse_cron_field_values(dom_field, 1, 31, parse_dom) else {
+        return Ok(());
+    };
+    let Some(months) = parse_cron_field_values(month_field, 1, 12, parse_cron_month_value) else {
+        return Ok(());
+    };
+    let possible = months
+        .iter()
+        .any(|m| doms.iter().any(|d| *d <= max_days_in_month_any_year(*m)));
+    if !possible {
+        return Err(format!(
+            "day-of-month \"{dom_field}\" and month \"{month_field}\" never form a valid calendar date"
+        ));
+    }
+    Ok(())
+}
+
+fn has_zero_cron_step(field: &str) -> bool {
+    field.split(',').any(|item| {
+        item.split_once('/')
+            .is_some_and(|(_, step)| step.parse::<u32>().is_ok_and(|n| n == 0))
+    })
 }
 
 /// Compiles one standard 5-field cron expression into the `cron` crate's
@@ -239,6 +360,15 @@ pub fn compile_standard_cron(expr: &str) -> Result<cron::Schedule, String> {
         ));
     }
     let mut fields: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+    for field in &fields {
+        if has_zero_cron_step(field) {
+            return Err(format!(
+                "cron expression \"{expr}\" contains an invalid /0 step"
+            ));
+        }
+    }
+    validate_dom_month_satisfiability(&fields[2], &fields[3])
+        .map_err(|reason| format!("cron expression \"{expr}\" is invalid: {reason}"))?;
     let dow_field = fields.pop().unwrap_or_default();
     fields.push(remap_dow_field_to_crate(&dow_field));
     let compiled = format!("0 {}", fields.join(" "));
@@ -407,11 +537,16 @@ pub fn local_timezone() -> chrono_tz::Tz {
 
 /// Resolve the timezone used by schedule evaluation and dashboard displays.
 pub fn effective_timezone(config: &ModelWardenConfig) -> chrono_tz::Tz {
-    config
-        .timezone
-        .as_deref()
-        .and_then(|tz| chrono_tz::Tz::from_str(tz.trim()).ok())
-        .unwrap_or_else(local_timezone)
+    if let Some(raw) = config.timezone.as_deref() {
+        if let Ok(tz) = chrono_tz::Tz::from_str(raw.trim()) {
+            return tz;
+        }
+        tracing::error!(
+            timezone = %raw,
+            "configured provider schedule timezone is invalid; falling back to local timezone"
+        );
+    }
+    local_timezone()
 }
 
 /// Parses an IANA timezone name, rejecting empty input.
@@ -467,7 +602,28 @@ impl CompiledRule {
     }
 
     fn compile_all(rules: &[ScheduleRule]) -> Vec<CompiledRule> {
-        rules.iter().filter_map(CompiledRule::compile).collect()
+        let mut compiled = Vec::with_capacity(rules.len());
+        for rule in rules {
+            match CompiledRule::compile(rule) {
+                Some(entry) => compiled.push(entry),
+                None if rule.kind == ScheduleRuleKind::Deny => {
+                    tracing::error!(
+                        cron_start = %rule.cron_start,
+                        cron_end = %rule.cron_end,
+                        "dropping invalid provider schedule deny rule during compilation"
+                    );
+                }
+                None => {
+                    tracing::warn!(
+                        kind = ?rule.kind,
+                        cron_start = %rule.cron_start,
+                        cron_end = %rule.cron_end,
+                        "dropping invalid provider schedule rule during compilation"
+                    );
+                }
+            }
+        }
+        compiled
     }
 }
 
@@ -575,6 +731,11 @@ impl RuleWindow {
 /// once per request (see [`evaluate`]). The pinned `cron` crate also exposes
 /// reverse iteration, but the narrow optimization below is restricted to
 /// identical UTC start/end expressions; all other windows retain this path.
+/// Hard iteration cap per forward cron search in [`compute_window`].
+/// A `* * * * *` expression across 366 days + DST margin produces ~527,400
+/// instants; 600,000 keeps every valid schedule exact while bounding CPU.
+const MAX_WINDOW_ITERATIONS: usize = 600_000;
+
 fn compute_window(rule: &CompiledRule, now_local: DateTime<chrono_tz::Tz>) -> Option<RuleWindow> {
     // The cron iterator walks local wall time. Inside a repeated (fall-back)
     // hour it yields both offsets of each wall time before the next one
@@ -585,7 +746,14 @@ fn compute_window(rule: &CompiledRule, now_local: DateTime<chrono_tz::Tz>) -> Op
     let shift = max_wall_clock_shift();
     let lower = now_local - Duration::days(SEARCH_BOUND_DAYS);
     let mut latest_start: Option<DateTime<chrono_tz::Tz>> = None;
-    for candidate in rule.start.after(&lower) {
+    for (iterations, candidate) in rule.start.after(&lower).enumerate() {
+        if iterations >= MAX_WINDOW_ITERATIONS {
+            tracing::warn!(
+                cron_start = %rule.cron_start,
+                "provider schedule start search reached iteration cap"
+            );
+            break;
+        }
         if candidate > now_local + shift {
             break;
         }
@@ -599,7 +767,14 @@ fn compute_window(rule: &CompiledRule, now_local: DateTime<chrono_tz::Tz>) -> Op
     // start in the first offset can still lie after it in the second offset;
     // begin one clock change earlier and keep only later instants.
     let mut end: Option<DateTime<chrono_tz::Tz>> = None;
-    for candidate in rule.end.after(&(start - shift)) {
+    for (iterations, candidate) in rule.end.after(&(start - shift)).enumerate() {
+        if iterations >= MAX_WINDOW_ITERATIONS {
+            tracing::warn!(
+                cron_end = %rule.cron_end,
+                "provider schedule end search reached iteration cap"
+            );
+            break;
+        }
         if candidate > end.unwrap_or(upper) + shift {
             break;
         }
@@ -2098,14 +2273,15 @@ mod tests {
 
     #[test]
     fn open_ended_window_stays_active_when_end_never_fires_in_bound() {
-        // End cron targets Feb 30 — never fires, so the window opened by the
-        // daily 01:00 start stays open indefinitely.
+        // End cron targets Feb 29 (valid leap-day cron) — never fires within
+        // the 366-day forward bound from 2025-08-20 (next occurrence is
+        // 2028-02-29), so the window opened by the daily 01:00 start stays open.
         let schedules = compiled_with(
             chrono_tz::UTC,
             &[(
                 "acct",
                 "m",
-                vec![rule(ScheduleRuleKind::AllowOnly, "0 1 * * *", "0 5 30 2 *")],
+                vec![rule(ScheduleRuleKind::AllowOnly, "0 1 * * *", "0 5 29 2 *")],
             )],
             &[],
         );
@@ -2116,7 +2292,7 @@ mod tests {
             Some("route"),
             None,
             "m",
-            utc_at(2027, 8, 20, 23, 59),
+            utc_at(2025, 8, 20, 23, 59),
         );
         assert_eq!(eligible_names(&outcome), vec!["p"]);
     }
@@ -2501,5 +2677,25 @@ mod tests {
                 .contains(&("model-a".to_string(), Some("live-acct".to_string()))),
             "deny binding on a provider_ref binding must exclude the resolved entry"
         );
+    }
+
+    #[test]
+    fn dow_remapper_preserves_step_denominator_and_rejects_zero_step() {
+        assert_eq!(remap_dow_field_to_crate("*/2"), "*/2");
+        assert_eq!(remap_dow_field_to_crate("*/0"), "*/0");
+        assert_eq!(remap_dow_field_to_crate("0-6/2"), "1-7/2");
+        assert_eq!(remap_dow_field_to_crate("1-5/2,0,7"), "2-6/2,1,1");
+        assert!(validate_cron_expression("0 9 * * */2").is_ok());
+        assert!(validate_cron_expression("0 9 * * */0").is_err());
+    }
+
+    #[test]
+    fn impossible_calendar_dates_are_rejected_and_feb_29_is_allowed() {
+        assert!(validate_cron_expression("0 0 30 2 *").is_err());
+        assert!(validate_cron_expression("0 0 31 2 *").is_err());
+        assert!(validate_cron_expression("0 0 31 4 *").is_err());
+        assert!(validate_cron_expression("0 0 31 6,9,11 *").is_err());
+        assert!(validate_cron_expression("0 0 29 2 *").is_ok());
+        assert!(validate_cron_expression("0 0 30 2,4 *").is_ok());
     }
 }

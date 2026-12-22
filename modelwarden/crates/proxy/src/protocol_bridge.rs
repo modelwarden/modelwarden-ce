@@ -438,8 +438,11 @@ async fn forward_protocol_request_shaped(
             // requests map correctly without another failed attempt.
             let profile_learned = crate::thinking_profiles::parse_supported_levels(error_body)
                 .is_some_and(|profile| {
-                    mw_core::thinking_learned::global_learned_thinking_store()
-                        .learn(&entry.model, profile)
+                    mw_core::thinking_learned::global_learned_thinking_store().learn_scoped(
+                        &entry.endpoint,
+                        &entry.model,
+                        profile,
+                    )
                 });
             if profile_learned {
                 tracing::info!(

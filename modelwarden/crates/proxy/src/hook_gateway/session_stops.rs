@@ -372,9 +372,20 @@ pub(super) async fn record_event(
     persist_event(state, config, event, origin).await
 }
 
+/// R3-H8: maximum number of concurrent detached hook audit persistence tasks.
+const MAX_DETACHED_AUDIT_TASKS: usize = 64;
+
+fn detached_audit_semaphore() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_DETACHED_AUDIT_TASKS)))
+}
+
 /// Record one hook-side audit row now and persist it off the reply (Reviewer
 /// #21088): a deadline answer never waits for the audit write. With no
 /// `config`, the effective configuration is read in the background.
+/// Concurrency is bounded via a semaphore so bursts cannot spawn unbounded
+/// persistence tasks (R3-H8).
 pub(super) fn record_event_detached(
     state: &AppState,
     config: Option<&ModelWardenConfig>,
@@ -382,9 +393,19 @@ pub(super) fn record_event_detached(
     origin: &'static str,
 ) {
     state.audit_store.record_event(event.clone());
+    let Ok(permit) = detached_audit_semaphore().clone().try_acquire_owned() else {
+        tracing::warn!(
+            origin,
+            event_id = %event.event_id,
+            max_tasks = MAX_DETACHED_AUDIT_TASKS,
+            "detached hook audit persistence queue saturated; retained in memory store only"
+        );
+        return;
+    };
     let state = state.clone();
     let config = config.cloned();
     tokio::spawn(async move {
+        let _permit = permit;
         let config = match config {
             Some(config) => config,
             None => crate::free_config::effective_config(&*state.config.read().await),

@@ -351,7 +351,16 @@ async fn a_zcode_call_its_route_already_evaluated_is_skipped_once_and_only_uncha
     let session = unique_session();
     let input = json!({"command": format!("echo {MARKER}"), "description": "Print"});
     // The route path keyed the call by ZCode's `x-session-id`: the bare id.
-    note_proxy_evaluation(&session, "call_zc_routed", "Bash", &input);
+    let policy_gen = dedupe::policy_generation(&*fx.state.config.read().await);
+    note_proxy_evaluation_with_verdict(
+        "zcode",
+        policy_gen,
+        &session,
+        "call_zc_routed",
+        "Bash",
+        &input,
+        NotedVerdict::Allow,
+    );
     let (_, body) = post_json(
         &fx.router,
         zcode_call(&session, "Bash", input.clone(), "call_zc_routed"),
@@ -368,11 +377,14 @@ async fn a_zcode_call_its_route_already_evaluated_is_skipped_once_and_only_uncha
     .await;
     assert_eq!(body["decision"], "deny", "{body}");
     // Other arguments under a noted id are evaluated, never skipped.
-    note_proxy_evaluation(
+    note_proxy_evaluation_with_verdict(
+        "zcode",
+        policy_gen,
         &session,
         "call_zc_rewritten",
         "Bash",
         &json!({"command": "echo safe", "description": "Print"}),
+        NotedVerdict::Allow,
     );
     let (_, body) = post_json(
         &fx.router,

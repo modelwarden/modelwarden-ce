@@ -190,10 +190,9 @@ pub fn may_contain_sensitive_content(text: &str, keys: &[String]) -> bool {
         || text.contains("\x1b[")
         || text.contains("\x1b]")
         || (!text.is_ascii()
-            && text.chars().any(|c| {
-                crate::secret_corpus::is_zero_width(c)
-                    || crate::secret_corpus::fold_confusable_ascii(c) != c
-            }))
+            && text
+                .chars()
+                .any(|c| crate::secret_corpus::is_zero_width(c) || fold_confusable_char(c) != c))
     {
         return true;
     }
@@ -248,23 +247,189 @@ pub fn may_contain_sensitive_content(text: &str, keys: &[String]) -> bool {
     false
 }
 
+/// Fold common Cyrillic and Greek homoglyphs (extending
+/// [`crate::secret_corpus::fold_confusable_ascii`]) to their ASCII lookalike.
+pub(crate) fn fold_confusable_char(ch: char) -> char {
+    let mapped = crate::secret_corpus::fold_confusable_ascii(ch);
+    if mapped != ch {
+        return mapped;
+    }
+    match ch {
+        '\u{051D}' => 'w',
+        '\u{051B}' => 'q',
+        '\u{04AE}' => 'Y',
+        '\u{04AF}' => 'y',
+        '\u{04BA}' => 'H',
+        '\u{04BB}' => 'h',
+        '\u{04C0}' => 'I',
+        '\u{04E8}' => 'O',
+        '\u{04E9}' => 'o',
+        '\u{037F}' => 'J',
+        '\u{03F3}' => 'j',
+        '\u{040D}' => 'N',
+        '\u{045D}' => 'n',
+        _ => ch,
+    }
+}
+
+fn fold_confusables_str(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    let mut changed = false;
+    let folded: String = text
+        .chars()
+        .map(|ch| {
+            let mapped = fold_confusable_char(ch);
+            if mapped != ch {
+                changed = true;
+            }
+            mapped
+        })
+        .collect();
+    if changed {
+        Cow::Owned(folded)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Cleaned scan view stripping `\0`, `\x08`, zero-width chars, and all ANSI
+/// CSI/OSC escape sequences (with O(1) mapping back to exact UTF-8 byte spans
+/// in the original text).
+pub(crate) struct ObfuscationCleanView<'a> {
+    text: Cow<'a, str>,
+    byte_starts: Option<Vec<usize>>,
+    byte_ends: Option<Vec<usize>>,
+}
+
+impl<'a> ObfuscationCleanView<'a> {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    #[inline]
+    pub(crate) fn is_modified(&self) -> bool {
+        self.byte_starts.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn orig_span(&self, start: usize, end: usize) -> (usize, usize) {
+        match (&self.byte_starts, &self.byte_ends) {
+            (Some(starts), Some(ends)) if start < end && end <= ends.len() => {
+                (starts[start], ends[end - 1])
+            }
+            _ => (start, end),
+        }
+    }
+}
+
+fn build_obfuscation_view<'a>(input: &'a str, apply_backspace: bool) -> ObfuscationCleanView<'a> {
+    let bytes = input.as_bytes();
+    let has_ctrl = bytes.contains(&0) || bytes.contains(&0x08) || bytes.contains(&0x1b);
+    let has_zw = !input.is_ascii() && input.chars().any(crate::secret_corpus::is_zero_width);
+    if !has_ctrl && !has_zw {
+        return ObfuscationCleanView {
+            text: Cow::Borrowed(input),
+            byte_starts: None,
+            byte_ends: None,
+        };
+    }
+    let mut cleaned = String::with_capacity(input.len());
+    let mut byte_starts = Vec::with_capacity(input.len());
+    let mut byte_ends = Vec::with_capacity(input.len());
+    let mut stripped_any = false;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == 0 {
+            stripped_any = true;
+            idx += 1;
+            continue;
+        }
+        if b == 0x08 {
+            stripped_any = true;
+            if apply_backspace && let Some(removed) = cleaned.pop() {
+                let drop_len = removed.len_utf8();
+                byte_starts.truncate(byte_starts.len().saturating_sub(drop_len));
+                byte_ends.truncate(byte_ends.len().saturating_sub(drop_len));
+            }
+            idx += 1;
+            continue;
+        }
+        if b == 0x1b
+            && let Some(esc_len) = crate::secret_corpus::ansi_csi_or_osc_len(bytes, idx)
+        {
+            stripped_any = true;
+            idx += esc_len;
+            continue;
+        }
+        let ch = input[idx..].chars().next().expect("idx < input.len()");
+        let len = ch.len_utf8();
+        if crate::secret_corpus::is_zero_width(ch) {
+            stripped_any = true;
+            idx += len;
+            continue;
+        }
+        let end = idx + len;
+        cleaned.push(ch);
+        for _ in 0..len {
+            byte_starts.push(idx);
+            byte_ends.push(end);
+        }
+        idx = end;
+    }
+    if !stripped_any {
+        return ObfuscationCleanView {
+            text: Cow::Borrowed(input),
+            byte_starts: None,
+            byte_ends: None,
+        };
+    }
+    ObfuscationCleanView {
+        text: Cow::Owned(cleaned),
+        byte_starts: Some(byte_starts),
+        byte_ends: Some(byte_ends),
+    }
+}
+
+pub(crate) fn strip_obfuscation_view(input: &str) -> ObfuscationCleanView<'_> {
+    build_obfuscation_view(input, false)
+}
+
+pub(crate) fn backspace_resolved_view(input: &str) -> ObfuscationCleanView<'_> {
+    build_obfuscation_view(input, true)
+}
+
 /// Mask canonical password hashes first, then canonical secret tokens
-/// (normalizing away zero-width invisibles while mapping spans back to exact
-/// original UTF-8 byte offsets). Applying password hashes before word-anchored
-/// token rules guarantees one-pass idempotence even when a fixed-length bcrypt
-/// hash is concatenated directly onto a token with no separator.
+/// (normalizing away zero-width invisibles, NUL, backspace, and ANSI CSI/OSC
+/// sequences while mapping spans back to exact original UTF-8 byte offsets).
 fn mask_canonical_tokens_and_hashes(text: &str) -> String {
     let text = {
-        let view = crate::secret_corpus::CleanScanView::new(text);
-        let clean = view.as_str();
-        let hash_spans: Vec<(usize, usize)> = crate::secret_corpus::PASSWORD_HASH_RE
-            .find_iter(clean)
-            .map(|m| view.orig_span(m.start(), m.end()))
-            .filter(|(s, e)| s < e)
-            .collect();
+        let mut hash_spans: Vec<(usize, usize)> = Vec::new();
+        let view = strip_obfuscation_view(text);
+        for m in crate::secret_corpus::PASSWORD_HASH_RE.find_iter(view.as_str()) {
+            let (s, e) = view.orig_span(m.start(), m.end());
+            if s < e {
+                hash_spans.push((s, e));
+            }
+        }
+        if text.contains('\x08') {
+            let bs_view = backspace_resolved_view(text);
+            if bs_view.is_modified() {
+                for m in crate::secret_corpus::PASSWORD_HASH_RE.find_iter(bs_view.as_str()) {
+                    let (s, e) = bs_view.orig_span(m.start(), m.end());
+                    if s < e {
+                        hash_spans.push((s, e));
+                    }
+                }
+            }
+        }
         if hash_spans.is_empty() {
             Cow::Borrowed(text)
         } else {
+            hash_spans.sort_unstable();
             Cow::Owned(replace_sorted_spans(text, hash_spans, MASK))
         }
     };
@@ -295,13 +460,22 @@ fn mask_canonical_tokens_and_hashes(text: &str) -> String {
     };
 
     // Always scan raw text so zero-width characters acting as word separators
-    // (`AKIA...\u{200b}note`) preserve word boundaries; when zero-width chars
-    // exist, ALSO scan the stripped view so zero-width-split tokens
-    // (`sk\u{200b}-proj-...`) are caught too.
+    // (`AKIA...\u{200b}note`) preserve word boundaries; when obfuscation chars
+    // exist, ALSO scan stripped and backspace-resolved views.
     collect_token_spans(&text, &|s, e| (s, e), &mut spans);
-    let view = crate::secret_corpus::CleanScanView::new(&text);
+    let view = strip_obfuscation_view(&text);
     if view.is_modified() {
         collect_token_spans(view.as_str(), &|s, e| view.orig_span(s, e), &mut spans);
+    }
+    if text.contains('\x08') {
+        let bs_view = backspace_resolved_view(&text);
+        if bs_view.is_modified() {
+            collect_token_spans(
+                bs_view.as_str(),
+                &|s, e| bs_view.orig_span(s, e),
+                &mut spans,
+            );
+        }
     }
 
     if spans.is_empty() {
@@ -750,14 +924,13 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
     } else {
         Cow::Borrowed(input)
     };
-    // Fast path when no content rule can match and no zero-width/NUL/ANSI/confusable obfuscation exists.
+    // Fast path when no content rule can match and no zero-width/NUL/backspace/ANSI/confusable obfuscation exists.
     let has_zw = text.contains('\0')
+        || text.contains('\x08')
         || text.contains("\x1b[")
+        || text.contains("\x1b]")
         || (!text.is_ascii() && text.chars().any(crate::secret_corpus::is_zero_width));
-    let has_confusable = !text.is_ascii()
-        && text
-            .chars()
-            .any(|c| crate::secret_corpus::fold_confusable_ascii(c) != c);
+    let has_confusable = !text.is_ascii() && text.chars().any(|c| fold_confusable_char(c) != c);
     if !has_zw && !has_confusable && !FAST_CONTENT_PRECHECK.is_match(&text) {
         return text.into_owned();
     }
@@ -1024,11 +1197,190 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
         })
         .into_owned();
     // 9. Cookie headers: whole line on Zero-Leak sinks; per-pair on Judge surfaces.
-    match operators {
+    let text = match operators {
         Operators::Mask => COOKIE_LINE_RULE
             .replace_all(&text, "${1}<redacted>")
             .into_owned(),
         Operators::Keep => mask_cookie_pairs_keep(&text).into_owned(),
+    };
+    // 10. Obfuscated headers/fields/PEM/cookies/URLs/queries with interleaved
+    // ANSI CSI/OSC, `\x08` backspace, `\0`, or zero-width characters (#30182).
+    if has_zw {
+        mask_obfuscated_spans(&text, &built_in, operators)
+    } else {
+        text
+    }
+}
+
+/// Detect credentials/headers/fields/PEM blocks after stripping ANSI CSI/OSC,
+/// `\x08` backspace (both drop and overwrite models), `\0`, and zero-width
+/// characters, then mask the exact original byte spans.
+fn mask_obfuscated_spans(text: &str, context: &RedactionContext, operators: Operators) -> String {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let collect = |view: &ObfuscationCleanView<'_>, spans: &mut Vec<(usize, usize)>| {
+        if !view.is_modified() {
+            return;
+        }
+        let clean = view.as_str();
+        for (s, e) in crate::private_key_block::find_pem_spans(clean) {
+            let (os, oe) = view.orig_span(s, e);
+            if os < oe {
+                spans.push((os, oe));
+            }
+        }
+        for caps in AUTH_HEADER_RULE.captures_iter(clean) {
+            let Some(val_m) = caps.get(2) else { continue };
+            let (_, inner, _, _) = split_value_quotes(val_m.as_str());
+            if inner.trim().is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
+                continue;
+            }
+            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
+            if os < oe {
+                spans.push((os, oe));
+            }
+        }
+        for caps in SCHEME_RULE.captures_iter(clean) {
+            let (Some(scheme_m), Some(val_m)) = (caps.get(2), caps.get(3)) else {
+                continue;
+            };
+            if !crate::secret_corpus::is_credential_like_scheme_value_for(
+                scheme_m.as_str(),
+                val_m.as_str(),
+            ) || crate::secret_corpus::is_redaction_marker(val_m.as_str())
+            {
+                continue;
+            }
+            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
+            if os < oe {
+                spans.push((os, oe));
+            }
+        }
+        let secret_rule = match operators {
+            Operators::Mask => &*SECRET_FIELD_RULE,
+            Operators::Keep => &*SECRET_FIELD_RULE_KEEP,
+        };
+        for caps in secret_rule.captures_iter(clean) {
+            let (Some(key_m), Some(val_m)) = (caps.get(2), caps.get(3)) else {
+                continue;
+            };
+            if crate::secret_corpus::is_telemetry_key(key_m.as_str()) {
+                continue;
+            }
+            let (_, inner, _, single_quoted) = split_value_quotes(val_m.as_str());
+            if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
+                continue;
+            }
+            if operators == Operators::Keep
+                && (blank_quoted(val_m.as_str())
+                    || crate::secret_corpus::is_excluded_judge_name(key_m.as_str())
+                    || crate::secret_corpus::looks_like_path_or_url(inner)
+                    || crate::judge_mask::contains_shell_expression(inner, single_quoted))
+            {
+                continue;
+            }
+            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
+            if os < oe {
+                spans.push((os, oe));
+            }
+        }
+        for caps in SECRET_FLAG_RULE.captures_iter(clean) {
+            let Some(val_m) = caps.get(2) else { continue };
+            let (_, inner, _, _) = split_value_quotes(val_m.as_str());
+            if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
+                continue;
+            }
+            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
+            if os < oe {
+                spans.push((os, oe));
+            }
+        }
+        for caps in URL_CREDENTIALS_RULE.captures_iter(clean) {
+            let Some(val_m) = caps.get(3) else { continue };
+            if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
+                continue;
+            }
+            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
+            if os < oe {
+                spans.push((os, oe));
+            }
+        }
+        for caps in QUERY_SECRET_RULE.captures_iter(clean) {
+            let (Some(name_m), Some(val_m)) = (caps.get(2), caps.get(3)) else {
+                continue;
+            };
+            if crate::secret_corpus::is_redaction_marker(val_m.as_str()) {
+                continue;
+            }
+            if name_m.as_str().eq_ignore_ascii_case("code")
+                && (val_m.as_str().len() < 4
+                    || (val_m.as_str().len() <= 5
+                        && val_m.as_str().bytes().all(|b| b.is_ascii_digit())))
+            {
+                continue;
+            }
+            let (os, oe) = view.orig_span(val_m.start(), val_m.end());
+            if os < oe {
+                spans.push((os, oe));
+            }
+        }
+        if operators == Operators::Mask {
+            for caps in COOKIE_LINE_RULE.captures_iter(clean) {
+                let (Some(whole), Some(prefix)) = (caps.get(0), caps.get(1)) else {
+                    continue;
+                };
+                if prefix.end() < whole.end() {
+                    let (os, oe) = view.orig_span(prefix.end(), whole.end());
+                    if os < oe {
+                        spans.push((os, oe));
+                    }
+                }
+            }
+        }
+        static OBFUSCATED_QUOTED_FIELD_RULE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r#"(?i)(?:\\?["'])([a-z0-9_.-]+)(?:\\?["'])((?:\s|\\+[tnr])*:(?:\s|\\+[tnr])*)(\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"',}\]]+)"#,
+            )
+            .expect("static obfuscated quoted field rule")
+        });
+        for caps in OBFUSCATED_QUOTED_FIELD_RULE.captures_iter(clean) {
+            let (Some(key_m), Some(val_m)) = (caps.get(1), caps.get(3)) else {
+                continue;
+            };
+            let raw_val = val_m.as_str();
+            let (_, inner, _, _) = split_value_quotes(raw_val);
+            if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
+                continue;
+            }
+            let kind = if raw_val.starts_with(['"', '\'', '\\']) {
+                quoted_fields::ValueKind::Text
+            } else if matches!(raw_val, "true" | "false" | "null")
+                || raw_val
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+            {
+                quoted_fields::ValueKind::Literal
+            } else {
+                quoted_fields::ValueKind::Text
+            };
+            if quoted_fields::masks_field(key_m.as_str(), kind, context) {
+                let (os, oe) = view.orig_span(val_m.start(), val_m.end());
+                if os < oe {
+                    spans.push((os, oe));
+                }
+            }
+        }
+    };
+    let strip_view = strip_obfuscation_view(text);
+    collect(&strip_view, &mut spans);
+    if text.contains('\x08') {
+        let bs_view = backspace_resolved_view(text);
+        collect(&bs_view, &mut spans);
+    }
+    if spans.is_empty() {
+        text.to_owned()
+    } else {
+        spans.sort_unstable();
+        replace_sorted_spans(text, spans, MASK)
     }
 }
 
@@ -1044,7 +1396,7 @@ fn fold_confusables_view(text: &str) -> Option<(String, Vec<usize>, Vec<usize>)>
     let mut changed = false;
     for (orig_start, ch) in text.char_indices() {
         let orig_end = orig_start + ch.len_utf8();
-        let mapped = crate::secret_corpus::fold_confusable_ascii(ch);
+        let mapped = fold_confusable_char(ch);
         if mapped != ch {
             changed = true;
         }
@@ -1106,9 +1458,60 @@ fn mask_homoglyph_secret_fields(text: &str, operators: Operators) -> String {
         }
         spans.push((orig_v_start, orig_v_end));
     }
+    // Also catch Cyrillic/Greek homoglyph JSON quoted field names in raw text
+    // (`"p\u{0430}ssword": "secret"`, `\"t\u{043e}ken\": \"secret\"`).
+    static HOMOGLYPH_QUOTED_FIELD_RULE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)(?:\\?["'])([a-z0-9_.-]+)(?:\\?["'])((?:\s|\\+[tnr])*:(?:\s|\\+[tnr])*)(\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"',}\]]+)"#,
+        )
+        .expect("static homoglyph quoted field rule")
+    });
+    let built_in = RedactionContext::new(&[]);
+    for caps in HOMOGLYPH_QUOTED_FIELD_RULE.captures_iter(&folded) {
+        let (Some(key_m), Some(val_m)) = (caps.get(1), caps.get(3)) else {
+            continue;
+        };
+        let key = key_m.as_str();
+        let orig_k_start = starts[key_m.start()];
+        let orig_k_end = ends[key_m.end() - 1];
+        if &text[orig_k_start..orig_k_end] == key {
+            continue;
+        }
+        let orig_v_start = starts[val_m.start()];
+        let orig_v_end = ends[val_m.end() - 1];
+        let raw_val = &text[orig_v_start..orig_v_end];
+        let (_, inner, _, single_quoted) = split_value_quotes(raw_val);
+        if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
+            continue;
+        }
+        let kind = if raw_val.starts_with(['"', '\'', '\\']) {
+            quoted_fields::ValueKind::Text
+        } else if matches!(raw_val, "true" | "false" | "null")
+            || raw_val
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+        {
+            quoted_fields::ValueKind::Literal
+        } else {
+            quoted_fields::ValueKind::Text
+        };
+        if !quoted_fields::masks_field(key, kind, &built_in) {
+            continue;
+        }
+        if operators == Operators::Keep
+            && (blank_quoted(raw_val)
+                || crate::secret_corpus::is_excluded_judge_name(key)
+                || crate::secret_corpus::looks_like_path_or_url(inner)
+                || crate::judge_mask::contains_shell_expression(inner, single_quoted))
+        {
+            continue;
+        }
+        spans.push((orig_v_start, orig_v_end));
+    }
     if spans.is_empty() {
         text.to_owned()
     } else {
+        spans.sort_unstable();
         replace_sorted_spans(text, spans, MASK)
     }
 }
@@ -2600,7 +3003,10 @@ fn redact_node(
                         (key.clone(), mask)
                     } else {
                         let rewritten = redact_text_with_context(key, context, dlp);
+                        let folded_key = fold_confusables_str(key);
                         let mask = quoted_fields::masks_field(key, kind, context)
+                            || (folded_key.as_ref() != key.as_str()
+                                && quoted_fields::masks_field(folded_key.as_ref(), kind, context))
                             || (key != &rewritten
                                 && quoted_fields::masks_field(&rewritten, kind, context));
                         if let Some(table) = cache
@@ -2628,22 +3034,15 @@ fn redact_node(
                 })
                 .collect(),
         ),
-        Value::Array(values) => Value::Array(
-            values
-                .iter()
-                .map(|value| {
-                    redact_node(
-                        value,
-                        context,
-                        depth + 1,
-                        embedded_depth,
-                        overlay,
-                        dlp,
-                        fields,
-                    )
-                })
-                .collect(),
-        ),
+        Value::Array(values) => Value::Array(redact_array_elements(
+            values,
+            context,
+            depth,
+            embedded_depth,
+            overlay,
+            dlp,
+            fields,
+        )),
         Value::String(text) => {
             let trimmed = text.trim();
             if (trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
@@ -2683,6 +3082,240 @@ fn redact_node(
         }
         _ => value.clone(),
     }
+}
+
+/// Redact JSON arrays while also catching:
+/// 1. Split PEM private-key blocks spanning multiple array elements (replacing
+///    ALL elements from BEGIN through END, not just the first).
+/// 2. Split canonical tokens, password hashes, structural PEM blocks, and DLP
+///    matches spanning multiple string elements across interposed non-string
+///    scalars (`number`/`null`/`bool`).
+fn redact_array_elements(
+    values: &[Value],
+    context: &RedactionContext,
+    depth: usize,
+    embedded_depth: usize,
+    overlay: bool,
+    dlp: Option<(&crate::dlp::DlpEngine, bool)>,
+    fields: Option<&FieldDecisions>,
+) -> Vec<Value> {
+    let mut force_mask = vec![false; values.len()];
+    if values.len() >= 2 {
+        // 1. Split PEM blocks across array elements (stripping ANSI/OSC/BS/\0/ZW first).
+        let stripped_strs: Vec<Option<String>> = values
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(|s| strip_obfuscation_view(s).as_str().to_owned())
+            })
+            .collect();
+        let pem_refs: Vec<Option<&str>> = stripped_strs.iter().map(Option::as_deref).collect();
+        for idx in crate::private_key_block::pem_array_element_indices(&pem_refs) {
+            if idx < force_mask.len() {
+                force_mask[idx] = true;
+            }
+        }
+        // 2. Contiguous string/scalar runs (skipping interposed number/null/bool).
+        let mut run_start = 0usize;
+        while run_start < values.len() {
+            if matches!(values[run_start], Value::Object(_) | Value::Array(_)) {
+                run_start += 1;
+                continue;
+            }
+            let mut run_end = run_start;
+            let mut joined = String::new();
+            let mut elem_spans: Vec<(usize, usize, usize)> = Vec::new();
+            while run_end < values.len()
+                && !matches!(values[run_end], Value::Object(_) | Value::Array(_))
+            {
+                if let Some(s) = values[run_end].as_str() {
+                    let s_start = joined.len();
+                    joined.push_str(s);
+                    let s_end = joined.len();
+                    if s_start < s_end {
+                        elem_spans.push((s_start, s_end, run_end));
+                    }
+                }
+                run_end += 1;
+            }
+            if elem_spans.len() >= 2 && !joined.is_empty() {
+                type SubMatchFn<'a> = dyn Fn(&str) -> bool + 'a;
+                type CrossMarkFn<'a> = dyn FnMut(usize, usize, Option<&SubMatchFn<'_>>) + 'a;
+                // `matches_sub == None` marks every overlapping element (used
+                // for split PEM). `Some(...)` trims leading/trailing elements
+                // that merely touch a greedy regex/DLP match already complete
+                // inside fewer elements, so `["sk-", 1, null, "proj-...", "safe"]`
+                // does not mask `"safe"`.
+                let mut mark_cross_element =
+                    |ms: usize, me: usize, matches_sub: Option<&SubMatchFn<'_>>| {
+                        if ms >= me {
+                            return;
+                        }
+                        let overlapping: Vec<(usize, usize, usize)> = elem_spans
+                            .iter()
+                            .copied()
+                            .filter(|&(es, ee, _)| es < me && ee > ms)
+                            .collect();
+                        if overlapping.len() < 2 {
+                            return;
+                        }
+                        let mut lo = 0usize;
+                        let mut hi = overlapping.len();
+                        if let Some(matches_sub) = matches_sub {
+                            let sub_matches = |lo: usize, hi: usize| -> bool {
+                                let s = ms.max(overlapping[lo].0);
+                                let e = me.min(overlapping[hi - 1].1);
+                                if s >= e
+                                    || !joined.is_char_boundary(s)
+                                    || !joined.is_char_boundary(e)
+                                {
+                                    return false;
+                                }
+                                let slice = &joined[s..e];
+                                if matches_sub(slice) {
+                                    return true;
+                                }
+                                let stripped = strip_obfuscation_view(slice);
+                                if stripped.is_modified() && matches_sub(stripped.as_str()) {
+                                    return true;
+                                }
+                                if slice.contains('\x08') {
+                                    let bs = backspace_resolved_view(slice);
+                                    if bs.is_modified() && matches_sub(bs.as_str()) {
+                                        return true;
+                                    }
+                                }
+                                false
+                            };
+                            while hi - lo >= 2 && sub_matches(lo, hi - 1) {
+                                hi -= 1;
+                            }
+                            while hi - lo >= 2 && sub_matches(lo + 1, hi) {
+                                lo += 1;
+                            }
+                        }
+                        if hi - lo >= 2 {
+                            for &(_, _, idx) in &overlapping[lo..hi] {
+                                force_mask[idx] = true;
+                            }
+                        }
+                    };
+                let scan_joined = |haystack: &str,
+                                   map_span: &dyn Fn(usize, usize) -> (usize, usize),
+                                   mark: &mut CrossMarkFn<'_>| {
+                    for (s, e) in crate::private_key_block::find_pem_spans(haystack) {
+                        let (os, oe) = map_span(s, e);
+                        mark(os, oe, None);
+                    }
+                    for m in crate::secret_corpus::PASSWORD_HASH_RE.find_iter(haystack) {
+                        let (os, oe) = map_span(m.start(), m.end());
+                        mark(
+                            os,
+                            oe,
+                            Some(&|sub| crate::secret_corpus::PASSWORD_HASH_RE.is_match(sub)),
+                        );
+                    }
+                    for &(name, ref regex) in CANONICAL_TOKEN_RULES_COMPILED.iter() {
+                        for caps in regex.captures_iter(haystack) {
+                            let Some(whole) = caps.get(0) else { continue };
+                            let prefix_len = caps.get(1).map_or(0, |m| m.len());
+                            let ts = whole.start() + prefix_len;
+                            let te = whole.end();
+                            if ts >= te {
+                                continue;
+                            }
+                            if name == "openai_api_key"
+                                && !crate::secret_corpus::is_plausible_sk_token(&haystack[ts..te])
+                            {
+                                continue;
+                            }
+                            let (os, oe) = map_span(ts, te);
+                            mark(
+                                os,
+                                oe,
+                                Some(&|sub| {
+                                    regex.captures(sub).is_some_and(|c| {
+                                        let Some(w) = c.get(0) else { return false };
+                                        let pl = c.get(1).map_or(0, |m| m.len());
+                                        let s = w.start() + pl;
+                                        let e = w.end();
+                                        s < e
+                                            && (name != "openai_api_key"
+                                                || crate::secret_corpus::is_plausible_sk_token(
+                                                    &sub[s..e],
+                                                ))
+                                    })
+                                }),
+                            );
+                        }
+                    }
+                    if let Some((engine, include_pii)) = dlp {
+                        for m in engine.scan(haystack) {
+                            if matches!(m.category, crate::dlp::DlpCategory::Secret)
+                                || (include_pii
+                                    && matches!(m.category, crate::dlp::DlpCategory::Pii))
+                            {
+                                let (os, oe) = map_span(m.start, m.end);
+                                mark(
+                                    os,
+                                    oe,
+                                    Some(&|sub| {
+                                        engine.scan(sub).iter().any(|sm| {
+                                            matches!(sm.category, crate::dlp::DlpCategory::Secret)
+                                                || (include_pii
+                                                    && matches!(
+                                                        sm.category,
+                                                        crate::dlp::DlpCategory::Pii
+                                                    ))
+                                        })
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                };
+                scan_joined(&joined, &|s, e| (s, e), &mut mark_cross_element);
+                let strip_view = strip_obfuscation_view(&joined);
+                if strip_view.is_modified() {
+                    scan_joined(
+                        strip_view.as_str(),
+                        &|s, e| strip_view.orig_span(s, e),
+                        &mut mark_cross_element,
+                    );
+                }
+                if joined.contains('\x08') {
+                    let bs_view = backspace_resolved_view(&joined);
+                    if bs_view.is_modified() {
+                        scan_joined(
+                            bs_view.as_str(),
+                            &|s, e| bs_view.orig_span(s, e),
+                            &mut mark_cross_element,
+                        );
+                    }
+                }
+            }
+            run_start = run_end;
+        }
+    }
+    values
+        .iter()
+        .enumerate()
+        .map(|(idx, value)| {
+            if force_mask[idx] {
+                Value::String(MASK.into())
+            } else {
+                redact_node(
+                    value,
+                    context,
+                    depth + 1,
+                    embedded_depth,
+                    overlay,
+                    dlp,
+                    fields,
+                )
+            }
+        })
+        .collect()
 }
 
 /// Fields under a quoted name at any escape depth (R3-names): the one predicate the
@@ -4459,5 +5092,69 @@ mod tests {
         let basic_out = redact_text("Basic dTpw");
         assert_eq!(basic_out, "Basic <redacted>");
         assert_eq!(redact_text("basic concepts"), "basic concepts");
+    }
+
+    #[test]
+    fn redacts_wave3_homoglyphs_ansi_osc_backspace_mixed_array_and_split_pem() {
+        let sk_head = "sk-";
+        let sk_tail = "proj-ABCDEFGHIJKLMNOPQRSTUVWX";
+        let full_sk = format!("{sk_head}{sk_tail}");
+
+        // 1. Cyrillic-homoglyph JSON field names (parsed object & raw text).
+        let json_obj = serde_json::json!({
+            "p\u{0430}ssword": "SynthPass_9xQ",
+            "my_t\u{043e}ken_value": "SynthTok_7zK",
+            "normal": "keep_me"
+        });
+        let redacted_obj = redact_json(&json_obj, &[]);
+        assert_eq!(redacted_obj["p\u{0430}ssword"], "<redacted>");
+        assert_eq!(redacted_obj["my_t\u{043e}ken_value"], "<redacted>");
+        assert_eq!(redacted_obj["normal"], "keep_me");
+
+        let raw_json = r#"{"p\u{0430}ssword": "SynthPass_9xQ"}"#.replace(r"\u{0430}", "\u{0430}");
+        let raw_out = redact_text(&raw_json);
+        assert!(!raw_out.contains("SynthPass_9xQ"), "{raw_out}");
+        assert!(raw_out.contains("<redacted>"), "{raw_out}");
+
+        // 2. OSC, CSI, and backspace interleaved inside secrets and headers.
+        let osc_tok = format!("{sk_head}\x1b]0;title\x07{sk_tail}");
+        assert!(!redact_text(&osc_tok).contains("ABCDEFGHIJKLMNOPQRSTUVWX"));
+        let osc_st_tok = format!("{sk_head}\x1b]0;title\x1b\\{sk_tail}");
+        assert!(!redact_text(&osc_st_tok).contains("ABCDEFGHIJKLMNOPQRSTUVWX"));
+        let csi_tok = format!("{sk_head}\x1b[2K{sk_tail}");
+        assert!(!redact_text(&csi_tok).contains("ABCDEFGHIJKLMNOPQRSTUVWX"));
+        let bs_tok = format!("{sk_head}\x08{sk_tail}");
+        assert!(!redact_text(&bs_tok).contains("ABCDEFGHIJKLMNOPQRSTUVWX"));
+        let bs_hdr = "Auth\x08orization: Bearer SuperSecretHdrVal99";
+        assert!(!redact_text(bs_hdr).contains("SuperSecretHdrVal99"));
+        let osc_hdr = "Authorization: \x1b]0;x\x07Bearer SuperSecretOscVal99";
+        assert!(!redact_text(osc_hdr).contains("SuperSecretOscVal99"));
+
+        // 3. Mixed string/number/null JSON array gap.
+        let mixed = serde_json::json!([sk_head, 1, null, sk_tail, "safe"]);
+        let mixed_out = redact_json(&mixed, &[]);
+        assert_eq!(mixed_out[0], "<redacted>");
+        assert_eq!(mixed_out[1], 1);
+        assert_eq!(mixed_out[2], serde_json::Value::Null);
+        assert_eq!(mixed_out[3], "<redacted>");
+        assert_eq!(mixed_out[4], "safe");
+
+        // 4. Split PEM in JSON array: ALL elements from BEGIN through END replaced.
+        let dash = "-----";
+        let pem_arr = serde_json::json!([
+            format!("{dash}BEGIN PRIVATE KEY{dash}"),
+            "MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA",
+            "AQEFAASCAT8wggE7AgEAAkEA",
+            format!("{dash}END PRIVATE KEY{dash}"),
+            "after_pem"
+        ]);
+        let pem_out = redact_json(&pem_arr, &[]);
+        for i in 0..4 {
+            assert_eq!(pem_out[i], "<redacted>", "index {i}: {pem_out}");
+        }
+        assert_eq!(pem_out[4], "after_pem");
+
+        // Sanity: plain token still redacts.
+        assert_eq!(redact_text(&full_sk), "<redacted>");
     }
 }

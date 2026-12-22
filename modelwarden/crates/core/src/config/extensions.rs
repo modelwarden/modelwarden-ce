@@ -62,6 +62,11 @@ fn is_secret_value_flag(arg: &str) -> bool {
     if matches!(lower.as_str(), "-p") {
         return true;
     }
+    if lower.starts_with("-p") && !lower.starts_with("--") && lower.len() > 2 {
+        // Attached short password (`-pSECRET`) is scrubbed in place by
+        // `scrub_single_stdio_arg` and must not swallow the following argument.
+        return false;
+    }
     if !lower.starts_with('-') || lower.contains('=') {
         return false;
     }
@@ -91,7 +96,52 @@ fn is_header_flag(arg: &str) -> bool {
     matches!(arg.trim(), "-H" | "--header" | "--headers")
 }
 
+fn is_sensitive_url_query_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "key" | "sig" | "signature" | "auth" | "code"
+    ) || lower.ends_with("_key")
+        || lower.ends_with("-key")
+    {
+        return true;
+    }
+    const SECRET_QUERY_STEMS: &[&str] = &[
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "api-key",
+        "access_key",
+        "access-key",
+        "private_key",
+        "private-key",
+        "credential",
+        "bearer",
+    ];
+    SECRET_QUERY_STEMS.iter().any(|stem| lower.contains(stem))
+}
+
+fn is_standalone_non_secret_flag(arg: &str) -> bool {
+    matches!(
+        arg.trim(),
+        "--verbose" | "-v" | "--quiet" | "-q" | "--debug" | "--help" | "-h" | "--version" | "-V"
+    )
+}
+
 fn scrub_single_stdio_arg(arg: &str) -> String {
+    if arg.starts_with("-p") && !arg.starts_with("--") && arg.len() > 2 {
+        return if arg.starts_with("-p=") {
+            "-p=<redacted>".to_string()
+        } else {
+            "-p<redacted>".to_string()
+        };
+    }
     if let Some(caps) = EXT_FLAG_EQ_SECRET_RE.captures(arg)
         && let Some(prefix) = caps.get(1)
     {
@@ -132,12 +182,19 @@ pub fn scrub_extension_stdio_args(args: &[String]) -> Vec<String> {
     for arg in args {
         if mask_next_value {
             mask_next_value = false;
-            if arg.is_empty() {
+            if is_standalone_non_secret_flag(arg)
+                || is_secret_value_flag(arg)
+                || is_header_flag(arg)
+            {
+                // Do not swallow an unrelated flag (e.g. `-p --verbose`).
+                // Fall through to process `arg` normally.
+            } else if arg.is_empty() {
                 out.push(String::new());
+                continue;
             } else {
                 out.push("<redacted>".to_string());
+                continue;
             }
-            continue;
         }
         if mask_next_header {
             mask_next_header = false;
@@ -429,7 +486,7 @@ fn is_loopback_url_host(url: &reqwest::Url) -> bool {
 /// cleartext credential transport rules.
 pub fn validate_extension_http_url(
     raw_url: &str,
-    has_secret_headers: bool,
+    _has_secret_headers: bool,
 ) -> Result<reqwest::Url, String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -441,6 +498,15 @@ pub fn validate_extension_http_url(
     if scheme != "http" && scheme != "https" {
         return Err("must use http:// or https://".into());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("must not contain URL userinfo credentials".into());
+    }
+    if parsed
+        .query_pairs()
+        .any(|(key, _)| is_sensitive_url_query_key(&key))
+    {
+        return Err("must not contain sensitive query credentials".into());
+    }
     let Some(host) = parsed.host_str() else {
         return Err("must include a target host".into());
     };
@@ -451,11 +517,8 @@ pub fn validate_extension_http_url(
     } else if is_blocked_imds_hostname(host) {
         return Err("targets a blocked cloud metadata hostname".into());
     }
-    if scheme == "http" && has_secret_headers && !is_loopback_url_host(&parsed) {
-        return Err(
-            "cleartext http:// with headers_refs is permitted only for loopback hosts; use https://"
-                .into(),
-        );
+    if scheme == "http" && !is_loopback_url_host(&parsed) {
+        return Err("cleartext http:// is permitted only for loopback hosts; use https://".into());
     }
     Ok(parsed)
 }
@@ -1237,5 +1300,54 @@ mod tests {
                 "expected non-IMDS IP {allowed} to be allowed"
             );
         }
+    }
+
+    #[test]
+    fn validate_extension_http_url_requires_https_without_headers_and_rejects_url_creds() {
+        assert!(validate_extension_http_url("http://public.example.test/hook", false).is_err());
+        assert!(validate_extension_http_url("http://127.0.0.1:9001/hook", false).is_ok());
+        assert!(
+            validate_extension_http_url("https://user:pass@public.example.test/hook", false)
+                .is_err()
+        );
+        assert!(
+            validate_extension_http_url("https://token@public.example.test/hook", false).is_err()
+        );
+        assert!(
+            validate_extension_http_url("https://public.example.test/hook?api_key=abc", false)
+                .is_err()
+        );
+        assert!(
+            validate_extension_http_url("https://public.example.test/hook?token=abc", false)
+                .is_err()
+        );
+        assert!(
+            validate_extension_http_url("https://public.example.test/hook?ok=1", false).is_ok()
+        );
+    }
+
+    #[test]
+    fn scrub_extension_stdio_args_masks_attached_short_secret_without_swallowing_verbose() {
+        let args = vec![
+            "-pSECRET123".to_string(),
+            "--verbose".to_string(),
+            "-p=OTHER456".to_string(),
+            "-p".to_string(),
+            "--verbose".to_string(),
+            "-p".to_string(),
+            "spaced_secret".to_string(),
+        ];
+        assert_eq!(
+            scrub_extension_stdio_args(&args),
+            vec![
+                "-p<redacted>".to_string(),
+                "--verbose".to_string(),
+                "-p=<redacted>".to_string(),
+                "-p".to_string(),
+                "--verbose".to_string(),
+                "-p".to_string(),
+                "<redacted>".to_string(),
+            ]
+        );
     }
 }

@@ -86,23 +86,77 @@ pub fn run_doctor_check(config_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Read a bounded regular non-symlink configuration file (`O_NOFOLLOW` on Unix)
+/// and verify file ownership (`euid` or `root`) without rejecting permissive
+/// modes like `0o644` so `doctor --security` can still report permission flaws.
+fn read_config_for_security_posture(config_path: &Path) -> Result<Vec<u8>, String> {
+    let max_bytes = mw_core::sensitive_file::MAX_TRACKED_CONFIG_BYTES;
+    let limit = u64::try_from(max_bytes)
+        .ok()
+        .and_then(|size| size.checked_add(1))
+        .ok_or_else(|| "invalid bounded config read limit".to_string())?;
+    let sym = fs::symlink_metadata(config_path)
+        .map_err(|e| format!("failed to inspect config file ({:?})", e.kind()))?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Err("config path must refer to a regular non-symlink file".to_string());
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const NOFOLLOW: i32 = libc::O_NOFOLLOW_ANY;
+        #[cfg(not(target_os = "macos"))]
+        const NOFOLLOW: i32 = libc::O_NOFOLLOW;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(config_path)
+            .map_err(|e| format!("failed to open config file ({:?})", e.kind()))?
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(config_path)
+        .map_err(|e| format!("failed to open config file ({:?})", e.kind()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat config file ({:?})", e.kind()))?;
+    if !meta.is_file() {
+        return Err("config path is not a regular file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid reads the current process credentials.
+        let effective_uid = unsafe { libc::geteuid() };
+        if meta.uid() != effective_uid && meta.uid() != 0 {
+            return Err("config file owner does not match the current user or root".to_string());
+        }
+    }
+    if meta.len() >= limit {
+        return Err("config file exceeds maximum allowed size".to_string());
+    }
+    let mut raw = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed to read config file ({:?})", e.kind()))?;
+    if raw.len() > max_bytes {
+        return Err("config file exceeds maximum allowed size".to_string());
+    }
+    Ok(raw)
+}
+
 /// Evaluate all 6 secret-safe security posture checks against `config_path`
 /// without exposing credentials, passwords, private keys, or secret env values.
 pub fn inspect_security_posture(
     config_path: &Path,
     strict: bool,
 ) -> Result<mw_core::security_posture::SecurityPostureReport, String> {
-    let raw = fs::read(config_path).map_err(|e| {
-        mw_core::redaction::redact_text(&format!(
-            "failed to read config {}: {e}",
-            config_path.display()
-        ))
-    })?;
+    let raw = read_config_for_security_posture(config_path)?;
     let config: ModelWardenConfig = serde_json::from_slice(&raw).map_err(|e| {
-        mw_core::redaction::redact_text(&format!(
-            "failed to parse config JSON {}: {e}",
-            config_path.display()
-        ))
+        format!(
+            "failed to parse config JSON (line {}, column {})",
+            e.line(),
+            e.column()
+        )
     })?;
     Ok(
         mw_core::security_posture::evaluate_security_posture(&config, Some(config_path))
@@ -638,5 +692,28 @@ mod tests {
             "{safe_report_warn_free:?}"
         );
         assert!(run_doctor_security(&config_path, true, true).is_ok());
+    }
+
+    #[test]
+    fn inspect_security_posture_sanitizes_parse_errors_and_rejects_symlinks() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let config_path = dir.path().join("bad.json");
+        let canary = "sk-doctor-parse-canary-99887766";
+        mw_core::sensitive_file::write_protected_file_sync(
+            &config_path,
+            format!(r#"{{"version": 1, "proxy": "{canary}"}}"#).as_bytes(),
+        )
+        .unwrap();
+        let err = inspect_security_posture(&config_path, false).unwrap_err();
+        assert!(!err.contains(canary), "parse error leaked canary: {err}");
+        assert!(err.contains("line"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&config_path, &link).unwrap();
+            let sym_err = inspect_security_posture(&link, false).unwrap_err();
+            assert!(sym_err.contains("non-symlink"), "{sym_err}");
+        }
     }
 }

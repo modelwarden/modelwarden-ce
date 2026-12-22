@@ -117,8 +117,18 @@ impl JudgeClientRoot {
 
     /// [`Self::from_client_cwd`] for a given host form. A folder written in
     /// the other side's form (WSL or Windows) is mapped first; the mapped
-    /// path then meets the same rules as a native one (absolute, existing).
+    /// path then meets the same rules as a native one (absolute, existing,
+    /// and never a filesystem root, `$HOME`, or an ancestor of `$HOME` —
+    /// R9-A2-01, mirroring [`Self::with_boundary_on`]).
     pub(crate) fn from_client_cwd_on(cwd: Option<&str>, host: &cross_form::PathHost) -> Self {
+        Self::from_client_cwd_on_with_home(cwd, home_dir().as_deref(), host)
+    }
+
+    pub(crate) fn from_client_cwd_on_with_home(
+        cwd: Option<&str>,
+        home: Option<&Path>,
+        host: &cross_form::PathHost,
+    ) -> Self {
         let Some(raw) = cwd.map(str::trim).filter(|raw| !raw.is_empty()) else {
             return Self::Unknown("the agent did not report its working directory".into());
         };
@@ -127,10 +137,27 @@ impl JudgeClientRoot {
         if !path.is_absolute() {
             return Self::Unknown("the agent's working directory is not an absolute path".into());
         }
-        match path.canonicalize() {
-            Ok(canonical) if canonical.is_dir() => Self::Known(canonical),
-            _ => Self::Unknown("the agent's working directory does not exist here".into()),
+        let canonical = match path.canonicalize() {
+            Ok(canonical) if canonical.is_dir() => canonical,
+            _ => return Self::Unknown("the agent's working directory does not exist here".into()),
+        };
+        if canonical.parent().is_none() {
+            return Self::Unknown(
+                "the agent's working directory cannot be a filesystem root".into(),
+            );
         }
+        if let Some(home_canon) = home.and_then(|h| h.canonicalize().ok()) {
+            if canonical == home_canon || home_canon.starts_with(&canonical) {
+                return Self::Unknown(
+                    "the agent's working directory cannot be the home directory or an ancestor of it".into(),
+                );
+            }
+        } else {
+            return Self::Unknown(
+                "cannot verify the agent's working directory is outside the home directory".into(),
+            );
+        }
+        Self::Known(canonical)
     }
 
     /// The project boundary the client reported, when it was accepted. This is
@@ -3680,6 +3707,8 @@ impl WrapperClient for JudgeFileGuard<'_> {
             executed::lookahead_read_bounds(effective)
         };
         let fetched_with_lookahead = !self.inner.is_remote() && fetch_bounds != effective;
+        let had_canonical = admitted.canonical.is_some();
+        let used_pinned = had_canonical && admitted.opened.is_some();
         let response = if let (Some(canonical), Some(file)) = (admitted.canonical, admitted.opened)
             && let Some(pinned_result) = self
                 .inner
@@ -3688,9 +3717,56 @@ impl WrapperClient for JudgeFileGuard<'_> {
         {
             pinned_result
         } else {
-            self.inner
+            // R9-A2-02: if the local wrapper supports pinned opens and no FD
+            // was opened, propagate NotFound when the canonical path does not
+            // exist; otherwise fail closed rather than falling back to a
+            // path-based read without a handle.
+            if !self.inner.is_remote() && self.inner.supports_pinned_open() && !used_pinned {
+                if !had_canonical {
+                    return Err(self.relative_miss(
+                        path,
+                        self.inner_failure(
+                            path,
+                            WrapperAccessError::io(
+                                "file read failed",
+                                std::io::Error::from(std::io::ErrorKind::NotFound),
+                            ),
+                        ),
+                    ));
+                }
+                return Err(self.relative_miss(
+                    path,
+                    WrapperAccessError::Transport(format!(
+                        "{POLICY_PREFIX} refused unpinned local file read"
+                    )),
+                ));
+            }
+            let resp = self
+                .inner
                 .read_file_bounded(&admitted.path, fetch_bounds)
                 .await
+                .map_err(|error| self.relative_miss(path, self.inner_failure(path, error)))?;
+            // R9-A2-02: re-verify policy on a fresh canonical path after any
+            // fallback read on ALL platforms (no `#[cfg(windows)]` gate).
+            if !self.inner.is_remote() {
+                let recheck_path = PathBuf::from(&admitted.path);
+                let fresh_canonical =
+                    tokio::task::spawn_blocking(move || recheck_path.canonicalize().ok())
+                        .await
+                        .map_err(|error| {
+                            WrapperAccessError::Transport(format!(
+                                "path re-verification failed: {error}"
+                            ))
+                        })?;
+                let candidate = Path::new(&admitted.path);
+                self.verify_admitted_policy(
+                    path,
+                    candidate,
+                    !Path::new(path).is_absolute(),
+                    fresh_canonical.as_deref(),
+                )?;
+            }
+            Ok(resp)
         }
         .map_err(|error| self.relative_miss(path, self.inner_failure(path, error)))?;
         #[cfg(windows)]
@@ -3732,12 +3808,59 @@ impl WrapperClient for JudgeFileGuard<'_> {
         if let Some(request) = &original_relative {
             self.preflight_inner_relative(request).await?;
         }
+        let had_canonical = admitted.canonical.is_some();
+        let used_pinned = had_canonical && admitted.opened.is_some();
         let response = if let (Some(canonical), Some(file)) = (admitted.canonical, admitted.opened)
             && let Some(pinned_result) = self.inner.list_opened_directory(&canonical, file).await
         {
             pinned_result
         } else {
-            self.inner.list_directory(&admitted.path).await
+            if !self.inner.is_remote() && self.inner.supports_pinned_open() && !used_pinned {
+                if !had_canonical {
+                    return Err(self.relative_miss(
+                        path,
+                        self.inner_failure(
+                            path,
+                            WrapperAccessError::io(
+                                "directory listing failed",
+                                std::io::Error::from(std::io::ErrorKind::NotFound),
+                            ),
+                        ),
+                    ));
+                }
+                return Err(self.relative_miss(
+                    path,
+                    WrapperAccessError::Transport(format!(
+                        "{POLICY_PREFIX} refused unpinned local directory listing"
+                    )),
+                ));
+            }
+            let resp = self
+                .inner
+                .list_directory(&admitted.path)
+                .await
+                .map_err(|error| self.relative_miss(path, self.inner_failure(path, error)))?;
+            // R9-A2-02: re-verify policy on a fresh canonical path after any
+            // fallback listing on ALL platforms (no `#[cfg(windows)]` gate).
+            if !self.inner.is_remote() {
+                let recheck_path = PathBuf::from(&admitted.path);
+                let fresh_canonical =
+                    tokio::task::spawn_blocking(move || recheck_path.canonicalize().ok())
+                        .await
+                        .map_err(|error| {
+                            WrapperAccessError::Transport(format!(
+                                "path re-verification failed: {error}"
+                            ))
+                        })?;
+                let candidate = Path::new(&admitted.path);
+                self.verify_admitted_policy(
+                    path,
+                    candidate,
+                    !Path::new(path).is_absolute(),
+                    fresh_canonical.as_deref(),
+                )?;
+            }
+            Ok(resp)
         }
         .map_err(|error| self.relative_miss(path, self.inner_failure(path, error)))?;
         #[cfg(windows)]

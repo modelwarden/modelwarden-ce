@@ -7056,9 +7056,11 @@ async fn apply_pipeline(
     if let Some(root) = judge_client_root {
         pipeline_guard.set_judge_client_root(root);
     }
-    // Display only (user04 S7): stamped on this body's audit rows; the
-    // request pipeline started without one and drops it with the scope.
-    pipeline_guard.set_client_identity(client_identity);
+    // Display only (user04 S7, R2-16): redact display fields with the
+    // operator's custom `redact_keys` before attaching to the pipeline.
+    let redacted_identity = client_identity
+        .map(|identity| Arc::new(redact_client_identity(&identity, &config.redact_keys)));
+    pipeline_guard.set_client_identity(redacted_identity);
     pipeline_guard.set_client_context(client_context);
     pipeline_guard.set_wrapper_peer_context(wrapper_peer.peer_id, wrapper_peer.remote_ip);
     // Antinomy #003 Bug #5: preserve `effective_runtime` (`WrapperMode::Remote`)
@@ -7726,6 +7728,88 @@ pub(crate) fn valid_native_session_id(value: &serde_json::Value) -> Option<&str>
     valid_native_session_str(value.as_str()?)
 }
 
+/// Validate any present native session headers (`x-modelwarden-session`,
+/// `x-session-id`, `x-affinity`) strictly for `/v1/messages`,
+/// `/v1/chat/completions`, and `/v1/responses`. Returns `Err` when a header is
+/// present but empty, repeated, non-ASCII, contains traversal/slash/space/
+/// control bytes, or exceeds [`MAX_NATIVE_SESSION_ID_BYTES`].
+pub(crate) fn validate_session_header_strict(headers: &HeaderMap) -> Result<(), &'static str> {
+    for name in [
+        "x-modelwarden-session",
+        "x-session-id",
+        AFFINITY_SESSION_HEADER,
+    ] {
+        let mut values = headers.get_all(name).iter();
+        let Some(first) = values.next() else {
+            continue;
+        };
+        if values.next().is_some() {
+            return Err("Duplicate session header is not allowed");
+        }
+        let Ok(raw) = first.to_str() else {
+            return Err("Invalid session header encoding");
+        };
+        if valid_native_session_str(raw).is_none() {
+            return Err("Invalid session header value");
+        }
+    }
+    Ok(())
+}
+
+/// EC-1: derive the request rate-limit bucket key from the authenticated
+/// client/API-key hash and peer IP, never from attacker-minted per-request
+/// `request_id`/`id` body fields or untrusted session headers.
+pub(crate) fn rate_limit_bucket_key(
+    headers: &HeaderMap,
+    remote_peer_ip: Option<std::net::IpAddr>,
+) -> String {
+    let presented_key = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.strip_prefix("Bearer ").unwrap_or(v))
+        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
+        .or_else(|| {
+            headers
+                .get(crate::auth::CLIENT_KEY_HEADER)
+                .and_then(|v| v.to_str().ok())
+        })
+        .filter(|v| !v.is_empty());
+    let key_part = match presented_key {
+        Some(key) => {
+            let digest = crate::auth::sha256_hex(key.as_bytes());
+            format!("key:{}", &digest[..16])
+        }
+        None => "keyless".to_string(),
+    };
+    let peer_part = remote_peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "local".to_string());
+    format!("rl:{key_part}:{peer_part}")
+}
+
+/// R2-16: redact display fields of `ClientIdentity` using the operator's
+/// custom `redact_keys` before attaching them to audit/pipeline records.
+pub(crate) fn redact_client_identity(
+    identity: &mw_core::client_identity::ClientIdentity,
+    redact_keys: &[String],
+) -> mw_core::client_identity::ClientIdentity {
+    let effective_keys = mw_core::redaction::effective_redact_keys_cow(redact_keys);
+    let mut out = identity.clone();
+    let scrub = |slot: &mut Option<String>| {
+        if let Some(value) = slot.as_mut() {
+            *value = mw_core::redaction::redact_text_with_keys(value, &effective_keys);
+        }
+    };
+    scrub(&mut out.client_version);
+    scrub(&mut out.cwd);
+    scrub(&mut out.agent_id);
+    scrub(&mut out.agent_type);
+    scrub(&mut out.host);
+    scrub(&mut out.project_dir);
+    scrub(&mut out.terminal_name);
+    out
+}
+
 fn valid_native_session_str(value: &str) -> Option<&str> {
     // S-1 / B-2 / C-1: enforce bounded ASCII safe charset (`[A-Za-z0-9_.:-]`)
     // and reject traversal (`..`), slashes, percent-encoding, control, and
@@ -7901,10 +7985,23 @@ fn session_identity_from_headers(
     let request_id = body
         .get("id")
         .or_else(|| body.get("request_id"))
-        .and_then(serde_json::Value::as_str);
+        .and_then(valid_native_session_id);
 
     let session_id = match request_id {
-        Some(request_id) => format!("{model}:{request_id}"),
+        Some(request_id) => {
+            let combined = format!("{model}:{request_id}");
+            if combined.len() <= MAX_NATIVE_SESSION_ID_BYTES {
+                combined
+            } else {
+                let hash = crate::auth::sha256_hex(request_id.as_bytes());
+                let max_prefix = MAX_NATIVE_SESSION_ID_BYTES.saturating_sub(17);
+                let mut end = model.len().min(max_prefix);
+                while !model.is_char_boundary(end) {
+                    end = end.saturating_sub(1);
+                }
+                format!("{}:{}", &model[..end], &hash[..16])
+            }
+        }
         None => format!("model:{model}"),
     };
 
@@ -16097,6 +16194,77 @@ mod session_header_validation_tests {
         let scope = session_identity_from_headers(&headers, "gpt-5", &json!({}));
         assert!(scope.is_explicit);
         assert_eq!(scope.session_id, "sess-ok_1.2:a");
+    }
+
+    #[test]
+    fn ec1_strict_session_header_rate_limit_key_and_body_fallback_bounds() {
+        use super::{
+            rate_limit_bucket_key, redact_client_identity, validate_session_header_strict,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+
+        // Valid absent headers pass strict validation.
+        assert!(validate_session_header_strict(&HeaderMap::new()).is_ok());
+
+        // Invalid present x-session-id headers fail strictly (400 path).
+        let oversized = "a".repeat(MAX_NATIVE_SESSION_ID_BYTES + 1);
+        for bad in ["", "../escape", "a/b", "has space", oversized.as_str()] {
+            let mut h = HeaderMap::new();
+            h.insert("x-session-id", bad.parse().unwrap());
+            assert!(
+                validate_session_header_strict(&h).is_err(),
+                "expected strict reject for {bad:?}"
+            );
+        }
+        let mut dup = HeaderMap::new();
+        dup.append("x-session-id", "s1".parse().unwrap());
+        dup.append("x-session-id", "s2".parse().unwrap());
+        assert!(validate_session_header_strict(&dup).is_err());
+
+        // Rate-limit key ignores attacker-minted session/request ids.
+        let mut h1 = HeaderMap::new();
+        h1.insert("authorization", "Bearer key-one".parse().unwrap());
+        h1.insert("x-session-id", "sess-a".parse().unwrap());
+        let mut h2 = HeaderMap::new();
+        h2.insert("authorization", "Bearer key-one".parse().unwrap());
+        h2.insert("x-session-id", "sess-b".parse().unwrap());
+        let ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            rate_limit_bucket_key(&h1, ip),
+            rate_limit_bucket_key(&h2, ip)
+        );
+        let mut h3 = HeaderMap::new();
+        h3.insert("authorization", "Bearer key-two".parse().unwrap());
+        assert_ne!(
+            rate_limit_bucket_key(&h1, ip),
+            rate_limit_bucket_key(&h3, ip)
+        );
+
+        // Body fallback rejects invalid request_id and caps length.
+        let bad_scope = session_identity_from_headers(
+            &HeaderMap::new(),
+            "gpt-5",
+            &json!({"request_id": "../x"}),
+        );
+        assert_eq!(bad_scope.session_id, "model:gpt-5");
+        let long_id = "r".repeat(MAX_NATIVE_SESSION_ID_BYTES);
+        let capped = session_identity_from_headers(
+            &HeaderMap::new(),
+            "gpt-5",
+            &json!({"request_id": long_id}),
+        );
+        assert!(capped.session_id.len() <= MAX_NATIVE_SESSION_ID_BYTES);
+
+        // R2-16: custom redact_keys scrub ClientIdentity display fields.
+        let mut id = mw_core::client_identity::ClientIdentity::new(
+            "codex",
+            mw_core::client_identity::IdentitySource::SessionHeader,
+        );
+        id.cwd = Some("/work/custom_tok=supersecret".into());
+        id.terminal_name = Some("custom_tok=supersecret".into());
+        let scrubbed = redact_client_identity(&id, &["custom_tok".into()]);
+        assert!(!scrubbed.cwd.unwrap().contains("supersecret"));
+        assert!(!scrubbed.terminal_name.unwrap().contains("supersecret"));
     }
 
     #[test]

@@ -151,6 +151,12 @@ async fn chat_completion(
                 );
             }
             let empty_request = serde_json::Value::Null;
+            if let Err(msg) = crate::response::validate_session_header_strict(&headers) {
+                return super::request_errors::invalid_request_response(
+                    WireProtocol::ChatCompletions,
+                    msg,
+                );
+            }
             let mut session_scope = session_scope_from_headers(
                 &headers,
                 &model,
@@ -197,10 +203,11 @@ async fn chat_completion(
                 }
             };
             let client_context = crate::extensions::context::client_context_from_headers(&headers);
+            let rate_limit_key = crate::response::rate_limit_bucket_key(&headers, remote_peer_ip);
             let rate_limit_decision =
                 state
                     .rate_limiter
-                    .check(&session_id, BucketKind::Request, rate_limits);
+                    .check(&rate_limit_key, BucketKind::Request, rate_limits);
             if !rate_limit_decision.allowed {
                 state.extension_runner.try_enqueue_session_health(
                     crate::extensions::context::SessionHealthEvent {

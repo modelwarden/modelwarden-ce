@@ -122,6 +122,9 @@ fn wrapped_command_is_safe(tool_call: &ToolCall, safe_commands: &[String]) -> bo
     collect_simple_commands(&ast, &mut commands);
     let mut saw_program = false;
     for subcommand in commands {
+        if !subcommand.env_assignments.is_empty() || !subcommand.redirections.is_empty() {
+            return false;
+        }
         match &subcommand.program {
             Some(program) => {
                 if !program.literal
@@ -828,6 +831,32 @@ mod tests {
             &config,
         );
         assert_eq!(verdict, HeuristicVerdict::Allow);
+    }
+
+    #[test]
+    fn safe_bash_commands_reject_env_assignments_and_redirections() {
+        let mut config = review_config();
+        config.judge.review_policy = crate::config::JudgeReviewPolicy::AllTools;
+        config.safe_bash_commands = vec!["ls".into()];
+        for cmd in [
+            "LD_PRELOAD=/tmp/evil.so ls",
+            "FOO=bar ls",
+            "ls > /tmp/out",
+            "ls >> ~/.bashrc",
+            "ls < /etc/shadow",
+            "ls 2>&1",
+        ] {
+            let verdict = apply_default_review_policy(
+                &tool("bash", serde_json::json!({"command": cmd})),
+                HeuristicVerdict::Allow,
+                &config,
+            );
+            assert_eq!(
+                verdict,
+                HeuristicVerdict::Flag(DEFAULT_REVIEW_REASON.into()),
+                "expected flag for: {cmd}"
+            );
+        }
     }
 
     #[test]

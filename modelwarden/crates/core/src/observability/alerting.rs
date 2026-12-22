@@ -894,13 +894,32 @@ impl AlertStore {
     }
 
     pub fn restore_checkpoint(&mut self, checkpoint: AlertStoreCheckpoint) {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.restore_checkpoint_at(checkpoint, now_unix);
+    }
+
+    pub fn restore_checkpoint_at(&mut self, checkpoint: AlertStoreCheckpoint, now_unix: i64) {
         self.history = checkpoint.history.into_iter().collect();
         self.prune_history();
-        self.last_fired = checkpoint.last_fired;
-        self.last_resolved = checkpoint.last_resolved;
+        // Drop future-dated cooldown timestamps so a forged or clock-skewed
+        // checkpoint cannot permanently suppress alerts after restart.
+        self.last_fired = checkpoint
+            .last_fired
+            .into_iter()
+            .filter(|(_, ts)| *ts <= now_unix)
+            .collect();
+        self.last_resolved = checkpoint
+            .last_resolved
+            .into_iter()
+            .filter(|(_, ts)| *ts <= now_unix)
+            .collect();
         self.subject_fired = checkpoint
             .subject_fired
             .into_iter()
+            .filter(|(_, _, ts)| *ts <= now_unix)
             .map(|(rule_id, subject, ts)| ((rule_id, subject), ts))
             .collect();
         self.subject_open = checkpoint
@@ -1627,6 +1646,38 @@ mod tests {
         assert!(
             drained.iter().any(|ev| ev.id == "crit-1"),
             "critical firing alert must survive lower-priority flood"
+        );
+    }
+
+    #[test]
+    fn restore_checkpoint_drops_future_dated_last_fired_and_subject_timestamps() {
+        let mut store = AlertStore::new();
+        let now = 1_700_000_000;
+        let mut cp = AlertStoreCheckpoint::default();
+        cp.last_fired
+            .insert("high_block_rate".into(), now + 86_400 * 365);
+        cp.last_fired.insert("high_error_rate".into(), now - 60);
+        cp.last_resolved
+            .insert("high_block_rate".into(), now + 3_600);
+        cp.subject_fired
+            .push(("cron_missed".into(), "job-a".into(), now + 99_999));
+        cp.subject_fired
+            .push(("cron_missed".into(), "job-b".into(), now - 10));
+
+        store.restore_checkpoint_at(cp, now);
+        assert!(!store.last_fired.contains_key("high_block_rate"));
+        assert_eq!(store.last_fired.get("high_error_rate"), Some(&(now - 60)));
+        assert!(!store.last_resolved.contains_key("high_block_rate"));
+        assert!(
+            !store
+                .subject_fired
+                .contains_key(&("cron_missed".into(), "job-a".into()))
+        );
+        assert_eq!(
+            store
+                .subject_fired
+                .get(&("cron_missed".into(), "job-b".into())),
+            Some(&(now - 10))
         );
     }
 }

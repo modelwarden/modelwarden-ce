@@ -289,7 +289,20 @@ impl OwnerRequest {
                                 && !reason.chars().any(char::is_control)
                         })
                     && self.client_cwd.as_deref().is_none_or(|cwd| {
-                        !cwd.is_empty() && cwd.len() <= 4096 && !cwd.chars().any(char::is_control)
+                        let trimmed = cwd.trim();
+                        !trimmed.is_empty()
+                            && cwd.len() <= 4096
+                            && !cwd.chars().any(char::is_control)
+                            // R3-M3: reject literal root/home shorthand cwds at
+                            // the wire boundary (canonical root/home/ancestor
+                            // checks also run inside `from_client_cwd_on`).
+                            && !matches!(trimmed, "/" | "\\" | "~")
+                            && !trimmed.starts_with("~/")
+                            && !trimmed.starts_with("~\\")
+                            && matches!(
+                                crate::judge_files::JudgeClientRoot::from_client_cwd(Some(trimmed)),
+                                crate::judge_files::JudgeClientRoot::Known(_)
+                            )
                     })
             }
             OwnerAction::AuditToolEvent => {

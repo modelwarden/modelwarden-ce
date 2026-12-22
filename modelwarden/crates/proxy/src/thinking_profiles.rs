@@ -178,6 +178,33 @@ pub fn profile_for_provider(
     )
 }
 
+/// Provider-scoped variant of [`profile_for_provider`] (P-1 / R8-A2-05):
+/// reads learned thinking profiles isolated to `provider_scope` so one
+/// provider/judge endpoint cannot poison another provider's profile.
+pub fn profile_for_provider_scoped(
+    provider_scope: &str,
+    config_override: Option<&ThinkingOverride>,
+    model: &str,
+    chatgpt_subscription: bool,
+    discovered: Option<&ModelLimitConfig>,
+    learned_max_age_days: u32,
+) -> Option<ThinkingProfile> {
+    resolve_profile_with_source_scoped(
+        Some(provider_scope),
+        config_override,
+        model,
+        chatgpt_subscription,
+        discovered
+            .and_then(profile_from_discovered_limit)
+            .as_ref()
+            .map(|profile| (profile, ThinkingSource::Provider)),
+        learned_max_age_days,
+        false,
+        || None,
+    )
+    .map(|resolved| resolved.profile)
+}
+
 /// Same precedence, but with the discovery stage already resolved into a
 /// [`ThinkingProfile`] (lets callers avoid holding store locks across
 /// `await` points by precomputing owned profiles first).
@@ -229,6 +256,29 @@ fn resolve_profile_with_source(
     catalog_over_guess: bool,
     models_dev_catalog: impl FnOnce() -> Option<ThinkingProfile>,
 ) -> Option<ResolvedThinking> {
+    resolve_profile_with_source_scoped(
+        None,
+        config_override,
+        model,
+        chatgpt_subscription,
+        discovered,
+        learned_max_age_days,
+        catalog_over_guess,
+        models_dev_catalog,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_profile_with_source_scoped(
+    provider_scope: Option<&str>,
+    config_override: Option<&ThinkingOverride>,
+    model: &str,
+    chatgpt_subscription: bool,
+    discovered: Option<(&ThinkingProfile, ThinkingSource)>,
+    learned_max_age_days: u32,
+    catalog_over_guess: bool,
+    models_dev_catalog: impl FnOnce() -> Option<ThinkingProfile>,
+) -> Option<ResolvedThinking> {
     if let Some(override_) = config_override {
         match override_.to_profile() {
             Ok(profile) if !profile.is_empty() => {
@@ -245,7 +295,7 @@ fn resolve_profile_with_source(
     // rejecting THIS exact model id at runtime. A stale one (I042.2) yields to
     // discovery and the seed, so a vendor that changed its levels is tried
     // again, and still beats nothing.
-    let learned = learned_profile(model, learned_max_age_days);
+    let learned = learned_profile_scoped(provider_scope, model, learned_max_age_days);
     if let Some((profile, mw_core::thinking_learned::LearnedFreshness::Fresh)) = &learned {
         return Some(ResolvedThinking {
             profile: profile.clone(),
@@ -333,18 +383,23 @@ pub fn client_binding_thinking(
     )
 }
 
-/// The learned profile for a model, with its freshness.
-fn learned_profile(
+/// The learned profile for a model, with its freshness, optionally scoped to
+/// a single provider endpoint (P-1 / R8-A2-05).
+fn learned_profile_scoped(
+    provider_scope: Option<&str>,
     model: &str,
     learned_max_age_days: u32,
 ) -> Option<(ThinkingProfile, mw_core::thinking_learned::LearnedFreshness)> {
-    mw_core::thinking_learned::global_learned_thinking_store()
-        .lookup_with_freshness(
-            model,
-            learned_max_age_days,
-            mw_core::thinking_learned::now_secs(),
-        )
-        .filter(|(profile, _)| !profile.is_empty())
+    let store = mw_core::thinking_learned::global_learned_thinking_store();
+    let now = mw_core::thinking_learned::now_secs();
+    match provider_scope.filter(|scope| !scope.is_empty()) {
+        Some(scope) => store
+            .lookup_scoped_with_freshness(scope, model, learned_max_age_days, now)
+            .filter(|(profile, _)| !profile.is_empty()),
+        None => store
+            .lookup_with_freshness(model, learned_max_age_days, now)
+            .filter(|(profile, _)| !profile.is_empty()),
+    }
 }
 
 /// The catalog source for one binding: only when the operator allows it

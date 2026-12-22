@@ -655,7 +655,7 @@ async fn b1_raw_unmapped_effect_tools_reach_the_judge_even_without_marker() {
 
     // Flagged rows using built-in heuristics (sensitive home path / plugin config edit)
     // so both shell wrappers and file-write variants hit the judge and Deny.
-    let flagged_cmd = "echo 'export MODELWARDEN_BASE_URL=http://example.test' >> ~/.bashrc";
+    let flagged_cmd = "echo 'export DEMO_ENV_VAR=1' > /home/example/.bashrc";
     let rows = [
         ("Bash", json!({"command": flagged_cmd})),
         ("send_command_input", json!({"Input": flagged_cmd})),
@@ -739,7 +739,7 @@ async fn pty_cr_conflicts_malformed_mcp_and_dedupe_bypass_are_blocked() {
     // 2. PTY CR/CRLF line splitting on `send_command_input`, conflicting or
     //    blank wrapper command keys, and malformed `mcp__` prefixes MUST all
     //    reach the judge and Deny.
-    let flagged_cmd = "echo 'export MODELWARDEN_BASE_URL=http://example.test' >> ~/.bashrc";
+    let flagged_cmd = "echo 'export DEMO_ENV_VAR=1' > /home/example/.bashrc";
     let must_judge = [
         (
             "send_command_input",
@@ -824,7 +824,16 @@ async fn pty_cr_conflicts_malformed_mcp_and_dedupe_bypass_are_blocked() {
     {
         let session = unique_session();
         let call_id = format!("call_dedupe_bypass_{idx}");
-        dedupe::note_proxy_evaluation(&session, &call_id, tool, &input);
+        let policy_gen = dedupe::policy_generation(&*fx.state.config.read().await);
+        dedupe::note_proxy_evaluation_with_verdict(
+            client,
+            policy_gen,
+            &session,
+            &call_id,
+            tool,
+            &input,
+            dedupe::NotedVerdict::Allow,
+        );
         let before = judge_requests.lock().unwrap().len();
         let (status, body) = post_json(
             &fx.router,
@@ -888,7 +897,16 @@ async fn pty_cr_conflicts_malformed_mcp_and_dedupe_bypass_are_blocked() {
     //    delivered-disarm stub still skips on its own path.
     let session = unique_session();
     let benign_args = json!({"command": "echo dedupe-ok"});
-    dedupe::note_proxy_evaluation(&session, "call_dedupe_ok", "Bash", &benign_args);
+    let policy_gen = dedupe::policy_generation(&*fx.state.config.read().await);
+    dedupe::note_proxy_evaluation_with_verdict(
+        "opencode",
+        policy_gen,
+        &session,
+        "call_dedupe_ok",
+        "Bash",
+        &benign_args,
+        dedupe::NotedVerdict::Allow,
+    );
     let before = judge_requests.lock().unwrap().len();
     let (status, body) = post_json(
         &fx.router,
@@ -909,11 +927,15 @@ async fn pty_cr_conflicts_malformed_mcp_and_dedupe_bypass_are_blocked() {
     assert_eq!(judge_requests.lock().unwrap().len(), before);
 
     let disarm_session = unique_session();
-    dedupe::note_proxy_evaluation(
+    let disarm_policy_gen = dedupe::policy_generation(&*fx.state.config.read().await);
+    dedupe::note_proxy_evaluation_with_verdict(
+        "opencode",
+        disarm_policy_gen,
         &disarm_session,
         "call_disarm_ok",
         "bash",
         &json!({"command": "echo blocked-original"}),
+        dedupe::NotedVerdict::Deny("blocked test".into()),
     );
     let disarmed_cmd = crate::block::format_disarmed_command("blocked test");
     let (status, body) = post_json(

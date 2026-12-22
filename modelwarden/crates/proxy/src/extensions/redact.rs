@@ -161,6 +161,9 @@ fn is_ipc_sensitive_key(key: &str, redact_keys: &[String]) -> bool {
     if METRIC_ALLOWLIST.contains(&lower.as_str()) {
         return false;
     }
+    if matches!(lower.as_str(), "auth" | "key") {
+        return true;
+    }
     if redact_keys.iter().any(|rk| {
         let rk_lower = rk.trim().to_ascii_lowercase();
         !rk_lower.is_empty() && (lower == rk_lower || lower.contains(&rk_lower))
@@ -535,4 +538,20 @@ pub fn build_session_health_payload(
             "timestamp": redact_ipc_text(&health.timestamp, redact_keys, dlp),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_ipc_sensitive_key_catches_bare_auth_and_key_without_false_positives() {
+        assert!(is_ipc_sensitive_key("auth", &[]));
+        assert!(is_ipc_sensitive_key("AUTH", &[]));
+        assert!(is_ipc_sensitive_key("key", &[]));
+        assert!(is_ipc_sensitive_key(" Key ", &[]));
+        assert!(!is_ipc_sensitive_key("author", &[]));
+        assert!(!is_ipc_sensitive_key("keyword", &[]));
+        assert!(!is_ipc_sensitive_key("input_tokens", &[]));
+    }
 }

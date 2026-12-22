@@ -28,8 +28,11 @@ pub async fn check(config_path: &Path, command: &str, tool: &str) -> Result<Valu
     let cwd = std::env::current_dir()
         .ok()
         .and_then(|dir| dir.canonicalize().ok());
-    let _cwd = cwd
-        .map(|path| mw_core::heuristic::enter_call_cwd(mw_core::heuristic::CallCwd::Known(path)));
+    let call_cwd = match cwd {
+        Some(path) => mw_core::heuristic::CallCwd::Known(path),
+        None => mw_core::heuristic::CallCwd::Unknown,
+    };
+    let _cwd = mw_core::heuristic::enter_call_cwd(call_cwd);
     Ok(evaluate(&config, command, tool))
 }
 

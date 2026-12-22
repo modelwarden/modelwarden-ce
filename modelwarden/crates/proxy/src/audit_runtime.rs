@@ -120,12 +120,23 @@ impl LifecycleAuthority {
             .coordinator
             .lock()
             .map_err(|_| io::Error::other("audit index coordinator poisoned"))?;
-        if let Some(thread) = thread.as_ref() {
-            return if thread.is_finished() {
-                Err(io::Error::other("audit index coordinator ended"))
-            } else {
-                Ok(())
-            };
+        if let Some(existing) = thread.as_ref() {
+            if !existing.is_finished() {
+                return Ok(());
+            }
+            let closed = self
+                .shared
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("audit index lifecycle poisoned"))?
+                .closed;
+            if closed {
+                return Err(io::Error::other("audit index coordinator ended"));
+            }
+            if let Some(finished) = thread.take() {
+                let _ = finished.join();
+            }
+            tracing::warn!("audit index coordinator exited unexpectedly; respawning");
         }
         let shared = self.shared.clone();
         *thread = Some(

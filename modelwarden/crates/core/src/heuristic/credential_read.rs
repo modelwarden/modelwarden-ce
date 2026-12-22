@@ -35,6 +35,7 @@ const HASH_PROGRAMS: &[&str] = &[
 fn is_xargs_reader_program(program: &str) -> bool {
     !NAME_ONLY_PROGRAMS.contains(&program)
         && !HASH_PROGRAMS.contains(&program)
+        && program != "patch"
         && (is_file_reader(program)
             || matches!(
                 program,

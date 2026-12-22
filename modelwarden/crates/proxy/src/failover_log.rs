@@ -432,11 +432,57 @@ impl FailoverLog {
                 continue;
             };
             let mut newest = VecDeque::with_capacity(FAILOVER_LOG_CAPACITY);
-            for line in BufReader::new(file.into_file()).lines() {
-                let Ok(line) = line else {
+            let mut reader = BufReader::new(file.into_file());
+            let mut line_buf = Vec::new();
+            const MAX_FAILOVER_LINE_BYTES: usize = 16 * 1024;
+            loop {
+                line_buf.clear();
+                let mut oversized = false;
+                let mut eof = false;
+                loop {
+                    let read = match reader.fill_buf() {
+                        Ok([]) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(buf) => buf,
+                        Err(_) => {
+                            eof = true;
+                            break;
+                        }
+                    };
+                    if let Some(pos) = read.iter().position(|&b| b == b'\n') {
+                        let take_len = pos + 1;
+                        if !oversized
+                            && line_buf.len().saturating_add(take_len) <= MAX_FAILOVER_LINE_BYTES
+                        {
+                            line_buf.extend_from_slice(&read[..take_len]);
+                        } else {
+                            oversized = true;
+                        }
+                        reader.consume(take_len);
+                        break;
+                    }
+                    let chunk_len = read.len();
+                    if !oversized
+                        && line_buf.len().saturating_add(chunk_len) <= MAX_FAILOVER_LINE_BYTES
+                    {
+                        line_buf.extend_from_slice(read);
+                    } else {
+                        oversized = true;
+                    }
+                    reader.consume(chunk_len);
+                }
+                if eof && line_buf.is_empty() && !oversized {
                     break;
-                };
-                match serde_json::from_str::<FailoverRecord>(&line) {
+                }
+                if oversized || line_buf.is_empty() {
+                    if eof {
+                        break;
+                    }
+                    continue;
+                }
+                match serde_json::from_slice::<FailoverRecord>(&line_buf) {
                     Ok(record) => {
                         if newest.len() == FAILOVER_LOG_CAPACITY {
                             newest.pop_front();
@@ -444,6 +490,9 @@ impl FailoverLog {
                         newest.push_back(record);
                     }
                     Err(_) => continue, // corrupt/truncated line: skip
+                }
+                if eof {
+                    break;
                 }
             }
             collected.extend(newest);
@@ -469,10 +518,7 @@ impl FailoverLog {
     /// `RETENTION_DAYS`. Runs once per record() call (cheap directory scan,
     /// failovers are rare); failures are logged and ignored.
     fn prune_old_files(&self) {
-        // Calendar days, not 24-hour steps: a clock change makes a day 23 or 25 hours long.
-        let cutoff = (Local::now().date_naive() - chrono::Duration::days(RETENTION_DAYS))
-            .format("%Y-%m-%d")
-            .to_string();
+        let cutoff = Local::now().date_naive() - chrono::Duration::days(RETENTION_DAYS);
         let entries = match std::fs::read_dir(&self.log_dir) {
             Ok(entries) => entries,
             Err(_) => return,
@@ -480,13 +526,26 @@ impl FailoverLog {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let Some(date) = name
+            let Some(date_str) = name
                 .strip_prefix("failovers-")
                 .and_then(|rest| rest.strip_suffix(".jsonl"))
             else {
                 continue;
             };
-            if date < cutoff.as_str()
+            // Only prune strictly formatted calendar dates (`YYYY-MM-DD`);
+            // odd-named rotated files must never be deleted by lexicographic sort.
+            let Some(file_date) = (date_str.len() == 10
+                && date_str.as_bytes()[4] == b'-'
+                && date_str.as_bytes()[7] == b'-'
+                && date_str
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit()))
+            .then(|| chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok())
+            .flatten() else {
+                continue;
+            };
+            if file_date < cutoff
                 && let Err(error) = mw_core::sensitive_file::remove_protected_file(&entry.path())
             {
                 tracing::warn!(
@@ -1516,5 +1575,50 @@ mod tests {
         );
         assert_eq!(recent.last().map(|r| r.id), Some(21)); // 532 - 512 + 1
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prune_old_files_ignores_odd_named_rotated_files() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let odd = dir.path().join("failovers-000-custom.jsonl");
+        let old = dir.path().join("failovers-2020-01-01.jsonl");
+        mw_core::sensitive_file::write_protected_file_sync(&odd, b"{}\n").unwrap();
+        mw_core::sensitive_file::write_protected_file_sync(&old, b"{}\n").unwrap();
+        let log = FailoverLog::new(dir.path().to_path_buf());
+        log.prune_old_files();
+        assert!(odd.exists(), "odd-named file must not be pruned");
+        assert!(!old.exists(), "expired YYYY-MM-DD file must be pruned");
+    }
+
+    #[test]
+    fn hydrate_skips_oversized_line_and_reads_following_record() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let day_file = dir.path().join(format!(
+            "failovers-{}.jsonl",
+            Local::now().format("%Y-%m-%d")
+        ));
+        let valid = FailoverRecord {
+            id: 7,
+            timestamp_rfc3339: Local::now().to_rfc3339(),
+            route_model: "r".into(),
+            binding_name: "a".into(),
+            binding_priority: 1,
+            binding_model: "m".into(),
+            outcome: FailoverOutcome::Transport,
+            detail: "timeout".into(),
+            duration_ms: 100,
+            followed_by: FollowedBy::Retried,
+            pass_index: 1,
+            key_index: None,
+        };
+        let mut payload = vec![b'x'; 20 * 1024];
+        payload.push(b'\n');
+        payload.extend_from_slice(&serde_json::to_vec(&valid).unwrap());
+        payload.push(b'\n');
+        mw_core::sensitive_file::write_protected_file_sync(&day_file, &payload).unwrap();
+        let log = FailoverLog::new(dir.path().to_path_buf());
+        let recent = log.recent(10);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, 7);
     }
 }

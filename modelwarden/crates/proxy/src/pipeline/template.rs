@@ -576,7 +576,7 @@ mod tests {
 
     fn behavioral_config() -> ModelWardenConfig {
         let mut config = config();
-        config.loop_prevention.max_consecutive = 100;
+        config.loop_prevention.max_consecutive = 64;
         config.loop_prevention.behavioral.enabled = true;
         config.loop_prevention.behavioral.max_tool_calls = 1;
         config

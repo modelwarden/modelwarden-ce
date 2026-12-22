@@ -74,7 +74,9 @@ fn every_row_resolves_its_minimal_form() {
             | Rule::Toybox
             | Rule::Gdb
             | Rule::Flock
-            | Rule::Repeat => (
+            | Rule::Repeat
+            | Rule::Nsenter
+            | Rule::Bwrap => (
                 command_for(name, spec.minimal, "mwmarkercmd --go"),
                 Box::new(|words, resolution| {
                     resolution.payload == Payload::Program(marker_index(words))

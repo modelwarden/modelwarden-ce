@@ -79,6 +79,38 @@ fn client_cwd_must_be_an_absolute_existing_directory() {
 }
 
 #[test]
+fn r9_a2_01_client_cwd_refuses_root_home_and_home_ancestors() {
+    let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let home = dir.path().join("home").join("alice");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let home_parent = dir.path().join("home");
+    let host = cross_form::PathHost::Other;
+
+    assert!(matches!(
+        JudgeClientRoot::from_client_cwd_on_with_home(Some("/"), Some(&home), &host),
+        JudgeClientRoot::Unknown(_)
+    ));
+    assert!(matches!(
+        JudgeClientRoot::from_client_cwd_on_with_home(home.to_str(), Some(&home), &host),
+        JudgeClientRoot::Unknown(_)
+    ));
+    assert!(matches!(
+        JudgeClientRoot::from_client_cwd_on_with_home(home_parent.to_str(), Some(&home), &host),
+        JudgeClientRoot::Unknown(_)
+    ));
+    assert!(matches!(
+        JudgeClientRoot::from_client_cwd_on_with_home(project.to_str(), None, &host),
+        JudgeClientRoot::Unknown(_)
+    ));
+    assert_eq!(
+        JudgeClientRoot::from_client_cwd_on_with_home(project.to_str(), Some(&home), &host),
+        JudgeClientRoot::Known(project.canonicalize().unwrap())
+    );
+}
+
+#[test]
 fn the_proxy_directory_is_never_treated_as_the_agents_root() {
     for root in ["", ".", "./"] {
         let error = effective_root(None, &config_with(root, true)).unwrap_err();

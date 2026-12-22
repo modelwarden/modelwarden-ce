@@ -800,6 +800,32 @@ pub fn generate_dashboard_password() -> Result<String, ConfigError> {
     Ok(password)
 }
 
+fn has_path_traversal(path: &str) -> bool {
+    path.contains('\0')
+        || path.split(['/', '\\']).any(|segment| segment == "..")
+        || std::path::Path::new(path)
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
+fn has_query_credential(url: &reqwest::Url) -> bool {
+    url.query_pairs().any(|(key, _)| {
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "api_key"
+                | "apikey"
+                | "key"
+                | "token"
+                | "access_token"
+                | "secret"
+                | "password"
+                | "client_secret"
+                | "authorization"
+                | "auth"
+        )
+    })
+}
+
 pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     let mut errors = Vec::new();
     // Windows and macOS startup depend on their resolved per-user runtime
@@ -814,10 +840,31 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
             "audit.log_dir must be set; an empty path would use the current working directory"
                 .into(),
         );
+    } else if has_path_traversal(&config.audit.log_dir) {
+        errors.push("audit.log_dir must not contain '..' traversal or NUL bytes".into());
+    }
+    if !(1..=3_650).contains(&config.audit.retention_days) {
+        errors.push("audit.retention_days must be between 1 and 3650".into());
     }
     if config.logging.folder.trim().is_empty() {
         errors.push(
             "logging.folder must be set; an empty path would use the current working directory"
+                .into(),
+        );
+    } else if has_path_traversal(&config.logging.folder) {
+        errors.push("logging.folder must not contain '..' traversal or NUL bytes".into());
+    }
+    if !(1..=3_650).contains(&config.logging.retention_days) {
+        errors.push("logging.retention_days must be between 1 and 3650".into());
+    }
+    if !(1..=3_650).contains(&config.session_replay.retention_days) {
+        errors.push("session_replay.retention_days must be between 1 and 3650".into());
+    }
+    if let Some(ref interaction_log) = config.dashboard.interaction_log
+        && (interaction_log.trim().is_empty() || has_path_traversal(interaction_log))
+    {
+        errors.push(
+            "dashboard.interaction_log must be non-empty and free of '..' traversal or NUL bytes"
                 .into(),
         );
     }
@@ -828,6 +875,19 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
             "kill_switch.sentinel_path must be set while the kill switch is enabled or active"
                 .into(),
         );
+    } else if has_path_traversal(&config.kill_switch.sentinel_path) {
+        errors
+            .push("kill_switch.sentinel_path must not contain '..' traversal or NUL bytes".into());
+    }
+    if !(1..=10_080).contains(&config.anomaly_detection.window_minutes) {
+        errors.push("anomaly_detection.window_minutes must be between 1 and 10080".into());
+    }
+    for (endpoint, tier) in &config.danger_tiers.endpoint_minimum_tier {
+        if *tier > 3 {
+            errors.push(format!(
+                "danger_tiers.endpoint_minimum_tier[{endpoint:?}] must be between 0 and 3, got {tier}"
+            ));
+        }
     }
     if !(security::MIN_KILL_SWITCH_POLL_INTERVAL_MS..=security::MAX_KILL_SWITCH_POLL_INTERVAL_MS)
         .contains(&config.kill_switch.poll_interval_ms)
@@ -1155,12 +1215,15 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
             }
         }
         for entry in &section.blocked_prefixes {
-            if let Some(error) = crate::judge_paths::block_entry_error_for(entry, os) {
-                tracing::warn!(
-                    entry = %entry,
-                    section = key,
-                    "a judge.read_lists blocked_prefixes entry should be an absolute path or start with ~ ({error}); it is kept, but may not block the paths you mean"
-                );
+            if entry.trim().is_empty() || entry.contains('\0') {
+                errors.push(format!(
+                    "judge.read_lists.{key}.blocked_prefixes entry must not be empty or contain NUL bytes"
+                ));
+            } else if let Some(error) = crate::judge_paths::block_entry_error_for(entry.trim(), os)
+            {
+                errors.push(format!(
+                    "judge.read_lists.{key}.blocked_prefixes entry {entry:?}: {error}"
+                ));
             }
         }
     }
@@ -1204,12 +1267,27 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
         errors.push("proxy.model_discovery_interval_secs must be at least 10".into());
     }
     errors.extend(config.proxy.client_discovery.validate());
+    for (index, endpoint) in config
+        .proxy
+        .client_discovery
+        .failover_endpoints
+        .iter()
+        .enumerate()
+    {
+        if let Ok(parsed) = reqwest::Url::parse(endpoint.base_url.trim())
+            && has_query_credential(&parsed)
+        {
+            errors.push(format!(
+                "proxy.client_discovery.failover_endpoints[{index}].base_url must not contain credential query parameters"
+            ));
+        }
+    }
     errors.extend(config.proxy.peer_cluster.validate());
     if config.audit_chain.enabled {
         let key_path = &config.audit_chain.signing_key_path;
-        if (!key_path.is_empty() && key_path.trim().is_empty()) || key_path.contains('\0') {
+        if (!key_path.is_empty() && key_path.trim().is_empty()) || has_path_traversal(key_path) {
             errors.push(
-                "audit_chain.signing_key_path must be empty or a valid path when audit_chain is enabled"
+                "audit_chain.signing_key_path must be empty or a valid path without '..' traversal when audit_chain is enabled"
                     .into(),
             );
         }
@@ -1245,8 +1323,8 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     if config.loop_prevention.behavioral.max_category_calls == 0 {
         errors.push("loop_prevention.behavioral.max_category_calls must be > 0".into());
     }
-    if config.loop_prevention.behavioral.window_secs == 0 {
-        errors.push("loop_prevention.behavioral.window_secs must be >= 1".into());
+    if !(1..=86_400).contains(&config.loop_prevention.behavioral.window_secs) {
+        errors.push("loop_prevention.behavioral.window_secs must be between 1 and 86400".into());
     }
     validate_log_drains(config, &mut errors);
     if let Err(egress_errors) = config.egress.validate() {
@@ -1270,11 +1348,13 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     validate_alerting_config(&config.alerting.notification_channels, &mut errors);
     validate_alert_rules(&config.alerting.rules, &mut errors);
 
-    // Request-side DLP: regexes/placeholders/budget validated only when the
-    // feature is enabled so accidental typos in a disabled section can never
-    // brick config reload (R3 defused defaults).
+    // Request-side DLP: validate extra regex patterns even when disabled
+    // because hook-output redaction builds the DLP engine independently; full
+    // budget/placeholder validation remains gated on `dlp.enabled`.
     if config.dlp.enabled {
         errors.extend(config.dlp.validate());
+    } else {
+        errors.extend(config.dlp.validate_patterns());
     }
 
     // MCP stdio gateway: same defused pattern — an accidentally mis-typed
@@ -1539,10 +1619,53 @@ fn validate_provider_thinking(config: &ModelWardenConfig, errors: &mut Vec<Strin
 fn validate_provider_auth(config: &ModelWardenConfig, errors: &mut Vec<String>) {
     for (route_name, providers) in &config.route {
         for (index, raw) in providers.iter().enumerate() {
+            if let Some(reference) = &raw.api_key_ref {
+                let ref_prefix = format!("route.{route_name}[{index}].api_key_ref");
+                if crate::credentials::validate_secret_reference(reference).is_err() {
+                    errors.push(format!("{ref_prefix} is invalid"));
+                }
+                if !raw.api_key.trim().is_empty() || raw.auth.is_some() {
+                    errors.push(format!(
+                        "{ref_prefix} cannot be combined with api_key or auth"
+                    ));
+                }
+            }
             let provider = match config.resolve_provider_config(raw) {
                 Ok(provider) => provider,
-                Err(_) => continue,
+                Err(err) if err.contains("require prepared runtime resolution") => {
+                    match config.resolve_provider_metadata(raw) {
+                        Ok(provider) => provider,
+                        Err(meta_err) => {
+                            errors.push(format!(
+                                "route.{route_name}[{index}] could not resolve for auth validation: {meta_err}"
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                Err(err) => {
+                    errors.push(format!(
+                        "route.{route_name}[{index}] could not resolve for auth validation: {err}"
+                    ));
+                    continue;
+                }
             };
+            if let Some(reference) = &provider.api_key_ref {
+                let ref_prefix = format!("route.{route_name}[{index}].api_key_ref");
+                if raw.api_key_ref.is_none()
+                    && crate::credentials::validate_secret_reference(reference).is_err()
+                {
+                    errors.push(format!("{ref_prefix} is invalid"));
+                }
+                if !provider.api_key.trim().is_empty()
+                    || provider.auth.is_some()
+                    || !provider.api_keys.is_empty()
+                {
+                    errors.push(format!(
+                        "{ref_prefix} cannot be combined with api_key, api_keys, or auth"
+                    ));
+                }
+            }
             // An inline client-login provider follows the account rules (a
             // provider_ref one is checked with its account above).
             if raw.provider_ref.is_none()
@@ -5199,5 +5322,73 @@ mod config_roundtrip_property_tests {
             errs.iter().filter(|e| e.starts_with("streaming.")).count() == 5,
             "{errs:?}"
         );
+    }
+
+    #[test]
+    fn wave3d_config_validation_rejects_bounds_traversal_query_creds_and_disabled_dlp_regex() {
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.danger_tiers
+            .endpoint_minimum_tier
+            .insert("/v1/*".into(), 4);
+        cfg.audit.retention_days = u32::MAX;
+        cfg.logging.retention_days = 0;
+        cfg.session_replay.retention_days = 4_000;
+        cfg.loop_prevention.behavioral.window_secs = 86_401;
+        cfg.anomaly_detection.window_minutes = u64::MAX;
+        cfg.audit.log_dir = "/tmp/../escape".into();
+        cfg.dashboard.interaction_log = Some("/tmp/../chat.jsonl".into());
+        cfg.audit_chain.enabled = true;
+        cfg.audit_chain.signing_key_path = "/keys/../bad.pem".into();
+        cfg.proxy
+            .client_discovery
+            .failover_endpoints
+            .push(ClientDiscoveryEndpoint {
+                base_url: "https://standby.example.test/v1?api_key=leak".into(),
+                priority: 1,
+                ca_cert_path: None,
+                api_key_file: None,
+            });
+        cfg.judge
+            .read_lists
+            .host_mut()
+            .blocked_prefixes
+            .push("  relative/bad  ".into());
+        cfg.dlp.enabled = false;
+        cfg.dlp.secret_patterns_extras.push("(unclosed".into());
+        cfg.route.insert(
+            "bad-ref".into(),
+            vec![ProviderConfig {
+                provider_ref: Some("missing".into()),
+                api_key_ref: Some(crate::credentials::SecretReference::Environment {
+                    name: "invalid name!".into(),
+                }),
+                ..ProviderConfig::default()
+            }],
+        );
+
+        let Err(ConfigError::Validation(errs)) = validate_config(&cfg) else {
+            panic!("expected validation errors");
+        };
+        for needle in [
+            "endpoint_minimum_tier",
+            "audit.retention_days",
+            "logging.retention_days",
+            "session_replay.retention_days",
+            "behavioral.window_secs",
+            "anomaly_detection.window_minutes",
+            "audit.log_dir",
+            "dashboard.interaction_log",
+            "audit_chain.signing_key_path",
+            "credential query parameters",
+            "blocked_prefixes",
+            "dlp.secret_patterns_extras",
+            "bad-ref[0].api_key_ref is invalid",
+            "bad-ref[0] could not resolve for auth validation",
+        ] {
+            assert!(
+                errs.iter().any(|e| e.contains(needle)),
+                "missing expected error containing {needle:?}: {errs:?}"
+            );
+        }
     }
 }

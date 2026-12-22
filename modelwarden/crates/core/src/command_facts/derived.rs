@@ -30,13 +30,15 @@ const FILE_READERS: &[&str] = &[
     // re-check). `openssl` reads `-in`/operand files, `xxd` and `strings`
     // read their operand (J3-5).
     "grep", "egrep", "fgrep", "rg", "sed", "awk", "base64", "gzip", "sort", "cut", "xxd", "strings",
-    "openssl", // Copiers: their sources (see `reader_operands`).
-    "cp", "mv", "dd",
+    "openssl", // EA-3: additional readers handled carefully in `reader_operands`.
+    "jq", "rsync", "patch", "psql", "sqlite3", "mysql", "make", "git", "tar",
+    // Copiers: their sources (see `reader_operands`).
+    "cp", "mv", "install", "ln", "dd",
 ];
 
 /// Readers whose last operand is the destination, unless a target directory
 /// was given by option.
-const COPIERS: &[&str] = &["cp", "mv"];
+const COPIERS: &[&str] = &["cp", "mv", "install", "ln"];
 
 /// Options that name a copier's target directory.
 const TARGET_OPTIONS: &[&str] = &["-t", "--target-directory"];
@@ -69,7 +71,22 @@ fn value_options(program: &str) -> (&'static [&'static str], &'static [&'static 
             &["-e", "-f", "--expression", "--file"],
         ),
         "awk" => (&["-f", "-v", "-F"], &["-f"]),
-        "cp" | "mv" => (&["-t", "--target-directory", "-S", "--suffix"], &[]),
+        "cp" | "mv" | "ln" => (&["-t", "--target-directory", "-S", "--suffix"], &[]),
+        "install" => (
+            &[
+                "-t",
+                "--target-directory",
+                "-S",
+                "--suffix",
+                "-m",
+                "-o",
+                "-g",
+                "--mode",
+                "--owner",
+                "--group",
+            ],
+            &[],
+        ),
         // `-o FILE` is the output (Wave F, F2 re-check).
         "sort" => (
             &[
@@ -451,6 +468,20 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
             .filter(|path| literal_path(path))
             .collect();
     }
+    if matches!(
+        program,
+        "jq" | "rsync" | "patch" | "psql" | "sqlite3" | "mysql" | "make" | "git" | "tar"
+    ) {
+        return extra_reader_operands(program, args);
+    }
+    if program == "install"
+        && args
+            .iter()
+            .take_while(|a| **a != "--")
+            .any(|a| *a == "-d" || *a == "--directory")
+    {
+        return Vec::new();
+    }
     let (valued, pattern_options) = value_options(program);
     let is_pattern_file_reader =
         matches!(program, "grep" | "egrep" | "fgrep" | "rg" | "sed" | "awk");
@@ -468,15 +499,21 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
             || (program == "sed" && arg.starts_with("--expression="))
     });
     let mut skip_pattern = PATTERN_FIRST.contains(&program) && !pattern_by_option;
-    // A copier's short-option cluster ending in `t` (`-rt DIR`) takes the
-    // target directory as its value.
+    // A copier's short-option cluster containing `t` takes the target
+    // directory as the next word when `t` ends the cluster (`-rt DIR`) or
+    // attached right after `t` (`-tDIR`, `-rtDIR`).
     let target_cluster = |arg: &str| {
         COPIERS.contains(&program)
             && arg.len() > 2
             && arg.starts_with('-')
             && !arg.starts_with("--")
             && arg.ends_with('t')
+            && !arg[1..arg.len() - 1]
+                .chars()
+                .any(|ch| matches!(ch, 'S' | 'm' | 'o' | 'g'))
     };
+    let attached_target_option =
+        |arg: &str| COPIERS.contains(&program) && attached_target_dir(program, arg).is_some();
     let mut skip_value = false;
     let mut capture_expr = false;
     let mut capture_file = false;
@@ -507,6 +544,9 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
             if literal_or_tilde_path(path) {
                 flag_files.push(path);
             }
+            continue;
+        }
+        if attached_target_option(arg) {
             continue;
         }
         if valued.contains(arg)
@@ -545,6 +585,7 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
             TARGET_OPTIONS.contains(arg)
                 || arg.starts_with("--target-directory=")
                 || target_cluster(arg)
+                || attached_target_option(arg)
         })
     {
         // The last operand is the destination; one operand copies nothing.
@@ -564,6 +605,609 @@ fn literal_or_tilde_path(word: &str) -> bool {
     } else {
         literal_path(word)
     }
+}
+
+fn attached_target_dir<'a>(program: &str, arg: &'a str) -> Option<&'a str> {
+    if let Some(dir) = arg.strip_prefix("--target-directory=") {
+        return (!dir.is_empty()).then_some(dir);
+    }
+    let cluster = arg.strip_prefix('-')?;
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return None;
+    }
+    for (at, ch) in cluster.char_indices() {
+        if ch == 't' {
+            let rest = &cluster[at + 1..];
+            return (!rest.is_empty()).then_some(rest);
+        }
+        if ch == 'S' || (program == "install" && matches!(ch, 'm' | 'o' | 'g')) {
+            return None;
+        }
+    }
+    None
+}
+
+fn extra_reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a str> {
+    let mut files: Vec<&'a str> = Vec::new();
+    match program {
+        "jq" => {
+            let mut has_filter = false;
+            let mut skip_next = 0usize;
+            let mut capture_next = false;
+            let mut after_sep = false;
+            let mut pos: Vec<&'a str> = Vec::new();
+            for &arg in args {
+                if skip_next > 0 {
+                    skip_next -= 1;
+                    if capture_next && skip_next == 0 {
+                        if literal_or_tilde_path(arg) {
+                            files.push(arg);
+                        }
+                        capture_next = false;
+                    }
+                    continue;
+                }
+                if !after_sep && arg == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if !after_sep && arg.starts_with('-') && arg != "-" {
+                    if matches!(arg, "-f" | "--from-file") {
+                        has_filter = true;
+                        skip_next = 1;
+                        capture_next = true;
+                        continue;
+                    }
+                    if let Some(path) = arg.strip_prefix("--from-file=") {
+                        has_filter = true;
+                        if literal_or_tilde_path(path) {
+                            files.push(path);
+                        }
+                        continue;
+                    }
+                    if matches!(arg, "--slurpfile" | "--rawfile" | "--argfile") {
+                        skip_next = 2;
+                        capture_next = true;
+                        continue;
+                    }
+                    if matches!(arg, "--arg" | "--argjson") {
+                        skip_next = 2;
+                        continue;
+                    }
+                    if matches!(arg, "-L" | "--indent") {
+                        skip_next = 1;
+                        continue;
+                    }
+                    continue;
+                }
+                pos.push(arg);
+            }
+            let skip = usize::from(!has_filter);
+            for p in pos.into_iter().skip(skip) {
+                if literal_path(p) {
+                    files.push(p);
+                }
+            }
+        }
+        "rsync" => {
+            const VALUED: &[&str] = &[
+                "-e",
+                "--rsh",
+                "--exclude",
+                "--include",
+                "--filter",
+                "--chmod",
+                "--chown",
+                "--backup-dir",
+                "--suffix",
+                "--compare-dest",
+                "--copy-dest",
+                "--link-dest",
+                "--log-file",
+                "--temp-dir",
+                "--out-format",
+                "--port",
+                "--bwlimit",
+                "--timeout",
+                "--contimeout",
+                "--max-size",
+                "--min-size",
+                "--modify-window",
+                "--partial-dir",
+            ];
+            const FILE_OPTS: &[&str] = &[
+                "--files-from",
+                "--exclude-from",
+                "--include-from",
+                "--password-file",
+            ];
+            let mut skip_next = false;
+            let mut capture_next = false;
+            let mut after_sep = false;
+            let mut pos: Vec<&'a str> = Vec::new();
+            for &arg in args {
+                if skip_next {
+                    skip_next = false;
+                    if capture_next {
+                        capture_next = false;
+                        if literal_or_tilde_path(arg) {
+                            files.push(arg);
+                        }
+                    }
+                    continue;
+                }
+                if !after_sep && arg == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if !after_sep && arg.starts_with('-') && arg != "-" {
+                    if FILE_OPTS.contains(&arg) {
+                        skip_next = true;
+                        capture_next = true;
+                        continue;
+                    }
+                    if let Some((flag, val)) = arg.split_once('=')
+                        && FILE_OPTS.contains(&flag)
+                    {
+                        if literal_or_tilde_path(val) {
+                            files.push(val);
+                        }
+                        continue;
+                    }
+                    if VALUED.contains(&arg) {
+                        skip_next = true;
+                        continue;
+                    }
+                    continue;
+                }
+                pos.push(arg);
+            }
+            if pos.len() >= 2 {
+                pos.pop();
+                for p in pos {
+                    // Skip remote specs like `user@host:path` or `host::mod`.
+                    if !p.contains("::")
+                        && !p.split('/').next().is_some_and(|head| head.contains(':'))
+                        && literal_path(p)
+                    {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+        "patch" => {
+            const VALUED: &[&str] = &[
+                "-p",
+                "--strip",
+                "-d",
+                "--directory",
+                "-o",
+                "--output",
+                "-r",
+                "--reject-file",
+                "-B",
+                "--prefix",
+                "-Y",
+                "--basename-prefix",
+                "-z",
+                "--suffix",
+                "-V",
+                "--version-control",
+                "-D",
+                "--ifdef",
+                "-F",
+                "--fuzz",
+                "-g",
+                "--get",
+            ];
+            let mut skip_next = false;
+            let mut capture_next = false;
+            let mut after_sep = false;
+            for &arg in args {
+                if skip_next {
+                    skip_next = false;
+                    if capture_next {
+                        capture_next = false;
+                        if literal_or_tilde_path(arg) {
+                            files.push(arg);
+                        }
+                    }
+                    continue;
+                }
+                if !after_sep && arg == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if !after_sep && arg.starts_with('-') && arg != "-" {
+                    if matches!(arg, "-i" | "--input") {
+                        skip_next = true;
+                        capture_next = true;
+                        continue;
+                    }
+                    if let Some(val) = arg
+                        .strip_prefix("--input=")
+                        .or_else(|| (arg.starts_with("-i") && arg.len() > 2).then(|| &arg[2..]))
+                    {
+                        if literal_or_tilde_path(val) {
+                            files.push(val);
+                        }
+                        continue;
+                    }
+                    if VALUED.contains(&arg) {
+                        skip_next = true;
+                        continue;
+                    }
+                    continue;
+                }
+                if literal_path(arg) {
+                    files.push(arg);
+                }
+            }
+        }
+        "psql" => {
+            const VALUED: &[&str] = &[
+                "-h",
+                "--host",
+                "-p",
+                "--port",
+                "-U",
+                "--username",
+                "-d",
+                "--dbname",
+                "-c",
+                "--command",
+                "-o",
+                "--output",
+                "-L",
+                "--log-file",
+                "-v",
+                "--set",
+                "--variable",
+                "-F",
+                "--field-separator",
+                "-R",
+                "--record-separator",
+                "-P",
+                "--pset",
+                "-T",
+                "--table-attr",
+            ];
+            let mut skip_next = false;
+            let mut capture_next = false;
+            for &arg in args {
+                if skip_next {
+                    skip_next = false;
+                    if capture_next {
+                        capture_next = false;
+                        if literal_or_tilde_path(arg) {
+                            files.push(arg);
+                        }
+                    }
+                    continue;
+                }
+                if arg == "--" {
+                    break;
+                }
+                if matches!(arg, "-f" | "--file") {
+                    skip_next = true;
+                    capture_next = true;
+                    continue;
+                }
+                if let Some(val) = arg
+                    .strip_prefix("--file=")
+                    .or_else(|| (arg.starts_with("-f") && arg.len() > 2).then(|| &arg[2..]))
+                {
+                    if literal_or_tilde_path(val) {
+                        files.push(val);
+                    }
+                    continue;
+                }
+                if VALUED.contains(&arg) {
+                    skip_next = true;
+                    continue;
+                }
+            }
+        }
+        "sqlite3" => {
+            const VALUED: &[&str] = &["-separator", "-newline", "-nullvalue", "-cmd"];
+            let mut skip_next = false;
+            let mut capture_next = false;
+            let mut saw_db = false;
+            let mut after_sep = false;
+            for &arg in args {
+                if skip_next {
+                    skip_next = false;
+                    if capture_next {
+                        capture_next = false;
+                        if literal_or_tilde_path(arg) {
+                            files.push(arg);
+                        }
+                    }
+                    continue;
+                }
+                if !after_sep && arg == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if !after_sep && arg.starts_with('-') && arg != "-" {
+                    if arg == "-init" {
+                        skip_next = true;
+                        capture_next = true;
+                        continue;
+                    }
+                    if VALUED.contains(&arg) {
+                        skip_next = true;
+                        continue;
+                    }
+                    continue;
+                }
+                if !saw_db {
+                    saw_db = true;
+                    if arg != ":memory:" && arg != "-" && literal_path(arg) {
+                        files.push(arg);
+                    }
+                }
+            }
+        }
+        "mysql" => {
+            for (i, &arg) in args.iter().enumerate() {
+                if matches!(arg, "--defaults-file" | "--defaults-extra-file") {
+                    if let Some(&val) = args.get(i + 1)
+                        && literal_or_tilde_path(val)
+                    {
+                        files.push(val);
+                    }
+                } else if let Some(val) = arg
+                    .strip_prefix("--defaults-file=")
+                    .or_else(|| arg.strip_prefix("--defaults-extra-file="))
+                    && literal_or_tilde_path(val)
+                {
+                    files.push(val);
+                }
+            }
+        }
+        "make" => {
+            let mut skip_next = false;
+            let mut capture_next = false;
+            for &arg in args {
+                if skip_next {
+                    skip_next = false;
+                    if capture_next {
+                        capture_next = false;
+                        if literal_or_tilde_path(arg) {
+                            files.push(arg);
+                        }
+                    }
+                    continue;
+                }
+                if arg == "--" {
+                    break;
+                }
+                if matches!(arg, "-f" | "--file" | "--makefile") {
+                    skip_next = true;
+                    capture_next = true;
+                    continue;
+                }
+                if let Some(val) = arg
+                    .strip_prefix("--file=")
+                    .or_else(|| arg.strip_prefix("--makefile="))
+                    .or_else(|| (arg.starts_with("-f") && arg.len() > 2).then(|| &arg[2..]))
+                {
+                    if literal_or_tilde_path(val) {
+                        files.push(val);
+                    }
+                    continue;
+                }
+                if matches!(
+                    arg,
+                    "-C" | "--directory" | "-I" | "--include-dir" | "-j" | "--jobs"
+                ) {
+                    skip_next = true;
+                }
+            }
+        }
+        "git" => {
+            let mut i = 0;
+            let mut subcmd: Option<&'a str> = None;
+            while i < args.len() {
+                let arg = args[i];
+                if matches!(
+                    arg,
+                    "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                subcmd = Some(arg);
+                i += 1;
+                break;
+            }
+            if let Some(cmd) = subcmd {
+                let rest = &args[i..];
+                match cmd {
+                    "add" | "apply" | "hash-object" | "am" => {
+                        let mut skip_next = false;
+                        let mut after_sep = false;
+                        for &arg in rest {
+                            if skip_next {
+                                skip_next = false;
+                                continue;
+                            }
+                            if !after_sep && arg == "--" {
+                                after_sep = true;
+                                continue;
+                            }
+                            if !after_sep && arg.starts_with('-') && arg != "-" {
+                                if matches!(arg, "--directory" | "--exclude" | "-p" | "--chmod") {
+                                    skip_next = true;
+                                }
+                                continue;
+                            }
+                            if literal_path(arg) {
+                                files.push(arg);
+                            }
+                        }
+                    }
+                    "grep" => {
+                        let mut skip_next = false;
+                        let mut capture_next = false;
+                        for &arg in rest {
+                            if skip_next {
+                                skip_next = false;
+                                if capture_next {
+                                    capture_next = false;
+                                    if literal_or_tilde_path(arg) {
+                                        files.push(arg);
+                                    }
+                                }
+                                continue;
+                            }
+                            if matches!(arg, "-f" | "--file") {
+                                skip_next = true;
+                                capture_next = true;
+                            } else if let Some(val) = arg.strip_prefix("--file=").or_else(|| {
+                                (arg.starts_with("-f") && arg.len() > 2).then(|| &arg[2..])
+                            }) && literal_or_tilde_path(val)
+                            {
+                                files.push(val);
+                            } else if matches!(arg, "-e" | "-m" | "-A" | "-B" | "-C") {
+                                skip_next = true;
+                            }
+                        }
+                    }
+                    "diff" => {
+                        let no_index = rest.contains(&"--no-index");
+                        let mut after_sep = false;
+                        for &arg in rest {
+                            if arg == "--" {
+                                after_sep = true;
+                                continue;
+                            }
+                            if (no_index || after_sep) && !arg.starts_with('-') && literal_path(arg)
+                            {
+                                files.push(arg);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "tar" => {
+            let mut create = false;
+            let mut extract_or_list = false;
+            let mut archive: Option<&'a str> = None;
+            let mut list_files: Vec<&'a str> = Vec::new();
+            let mut members: Vec<&'a str> = Vec::new();
+            let mut after_sep = false;
+            let mut i = 0;
+            while i < args.len() {
+                let arg = args[i];
+                if !after_sep && arg == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_sep && arg.starts_with("--") {
+                    if arg == "--create" {
+                        create = true;
+                    } else if matches!(arg, "--extract" | "--get" | "--list") {
+                        extract_or_list = true;
+                    } else if arg == "--file" {
+                        archive = args.get(i + 1).copied();
+                        i += 2;
+                        continue;
+                    } else if let Some(val) = arg.strip_prefix("--file=") {
+                        archive = Some(val);
+                    } else if matches!(arg, "--files-from" | "--exclude-from") {
+                        if let Some(&val) = args.get(i + 1)
+                            && literal_or_tilde_path(val)
+                        {
+                            list_files.push(val);
+                        }
+                        i += 2;
+                        continue;
+                    } else if let Some(val) = arg
+                        .strip_prefix("--files-from=")
+                        .or_else(|| arg.strip_prefix("--exclude-from="))
+                    {
+                        if literal_or_tilde_path(val) {
+                            list_files.push(val);
+                        }
+                    } else if matches!(arg, "--directory" | "--exclude" | "--transform") {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if !after_sep && arg.starts_with('-') && arg != "-" {
+                    let flags = &arg[1..];
+                    let mut consumed_next = false;
+                    for (pos, ch) in flags.char_indices() {
+                        match ch {
+                            'c' => create = true,
+                            'x' | 't' => extract_or_list = true,
+                            'f' => {
+                                let tail = &flags[pos + 1..];
+                                if tail.is_empty() {
+                                    archive = args.get(i + 1).copied();
+                                    consumed_next = true;
+                                } else {
+                                    archive = Some(tail);
+                                }
+                                break;
+                            }
+                            'T' | 'X' => {
+                                let tail = &flags[pos + 1..];
+                                let val = if tail.is_empty() {
+                                    consumed_next = true;
+                                    args.get(i + 1).copied()
+                                } else {
+                                    Some(tail)
+                                };
+                                if let Some(v) = val
+                                    && literal_or_tilde_path(v)
+                                {
+                                    list_files.push(v);
+                                }
+                                break;
+                            }
+                            'C' | 'b' | 'V' | 'L' | 'K' | 'N' => {
+                                if flags[pos + 1..].is_empty() {
+                                    consumed_next = true;
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    i += if consumed_next { 2 } else { 1 };
+                    continue;
+                }
+                if literal_path(arg) {
+                    members.push(arg);
+                }
+                i += 1;
+            }
+            files.extend(list_files);
+            if extract_or_list && !create {
+                if let Some(a) = archive
+                    && literal_or_tilde_path(a)
+                {
+                    files.push(a);
+                }
+            } else if create {
+                files.extend(members);
+            }
+        }
+        _ => {}
+    }
+    files
 }
 
 fn file_flag_prev_value_option(program: &str, ch: char) -> bool {
@@ -692,7 +1336,10 @@ pub(crate) fn awk_getline_read_paths(args: &[&str]) -> Vec<String> {
 
     let mut out = Vec::new();
     for script in program_texts {
-        let mut script_vars = vars.clone();
+        let mut script_vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
         collect_awk_literal_assignments(script, &mut script_vars);
         for path in awk_getline_expr_files(script, &script_vars) {
             if literal_path(&path) && !out.contains(&path) {
@@ -703,9 +1350,67 @@ pub(crate) fn awk_getline_read_paths(args: &[&str]) -> Vec<String> {
     out
 }
 
-/// Collect simple `var = "/literal/path"` assignments outside quotes/comments
-/// inside an awk script (covers `BEGIN{f="/home/agent/.aws/credentials"; ...}`).
-fn collect_awk_literal_assignments<'a>(script: &'a str, vars: &mut Vec<(&'a str, &'a str)>) {
+/// Normalize an awk variable or array slot (`p[1]`, `p["k"]`, `f`) so
+/// assignments and references share the same lookup key.
+fn normalize_awk_var_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((base, rest)) = trimmed.split_once('[')
+        && let Some(inner) = rest.strip_suffix(']')
+    {
+        let key = inner.trim().trim_matches('"');
+        format!("{}[{key}]", base.trim())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Parse an awk variable or array slot starting at `pos`: `ident` or
+/// `ident[expr]`. Returns `(normalized_key, end_pos)`.
+fn parse_awk_var_or_array(script: &str, pos: usize) -> Option<(String, usize)> {
+    let bytes = script.as_bytes();
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = pos;
+    if i >= bytes.len() || !is_ident_start(bytes[i]) {
+        return None;
+    }
+    let start = i;
+    while i < bytes.len() && is_ident(bytes[i]) {
+        i += 1;
+    }
+    let name = &script[start..i];
+    let mut j = i;
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'[') {
+        let mut k = j + 1;
+        let mut in_quote = false;
+        while k < bytes.len() {
+            match bytes[k] {
+                b'\\' if in_quote => {
+                    k = (k + 2).min(bytes.len());
+                }
+                b'"' => {
+                    in_quote = !in_quote;
+                    k += 1;
+                }
+                b']' if !in_quote => {
+                    let raw = format!("{name}[{}]", &script[j + 1..k]);
+                    return Some((normalize_awk_var_key(&raw), k + 1));
+                }
+                _ => k += 1,
+            }
+        }
+        return None;
+    }
+    Some((name.to_string(), i))
+}
+
+/// Collect simple `var = expr` and `arr[idx] = expr` assignments outside
+/// quotes/comments inside an awk script (covers `BEGIN{f=...}`, `p[1]=...`,
+/// `ENVIRON["HOME"]`, parenthesized concatenation, and `sprintf(...)`).
+fn collect_awk_literal_assignments(script: &str, vars: &mut Vec<(String, String)>) {
     let bytes = script.as_bytes();
     let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -731,12 +1436,15 @@ fn collect_awk_literal_assignments<'a>(script: &'a str, vars: &mut Vec<(&'a str,
                 }
             }
             b if is_ident_start(b) && (i == 0 || !is_ident(bytes[i - 1])) => {
-                let name_start = i;
-                while i < bytes.len() && is_ident(bytes[i]) {
+                let Some((key, var_end)) = parse_awk_var_or_array(script, i) else {
                     i += 1;
+                    continue;
+                };
+                if key.starts_with("ENVIRON[") {
+                    i = var_end;
+                    continue;
                 }
-                let name = &script[name_start..i];
-                let mut j = i;
+                let mut j = var_end;
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
@@ -745,15 +1453,16 @@ fn collect_awk_literal_assignments<'a>(script: &'a str, vars: &mut Vec<(&'a str,
                     while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                         j += 1;
                     }
-                    if let Some((val, end)) = parse_awk_double_quoted(script, j)
+                    if let Some((val, end)) = eval_awk_string_expr(script, j, vars, 0)
                         && !val.is_empty()
                     {
-                        vars.retain(|(existing, _)| *existing != name);
-                        vars.push((name, val));
+                        vars.retain(|(existing, _)| existing != &key);
+                        vars.push((key, val));
                         i = end;
                         continue;
                     }
                 }
+                i = var_end;
             }
             _ => i += 1,
         }
@@ -779,29 +1488,68 @@ fn parse_awk_double_quoted(script: &str, start_quote: usize) -> Option<(&str, us
     None
 }
 
-/// Evaluate an awk `getline` redirection target composed of double-quoted
-/// literals, whitespace concatenation (optionally parenthesized), and known
-/// `-v`/`BEGIN` variables.
-fn parse_awk_getline_target(
-    script: &str,
-    pos: usize,
-    vars: &[(&str, &str)],
-) -> Option<(String, usize)> {
-    let bytes = script.as_bytes();
-    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut i = pos;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        i += 1;
-    }
-    let mut open_parens = 0usize;
-    while i < bytes.len() && bytes[i] == b'(' {
-        open_parens += 1;
-        i += 1;
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-            i += 1;
+/// Format an awk `sprintf(fmt, args...)` call with evaluated string arguments.
+fn format_awk_sprintf(fmt: &str, args: &[String]) -> String {
+    let mut out = String::new();
+    let mut chars = fmt.chars().peekable();
+    let mut arg_idx = 0usize;
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        if chars.peek() == Some(&'%') {
+            chars.next();
+            out.push('%');
+            continue;
+        }
+        // Skip optional width/precision flags (`-`, `+`, digits, `.`).
+        while let Some(&c) = chars.peek() {
+            if matches!(c, '-' | '+' | ' ' | '#' | '.' | '0'..='9') {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if let Some(spec) = chars.next()
+            && let Some(arg) = args.get(arg_idx)
+        {
+            match spec {
+                's' | 'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'f' | 'g' | 'e' => {
+                    out.push_str(arg);
+                }
+                'c' => {
+                    if let Ok(code) = arg.parse::<u32>()
+                        && let Some(c) = char::from_u32(code)
+                    {
+                        out.push(c);
+                    } else if let Some(c) = arg.chars().next() {
+                        out.push(c);
+                    }
+                }
+                _ => {}
+            }
+            arg_idx += 1;
         }
     }
+    out
+}
+
+/// Evaluate an awk string expression composed of double-quoted literals,
+/// parenthesized sub-expressions, whitespace concatenation, `sprintf(...)`,
+/// `ENVIRON["HOME"]`, and known scalar or array variables (`f`, `p[1]`).
+fn eval_awk_string_expr(
+    script: &str,
+    pos: usize,
+    vars: &[(String, String)],
+    depth: usize,
+) -> Option<(String, usize)> {
+    if depth > 8 {
+        return None;
+    }
+    let bytes = script.as_bytes();
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let mut i = pos;
     let mut result = String::new();
     let mut saw_part = false;
     loop {
@@ -811,42 +1559,165 @@ fn parse_awk_getline_target(
         if i >= bytes.len() {
             break;
         }
-        if bytes[i] == b'"' {
-            let (lit, end) = parse_awk_double_quoted(script, i)?;
-            result.push_str(lit);
-            saw_part = true;
-            i = end;
-            continue;
-        }
-        if is_ident_start(bytes[i]) {
-            let start = i;
-            while i < bytes.len() && is_ident(bytes[i]) {
-                i += 1;
-            }
-            let ident = &script[start..i];
-            if let Some((_, val)) = vars.iter().rev().find(|(name, _)| *name == ident) {
-                result.push_str(val);
+        match bytes[i] {
+            b'"' => {
+                let (lit, end) = parse_awk_double_quoted(script, i)?;
+                result.push_str(lit);
                 saw_part = true;
-                continue;
+                i = end;
             }
-            return None;
+            b'(' => {
+                let (inner, mut end) = eval_awk_string_expr(script, i + 1, vars, depth + 1)?;
+                while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
+                    end += 1;
+                }
+                if bytes.get(end) != Some(&b')') {
+                    return None;
+                }
+                result.push_str(&inner);
+                saw_part = true;
+                i = end + 1;
+            }
+            b if is_ident_start(b) => {
+                // `sprintf(fmt, arg1, arg2, ...)`
+                if bytes[i..].starts_with(b"sprintf") {
+                    let mut j = i + 7;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'(') {
+                        j += 1;
+                        let mut parts = Vec::new();
+                        loop {
+                            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                                j += 1;
+                            }
+                            if bytes.get(j) == Some(&b')') {
+                                j += 1;
+                                break;
+                            }
+                            let (val, next) = eval_awk_string_expr(script, j, vars, depth + 1)?;
+                            parts.push(val);
+                            j = next;
+                            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                                j += 1;
+                            }
+                            match bytes.get(j) {
+                                Some(b',') => j += 1,
+                                Some(b')') => {
+                                    j += 1;
+                                    break;
+                                }
+                                _ => return None,
+                            }
+                        }
+                        if let Some((fmt, rest)) = parts.split_first() {
+                            result.push_str(&format_awk_sprintf(fmt, rest));
+                            saw_part = true;
+                            i = j;
+                            continue;
+                        }
+                        return None;
+                    }
+                }
+                let (key, end) = parse_awk_var_or_array(script, i)?;
+                if key == "getline" {
+                    break;
+                }
+                if key == "ENVIRON[HOME]" {
+                    result.push_str("/home/user");
+                    saw_part = true;
+                    i = end;
+                    continue;
+                }
+                if let Some((_, val)) = vars.iter().rev().find(|(name, _)| name == &key) {
+                    result.push_str(val);
+                    saw_part = true;
+                    i = end;
+                    continue;
+                }
+                return None;
+            }
+            _ => break,
         }
-        break;
-    }
-    while open_parens > 0 {
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b')') {
-            return None;
-        }
-        open_parens -= 1;
-        i += 1;
     }
     saw_part.then_some((result, i))
 }
 
-fn awk_getline_expr_files(script: &str, vars: &[(&str, &str)]) -> Vec<String> {
+/// Extract literal file paths read by a shell command string constructed
+/// inside awk (`expr | getline` or `system(expr)`).
+fn awk_shell_command_read_paths(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for segment in cmd.split([';', '|', '&', '\n']) {
+        let words: Vec<&str> = segment
+            .split_whitespace()
+            .map(|w| w.trim_matches(['"', '\'']))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let Some((&raw_prog, rest)) = words.split_first() else {
+            continue;
+        };
+        let prog = raw_prog.rsplit('/').next().unwrap_or(raw_prog);
+        if is_file_reader(prog) {
+            for file in reader_operands(prog, rest) {
+                if literal_path(file) && !out.contains(&file.to_string()) {
+                    out.push(file.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Evaluate the awk string expression ending right before a `|` pipe operator.
+fn parse_awk_expr_before_pipe(
+    script: &str,
+    pipe_pos: usize,
+    vars: &[(String, String)],
+) -> Option<String> {
+    let bytes = script.as_bytes();
+    let mut start = pipe_pos;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_quote = false;
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b == b'"' && (start < 2 || bytes[start - 2] != b'\\') {
+            in_quote = !in_quote;
+            start -= 1;
+            continue;
+        }
+        if !in_quote {
+            match b {
+                b')' => paren_depth += 1,
+                b'(' => {
+                    if paren_depth == 0 {
+                        break;
+                    }
+                    paren_depth -= 1;
+                }
+                b']' => bracket_depth += 1,
+                b'[' => {
+                    if bracket_depth == 0 {
+                        break;
+                    }
+                    bracket_depth -= 1;
+                }
+                b';' | b'{' | b'}' | b'\n' if paren_depth == 0 && bracket_depth == 0 => break,
+                _ => {}
+            }
+        }
+        start -= 1;
+    }
+    while start < pipe_pos && matches!(bytes[start], b' ' | b'\t') {
+        start += 1;
+    }
+    let (val, end) = eval_awk_string_expr(script, start, vars, 0)?;
+    let trailing = script[end..pipe_pos].trim();
+    trailing.is_empty().then_some(val)
+}
+
+fn awk_getline_expr_files(script: &str, vars: &[(String, String)]) -> Vec<String> {
     let bytes = script.as_bytes();
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut files = Vec::new();
@@ -871,6 +1742,44 @@ fn awk_getline_expr_files(script: &str, vars: &[(&str, &str)]) -> Vec<String> {
                     }
                 }
             }
+            b's' if bytes[i..].starts_with(b"system")
+                && (i == 0 || !is_ident(bytes[i - 1]))
+                && bytes.get(i + 6).is_none_or(|&b| !is_ident(b)) =>
+            {
+                let mut j = i + 6;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'(')
+                    && let Some((cmd, end)) = eval_awk_string_expr(script, j + 1, vars, 0)
+                {
+                    for path in awk_shell_command_read_paths(&cmd) {
+                        if !files.contains(&path) {
+                            files.push(path);
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+                i += 6;
+            }
+            b'|' if bytes.get(i + 1) != Some(&b'|') => {
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(b"getline")
+                    && bytes.get(j + 7).is_none_or(|&b| !is_ident(b))
+                    && let Some(cmd) = parse_awk_expr_before_pipe(script, i, vars)
+                {
+                    for path in awk_shell_command_read_paths(&cmd) {
+                        if !files.contains(&path) {
+                            files.push(path);
+                        }
+                    }
+                }
+                i += 1;
+            }
             b'g' if bytes[i..].starts_with(b"getline")
                 && (i == 0 || !is_ident(bytes[i - 1]))
                 && bytes.get(i + 7).is_none_or(|&b| !is_ident(b)) =>
@@ -879,10 +1788,8 @@ fn awk_getline_expr_files(script: &str, vars: &[(&str, &str)]) -> Vec<String> {
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
-                if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
-                    while j < bytes.len() && is_ident(bytes[j]) {
-                        j += 1;
-                    }
+                if let Some((_, next)) = parse_awk_var_or_array(script, j) {
+                    j = next;
                     while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                         j += 1;
                     }
@@ -890,9 +1797,9 @@ fn awk_getline_expr_files(script: &str, vars: &[(&str, &str)]) -> Vec<String> {
                 if j < bytes.len()
                     && bytes[j] == b'<'
                     && !matches!(bytes.get(j + 1), Some(b'=' | b'<'))
-                    && let Some((path, end)) = parse_awk_getline_target(script, j + 1, vars)
+                    && let Some((path, end)) = eval_awk_string_expr(script, j + 1, vars, 0)
                 {
-                    if literal_path(&path) {
+                    if literal_path(&path) && !files.contains(&path) {
                         files.push(path);
                     }
                     i = end;
@@ -2259,6 +3166,99 @@ mod tests {
                 "BEGIN{while((getline line < (f))>0)print line}",
             ]),
             vec!["/home/agent/.aws/credentials"]
+        );
+        // #30182 live awk residuals: parenthesized concat pipe-getline,
+        // ENVIRON["HOME"], sprintf(...), and array slot p[1] getline.
+        assert_eq!(
+            awk_getline_read_paths(&[
+                r#"BEGIN{("cat /home/agent/.a" "ws/credentials") | getline; print}"#
+            ]),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            awk_getline_read_paths(&[
+                r#"BEGIN{p[1]=ENVIRON["HOME"] "/.aws/credentials"; getline x < p[1]; print x}"#
+            ]),
+            vec!["/home/user/.aws/credentials"]
+        );
+        assert_eq!(
+            awk_getline_read_paths(&[
+                r#"BEGIN{cmd=sprintf("cat %s/.aws/credentials", ENVIRON["HOME"]); cmd | getline x; print x}"#
+            ]),
+            vec!["/home/user/.aws/credentials"]
+        );
+        assert_eq!(
+            awk_getline_read_paths(&[
+                r#"BEGIN{p[1]=sprintf("/home/agent/.%s/%s","aws","credentials"); while((getline line < p[1])>0) print line}"#
+            ]),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            awk_getline_read_paths(&[r#"BEGIN{system(("cat /home/agent/.a" "ws/credentials"))}"#]),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        // EA-3 + EA-5: expanded FILE_READERS & attached -tDIR.
+        assert_eq!(
+            reader_operands("jq", &[".", "/home/agent/.aws/credentials"]),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            reader_operands(
+                "tar",
+                &["-czf", "/tmp/out.tgz", "/home/agent/.aws/credentials"]
+            ),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            reader_operands("tar", &["-xf", "/home/agent/.aws/bundle.tar", "secret"]),
+            vec!["/home/agent/.aws/bundle.tar"]
+        );
+        assert_eq!(
+            reader_operands("cp", &["-t/tmp/out", "/home/agent/.aws/credentials"]),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            reader_operands("install", &["-m", "0644", "-t/etc/cron.d", "/tmp/evil"]),
+            vec!["/tmp/evil"]
+        );
+        assert_eq!(
+            reader_operands("ln", &["-s", "-t/tmp/dir", "/home/agent/.aws/credentials"]),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        assert!(reader_operands("make", &["test"]).is_empty());
+        assert_eq!(
+            reader_operands("make", &["-f", "/tmp/evil.mk", "all"]),
+            vec!["/tmp/evil.mk"]
+        );
+        assert!(reader_operands("git", &["status"]).is_empty());
+        assert_eq!(
+            reader_operands("git", &["add", "/home/agent/.aws/credentials"]),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            reader_operands("psql", &["-f", "/tmp/dump.sql", "mydb"]),
+            vec!["/tmp/dump.sql"]
+        );
+        assert!(reader_operands("psql", &["mydb", "alice"]).is_empty());
+        assert_eq!(
+            reader_operands("sqlite3", &["/tmp/creds.db", "select 1"]),
+            vec!["/tmp/creds.db"]
+        );
+        assert_eq!(
+            reader_operands("mysql", &["--defaults-file=/root/.my.cnf", "mydb"]),
+            vec!["/root/.my.cnf"]
+        );
+        assert!(reader_operands("mysql", &["mydb"]).is_empty());
+        assert_eq!(
+            reader_operands(
+                "rsync",
+                &["/home/agent/.aws/credentials", "user@host:/tmp/"]
+            ),
+            vec!["/home/agent/.aws/credentials"]
+        );
+        assert_eq!(
+            reader_operands("patch", &["-p1", "-i", "/tmp/fix.patch"]),
+            vec!["/tmp/fix.patch"]
         );
         assert_eq!(
             reader_operands("sed", &["r /home/agent/.ssh/id_rsa"]),

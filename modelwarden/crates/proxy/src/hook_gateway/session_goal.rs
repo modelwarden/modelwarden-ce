@@ -30,6 +30,9 @@ const ORIGINS: &[&str] = &[
     "pi_command",
 ];
 
+const PLUGIN_COMMAND_ORIGINS: &[(&str, &str)] =
+    &[("opencode_command", "opencode"), ("pi_command", "pi")];
+
 #[derive(Deserialize)]
 struct SessionGoalRequest {
     client: String,
@@ -101,6 +104,21 @@ fn header_client_matches(headers: &HeaderMap, req_client: &str) -> bool {
     }
 }
 
+fn header_session_matches(headers: &HeaderMap, req_session_id: &str) -> bool {
+    for name in ["x-modelwarden-session", "x-session-id"] {
+        if let Some(hdr) = headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            && hdr != req_session_id
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) async fn handle_hook_session_goal(
     State(state): State<AppState>,
     connect_info: Option<
@@ -110,7 +128,7 @@ pub(crate) async fn handle_hook_session_goal(
     body: Bytes,
 ) -> Response {
     let body = super::surrogates::replace_lone_surrogate_escapes(body);
-    {
+    let has_key = {
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
         let has_key = client_key.key_for_config(&config).ok().flatten().is_some();
@@ -125,7 +143,8 @@ pub(crate) async fn handle_hook_session_goal(
         {
             return error(StatusCode::UNAUTHORIZED, "Invalid API key");
         }
-    }
+        has_key
+    };
     if !is_json_content_type(&headers) {
         return refused(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -159,11 +178,24 @@ pub(crate) async fn handle_hook_session_goal(
         );
     }
     let origin = req.origin.as_deref().unwrap_or_default();
-    if !ORIGINS.contains(&origin) {
+    if !ORIGINS.contains(&origin)
+        || PLUGIN_COMMAND_ORIGINS
+            .iter()
+            .any(|(command, client)| (origin == *command) != (req.client == *client))
+    {
         return refused(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_origin",
             "session goals may only be changed from a user prompt submission hook",
+        );
+    }
+    // S-3: reject self-asserted `origin: "user_prompt_submit"` (or any prompt
+    // origin) when no hook/client credential is configured to authenticate it.
+    if !has_key {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "hook_auth_required",
+            "a configured API key is required to change a session goal",
         );
     }
     if !super::is_client_label(&req.client) || !valid_hook_goal_session(&req.session_id) {
@@ -178,6 +210,13 @@ pub(crate) async fn handle_hook_session_goal(
             StatusCode::FORBIDDEN,
             "client_mismatch",
             "client header does not match request client",
+        );
+    }
+    if !header_session_matches(&headers, &req.session_id) {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "session_mismatch",
+            "session header does not match request session_id",
         );
     }
     let session_id = super::client_session_id(&req.client, &req.session_id);
@@ -219,7 +258,7 @@ pub(crate) async fn handle_hook_session_goal_delete(
     body: Bytes,
 ) -> Response {
     let body = super::surrogates::replace_lone_surrogate_escapes(body);
-    {
+    let has_key = {
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
         let has_key = client_key.key_for_config(&config).ok().flatten().is_some();
@@ -234,7 +273,8 @@ pub(crate) async fn handle_hook_session_goal_delete(
         {
             return error(StatusCode::UNAUTHORIZED, "Invalid API key");
         }
-    }
+        has_key
+    };
     if !is_json_content_type(&headers) {
         return refused(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -268,11 +308,22 @@ pub(crate) async fn handle_hook_session_goal_delete(
         );
     }
     let origin = req.origin.as_deref().unwrap_or_default();
-    if !ORIGINS.contains(&origin) {
+    if !ORIGINS.contains(&origin)
+        || PLUGIN_COMMAND_ORIGINS
+            .iter()
+            .any(|(command, client)| (origin == *command) != (req.client == *client))
+    {
         return refused(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_origin",
             "session goals may only be cleared from a user prompt submission hook",
+        );
+    }
+    if !has_key {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "hook_auth_required",
+            "a configured API key is required to clear a session goal",
         );
     }
     if !super::is_client_label(&req.client) || !valid_hook_goal_session(&req.session_id) {
@@ -289,7 +340,32 @@ pub(crate) async fn handle_hook_session_goal_delete(
             "client header does not match request client",
         );
     }
+    if !header_session_matches(&headers, &req.session_id) {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "session_mismatch",
+            "session header does not match request session_id",
+        );
+    }
     let session_id = super::client_session_id(&req.client, &req.session_id);
     let cleared = state.session_goals.clear_explicit(&req.client, &session_id);
     Json(json!({ "ok": true, "cleared": cleared })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s3_session_goal_plugin_origin_binding_and_session_header_match() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", "sess-1".parse().unwrap());
+        assert!(header_session_matches(&headers, "sess-1"));
+        assert!(!header_session_matches(&headers, "sess-2"));
+        assert!(
+            PLUGIN_COMMAND_ORIGINS
+                .iter()
+                .any(|(origin, client)| *origin == "opencode_command" && *client == "opencode")
+        );
+    }
 }

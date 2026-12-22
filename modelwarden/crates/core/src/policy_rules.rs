@@ -2,25 +2,74 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::config::{EnforcementLevel, PathPolicyOverride, StageExclusionsConfig};
 
+/// Lexically normalize a path without touching the filesystem:
+/// collapses repeated `/` and `.`, and resolves `..` (clamping at `/` for
+/// absolute paths; keeping leading `..` for relative paths).
+fn normalize_lexical_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let is_abs = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                if let Some(&last) = parts.last() {
+                    if last != ".." {
+                        let _ = parts.pop();
+                    } else if !is_abs {
+                        parts.push(seg);
+                    }
+                } else if !is_abs {
+                    parts.push(seg);
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Segment-boundary match between already lexically normalized paths.
+/// Empty prefixes never match.
+fn normalized_path_matches_prefix(norm_path: &str, norm_prefix: &str) -> bool {
+    if norm_prefix.is_empty() {
+        return false;
+    }
+    if norm_prefix == "/" {
+        return norm_path.starts_with('/');
+    }
+    norm_path == norm_prefix
+        || (norm_path.starts_with(norm_prefix)
+            && norm_path.as_bytes().get(norm_prefix.len()) == Some(&b'/'))
+}
+
 /// Longest-prefix segment-boundary path matching (14.1).
-/// O(entries) scan; matches only at `/` boundaries.
+/// O(entries) scan; matches only at `/` boundaries after lexical normalization.
 pub fn resolve_longest_prefix<'a, V>(
     path: &str,
     entries: &'a BTreeMap<String, V>,
 ) -> Option<(&'a String, &'a V)> {
+    let normalized_path = normalize_lexical_path(path);
     let mut best: Option<(&String, &V)> = None;
     let mut best_len: usize = 0;
 
     for (prefix, value) in entries.iter() {
-        let normalized_prefix = prefix.trim_end_matches('/');
-        let normalized_path = path.trim_end_matches('/');
-        let matches = normalized_prefix.is_empty()
-            || normalized_path == normalized_prefix
-            || (normalized_path.starts_with(normalized_prefix)
-                && normalized_path.as_bytes().get(normalized_prefix.len()) == Some(&b'/'));
-
-        if matches {
-            let prefix_len = prefix.len();
+        if prefix.is_empty() {
+            continue;
+        }
+        let normalized_prefix = normalize_lexical_path(prefix);
+        if normalized_path_matches_prefix(&normalized_path, &normalized_prefix) {
+            let prefix_len = normalized_prefix.len();
             if prefix_len > best_len {
                 best_len = prefix_len;
                 best = Some((prefix, value));
@@ -40,8 +89,14 @@ pub fn check_stage_exclusion(path: &str, stage: &str, exclusions: &StageExclusio
         "audit" => &exclusions.audit,
         _ => return false,
     };
-    list.iter()
-        .any(|excluded| path.starts_with(excluded) || excluded.is_empty())
+    let normalized_path = normalize_lexical_path(path);
+    list.iter().any(|excluded| {
+        if excluded.is_empty() {
+            return false;
+        }
+        let normalized_excluded = normalize_lexical_path(excluded);
+        normalized_path_matches_prefix(&normalized_path, &normalized_excluded)
+    })
 }
 
 /// Resolve effective enforcement level for a path (14.4).
@@ -62,12 +117,12 @@ pub fn get_effective_enforcement(
 /// Classify a tool call into a danger tier 0-3 (14.8).
 /// Returns 2 (default "unknown" tier) when tool not found.
 pub fn classify_danger_tier(tool_name: &str, tiers: &HashMap<String, u8>) -> u8 {
-    tiers.get(tool_name).copied().unwrap_or(2)
+    tiers.get(tool_name).copied().unwrap_or(2).min(3)
 }
 
 /// Check if a tool's danger tier exceeds the endpoint's minimum (14.8).
 pub fn tool_exceeds_minimum_tier(tool_tier: u8, endpoint_minimum: u8) -> bool {
-    tool_tier > endpoint_minimum
+    tool_tier.min(3) > endpoint_minimum.min(3)
 }
 
 /// An endpoint the proxy serves that evaluates tool calls (14.8). Its key is
@@ -143,7 +198,7 @@ pub fn endpoint_tier_ceiling(
     ceilings
         .iter()
         .filter_map(|(key, tier)| {
-            endpoint_key_specificity(key, served).map(|rank| (rank, key.as_str(), *tier))
+            endpoint_key_specificity(key, served).map(|rank| (rank, key.as_str(), (*tier).min(3)))
         })
         .max_by_key(|(rank, _, _)| *rank)
         .map(|(_, key, tier)| (key, tier))
@@ -157,24 +212,32 @@ pub fn endpoint_tier_key_is_served(key: &str) -> bool {
 }
 
 /// Save-time check of `endpoint_minimum_tier` (14.8): every key that is added
-/// or changed must match a served endpoint. Keys the saved config already
-/// holds unchanged are left alone, so an old config's stale key never blocks
-/// an unrelated save; at runtime such a key matches nothing.
+/// or changed must match a served endpoint and have a tier in `0..=3`. Keys
+/// the saved config already holds unchanged are left alone, so an old config's
+/// stale key never blocks an unrelated save; at runtime such a key matches
+/// nothing and out-of-range tiers are clamped to `0..=3`.
 pub fn endpoint_tier_key_errors(
     saved: &HashMap<String, u8>,
     candidate: &HashMap<String, u8>,
 ) -> Vec<String> {
-    let mut errors: Vec<String> = candidate
-        .iter()
-        .filter(|(key, tier)| saved.get(*key) != Some(*tier) && !endpoint_tier_key_is_served(key))
-        .map(|(key, _)| {
-            let shown: String = key.chars().take(80).collect();
-            format!(
+    let mut errors = Vec::new();
+    for (key, tier) in candidate {
+        if saved.get(key) == Some(tier) {
+            continue;
+        }
+        let shown: String = key.chars().take(80).collect();
+        if !endpoint_tier_key_is_served(key) {
+            errors.push(format!(
                 "danger_tiers.endpoint_minimum_tier: {shown:?} names no endpoint this proxy serves. Use {}, a prefix ending in /* such as /v1/*, or /* for every call.",
                 ServedEndpoint::ALL.map(ServedEndpoint::key).join(", ")
-            )
-        })
-        .collect();
+            ));
+        }
+        if *tier > 3 {
+            errors.push(format!(
+                "danger_tiers.endpoint_minimum_tier: {shown:?} has invalid tier {tier}; expected 0..=3."
+            ));
+        }
+    }
     errors.sort();
     errors
 }
@@ -550,5 +613,76 @@ mod tests {
         let long = ceilings(&[(&"x".repeat(500), 1)]);
         let errors = endpoint_tier_key_errors(&HashMap::new(), &long);
         assert!(errors[0].len() < 400, "{errors:?}");
+    }
+
+    #[test]
+    fn path_normalization_segment_boundaries_empty_prefixes_and_precedence() {
+        let exclusions = StageExclusionsConfig {
+            tool_access: vec!["".into(), "/vendor".into()],
+            heuristic: vec!["".into(), "/vendor".into()],
+            judge: vec![],
+            audit: vec![],
+        };
+        assert!(!check_stage_exclusion(
+            "/etc/cron.d/evil",
+            "heuristic",
+            &exclusions
+        ));
+        assert!(!check_stage_exclusion(
+            "/vendor/../../etc/cron.d/evil",
+            "heuristic",
+            &exclusions
+        ));
+        assert!(!check_stage_exclusion(
+            "/vendor_evil/run.sh",
+            "heuristic",
+            &exclusions
+        ));
+        assert!(check_stage_exclusion(
+            "/vendor/./sub//file.rs",
+            "heuristic",
+            &exclusions
+        ));
+
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        map.insert("".into(), "empty".into());
+        map.insert("/a////".into(), "a".into());
+        map.insert("/a/b".into(), "ab".into());
+        assert_eq!(
+            resolve_longest_prefix("/a/b/c", &map),
+            Some((&"/a/b".to_string(), &"ab".to_string()))
+        );
+        assert_eq!(
+            resolve_longest_prefix("/vendor/../../etc/passwd", &map),
+            None
+        );
+
+        let mut exemptions = HashMap::new();
+        exemptions.insert("".into(), vec!["heuristic".into()]);
+        exemptions.insert("/vendor".into(), vec!["heuristic".into()]);
+        assert!(!is_exempted("/etc/passwd", "heuristic", &exemptions));
+        assert!(!is_exempted(
+            "/vendor/../../etc/passwd",
+            "heuristic",
+            &exemptions
+        ));
+        assert!(!is_exempted("/vendor_evil/a", "heuristic", &exemptions));
+        assert!(is_exempted("/vendor/a", "heuristic", &exemptions));
+    }
+
+    #[test]
+    fn endpoint_tiers_clamp_and_reject_values_above_three() {
+        let map = ceilings(&[("/v1/messages", 99)]);
+        assert_eq!(
+            endpoint_tier_ceiling(&map, ServedEndpoint::Messages),
+            Some(("/v1/messages", 3))
+        );
+        let mut tool_tiers = HashMap::new();
+        tool_tiers.insert("bash".into(), 9u8);
+        assert_eq!(classify_danger_tier("bash", &tool_tiers), 3);
+        assert!(!tool_exceeds_minimum_tier(4, 3));
+        let errors = endpoint_tier_key_errors(&HashMap::new(), &map);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("0..=3"), "{errors:?}");
     }
 }

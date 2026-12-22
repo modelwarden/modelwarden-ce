@@ -127,20 +127,11 @@ impl Default for DlpConfig {
 }
 
 impl DlpConfig {
-    pub fn validate(&self) -> Vec<String> {
+    /// Validate operator-supplied DLP extra regex patterns regardless of
+    /// `self.enabled`, because hook-output redaction can build the DLP engine
+    /// while request-side DLP scanning is disabled.
+    pub fn validate_patterns(&self) -> Vec<String> {
         let mut errors = Vec::new();
-        if self.redaction_placeholder.trim().is_empty() {
-            errors.push("dlp.redaction_placeholder must not be empty".to_string());
-        } else if self.redaction_placeholder.len() > MAX_REDACTION_PLACEHOLDER_BYTES {
-            errors.push(format!(
-                "dlp.redaction_placeholder must be at most {MAX_REDACTION_PLACEHOLDER_BYTES} bytes"
-            ));
-        }
-        if self.max_scan_bytes == 0 || self.max_scan_bytes > MAX_SCAN_BYTES_LIMIT {
-            errors.push(format!(
-                "dlp.max_scan_bytes must be between 1 and {MAX_SCAN_BYTES_LIMIT}"
-            ));
-        }
         for (field, patterns) in [
             ("secret_patterns_extras", &self.secret_patterns_extras),
             ("pii_patterns_extras", &self.pii_patterns_extras),
@@ -172,6 +163,24 @@ impl DlpConfig {
                 }
             }
         }
+        errors
+    }
+
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.redaction_placeholder.trim().is_empty() {
+            errors.push("dlp.redaction_placeholder must not be empty".to_string());
+        } else if self.redaction_placeholder.len() > MAX_REDACTION_PLACEHOLDER_BYTES {
+            errors.push(format!(
+                "dlp.redaction_placeholder must be at most {MAX_REDACTION_PLACEHOLDER_BYTES} bytes"
+            ));
+        }
+        if self.max_scan_bytes == 0 || self.max_scan_bytes > MAX_SCAN_BYTES_LIMIT {
+            errors.push(format!(
+                "dlp.max_scan_bytes must be between 1 and {MAX_SCAN_BYTES_LIMIT}"
+            ));
+        }
+        errors.extend(self.validate_patterns());
         errors
     }
 }

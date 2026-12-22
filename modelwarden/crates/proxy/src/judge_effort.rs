@@ -34,7 +34,8 @@ pub(crate) fn apply_judge_reasoning_effort(
         return None;
     }
 
-    let profile = crate::thinking_profiles::profile_for_provider(
+    let profile = crate::thinking_profiles::profile_for_provider_scoped(
+        &resolved.endpoint,
         resolved.thinking.as_ref(),
         &resolved.model,
         chatgpt_subscription,
@@ -58,8 +59,7 @@ pub(crate) fn apply_judge_reasoning_effort(
                 ThinkingLevel::Off
             } else {
                 thinking::resolve_with(desired, &effective_profile, config.proxy.rounding_policy())
-                    .map(|(level, _)| level)
-                    .unwrap_or(desired)
+                    .map(|(level, _)| level)?
             };
             let object = body.as_object_mut()?;
             let allowance = object.get("max_tokens").and_then(Value::as_u64);
@@ -110,8 +110,7 @@ pub(crate) fn apply_judge_reasoning_effort(
                 ThinkingLevel::Off
             } else {
                 thinking::resolve_with(desired, &effective_profile, config.proxy.rounding_policy())
-                    .map(|(level, _)| level)
-                    .unwrap_or(desired)
+                    .map(|(level, _)| level)?
             };
             if !crate::thinking_wire::emit_gemini(&wire, &effective_profile, level, body) {
                 return None;
@@ -120,19 +119,20 @@ pub(crate) fn apply_judge_reasoning_effort(
         }
         ProviderTransport::ChatCompletions | ProviderTransport::OpenAiResponses => {
             let object = body.as_object_mut()?;
-            let (effective, wire) = profile
-                .as_ref()
-                .and_then(|profile| {
-                    thinking::resolve_with(desired, profile, config.proxy.rounding_policy())
-                })
-                .map(|(effective, wire)| {
+            let (effective, wire) = match profile.as_ref() {
+                Some(profile) => {
+                    let (effective, wire) =
+                        thinking::resolve_with(desired, profile, config.proxy.rounding_policy())?;
                     let wire = match wire {
                         WireLevel::Str(wire) => Some(wire),
                         WireLevel::RemoveField => None,
                     };
                     (effective, wire)
-                })
-                .unwrap_or_else(|| (desired, Some(desired.as_str().to_owned())));
+                }
+                // No known profile: do not guess an unclamped `desired` level
+                // onto an unknown upstream wire (R9-A2-03).
+                None => return None,
+            };
 
             match transport {
                 ProviderTransport::ChatCompletions => {
@@ -534,5 +534,25 @@ mod tests {
             g25_flash_off["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             0
         );
+    }
+
+    #[test]
+    fn r9_a2_03_unknown_model_skips_effort_instead_of_sending_unclamped_desired() {
+        let mut body = serde_json::json!({
+            "model": "completely-unknown-reasoning-model-xyz",
+            "messages": []
+        });
+        let applied = apply_judge_reasoning_effort(
+            &config(),
+            &provider(
+                "completely-unknown-reasoning-model-xyz",
+                Some(ThinkingLevel::Max),
+            ),
+            ProviderTransport::ChatCompletions,
+            false,
+            &mut body,
+        );
+        assert_eq!(applied, None);
+        assert!(body.get("reasoning_effort").is_none());
     }
 }

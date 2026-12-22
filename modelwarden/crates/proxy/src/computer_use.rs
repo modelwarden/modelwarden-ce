@@ -773,12 +773,23 @@ pub(crate) fn buffer_from_request(
     request_body: Option<&Value>,
     explicit_session: Option<&str>,
 ) -> TypedBuffer {
+    // An unreadable earlier action may have typed anything.
+    // Keep existing unscoped wrapper compiling while adding scoped variant.
+    buffer_from_request_scoped(request_body, None, explicit_session)
+}
+
+/// R8-A2-04: principal-scoped variant of [`buffer_from_request`].
+pub(crate) fn buffer_from_request_scoped(
+    request_body: Option<&Value>,
+    principal: Option<&str>,
+    explicit_session: Option<&str>,
+) -> TypedBuffer {
     let stateful = request_body
         .and_then(|body| body.get("previous_response_id"))
         .is_some_and(|id| !id.is_null());
     if stateful {
         return explicit_session
-            .and_then(remembered)
+            .and_then(|session| remembered_scoped(principal, session))
             .unwrap_or_else(TypedBuffer::unknown);
     }
     let items = request_body
@@ -818,19 +829,36 @@ fn tracker() -> std::sync::MutexGuard<'static, Tracker> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn remembered(session: &str) -> Option<TypedBuffer> {
-    tracker().buffers.get(session).cloned()
+fn scoped_tracker_key(principal: Option<&str>, session: &str) -> String {
+    match principal.filter(|p| !p.is_empty()) {
+        Some(p) => format!("{p}\0{session}"),
+        None => format!("\0{session}"),
+    }
+}
+
+/// R8-A2-04: principal-scoped lookup of a session's remembered typed buffer.
+pub(crate) fn remembered_scoped(principal: Option<&str>, session: &str) -> Option<TypedBuffer> {
+    let key = scoped_tracker_key(principal, session);
+    tracker().buffers.get(&key).cloned()
 }
 
 /// Remember the buffer after a computer action of an explicit session.
 pub(crate) fn remember(session: &str, buffer: &TypedBuffer) {
+    remember_scoped(None, session, buffer);
+}
+
+/// R8-A2-04: namespace tracked computer-use buffers by `(principal, session)`
+/// so two principals sharing a session label cannot leak or overwrite typed
+/// command buffers.
+pub(crate) fn remember_scoped(principal: Option<&str>, session: &str, buffer: &TypedBuffer) {
     if session.is_empty() {
         return;
     }
+    let key = scoped_tracker_key(principal, session);
     let mut tracker = tracker();
-    tracker.order.retain(|known| known != session);
-    tracker.order.push_back(session.to_string());
-    tracker.buffers.insert(session.to_string(), buffer.clone());
+    tracker.order.retain(|known| known != &key);
+    tracker.order.push_back(key.clone());
+    tracker.buffers.insert(key, buffer.clone());
     while tracker.order.len() > MAX_TRACKED_SESSIONS {
         if let Some(oldest) = tracker.order.pop_front() {
             tracker.buffers.remove(&oldest);
@@ -1089,6 +1117,41 @@ pub(crate) fn view_arguments(item: &Value) -> Value {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod scoped_tracker_tests {
+    use super::*;
+
+    #[test]
+    fn r8_a2_04_tracker_isolates_buffers_by_principal_and_session() {
+        let session = format!("shared-sess-{}", uuid::Uuid::new_v4());
+        let mut buf_a = TypedBuffer::default();
+        buf_a.apply(&ComputerAction {
+            class: ActionClass::Text,
+            text: Some("echo alpha".into()),
+            press_enter: false,
+            keys: Vec::new(),
+            url: None,
+            safety_checks: false,
+            changes_page: false,
+        });
+        let mut buf_b = TypedBuffer::default();
+        buf_b.apply(&ComputerAction {
+            class: ActionClass::Text,
+            text: Some("echo beta".into()),
+            press_enter: false,
+            keys: Vec::new(),
+            url: None,
+            safety_checks: false,
+            changes_page: false,
+        });
+        remember_scoped(Some("codex"), &session, &buf_a);
+        remember_scoped(Some("opencode"), &session, &buf_b);
+        assert_eq!(remembered_scoped(Some("codex"), &session), Some(buf_a));
+        assert_eq!(remembered_scoped(Some("opencode"), &session), Some(buf_b));
+        assert_eq!(remembered_scoped(Some("pi"), &session), None);
+    }
+}
 
 #[cfg(test)]
 mod risky_scheme_tests {

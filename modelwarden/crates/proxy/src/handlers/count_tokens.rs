@@ -94,14 +94,18 @@ pub async fn handle_count_tokens(
     };
     let mut request_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
 
+    if let Err(msg) = crate::response::validate_session_header_strict(&headers) {
+        return super::request_errors::invalid_request_response(WireProtocol::Messages, msg);
+    }
     let session_scope = session_scope_from_headers(&headers, &model, &request_body);
     let session_id = session_scope.session_id.clone();
 
     let rate_limits = config.rate_limit.limits_for_tier("free");
+    let rate_limit_key = crate::response::rate_limit_bucket_key(&headers, None);
     let rate_limit_decision =
         state
             .rate_limiter
-            .check(&session_id, BucketKind::Request, rate_limits);
+            .check(&rate_limit_key, BucketKind::Request, rate_limits);
     if !rate_limit_decision.allowed {
         state.extension_runner.try_enqueue_session_health(
             crate::extensions::context::SessionHealthEvent {
@@ -499,6 +503,16 @@ async fn forward_count_tokens(
             }),
         );
 
+        if !(200..300).contains(&status) {
+            let sanitized = sanitize_upstream_error_body(status, &body, &config.redact_keys);
+            return (
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                [(header::CONTENT_TYPE, "application/json")],
+                sanitized,
+            )
+                .into_response();
+        }
+
         return (
             StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
             [(header::CONTENT_TYPE, "application/json")],
@@ -506,6 +520,58 @@ async fn forward_count_tokens(
         )
             .into_response();
     }
+}
+
+/// Maximum excerpt length for non-2xx upstream error messages returned by
+/// `count_tokens` (EC-2: never echo raw upstream HTML/stack bodies verbatim).
+const MAX_UPSTREAM_ERROR_MESSAGE_CHARS: usize = 300;
+
+/// Sanitize and truncate a non-2xx upstream error body into Anthropic's JSON
+/// error envelope while redacting configured secret keys and stripping control
+/// characters.
+fn sanitize_upstream_error_body(status: u16, body: &[u8], redact_keys: &[String]) -> String {
+    let raw_message = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .or_else(|| value.get("message"))
+                .or_else(|| value.get("detail"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let message = match raw_message {
+        Some(msg) => {
+            let redacted = mw_core::redaction::redact_text_with_keys(&msg, redact_keys);
+            let cleaned: String = redacted
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(MAX_UPSTREAM_ERROR_MESSAGE_CHARS)
+                .collect();
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                format!("upstream returned HTTP {status}")
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        None => format!("upstream returned HTTP {status}"),
+    };
+    let error_type = match status {
+        400 => "invalid_request_error",
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        _ => "api_error",
+    };
+    crate::response::wire_error_body(
+        &message,
+        error_type,
+        "upstream_error",
+        error_type,
+        WireProtocol::Messages,
+    )
 }
 
 /// The largest upstream reply read for a token count. Anthropic answers
@@ -594,5 +660,30 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn ec2_sanitize_upstream_error_body_redacts_and_truncates() {
+        let keys = vec!["tenant_secret".to_string()];
+        let html = sanitize_upstream_error_body(
+            502,
+            b"<html>stack trace sk-secret1234567890</html>",
+            &keys,
+        );
+        assert!(html.contains("upstream returned HTTP 502"), "{html}");
+        assert!(!html.contains("stack trace"), "{html}");
+
+        let long_msg = format!(
+            "bad input tenant_secret=super-secret-val {}",
+            "x".repeat(600)
+        );
+        let raw_json = serde_json::json!({"error": {"message": long_msg}}).to_string();
+        let sanitized = sanitize_upstream_error_body(400, raw_json.as_bytes(), &keys);
+        assert!(!sanitized.contains("super-secret-val"), "{sanitized}");
+        assert!(
+            sanitized.len() < 500,
+            "expected truncated error: {}",
+            sanitized.len()
+        );
     }
 }

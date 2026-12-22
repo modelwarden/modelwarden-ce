@@ -52,6 +52,15 @@ impl Default for UpstreamTimeoutConfig {
     }
 }
 
+pub const MAX_CONNECT_TIMEOUT_SECS: u64 = 300;
+pub const MAX_RESPONSE_HEADER_TIMEOUT_SECS: u64 = 3_600;
+pub const MAX_RESPONSE_HEADER_PER_100K_TOKENS_SECS: u64 = 600;
+pub const MAX_RESPONSE_HEADER_MAX_SECS: u64 = 7_200;
+pub const MAX_BUFFERED_BODY_TIMEOUT_SECS: u64 = 3_600;
+pub const MAX_STREAM_IDLE_TIMEOUT_SECS: u64 = 3_600;
+pub const MAX_SSE_FIRST_EVENT_TIMEOUT_SECS: u64 = 3_600;
+pub const MAX_PROVIDER_HEALTH_COOLDOWN_SECS: u64 = 86_400;
+
 impl UpstreamTimeoutConfig {
     /// Response-header wait for a request of `estimated_input_tokens`.
     ///
@@ -71,46 +80,87 @@ impl UpstreamTimeoutConfig {
 
     fn size_scaled_wait_secs(&self, configured_secs: u64, estimated_input_tokens: u64) -> u64 {
         let extra_blocks = estimated_input_tokens / 100_000;
-        // The ceiling caps the size allowance only; it never lowers a wait the
-        // operator configured above it.
+        let hard_cap = MAX_RESPONSE_HEADER_MAX_SECS;
+        // The configured ceiling caps the size allowance; the hard ceiling
+        // prevents unvalidated huge values from waiting unboundedly.
         configured_secs
             .saturating_add(
                 self.response_header_per_100k_tokens_secs
                     .saturating_mul(extra_blocks),
             )
             .min(self.response_header_max_secs.max(configured_secs))
+            .min(hard_cap)
     }
 
     pub fn validate(&self) -> Vec<String> {
-        [
-            ("connect_timeout_secs", self.connect_timeout_secs),
+        let mut errors = Vec::new();
+        for (name, value, max) in [
+            (
+                "connect_timeout_secs",
+                self.connect_timeout_secs,
+                MAX_CONNECT_TIMEOUT_SECS,
+            ),
             (
                 "response_header_timeout_secs",
                 self.response_header_timeout_secs,
+                MAX_RESPONSE_HEADER_TIMEOUT_SECS,
             ),
             (
                 "response_header_per_100k_tokens_secs",
                 self.response_header_per_100k_tokens_secs,
+                MAX_RESPONSE_HEADER_PER_100K_TOKENS_SECS,
             ),
-            ("response_header_max_secs", self.response_header_max_secs),
+            (
+                "response_header_max_secs",
+                self.response_header_max_secs,
+                MAX_RESPONSE_HEADER_MAX_SECS,
+            ),
             (
                 "buffered_body_timeout_secs",
                 self.buffered_body_timeout_secs,
+                MAX_BUFFERED_BODY_TIMEOUT_SECS,
             ),
-            ("stream_idle_timeout_secs", self.stream_idle_timeout_secs),
+            (
+                "stream_idle_timeout_secs",
+                self.stream_idle_timeout_secs,
+                MAX_STREAM_IDLE_TIMEOUT_SECS,
+            ),
             (
                 "sse_first_event_timeout_secs",
                 self.sse_first_event_timeout_secs,
+                MAX_SSE_FIRST_EVENT_TIMEOUT_SECS,
             ),
             (
                 "provider_health_cooldown_secs",
                 self.provider_health_cooldown_secs,
+                MAX_PROVIDER_HEALTH_COOLDOWN_SECS,
             ),
-        ]
-        .into_iter()
-        .filter(|(_, value)| *value == 0)
-        .map(|(name, _)| format!("upstream_timeouts.{name} must be > 0"))
-        .collect()
+        ] {
+            if value == 0 {
+                errors.push(format!("upstream_timeouts.{name} must be > 0"));
+            } else if value > max {
+                errors.push(format!(
+                    "upstream_timeouts.{name} must be between 1 and {max}"
+                ));
+            }
+        }
+        if self.response_header_max_secs > 0
+            && self.response_header_timeout_secs > self.response_header_max_secs
+        {
+            errors.push(
+                "upstream_timeouts.response_header_timeout_secs must not exceed response_header_max_secs"
+                    .to_string(),
+            );
+        }
+        if self.response_header_max_secs > 0
+            && self.sse_first_event_timeout_secs > self.response_header_max_secs
+        {
+            errors.push(
+                "upstream_timeouts.sse_first_event_timeout_secs must not exceed response_header_max_secs"
+                    .to_string(),
+            );
+        }
+        errors
     }
 }
 
@@ -234,5 +284,33 @@ mod tests {
             config.validate(),
             vec!["upstream_timeouts.response_header_max_secs must be > 0"]
         );
+    }
+
+    #[test]
+    fn oversized_timeouts_and_base_above_ceiling_are_rejected() {
+        let oversized = UpstreamTimeoutConfig {
+            connect_timeout_secs: MAX_CONNECT_TIMEOUT_SECS + 1,
+            response_header_timeout_secs: MAX_RESPONSE_HEADER_TIMEOUT_SECS + 1,
+            response_header_per_100k_tokens_secs: MAX_RESPONSE_HEADER_PER_100K_TOKENS_SECS + 1,
+            response_header_max_secs: MAX_RESPONSE_HEADER_MAX_SECS + 1,
+            buffered_body_timeout_secs: MAX_BUFFERED_BODY_TIMEOUT_SECS + 1,
+            stream_idle_timeout_secs: MAX_STREAM_IDLE_TIMEOUT_SECS + 1,
+            sse_first_event_timeout_secs: MAX_SSE_FIRST_EVENT_TIMEOUT_SECS + 1,
+            provider_health_cooldown_secs: MAX_PROVIDER_HEALTH_COOLDOWN_SECS + 1,
+        };
+        assert_eq!(oversized.validate().len(), 8);
+        assert_eq!(
+            oversized.response_header_wait_secs(u64::MAX),
+            MAX_RESPONSE_HEADER_MAX_SECS
+        );
+
+        let above_ceiling = UpstreamTimeoutConfig {
+            response_header_timeout_secs: 900,
+            sse_first_event_timeout_secs: 700,
+            response_header_max_secs: 600,
+            ..UpstreamTimeoutConfig::default()
+        };
+        let errors = above_ceiling.validate();
+        assert_eq!(errors.len(), 2, "{errors:?}");
     }
 }

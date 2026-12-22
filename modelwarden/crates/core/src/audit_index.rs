@@ -1476,7 +1476,15 @@ impl Database {
                             )?,
                         }
                         if let Ok(event) = serde_json::from_slice::<AuditEvent>(&bytes) {
-                            match insert_event(&tx, event, scan.name, scan.day, offset, length)? {
+                            match insert_event(
+                                &tx,
+                                event,
+                                scan.name,
+                                scan.day,
+                                offset,
+                                length,
+                                &self.logs.keys,
+                            )? {
                                 InsertOutcome::Inserted => {}
                                 InsertOutcome::Unindexable => unindexed += 1,
                                 InsertOutcome::Duplicate { existing_file } => {
@@ -1755,6 +1763,7 @@ fn insert_event(
     day: &str,
     offset: u64,
     len: u64,
+    redact_keys: &[String],
 ) -> io::Result<InsertOutcome> {
     let timestamp = match chrono::DateTime::parse_from_rfc3339(&event.timestamp) {
         Ok(timestamp) => timestamp,
@@ -1765,7 +1774,7 @@ fn insert_event(
     // Legacy rows may omit UUID (deserializes nil); derive identity from the
     // persisted pointer, never randomize on replay. Keep non-nil IDs untouched.
     let id = event_key(&event, file, offset);
-    let view = projection_view(event);
+    let view = projection_view(event, redact_keys);
     let projection = AuditProjection::of(&view);
     let short = view
         .final_action
@@ -1841,9 +1850,9 @@ fn event_key(event: &AuditEvent, file: &str, byte_offset: u64) -> String {
 /// The persisted row as every reader presents it, minus its arguments: the
 /// effective redaction keys are applied uniformly so indexed projection fields
 /// never retain secrets when `redact_keys` is configured (BUG-014-11).
-fn projection_view(mut event: AuditEvent) -> AuditEvent {
+fn projection_view(mut event: AuditEvent, redact_keys: &[String]) -> AuditEvent {
     event.tool_args_redacted = serde_json::Value::Null;
-    crate::redaction::redact_audit_event(&event, crate::redaction::default_effective_redact_keys())
+    crate::redaction::redact_audit_event(&event, redact_keys)
 }
 
 /// The Audit page's filter projection of one row. The dashboard's own label
@@ -3771,7 +3780,7 @@ fn hydrate_tool_row(
     {
         return Err(Fallback::Unhealthy);
     }
-    let projected = projection_view(raw_event.clone());
+    let projected = projection_view(raw_event.clone(), redact_keys);
     if !candidate.stored.equals(&AuditProjection::of(&projected)) {
         return Err(Fallback::Unhealthy);
     }
@@ -5071,17 +5080,15 @@ impl LogsIndexSnapshot {
             })?;
             return Ok(out);
         }
-        let matching_tail: Vec<&LogsTailRow> = self
-            .tail
-            .iter()
-            .filter(|next| {
-                self.accepts(
-                    [next.level, next.module, next.provider, next.row.terminal],
-                    next.row.ts_us,
-                )
-                .unwrap_or(false)
-            })
-            .collect();
+        let mut matching_tail: Vec<&LogsTailRow> = Vec::new();
+        for next in &self.tail {
+            if self.accepts(
+                [next.level, next.module, next.provider, next.row.terminal],
+                next.row.ts_us,
+            )? {
+                matching_tail.push(next);
+            }
+        }
         if self.no_stored_match {
             return Ok(matching_tail
                 .into_iter()
@@ -6151,6 +6158,7 @@ mod sql_error_tests {
                 "2026-12-02",
                 0,
                 10,
+                crate::redaction::default_effective_redact_keys(),
             )
             .unwrap(),
             super::InsertOutcome::Unindexable
@@ -6164,6 +6172,7 @@ mod sql_error_tests {
                 "2026-12-02",
                 200,
                 50,
+                crate::redaction::default_effective_redact_keys(),
             )
             .unwrap(),
             super::InsertOutcome::Inserted
@@ -6177,6 +6186,7 @@ mod sql_error_tests {
             "2026-12-03",
             10,
             50,
+            crate::redaction::default_effective_redact_keys(),
         )
         .unwrap()
         {
@@ -6210,6 +6220,7 @@ mod sql_error_tests {
             "2026-12-01",
             40,
             50,
+            crate::redaction::default_effective_redact_keys(),
         )
         .unwrap()
         {
@@ -6518,5 +6529,20 @@ mod sql_error_tests {
         let uncovered = super::read_logs_suggestions(true, dir.path(), 1, &keys)
             .expect_err("uncovered audit file must fall back as Uncovered");
         assert_eq!(uncovered, super::AuditIndexFallback::Uncovered);
+    }
+
+    #[test]
+    fn projection_view_applies_custom_redact_keys() {
+        let event = crate::types::AuditEvent {
+            provider: "custom_secret=super-secret-value-123".into(),
+            ..Default::default()
+        };
+        let custom_keys = vec!["custom_secret".to_string()];
+        let projected = super::projection_view(event, &custom_keys);
+        assert!(
+            !projected.provider.contains("super-secret-value-123"),
+            "custom redact key must mask projection fields: {}",
+            projected.provider
+        );
     }
 }

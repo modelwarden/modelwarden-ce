@@ -1318,7 +1318,8 @@ fn build_router_inner(
         .route("/v1/models", get(handle_list_models))
         .route(
             ServedEndpoint::HookToolCall.key(),
-            post(crate::hook_gateway::handle_hook_tool_call),
+            post(crate::hook_gateway::handle_hook_tool_call)
+                .layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
         .route(
             "/v1/hooks/tool-outcome",
@@ -1329,29 +1330,35 @@ fn build_router_inner(
         )
         .route(
             "/v1/hooks/permission-hold",
-            post(crate::hook_gateway::handle_hook_permission_hold),
+            post(crate::hook_gateway::handle_hook_permission_hold)
+                .layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
         )
         .route(
             "/v1/hooks/session-mode",
-            post(crate::hook_gateway::session_modes::handle_hook_session_mode),
+            post(crate::hook_gateway::session_modes::handle_hook_session_mode)
+                .layer(DefaultBodyLimit::max(128 * 1024)),
         )
         .route(
             "/v1/hooks/session-mode/local-report",
-            post(crate::hook_gateway::session_modes::handle_hook_session_mode_local_report),
+            post(crate::hook_gateway::session_modes::handle_hook_session_mode_local_report)
+                .layer(DefaultBodyLimit::max(128 * 1024)),
         )
         .route(
             "/v1/hooks/session-goal",
             post(crate::hook_gateway::session_goal::handle_hook_session_goal)
-                .delete(crate::hook_gateway::session_goal::handle_hook_session_goal_delete),
+                .delete(crate::hook_gateway::session_goal::handle_hook_session_goal_delete)
+                .layer(DefaultBodyLimit::max(128 * 1024)),
         )
         .route(
             "/v1/hooks/session-judge-instructions",
             post(crate::hook_gateway::session_judge_instructions::handle_hook_session_judge_instructions)
-                .delete(crate::hook_gateway::session_judge_instructions::handle_hook_session_judge_instructions_delete),
+                .delete(crate::hook_gateway::session_judge_instructions::handle_hook_session_judge_instructions_delete)
+                .layer(DefaultBodyLimit::max(128 * 1024)),
         )
         .route(
             "/v1/hooks/stop",
-            post(crate::hook_gateway::handle_hook_stop),
+            post(crate::hook_gateway::handle_hook_stop)
+                .layer(DefaultBodyLimit::max(512 * 1024)),
         )
         .route("/health", get(handle_health));
 
@@ -7146,7 +7153,9 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(session_b.status(), reqwest::StatusCode::OK);
+        // EC-1 / S-1: rotating `x-session-id` under the same client API key
+        // shares the rate-limit bucket and cannot bypass requests_per_minute.
+        assert_eq!(session_b.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]

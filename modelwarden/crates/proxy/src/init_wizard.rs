@@ -567,12 +567,18 @@ pub fn collect_interactive_values<R: BufRead, W: Write>(
     Ok((values, None))
 }
 
-fn backup_path(config_path: &Path, ts: i64) -> PathBuf {
+fn backup_path(config_path: &Path, now: chrono::DateTime<chrono::Utc>) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
     let name = config_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config.json");
-    let backup_name = format!("{name}.pre-init-{ts}.bak");
+    let ts_secs = now.timestamp();
+    let nanos = now.timestamp_subsec_nanos();
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let backup_name = format!("{name}.pre-init-{ts_secs}-{nanos:09}-{pid}-{seq}.bak");
     match config_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(backup_name),
         _ => PathBuf::from(backup_name),
@@ -651,7 +657,7 @@ pub fn run_init_with_io<R: BufRead, W: Write>(
     }
 
     if let Some(bytes) = existing_bytes {
-        let bak = backup_path(&options.config_path, chrono::Utc::now().timestamp());
+        let bak = backup_path(&options.config_path, chrono::Utc::now());
         mw_core::sensitive_file::write_sensitive_file_sync(&bak, bytes.as_slice())
             .map_err(|e| format!("failed to write backup {}: {e}", bak.display()))?;
         writeln!(writer, "Saved backup to {}", bak.display()).map_err(|e| e.to_string())?;
@@ -839,5 +845,16 @@ mod tests {
             mw_core::config::detect_matching_preset(&loaded),
             Some(PresetId::Recommended)
         );
+    }
+
+    #[test]
+    fn backup_path_is_unique_within_same_second() {
+        let cfg = Path::new("/tmp/mw/config.json");
+        let fixed = chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        let first = backup_path(cfg, fixed);
+        let second = backup_path(cfg, fixed);
+        assert_ne!(first, second);
+        let first_name = first.file_name().unwrap().to_str().unwrap();
+        assert!(first_name.contains("1700000000-123456789-"), "{first_name}");
     }
 }

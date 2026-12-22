@@ -32,6 +32,9 @@ const ORIGINS: &[&str] = &[
     "pi_command",
 ];
 
+const PLUGIN_COMMAND_ORIGINS: &[(&str, &str)] =
+    &[("opencode_command", "opencode"), ("pi_command", "pi")];
+
 #[derive(Deserialize)]
 struct SessionJudgeInstructionsRequest {
     client: String,
@@ -150,7 +153,7 @@ async fn handle_inner(
     default_action: &str,
 ) -> Response {
     let body = super::surrogates::replace_lone_surrogate_escapes(body);
-    {
+    let has_key = {
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
         let has_key = client_key.key_for_config(&config).ok().flatten().is_some();
@@ -165,7 +168,8 @@ async fn handle_inner(
         {
             return error(StatusCode::UNAUTHORIZED, "Invalid API key");
         }
-    }
+        has_key
+    };
     if !is_json_content_type(&headers) {
         return refused(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -199,11 +203,25 @@ async fn handle_inner(
         );
     }
     let origin = req.origin.as_deref().unwrap_or_default();
-    if !ORIGINS.contains(&origin) {
+    if !ORIGINS.contains(&origin)
+        || PLUGIN_COMMAND_ORIGINS
+            .iter()
+            .any(|(command, client)| (origin == *command) != (req.client == *client))
+    {
         return refused(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_origin",
             "session judge instructions may only be changed from a user prompt submission hook",
+        );
+    }
+    let action = req.action.as_deref().unwrap_or(default_action);
+    // S-3: reject self-asserted `origin: "user_prompt_submit"` (or any prompt
+    // origin) for mutations when no hook/client credential is configured.
+    if action != "get" && !has_key {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "hook_auth_required",
+            "a configured API key is required to change session judge instructions",
         );
     }
     if !super::is_client_label(&req.client) || !valid_hook_sji_session(&req.session_id) {
@@ -228,7 +246,6 @@ async fn handle_inner(
         );
     }
     let session_id = super::client_session_id(&req.client, &req.session_id);
-    let action = req.action.as_deref().unwrap_or(default_action);
     match action {
         "set" => {
             let Some(instructions) = req
@@ -369,5 +386,21 @@ async fn handle_inner(
             "invalid_action",
             "action must be 'set', 'add', 'clear', or 'get'",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s3_sji_plugin_origin_binding_matches_session_mode_rules() {
+        assert!(
+            PLUGIN_COMMAND_ORIGINS
+                .iter()
+                .any(|(origin, client)| *origin == "pi_command" && *client == "pi")
+        );
+        assert!(valid_hook_sji_session("sess_abc-123"));
+        assert!(!valid_hook_sji_session("../escape"));
     }
 }

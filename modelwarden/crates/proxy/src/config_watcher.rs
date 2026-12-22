@@ -1702,6 +1702,15 @@ pub(crate) fn file_watcher_security_posture_refusals(
     if baseline.enabled && !candidate.enabled {
         push("enabled".to_owned());
     }
+    if baseline.proxy.tls.enabled && !candidate.proxy.tls.enabled {
+        push("proxy.tls.enabled".to_owned());
+    }
+    if baseline.proxy.tls.cert_path != candidate.proxy.tls.cert_path {
+        push("proxy.tls.cert_path".to_owned());
+    }
+    if baseline.proxy.tls.key_path != candidate.proxy.tls.key_path {
+        push("proxy.tls.key_path".to_owned());
+    }
     if !baseline.heuristics_only && candidate.heuristics_only {
         push("heuristics_only".to_owned());
     }
@@ -6001,5 +6010,38 @@ mod tests {
         let mut add_only = base.clone();
         add_only.redact_keys.push("extra_secret".into());
         assert!(file_watcher_security_posture_refusals(&base, &add_only).is_empty());
+    }
+
+    #[test]
+    fn tls_downgrade_and_cert_key_path_edits_are_refused_from_disk() {
+        let mut base = ModelWardenConfig::default_valid();
+        base.proxy.tls.enabled = true;
+        base.proxy.tls.cert_path = "/etc/mw/a.crt".into();
+        base.proxy.tls.key_path = "/etc/mw/a.key".into();
+
+        let mut cand = base.clone();
+        cand.proxy.tls.enabled = false;
+        cand.proxy.tls.cert_path = "/etc/mw/b.crt".into();
+        cand.proxy.tls.key_path = "/etc/mw/b.key".into();
+
+        let refused = file_watcher_security_posture_refusals(&base, &cand);
+        assert!(
+            refused.contains(&"proxy.tls.enabled".to_owned()),
+            "{refused:?}"
+        );
+        assert!(
+            refused.contains(&"proxy.tls.cert_path".to_owned()),
+            "{refused:?}"
+        );
+        assert!(
+            refused.contains(&"proxy.tls.key_path".to_owned()),
+            "{refused:?}"
+        );
+
+        let mut disabled_base = base.clone();
+        disabled_base.proxy.tls.enabled = false;
+        let mut enabling = disabled_base.clone();
+        enabling.proxy.tls.enabled = true;
+        assert!(file_watcher_security_posture_refusals(&disabled_base, &enabling).is_empty());
     }
 }

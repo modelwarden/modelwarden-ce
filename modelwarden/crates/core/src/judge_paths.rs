@@ -2092,7 +2092,8 @@ mod tests {
             crate::config::validate_config(&config)
         };
         assert!(config(&[], &["~/notes", "/srv/open", "/"]).is_ok());
-        assert!(config(&["relative/x", ""], &[]).is_ok());
+        let block_err = config(&["relative/x", ""], &[]).unwrap_err().to_string();
+        assert!(block_err.contains("blocked_prefixes"), "{block_err}");
         for bad in ["relative/x", "", "  ", "/srv/a/../b"] {
             let error = config(&[], &[bad]).unwrap_err().to_string();
             assert!(

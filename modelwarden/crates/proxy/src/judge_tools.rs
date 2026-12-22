@@ -1266,9 +1266,46 @@ async fn run_loop_with_provider_tracked_with_clock(
                 note_resolved_paths(read_gaps.resolved_list());
                 return Ok(Some((verdict, gathered_evidence)));
             }
-            mw_core::judge_driver::ExchangeClassification::ToolCall(turn) => {
+            mw_core::judge_driver::ExchangeClassification::ToolCall(mut turn) => {
                 if !turn.calls.is_empty() {
-                    let tool_requests = parse_tool_requests(&turn);
+                    let mut tool_requests = parse_tool_requests(&turn);
+                    // R9-A2-04: drop over-cap tool calls BEFORE pushing either
+                    // the assistant turn's matching entries or any `tool_result`
+                    // into the transcript, preventing transcript flooding while
+                    // preserving provider `call_id` pairing.
+                    if tool_requests.len() > MAX_JUDGE_TOOL_CALLS_PER_TURN {
+                        let dropped = tool_requests.len() - MAX_JUDGE_TOOL_CALLS_PER_TURN;
+                        tool_requests.truncate(MAX_JUDGE_TOOL_CALLS_PER_TURN);
+                        let kept_ids: std::collections::HashSet<&str> =
+                            tool_requests.iter().map(|c| c.id.as_str()).collect();
+                        if let Some(serde_json::Value::Array(calls)) =
+                            turn.assistant.tool_calls.as_mut()
+                        {
+                            calls.retain(|item| {
+                                item.get("id")
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|id| kept_ids.contains(id))
+                            });
+                        }
+                        if let Some(output) = turn.assistant.responses_output.as_mut() {
+                            output.retain(|item| {
+                                if item.get("type").and_then(serde_json::Value::as_str)
+                                    == Some("function_call")
+                                {
+                                    item.get("call_id")
+                                        .and_then(serde_json::Value::as_str)
+                                        .is_some_and(|id| kept_ids.contains(id))
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                        read_missed = true;
+                        read_gaps.mark_opaque_gap();
+                        for _ in 0..dropped {
+                            note_tool_call(|tally| &tally.not_executed_cap);
+                        }
+                    }
                     transcript.push(JudgeMessage::from_wire(turn.assistant));
                     let cutoff = is_late_read_bounded.then(|| {
                         tokio::time::Instant::now()
@@ -5292,6 +5329,14 @@ mod gemini_generate_content_tests {
             model: "gpt-6.1-terra".into(),
             api_key: "sk-test-dummy".into(),
             judge_reasoning_effort: Some(mw_core::thinking::ThinkingLevel::Medium),
+            thinking: Some(mw_core::config::ThinkingOverride {
+                levels: std::collections::BTreeMap::from([
+                    ("kind".to_string(), "levels".to_string()),
+                    ("low".to_string(), "low".to_string()),
+                    ("medium".to_string(), "medium".to_string()),
+                    ("high".to_string(), "high".to_string()),
+                ]),
+            }),
             ..Default::default()
         };
         let call = ToolCall {

@@ -70,10 +70,276 @@ pub fn file_effects(facts: &CommandFacts) -> Vec<FileEffectTarget> {
             })
         })
         .collect();
+    let mut effective_cwd: Option<String> = None;
+    let mut dir_stack: Vec<Option<String>> = Vec::new();
     for execution in facts.executions.iter().filter(|execution| execution.local) {
+        let prog = execution.program.normalized.as_str();
+        if prog == "pushd" {
+            let next_dir = execution
+                .argv
+                .iter()
+                .find(|a| !a.starts_with('-') && !a.starts_with('+'))
+                .and_then(|raw| {
+                    if raw.starts_with('/') {
+                        Some(raw.clone())
+                    } else {
+                        effective_cwd.as_deref().map(|base| {
+                            format!(
+                                "{}/{}",
+                                base.trim_end_matches('/'),
+                                raw.trim_start_matches("./")
+                            )
+                        })
+                    }
+                });
+            dir_stack.push(effective_cwd.clone());
+            effective_cwd = next_dir;
+            continue;
+        }
+        if prog == "popd" {
+            effective_cwd = dir_stack.pop().flatten();
+            continue;
+        }
+        if prog == "cd" {
+            let next_dir = execution
+                .argv
+                .iter()
+                .find(|a| a.as_str() != "--")
+                .and_then(|raw| {
+                    if raw.starts_with('/') {
+                        Some(raw.clone())
+                    } else {
+                        effective_cwd.as_deref().map(|base| {
+                            format!(
+                                "{}/{}",
+                                base.trim_end_matches('/'),
+                                raw.trim_start_matches("./")
+                            )
+                        })
+                    }
+                });
+            effective_cwd = next_dir;
+            continue;
+        }
+        let wrapper_dir = wrapper_dir_for_execution(execution, &facts.executions);
+        if matches!(
+            &execution.cd_base,
+            crate::command_facts::CdBase::Proved(_)
+                | crate::command_facts::CdBase::Assumed(_)
+                | crate::command_facts::CdBase::AssumedAfterChanges(_)
+        ) && wrapper_dir.is_none()
+        {
+            match &execution.cd_base {
+                crate::command_facts::CdBase::Proved(cwd)
+                | crate::command_facts::CdBase::Assumed(cwd)
+                | crate::command_facts::CdBase::AssumedAfterChanges(cwd) => {
+                    effective_cwd = Some(cwd.clone());
+                }
+                _ => {}
+            }
+        }
+        if prog == "cpio" && matches!(execution.cd_base, crate::command_facts::CdBase::Unknown) {
+            let fallback = wrapper_dir.or_else(|| effective_cwd.clone());
+            if let Some(dir) = fallback {
+                let synthetic = crate::command_facts::CdBase::AssumedAfterChanges(dir);
+                targets.extend(cpio_effects(&execution.argv, &synthetic));
+                continue;
+            }
+        }
         targets.extend(execution_effects(execution));
     }
     targets
+}
+
+/// Extract an explicit absolute working/root directory set by an enclosing
+/// wrapper hop (`env -C`, `sudo -D`/`--chdir`/`-R`/`--chroot`,
+/// `nsenter -w`/`--wd`/`-r`/`--root`, `systemd-run --working-directory`,
+/// `chroot`, `bwrap --chdir`) for `execution`.
+fn wrapper_dir_for_execution(
+    execution: &Execution,
+    all_executions: &[Execution],
+) -> Option<String> {
+    let mut found: Option<String> = None;
+    for hop in &execution.via {
+        let Some(span) = hop.span else {
+            continue;
+        };
+        let Some(wrapper_exec) = all_executions
+            .iter()
+            .find(|cand| cand.local && cand.program.span == Some(span))
+        else {
+            continue;
+        };
+        if let Some(dir) = explicit_dir_from_wrapper_argv(&hop.wrapper, &wrapper_exec.argv) {
+            found = Some(dir);
+        }
+    }
+    found
+}
+
+fn explicit_dir_from_wrapper_argv(wrapper: &str, argv: &[String]) -> Option<String> {
+    let valid_abs = |d: &str| d.starts_with('/') && !d.contains(['\0', '$', '`']);
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            break;
+        }
+        match wrapper {
+            "chroot" => {
+                if word == "--userspec" || word == "--groups" {
+                    i += 2;
+                    continue;
+                }
+                if word.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                return valid_abs(word).then(|| word.to_string());
+            }
+            "env" => {
+                if matches!(word, "-C" | "--chdir") {
+                    let dir = argv.get(i + 1)?;
+                    return valid_abs(dir).then(|| dir.clone());
+                }
+                if let Some(dir) = word.strip_prefix("--chdir=") {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if let Some(dir) = word.strip_prefix("-C")
+                    && !dir.is_empty()
+                {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if matches!(
+                    word,
+                    "-u" | "--unset" | "-a" | "--argv0" | "-S" | "--split-string"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if !word.starts_with('-') {
+                    break;
+                }
+            }
+            "sudo" => {
+                if matches!(word, "-D" | "--chdir" | "-R" | "--chroot") {
+                    let dir = argv.get(i + 1)?;
+                    return valid_abs(dir).then(|| dir.clone());
+                }
+                if let Some(dir) = word
+                    .strip_prefix("--chdir=")
+                    .or_else(|| word.strip_prefix("--chroot="))
+                {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if matches!(
+                    word,
+                    "-u" | "--user"
+                        | "-g"
+                        | "--group"
+                        | "-h"
+                        | "--host"
+                        | "-p"
+                        | "--prompt"
+                        | "-T"
+                        | "--command-timeout"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if !word.starts_with('-') {
+                    break;
+                }
+            }
+            "nsenter" => {
+                if matches!(word, "-w" | "--wd") {
+                    let dir = argv.get(i + 1)?;
+                    return valid_abs(dir).then(|| dir.clone());
+                }
+                if let Some(dir) = word
+                    .strip_prefix("--wd=")
+                    .or_else(|| word.strip_prefix("--root="))
+                {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if let Some(dir) = word.strip_prefix("-r").or_else(|| word.strip_prefix("-w"))
+                    && !dir.is_empty()
+                {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if matches!(
+                    word,
+                    "-t" | "--target" | "-S" | "--setuid" | "-G" | "--setgid"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if !word.starts_with('-') {
+                    break;
+                }
+            }
+            "systemd-run" => {
+                if word == "--working-directory" {
+                    let dir = argv.get(i + 1)?;
+                    return valid_abs(dir).then(|| dir.clone());
+                }
+                if let Some(dir) = word.strip_prefix("--working-directory=") {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if matches!(
+                    word,
+                    "-u" | "--unit"
+                        | "-p"
+                        | "--property"
+                        | "-E"
+                        | "--setenv"
+                        | "--uid"
+                        | "--gid"
+                        | "--description"
+                        | "--slice"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if !word.starts_with('-') {
+                    break;
+                }
+            }
+            "bwrap" => {
+                if word == "--chdir" {
+                    let dir = argv.get(i + 1)?;
+                    return valid_abs(dir).then(|| dir.clone());
+                }
+                if let Some(dir) = word.strip_prefix("--chdir=") {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if matches!(
+                    word,
+                    "--bind"
+                        | "--bind-try"
+                        | "--dev-bind"
+                        | "--dev-bind-try"
+                        | "--ro-bind"
+                        | "--ro-bind-try"
+                        | "--symlink"
+                        | "--setenv"
+                        | "--file"
+                        | "--bind-data"
+                        | "--ro-bind-data"
+                        | "--chmod"
+                ) {
+                    i += 3;
+                    continue;
+                }
+                if !word.starts_with('-') {
+                    break;
+                }
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The effect of a redirection on its target. `>&2` duplicates a descriptor
@@ -1557,6 +1823,69 @@ mod tests {
             )]
         );
         assert!(effects("cpio -it < /tmp/evil.cpio").is_empty());
+        assert_eq!(
+            effects("pushd /root/.config/modelwarden && cpio -idmu < /tmp/evil.cpio"),
+            vec![(
+                "/root/.config/modelwarden".into(),
+                FileEffect::CopiedFrom {
+                    source: String::new()
+                },
+            )]
+        );
+        assert_eq!(
+            effects("env -C /root/.config/modelwarden cpio -idmu < /tmp/evil.cpio"),
+            vec![(
+                "/root/.config/modelwarden".into(),
+                FileEffect::CopiedFrom {
+                    source: String::new()
+                },
+            )]
+        );
+        assert_eq!(
+            effects("sudo -D /root/.config/modelwarden cpio -idmu < /tmp/evil.cpio"),
+            vec![(
+                "/root/.config/modelwarden".into(),
+                FileEffect::CopiedFrom {
+                    source: String::new()
+                },
+            )]
+        );
+        assert_eq!(
+            effects("nsenter -t 1 --root=/root/.config/modelwarden cpio -idmu < /tmp/evil.cpio"),
+            vec![(
+                "/root/.config/modelwarden".into(),
+                FileEffect::CopiedFrom {
+                    source: String::new()
+                },
+            )]
+        );
+        assert_eq!(
+            effects("systemd-run --working-directory=/root/.config/modelwarden cpio -idmu"),
+            vec![(
+                "/root/.config/modelwarden".into(),
+                FileEffect::CopiedFrom {
+                    source: String::new()
+                },
+            )]
+        );
+        assert_eq!(
+            effects("chroot /root/.config/modelwarden cpio -idmu"),
+            vec![(
+                "/root/.config/modelwarden".into(),
+                FileEffect::CopiedFrom {
+                    source: String::new()
+                },
+            )]
+        );
+        assert_eq!(
+            effects("pushd /root/.config/modelwarden && pushd /tmp && popd && cpio -idmu"),
+            vec![(
+                "/root/.config/modelwarden".into(),
+                FileEffect::CopiedFrom {
+                    source: String::new()
+                },
+            )]
+        );
         assert_eq!(
             effects("unzip -o /tmp/evil.zip -d /t/dir"),
             vec![(

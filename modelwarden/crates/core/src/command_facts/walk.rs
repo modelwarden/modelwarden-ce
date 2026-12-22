@@ -65,6 +65,8 @@ pub(crate) fn walk(text: &str) -> Walked {
         cwd: None,
         local_cwd: Some(String::new()),
         assumed_cwd: None,
+        dir_stack: Vec::new(),
+        wrapper_cd_base: None,
         inert_so_far: true,
         content_safe_so_far: true,
         first_content_writer: None,
@@ -178,6 +180,14 @@ struct Walker {
     /// the list a proved `cd X &&` gated). It runs there only if that `cd`
     /// succeeded, so a consumer uses it only through W-02's checks.
     assumed_cwd: Option<String>,
+    /// Directory stack tracked solely for `files_read` resolution across
+    /// `pushd`/`popd` without weakening `cd_base()` proofs.
+    dir_stack: Vec<Option<String>>,
+    /// Explicit absolute directory from an enclosing folder-changing wrapper
+    /// (`env -C`, `sudo -D`, `nsenter -w/--root`, `systemd-run
+    /// --working-directory`, `chroot`, `bwrap --chdir`) used solely for
+    /// `files_read` resolution without weakening `cd_base()` proofs.
+    wrapper_cd_base: Option<String>,
     /// D-10: every part walked so far is inert (no write redirection, only
     /// [`inert_program`]s), so none could have removed, renamed or created
     /// a file. Never restored: once false, it stays false.
@@ -1293,6 +1303,12 @@ impl Walker {
             .find(|hop| matches!(hop.wrapper, "noglob" | "nocorrect" | "-" | "repeat"));
         let foreign = foreign_from.is_some() || interpreter_from.is_some();
         let root = root_from.is_some();
+        let saved_wrapper_cd_base = self.wrapper_cd_base.clone();
+        if let Some(dir) = resolution.hops.iter().enumerate().find_map(|(at, hop)| {
+            explicit_wrapper_dir(hop.wrapper, &words[hop.index + 1..options_end(at, hop)])
+        }) {
+            self.wrapper_cd_base = Some(dir);
+        }
         self.foreign_folder += u32::from(foreign);
         self.foreign_root += u32::from(root);
         for payload in std::iter::once(&resolution.payload).chain(&resolution.more) {
@@ -1830,6 +1846,7 @@ impl Walker {
         }
         self.foreign_folder -= u32::from(foreign);
         self.foreign_root -= u32::from(root);
+        self.wrapper_cd_base = saved_wrapper_cd_base;
         // The hop fix: with no program payload, the folder bookkeeping still
         // reads the modifier word (`- sudoedit x` loses the folder, `noglob
         // trap 'cd X' DEBUG` redefines `cd`). Text a modifier runs gets the
@@ -2465,6 +2482,18 @@ impl Walker {
         }
         // `chdir` is zsh's other name for `cd` (measured the same day).
         if matches!(program.as_str(), "pushd" | "popd" | "builtin" | "chdir") {
+            if program == "pushd" {
+                let target = values
+                    .iter()
+                    .find(|v| {
+                        !v.starts_with('-') && !v.starts_with('+') && derived::literal_path(v)
+                    })
+                    .map(|dir| derived::in_directory(self.cwd.as_deref(), dir));
+                self.dir_stack.push(self.cwd.clone());
+                self.cwd = target;
+            } else if program == "popd" {
+                self.cwd = self.dir_stack.pop().flatten();
+            }
             self.local_cwd = None;
             self.assumed_cwd = None;
             self.folder_may_move = true;
@@ -2510,8 +2539,23 @@ impl Walker {
             .zip(&resolved)
             .map(|(value, path)| path.as_deref().unwrap_or(value))
             .collect();
+        let read_base = self
+            .wrapper_cd_base
+            .as_deref()
+            .or(self.local_cwd.as_deref().filter(|d| !d.is_empty()))
+            .or(self.assumed_cwd.as_deref())
+            .or(self.cwd.as_deref());
         for file in derived::reader_operands(&program, &read_values) {
             self.derived.file_read(file);
+            if !file.starts_with('/')
+                && let Some(base) = read_base
+                && base.starts_with('/')
+            {
+                let resolved = derived::in_directory(Some(base), file);
+                if resolved != file {
+                    self.derived.file_read(&resolved);
+                }
+            }
         }
         if matches!(program.as_str(), "awk" | "gawk" | "mawk" | "nawk") {
             for file in derived::awk_getline_read_paths(&read_values) {
@@ -4204,15 +4248,24 @@ impl PriorWriteTracker {
                         i += 1;
                         continue;
                     }
-                    if !after_sep
-                        && val.starts_with('-')
-                        && !val.starts_with("--")
-                        && val.len() > 2
-                        && val.ends_with('t')
+                    if !after_sep && val.starts_with('-') && !val.starts_with("--") && val.len() > 2
                     {
-                        target_dir = arg_at(i + 1);
-                        i += 2;
-                        continue;
+                        let cluster = &val[1..];
+                        if let Some((pos, _)) = cluster.char_indices().find(|&(_, ch)| ch == 't')
+                            && !cluster[..pos].chars().any(|ch| {
+                                ch == 'S' || (program == "install" && matches!(ch, 'm' | 'o' | 'g'))
+                            })
+                        {
+                            let tail = &cluster[pos + 1..];
+                            if tail.is_empty() {
+                                target_dir = arg_at(i + 1);
+                                i += 2;
+                            } else {
+                                target_dir = Some(tail);
+                                i += 1;
+                            }
+                            continue;
+                        }
                     }
                     if !after_sep
                         && matches!(
@@ -5229,8 +5282,182 @@ pub(crate) fn sets_child_folder(wrapper: &str, options: &[&FactsWord]) -> bool {
         }
         "chroot" | "nsenter" => true,
         "unshare" => short(&['R', 'w']) || long(&["--root", "--wd"]),
+        "bwrap" => long(&["--chdir"]),
         _ => false,
     }
+}
+
+/// Extract an explicit literal absolute working/root directory set by a
+/// folder-changing wrapper's options (solely for `files_read` resolution;
+/// never weakens `cd_base()` proofs).
+fn explicit_wrapper_dir(wrapper: &str, options: &[&FactsWord]) -> Option<String> {
+    let valid_abs =
+        |d: &str| d.starts_with('/') && derived::literal_path(d) && !d.contains(['\0', '$', '`']);
+    let mut i = 0;
+    while i < options.len() {
+        let word = options[i];
+        if !literal(word) {
+            return None;
+        }
+        let val = word.value.as_str();
+        if val == "--" {
+            break;
+        }
+        match wrapper {
+            "chroot" => {
+                if matches!(val, "--userspec" | "--groups") {
+                    i += 2;
+                    continue;
+                }
+                if val.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                return valid_abs(val).then(|| val.to_string());
+            }
+            "env" => {
+                if matches!(val, "-C" | "--chdir") {
+                    let next = options.get(i + 1)?;
+                    return (literal(next) && valid_abs(&next.value)).then(|| next.value.clone());
+                }
+                if let Some(dir) = val.strip_prefix("--chdir=") {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if let Some(dir) = val.strip_prefix("-C")
+                    && !dir.is_empty()
+                {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if matches!(
+                    val,
+                    "-u" | "--unset" | "-a" | "--argv0" | "-S" | "--split-string"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if !val.starts_with('-') {
+                    break;
+                }
+            }
+            "sudo" => {
+                if matches!(val, "-D" | "--chdir" | "-R" | "--chroot") {
+                    let next = options.get(i + 1)?;
+                    return (literal(next) && valid_abs(&next.value)).then(|| next.value.clone());
+                }
+                if let Some(dir) = val
+                    .strip_prefix("--chdir=")
+                    .or_else(|| val.strip_prefix("--chroot="))
+                {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if matches!(
+                    val,
+                    "-u" | "--user"
+                        | "-g"
+                        | "--group"
+                        | "-h"
+                        | "--host"
+                        | "-p"
+                        | "--prompt"
+                        | "-T"
+                        | "--command-timeout"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if !val.starts_with('-') {
+                    break;
+                }
+            }
+            "nsenter" => {
+                if matches!(val, "-w" | "--wd") {
+                    let next = options.get(i + 1)?;
+                    return (literal(next) && valid_abs(&next.value)).then(|| next.value.clone());
+                }
+                if let Some(dir) = val
+                    .strip_prefix("--wd=")
+                    .or_else(|| val.strip_prefix("--root="))
+                {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if let Some(dir) = val.strip_prefix("-r").or_else(|| val.strip_prefix("-w"))
+                    && !dir.is_empty()
+                {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if matches!(
+                    val,
+                    "-t" | "--target" | "-S" | "--setuid" | "-G" | "--setgid"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if !val.starts_with('-') {
+                    break;
+                }
+            }
+            "systemd-run" => {
+                if val == "--working-directory" {
+                    let next = options.get(i + 1)?;
+                    return (literal(next) && valid_abs(&next.value)).then(|| next.value.clone());
+                }
+                if let Some(dir) = val.strip_prefix("--working-directory=") {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if matches!(
+                    val,
+                    "-u" | "--unit"
+                        | "-p"
+                        | "--property"
+                        | "-E"
+                        | "--setenv"
+                        | "--uid"
+                        | "--gid"
+                        | "--description"
+                        | "--slice"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if !val.starts_with('-') {
+                    break;
+                }
+            }
+            "bwrap" => {
+                if val == "--chdir" {
+                    let next = options.get(i + 1)?;
+                    return (literal(next) && valid_abs(&next.value)).then(|| next.value.clone());
+                }
+                if let Some(dir) = val.strip_prefix("--chdir=") {
+                    return valid_abs(dir).then(|| dir.to_string());
+                }
+                if matches!(
+                    val,
+                    "--bind"
+                        | "--bind-try"
+                        | "--dev-bind"
+                        | "--dev-bind-try"
+                        | "--ro-bind"
+                        | "--ro-bind-try"
+                        | "--symlink"
+                        | "--setenv"
+                        | "--file"
+                        | "--bind-data"
+                        | "--ro-bind-data"
+                        | "--chmod"
+                ) {
+                    i += 3;
+                    continue;
+                }
+                if !val.starts_with('-') {
+                    break;
+                }
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    None
 }
 
 /// review #24654: a wrapper that may also change its child's root or mount
@@ -5265,7 +5492,7 @@ fn changes_child_root(wrapper: &str, options: &[&FactsWord]) -> bool {
         })
     };
     match wrapper {
-        "chroot" | "nsenter" => true,
+        "chroot" | "nsenter" | "bwrap" => true,
         "sudo" => short(&['R']) || long(&["--chroot"]),
         "unshare" => short(&['R', 'm']) || long(&["--root", "--mount"]),
         "systemd-run" => words

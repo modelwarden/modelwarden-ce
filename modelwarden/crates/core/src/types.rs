@@ -529,6 +529,10 @@ pub enum EnforcedOutcome {
     /// An allowed view of a built-in item held for approval; the item's own
     /// approval events record the outcome.
     PendingItemApproval,
+    /// An approval hold expired with `expiry_action = allow`, so the call was allowed (`R3-A5`).
+    ExpiredAllowed,
+    /// An approval hold expired with `expiry_action = deny`, so the call was refused (`R3-A5`).
+    ExpiredDenied,
 }
 
 impl EnforcedOutcome {
@@ -540,6 +544,8 @@ impl EnforcedOutcome {
             Self::ItemNotDelivered => "not delivered (item refused or cancelled)",
             Self::AskFoldedBuiltin => "ask → blocked (no approvals for built-in items yet)",
             Self::PendingItemApproval => "held with its item's approval",
+            Self::ExpiredAllowed => "approval expired → allowed (expiry_action=allow)",
+            Self::ExpiredDenied => "approval expired → blocked (expiry_action=deny)",
         }
     }
 
@@ -561,6 +567,12 @@ impl EnforcedOutcome {
             Self::PendingItemApproval => {
                 "This part was allowed, but its built-in item needed approval: it was delivered only if that approval was granted (or an identical retry was pre-approved)."
             }
+            Self::ExpiredAllowed => {
+                "The approval hold expired with expiry_action=allow, so the call was allowed."
+            }
+            Self::ExpiredDenied => {
+                "The approval hold expired with expiry_action=deny, so the call was refused."
+            }
         }
     }
 
@@ -570,8 +582,9 @@ impl EnforcedOutcome {
             Self::BlockedApprovalsOff
             | Self::RemovedUnparsable
             | Self::ItemNotDelivered
-            | Self::AskFoldedBuiltin => true,
-            Self::PendingItemApproval => false,
+            | Self::AskFoldedBuiltin
+            | Self::ExpiredDenied => true,
+            Self::PendingItemApproval | Self::ExpiredAllowed => false,
         }
     }
 }

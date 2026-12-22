@@ -145,10 +145,11 @@ fn is_verified_sentinel_active(enabled: bool, path: &std::path::Path) -> bool {
     if !enabled || path.as_os_str().is_empty() {
         return false;
     }
-    matches!(
-        crate::sensitive_file::is_verified_sentinel_file(path),
-        Ok(true)
-    )
+    match crate::sensitive_file::is_verified_sentinel_file(path) {
+        Ok(active) => active,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 impl KillSwitchState {
@@ -623,5 +624,16 @@ mod tests {
             state.is_active_blocking(),
             "is_active_blocking must read the atomic mirror and never fail open on contention"
         );
+    }
+
+    #[test]
+    fn sentinel_verification_error_fails_closed() {
+        let config = KillSwitchConfig {
+            enabled: true,
+            sentinel_path: "/tmp/../invalid.kill".to_string(),
+            ..KillSwitchConfig::default()
+        };
+        let state = KillSwitchState::new(&config);
+        assert!(state.is_active_blocking());
     }
 }

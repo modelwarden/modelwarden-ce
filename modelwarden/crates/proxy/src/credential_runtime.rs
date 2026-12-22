@@ -155,16 +155,34 @@ pub(crate) fn mirror_into_running(
 /// The owner's move, named in every pin alert.
 pub(crate) const MOVE_PIN_HINT: &str = "To move it, run `mw-proxy --move-discovery-pin <absolute path of client.json> --config <this configuration>` in your own terminal, then restart the proxy.";
 
+/// Format only the immediate parent directory name and basename so full
+/// filesystem paths (which may include usernames or home directories) never
+/// enter `ErrorStore`.
+fn redacted_path_label(path: &std::path::Path) -> String {
+    let file = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<unknown>".to_string());
+    let parent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|name| name.to_string_lossy().into_owned());
+    match parent {
+        Some(dir) if !dir.is_empty() => format!("{dir}/{file}"),
+        _ => file,
+    }
+}
+
 /// The alert for a configured discovery path that differs from the pin,
-/// naming both (the paths are the install's own folders, not secrets).
+/// naming only parent-dir/basename labels (never full paths with usernames).
 pub(crate) fn discovery_path_ignored_message(
     configured: &std::path::Path,
     pinned: &std::path::Path,
 ) -> String {
     format!(
         "The configuration names {} as the client discovery file, but the discovery folder is pinned at {}; the configured value was ignored. If you did not change it, restore the configuration. {MOVE_PIN_HINT}",
-        configured.display(),
-        pinned.display()
+        redacted_path_label(configured),
+        redacted_path_label(pinned)
     )
 }
 
@@ -192,7 +210,7 @@ pub(crate) fn report_discovery_pin(
             ErrorSeverity::Warning,
             format!(
                 "The client discovery file is now pinned at {}; the plugins' owner-mode folder is beside it. If you did not choose this folder, move the pin before relying on owner modes. {MOVE_PIN_HINT}",
-                pinned.display()
+                redacted_path_label(pinned)
             ),
         ),
         PinOutcome::IgnoredInConfig => (
@@ -203,7 +221,7 @@ pub(crate) fn report_discovery_pin(
             ErrorSeverity::Error,
             format!(
                 "The pinned client discovery path could not be read or written, so {} (beside the configuration) is used. Repair the pin file beside the configuration. {MOVE_PIN_HINT}",
-                pinned.display()
+                redacted_path_label(pinned)
             ),
         ),
     };
@@ -472,5 +490,26 @@ mod tests {
                 "startup fingerprint `{fp}` must not be mangled by ErrorStore redaction; got {stored:?}"
             );
         }
+    }
+
+    #[test]
+    fn discovery_pin_messages_redact_full_filesystem_paths() {
+        let store = Arc::new(Mutex::new(ErrorStore::with_capacity(8)));
+        let configured = std::path::Path::new("/home/alice/.config/modelwarden/client.json");
+        let pinned = std::path::Path::new("/var/lib/alice-private/mw/client.json");
+        let default = std::path::Path::new("/etc/modelwarden/client.json");
+
+        report_discovery_pin(
+            &store,
+            mw_core::discovery_pin::PinOutcome::IgnoredInConfig,
+            pinned,
+            configured,
+            default,
+        );
+        let msg = store.lock().unwrap().all(0, 8)[0].message.clone();
+        assert!(!msg.contains("/home/alice"), "{msg}");
+        assert!(!msg.contains("alice-private"), "{msg}");
+        assert!(msg.contains("modelwarden/client.json"), "{msg}");
+        assert!(msg.contains("mw/client.json"), "{msg}");
     }
 }

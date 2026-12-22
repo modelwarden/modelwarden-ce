@@ -83,6 +83,25 @@ impl Serialize for PricingConfig {
     }
 }
 
+fn validate_cache_rates(prefix: &str, price: &ModelPrice, errors: &mut Vec<String>) {
+    let Some(cache) = price.cache else {
+        return;
+    };
+    for (field, rate) in [
+        ("read_per_1k_tokens", cache.read_per_1k_tokens),
+        ("write_per_1k_tokens", cache.write_per_1k_tokens),
+        ("write_1h_per_1k_tokens", cache.write_1h_per_1k_tokens),
+    ] {
+        if let Some(value) = rate
+            && (!value.is_finite() || value < 0.0)
+        {
+            errors.push(format!(
+                "{prefix}.cache.{field} is negative or non-finite: {value}"
+            ));
+        }
+    }
+}
+
 impl PricingConfig {
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
@@ -106,6 +125,11 @@ impl PricingConfig {
                     entry.provider, entry.price.output_per_1k_tokens
                 ));
             }
+            validate_cache_rates(
+                &format!("pricing.models[{}]", entry.provider),
+                &entry.price,
+                &mut errors,
+            );
             if entry.price.currency.trim().is_empty() {
                 errors.push(format!(
                     "pricing.models[{}].currency is empty",
@@ -137,6 +161,7 @@ impl PricingConfig {
                     "pricing.default_unknown_model_price.output_per_1k_tokens is negative".into(),
                 );
             }
+            validate_cache_rates("pricing.default_unknown_model_price", default, &mut errors);
             if default.currency.trim().is_empty() {
                 errors.push("pricing.default_unknown_model_price.currency is empty".into());
             }
@@ -369,6 +394,62 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&PricingConfig::default()).unwrap(),
             serde_json::to_string(&parse(json!({})).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn negative_or_non_finite_cache_rates_are_rejected() {
+        let mut parsed = parse(json!({
+            "default_unknown_model_price": {
+                "input_per_1k_tokens": 0.001,
+                "output_per_1k_tokens": 0.002,
+                "currency": "USD",
+                "cache": {"read_per_1k_tokens": 0.0001}
+            },
+            "models": [{
+                "provider": "anthropic",
+                "model": "m",
+                "input_per_1k_tokens": 0.001,
+                "output_per_1k_tokens": 0.002,
+                "currency": "USD",
+                "cache": {"write_per_1k_tokens": -0.01}
+            }]
+        }))
+        .unwrap();
+        let table = parsed.table.as_mut().unwrap();
+        table
+            .default_unknown_model_price
+            .as_mut()
+            .unwrap()
+            .cache
+            .as_mut()
+            .unwrap()
+            .write_1h_per_1k_tokens = Some(f64::NAN);
+        table.models[0]
+            .price
+            .cache
+            .as_mut()
+            .unwrap()
+            .read_per_1k_tokens = Some(f64::INFINITY);
+
+        let errors = parsed.validate().unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("models[anthropic].cache.read_per_1k_tokens")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("models[anthropic].cache.write_per_1k_tokens")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("default_unknown_model_price.cache.write_1h_per_1k_tokens")),
+            "{errors:?}"
         );
     }
 

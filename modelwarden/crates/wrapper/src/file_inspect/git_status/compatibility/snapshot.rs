@@ -71,18 +71,32 @@ fn prepare_sync(
         let value = std::str::from_utf8(&bytes)
             .map_err(|_| unavailable())?
             .trim();
-        let path = value.strip_prefix("gitdir: ").ok_or_else(unavailable)?;
-        checked_directory(&anchor.join(path), blocked)?
+        let raw_path = value.strip_prefix("gitdir: ").ok_or_else(unavailable)?;
+        let candidate = Path::new(raw_path);
+        if candidate.is_absolute() {
+            return Err(unavailable());
+        }
+        let resolved = checked_directory(&anchor.join(candidate), blocked)?;
+        if !resolved.starts_with(&anchor) {
+            return Err(unavailable());
+        }
+        resolved
     };
     let common = match optional_file(&git_dir.join("commondir"), 4096)? {
-        Some(bytes) => checked_directory(
-            &git_dir.join(
-                std::str::from_utf8(&bytes)
-                    .map_err(|_| unavailable())?
-                    .trim(),
-            ),
-            blocked,
-        )?,
+        Some(bytes) => {
+            let raw_common = std::str::from_utf8(&bytes)
+                .map_err(|_| unavailable())?
+                .trim();
+            let candidate = Path::new(raw_common);
+            if candidate.is_absolute() {
+                return Err(unavailable());
+            }
+            let resolved = checked_directory(&git_dir.join(candidate), blocked)?;
+            if !resolved.starts_with(&anchor) {
+                return Err(unavailable());
+            }
+            resolved
+        }
         None => git_dir.clone(),
     };
     // Config parsing executes no helpers. Only explicitly typed safe keys are
@@ -433,4 +447,40 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), WrapperAccessError> {
     write_protected_file_sync(path, bytes)
         .map_err(|error| error.into_parts().1)
         .map_err(|_| unavailable())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_sync_rejects_absolute_or_escaping_gitdir_and_commondir() {
+        let outer = tempfile::tempdir().unwrap();
+        let outside = outer.path().join("outside-git");
+        let work = outer.path().join("repo");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        fs::write(
+            work.join(".git"),
+            format!("gitdir: {}\n", outside.display()),
+        )
+        .unwrap();
+        assert!(prepare_sync(&work, &[], true).is_err());
+
+        fs::write(work.join(".git"), "gitdir: ../outside-git\n").unwrap();
+        assert!(prepare_sync(&work, &[], true).is_err());
+
+        fs::remove_file(work.join(".git")).unwrap();
+        fs::create_dir_all(work.join(".git")).unwrap();
+        fs::write(
+            work.join(".git/commondir"),
+            format!("{}\n", outside.display()),
+        )
+        .unwrap();
+        assert!(prepare_sync(&work, &[], true).is_err());
+
+        fs::write(work.join(".git/commondir"), "../../outside-git\n").unwrap();
+        assert!(prepare_sync(&work, &[], true).is_err());
+    }
 }

@@ -5681,50 +5681,62 @@ async fn apply_config_candidate_inner(
     let task = tokio::spawn(async move {
         let _guard = write_guard;
         let result = std::panic::AssertUnwindSafe(async move {
-            let (config_write_receipt, adopted_pending_write) = match pending_receipt {
-                Some(receipt) => {
-                    #[cfg(test)]
-                    run_pending_prepublication_test_hook(&config_file_path);
-                    match mw_core::sensitive_file::pending_sensitive_file_write_is_current(
-                        &receipt,
-                    ) {
-                        Ok(true) => (receipt, true),
-                        Ok(false) | Err(_) => {
-                            record_config_write_error(
-                                &apply_state,
-                                "pending_write_changed",
-                                "The pending saved configuration changed before publication."
-                                    .into(),
-                            );
-                            return Err((
-                                StatusCode::CONFLICT,
-                                "pending_write_changed",
-                                vec![
-                                    "The saved configuration changed before it could be published."
+            let (config_write_receipt, adopted_pending_write, fresh_prior_bytes) =
+                match pending_receipt {
+                    Some(receipt) => {
+                        #[cfg(test)]
+                        run_pending_prepublication_test_hook(&config_file_path);
+                        match mw_core::sensitive_file::pending_sensitive_file_write_is_current(
+                            &receipt,
+                        ) {
+                            Ok(true) => (receipt, true, None),
+                            Ok(false) | Err(_) => {
+                                let _ = mw_core::sensitive_file::rollback_pending_config_write(
+                                    &receipt, None,
+                                );
+                                record_config_write_error(
+                                    &apply_state,
+                                    "pending_write_changed",
+                                    "The pending saved configuration changed before publication."
                                         .into(),
-                                ],
-                            ));
+                                );
+                                return Err((
+                                    StatusCode::CONFLICT,
+                                    "pending_write_changed",
+                                    vec![
+                                        "The saved configuration changed before it could be published."
+                                            .into(),
+                                    ],
+                                ));
+                            }
                         }
                     }
-                }
-                None => match mw_core::sensitive_file::write_sensitive_file_async_pending(
-                    &config_file_path,
-                    content.as_bytes(),
-                )
-                .await
-                {
-                    Ok(receipt) => (receipt, false),
-                    Err(_error) => {
-                        record_config_write_error(
-                            &apply_state,
-                            "write_failed",
-                            "The saved configuration could not be written.".into(),
-                        );
-                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "write_failed", vec!["The saved configuration could not be written.".into()],
-                        ));
+                    None => {
+                        let prior_bytes = mw_core::sensitive_file::read_sensitive_file_sync(
+                            &config_file_path,
+                            mw_core::sensitive_file::MAX_TRACKED_CONFIG_BYTES,
+                        )
+                        .ok()
+                        .map(|bytes| bytes.as_slice().to_vec());
+                        match mw_core::sensitive_file::write_sensitive_file_async_pending(
+                            &config_file_path,
+                            content.as_bytes(),
+                        )
+                        .await
+                        {
+                            Ok(receipt) => (receipt, false, Some(prior_bytes)),
+                            Err(_error) => {
+                                record_config_write_error(
+                                    &apply_state,
+                                    "write_failed",
+                                    "The saved configuration could not be written.".into(),
+                                );
+                                return Err((StatusCode::INTERNAL_SERVER_ERROR, "write_failed", vec!["The saved configuration could not be written.".into()],
+                                ));
+                            }
+                        }
                     }
-                },
-            };
+                };
 
             let allocation_publication =
                 match apply_state
@@ -5733,6 +5745,18 @@ async fn apply_config_candidate_inner(
                 {
                     Ok(publication) => publication,
                     Err(_) => {
+                        if let Some(prior_bytes) = &fresh_prior_bytes {
+                            let _ = mw_core::sensitive_file::rollback_pending_config_write(
+                                &config_write_receipt,
+                                prior_bytes.as_deref(),
+                            );
+                        }
+                        record_config_write_error(
+                            &apply_state,
+                            "allocation_apply_failed",
+                            "Allocation settings could not be activated; the saved configuration was rolled back."
+                                .into(),
+                        );
                         return Err((StatusCode::INTERNAL_SERVER_ERROR, "allocation_apply_failed", vec!["The saved configuration could not be activated. Reload before editing again.".into()],
                         ));
                     }
@@ -5804,6 +5828,10 @@ async fn apply_config_candidate_inner(
                     Ok(true)
                 )
             {
+                let _ = mw_core::sensitive_file::rollback_pending_config_write(
+                    &config_write_receipt,
+                    None,
+                );
                 record_config_write_error(
                     &apply_state,
                     "pending_write_changed",

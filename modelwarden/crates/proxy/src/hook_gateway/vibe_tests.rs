@@ -413,11 +413,15 @@ async fn a_vibe_call_the_proxy_path_evaluated_is_still_evaluated_in_full() {
     let fx = fixture(|_| {}).await;
     let session = unique_session();
     let command = format!("echo {MARKER}");
-    note_proxy_evaluation(
+    let policy_gen = dedupe::policy_generation(&*fx.state.config.read().await);
+    note_proxy_evaluation_with_verdict(
+        "pi",
+        policy_gen,
         &session,
         "call_vibe_routed",
         "bash",
         &json!({"command": command}),
+        NotedVerdict::Allow,
     );
     // No dedupe for Vibe: the hook evaluates the call (the marker denies) and
     // records its own audit row.

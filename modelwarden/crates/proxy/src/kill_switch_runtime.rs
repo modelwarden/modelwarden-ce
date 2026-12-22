@@ -70,13 +70,14 @@ fn sentinel_active(config: &KillSwitchConfig) -> bool {
     }
     match mw_core::sensitive_file::is_verified_sentinel_file(Path::new(&config.sentinel_path)) {
         Ok(active) => active,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
             tracing::warn!(
                 path = %config.sentinel_path,
                 error = %error,
-                "ignoring untrusted kill-switch sentinel path"
+                "failing closed on untrusted or unreadable kill-switch sentinel path"
             );
-            false
+            true
         }
     }
 }
@@ -196,5 +197,34 @@ mod tests {
             "the old path remains present as a stale-poll canary"
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn unreadable_or_unsafe_sentinel_path_fails_closed() {
+        let traversal = KillSwitchConfig {
+            enabled: true,
+            sentinel_path: "/tmp/../etc/passwd".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            sentinel_active(&traversal),
+            "parent-traversal sentinel path error must fail closed"
+        );
+
+        let state = Arc::new(KillSwitchState::new(&KillSwitchConfig::default()));
+        let runtime = KillSwitchRuntime::new(state.clone(), traversal.clone());
+        runtime.apply(traversal).await;
+        assert!(state.is_active().await);
+        assert_eq!(
+            state.source_status().await.get(&KillSwitchSource::Sentinel),
+            Some(&true)
+        );
+    }
+
+    #[test]
+    fn missing_sentinel_path_remains_inactive() {
+        let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let missing = temp.path().join("does-not-exist.kill");
+        assert!(!sentinel_active(&config(&missing)));
     }
 }

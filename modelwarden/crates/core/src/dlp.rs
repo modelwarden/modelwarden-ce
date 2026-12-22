@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::dlp::{
     DlpAction, MAX_EXTRA_PATTERNS, MAX_EXTRA_REGEX_DFA_SIZE_LIMIT, MAX_EXTRA_REGEX_SIZE_LIMIT,
 };
-use crate::secret_corpus::{CleanScanView, is_plausible_sk_token, is_redaction_marker};
+use crate::secret_corpus::{is_plausible_sk_token, is_redaction_marker};
 
 // ── H1 top-level exclusion set ─────────────────────────────────────────────
 //
@@ -316,11 +316,15 @@ impl DlpEngine {
         Self { rules, prefilter }
     }
 
-    /// Scan one subject string (normalizing away zero-width invisibles while
-    /// mapping match spans back to exact UTF-8 byte offsets in `subject`).
+    /// Scan one subject string (normalizing away zero-width invisibles, NUL,
+    /// `\x08` backspace, and ANSI CSI/OSC sequences while mapping match spans
+    /// back to exact UTF-8 byte offsets in `subject`).
     pub fn scan(&self, subject: &str) -> Vec<DlpMatch> {
-        let view = CleanScanView::new(subject);
+        let view = crate::redaction::strip_obfuscation_view(subject);
         let clean = view.as_str();
+        let bs_view = subject
+            .contains('\x08')
+            .then(|| crate::redaction::backspace_resolved_view(subject));
         let mut matches = Vec::new();
 
         // Full-block structural PEM detection (BUG-014-08 & BUG-014-04).
@@ -333,6 +337,27 @@ impl DlpEngine {
                     start: orig_start,
                     end: orig_end,
                 });
+            }
+        }
+        if let Some(ref bv) = bs_view
+            && bv.is_modified()
+        {
+            for (start, end) in crate::private_key_block::find_pem_spans(bv.as_str()) {
+                let (orig_start, orig_end) = bv.orig_span(start, end);
+                if orig_start < orig_end
+                    && !matches.iter().any(|m| {
+                        m.start == orig_start
+                            && m.end == orig_end
+                            && m.category == DlpCategory::Secret
+                    })
+                {
+                    matches.push(DlpMatch {
+                        rule_name: "private_key_pem".to_string(),
+                        category: DlpCategory::Secret,
+                        start: orig_start,
+                        end: orig_end,
+                    });
+                }
             }
         }
 
@@ -451,11 +476,15 @@ impl DlpEngine {
             };
 
         // Scan raw text first (preserving zero-width word separators), and when
-        // zero-width characters exist ALSO scan the stripped view so
-        // zero-width-split secrets (`sk\u{200b}-proj-...`) are caught too.
+        // obfuscation characters exist ALSO scan stripped and backspace-resolved views.
         scan_haystack(subject, &|s, e| (s, e));
         if view.is_modified() {
             scan_haystack(clean, &|s, e| view.orig_span(s, e));
+        }
+        if let Some(ref bv) = bs_view
+            && bv.is_modified()
+        {
+            scan_haystack(bv.as_str(), &|s, e| bv.orig_span(s, e));
         }
         matches
     }

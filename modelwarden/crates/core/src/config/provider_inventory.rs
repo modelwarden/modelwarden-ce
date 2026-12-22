@@ -453,6 +453,9 @@ impl ModelWardenConfig {
                 } else {
                     let mut migrated_ref = ProviderConfig::reference(model_id, provider.priority);
                     migrated_ref.enabled = provider.enabled;
+                    migrated_ref.time_schedule = provider.time_schedule.clone();
+                    migrated_ref.thinking = provider.thinking.clone();
+                    migrated_ref.parameter_overrides = provider.parameter_overrides.clone();
                     migrated.push(migrated_ref);
                     report.route_entries_migrated += 1;
                 }
@@ -2028,5 +2031,48 @@ mod judge_chain_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn migration_preserves_time_schedule_thinking_and_parameter_overrides() {
+        let mut cfg = ModelWardenConfig::default_valid();
+        let schedule = crate::config::BindingSchedule {
+            mode: crate::config::BindingScheduleMode::Override,
+            enabled: true,
+            rules: vec![crate::config::ScheduleRule {
+                kind: crate::config::ScheduleRuleKind::Deny,
+                cron_start: "0 0 * * *".into(),
+                cron_end: "0 6 * * *".into(),
+            }],
+        };
+        let mut thinking = crate::config::ThinkingOverride::default();
+        thinking.levels.insert("high".into(), "high".into());
+        let params = crate::config::RouteParameterOverrides {
+            parameters: crate::config::ModelParameters {
+                temperature: Some(0.2),
+                ..crate::config::ModelParameters::default()
+            },
+            ..crate::config::RouteParameterOverrides::default()
+        };
+        let inline = ProviderConfig {
+            name: "mig-p".into(),
+            endpoint: "https://api.example.test/v1".into(),
+            api_key: "sk-test-mig".into(),
+            format: crate::types::ProviderFormat::OpenAI,
+            model: "m1".into(),
+            priority: 2,
+            time_schedule: Some(schedule.clone()),
+            thinking: Some(thinking.clone()),
+            parameter_overrides: Some(params.clone()),
+            ..ProviderConfig::default()
+        };
+        cfg.route.insert("r1".into(), vec![inline]);
+
+        cfg.migrate_legacy_provider_config();
+        let migrated = &cfg.route["r1"][0];
+        assert!(migrated.provider_ref.is_some());
+        assert_eq!(migrated.time_schedule, Some(schedule));
+        assert_eq!(migrated.thinking, Some(thinking));
+        assert_eq!(migrated.parameter_overrides, Some(params));
     }
 }

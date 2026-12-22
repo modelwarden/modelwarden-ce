@@ -34,6 +34,7 @@ use mw_core::credentials::{SecretReference, SecretValue, resolve_secret_referenc
 use mw_core::provider_credentials::without_one_line_break;
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Semaphore;
@@ -630,7 +631,9 @@ impl PooledWorker {
 }
 
 struct HookWorkerPool {
+    config_fingerprint: String,
     fingerprint: String,
+    generation: u64,
     idle: VecDeque<PooledWorker>,
 }
 
@@ -719,10 +722,12 @@ impl ExtensionTransportRuntime {
         {
             let mut reg = self.stdio_pools.lock().unwrap_or_else(|e| e.into_inner());
             reg.generation = reg.generation.saturating_add(1);
+            let current_gen = reg.generation;
             reg.pools.retain(|key, pool| {
-                active_fingerprints
-                    .get(key)
-                    .is_some_and(|fp| !fp.is_empty() && *fp == pool.fingerprint)
+                pool.generation == current_gen
+                    && active_fingerprints
+                        .get(key)
+                        .is_some_and(|fp| !fp.is_empty() && *fp == pool.config_fingerprint)
             });
             reg.active_fingerprints = Some(active_fingerprints.clone());
         }
@@ -877,9 +882,22 @@ impl ExtensionTransportRuntime {
                     max_concurrency: _,
                     max_requests,
                 } => {
-                    let env = self
+                    let env = match self
                         .build_child_env_with_refs(env_allowlist, env_refs)
-                        .await?;
+                        .await
+                    {
+                        Ok(env) => env,
+                        Err(err) => {
+                            if !hook_key.is_empty() {
+                                self.stdio_pools
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .pools
+                                    .remove(hook_key);
+                            }
+                            return Err(err);
+                        }
+                    };
                     match worker_mode {
                         StdioWorkerMode::PerCall => {
                             let raw_response = invoke_stdio_per_call(
@@ -893,11 +911,11 @@ impl ExtensionTransportRuntime {
                             parse_json_rpc_response(&raw_response, &id)
                         }
                         StdioWorkerMode::Pooled if !hook_key.is_empty() => {
-                            let fp = stdio_pool_fingerprint(transport);
+                            let config_fp = stdio_pool_fingerprint(transport);
                             let limit = max_requests.unwrap_or(DEFAULT_POOL_MAX_REQUESTS).max(1);
                             self.invoke_stdio_pooled(
                                 hook_key,
-                                &fp,
+                                &config_fp,
                                 command,
                                 args,
                                 &env,
@@ -978,7 +996,7 @@ impl ExtensionTransportRuntime {
     async fn invoke_stdio_pooled(
         &self,
         hook_key: &str,
-        fingerprint: &str,
+        config_fingerprint: &str,
         command: &str,
         args: &[String],
         env: &BTreeMap<String, String>,
@@ -987,22 +1005,33 @@ impl ExtensionTransportRuntime {
         max_payload_bytes: usize,
         max_requests: u64,
     ) -> Result<Value, TransportError> {
-        let (start_gen, existing) = {
+        let (start_gen, fingerprint, existing) = {
             let mut reg = self.stdio_pools.lock().unwrap_or_else(|e| e.into_inner());
             let generation = reg.generation;
-            let worker = reg
-                .pools
-                .get_mut(hook_key)
-                .filter(|pool| pool.fingerprint == fingerprint)
-                .and_then(|pool| {
+            let fingerprint = stdio_pool_runtime_fingerprint(config_fingerprint, env, generation);
+            let worker = match reg.pools.get_mut(hook_key) {
+                Some(pool)
+                    if pool.generation == generation
+                        && pool.config_fingerprint == config_fingerprint
+                        && pool.fingerprint == fingerprint =>
+                {
+                    let mut chosen = None;
                     while let Some(mut worker) = pool.idle.pop_front() {
                         if worker.is_alive() {
-                            return Some(worker);
+                            chosen = Some(worker);
+                            break;
                         }
                     }
+                    chosen
+                }
+                Some(_) => {
+                    // Secret rotated or generation changed: drop old pooled workers immediately.
+                    reg.pools.remove(hook_key);
                     None
-                });
-            (generation, worker)
+                }
+                None => None,
+            };
+            (generation, fingerprint, worker)
         };
 
         let mut worker = match existing {
@@ -1074,17 +1103,21 @@ impl ExtensionTransportRuntime {
                 && reg.active_fingerprints.as_ref().is_none_or(|active| {
                     active
                         .get(hook_key)
-                        .is_some_and(|fp| !fp.is_empty() && fp == fingerprint)
+                        .is_some_and(|fp| !fp.is_empty() && fp == config_fingerprint)
                 });
             if still_current {
                 let pool =
                     reg.pools
                         .entry(hook_key.to_string())
                         .or_insert_with(|| HookWorkerPool {
-                            fingerprint: fingerprint.to_string(),
+                            config_fingerprint: config_fingerprint.to_string(),
+                            fingerprint: fingerprint.clone(),
+                            generation: start_gen,
                             idle: VecDeque::new(),
                         });
-                if pool.fingerprint == fingerprint
+                if pool.generation == start_gen
+                    && pool.config_fingerprint == config_fingerprint
+                    && pool.fingerprint == fingerprint
                     && pool.idle.len() < DEFAULT_HOOK_MAX_CONCURRENCY.max(16)
                 {
                     pool.idle.push_back(worker);
@@ -1116,6 +1149,32 @@ fn stdio_pool_fingerprint(transport: &ExtensionTransport) -> String {
         .unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+fn stdio_pool_runtime_fingerprint(
+    config_fingerprint: &str,
+    resolved_env: &BTreeMap<String, String>,
+    generation: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(config_fingerprint.as_bytes());
+    hasher.update(b"\0gen:");
+    hasher.update(generation.to_le_bytes());
+    for (key, value) in resolved_env {
+        hasher.update(b"\0");
+        hasher.update((key.len() as u64).to_le_bytes());
+        hasher.update(key.as_bytes());
+        hasher.update(b"=");
+        hasher.update((value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 fn spawn_stdio_command(
@@ -1438,8 +1497,9 @@ async fn invoke_http(
     request_bytes: &[u8],
     max_payload_bytes: usize,
 ) -> Result<Vec<u8>, TransportError> {
-    let parsed_url = validate_extension_http_url(url, !headers_refs.is_empty())
+    let mut parsed_url = validate_extension_http_url(url, !headers_refs.is_empty())
         .map_err(TransportError::BlockedTarget)?;
+    parsed_url.set_fragment(None);
     let mut builder = http_client
         .post(parsed_url)
         .header(reqwest::header::CONTENT_TYPE, "application/json");
@@ -1585,4 +1645,48 @@ pub fn parse_json_rpc_response(raw: &[u8], expected_id: &str) -> Result<Value, T
         ));
     };
     Ok(result.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdio_pool_runtime_fingerprint_tracks_env_secret_values_and_generation() {
+        let mut env_a = BTreeMap::new();
+        env_a.insert("API_TOKEN".to_string(), "secret-v1".to_string());
+        let mut env_b = BTreeMap::new();
+        env_b.insert("API_TOKEN".to_string(), "secret-v2".to_string());
+
+        let fp_v1 = stdio_pool_runtime_fingerprint("cfg-1", &env_a, 1);
+        let fp_v2 = stdio_pool_runtime_fingerprint("cfg-1", &env_b, 1);
+        let fp_gen2 = stdio_pool_runtime_fingerprint("cfg-1", &env_a, 2);
+
+        assert_ne!(
+            fp_v1, fp_v2,
+            "rotated secret value must change pool fingerprint"
+        );
+        assert_ne!(
+            fp_v1, fp_gen2,
+            "reload generation must change pool fingerprint"
+        );
+        assert_eq!(fp_v1, stdio_pool_runtime_fingerprint("cfg-1", &env_a, 1));
+    }
+
+    #[tokio::test]
+    async fn invoke_http_rejects_public_cleartext_and_url_credentials() {
+        let client = build_extension_http_client().expect("http client");
+        let cache = SecretRefCache::new();
+        let headers = BTreeMap::new();
+        for bad in [
+            "http://public.example.test/rpc",
+            "https://user:pass@public.example.test/rpc",
+            "https://public.example.test/rpc?token=secret",
+        ] {
+            let err = invoke_http(&client, &cache, bad, &headers, b"{}", 1024)
+                .await
+                .expect_err("must reject insecure extension URL");
+            assert!(matches!(err, TransportError::BlockedTarget(_)));
+        }
+    }
 }

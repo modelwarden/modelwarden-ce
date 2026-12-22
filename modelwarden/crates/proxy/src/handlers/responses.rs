@@ -29,6 +29,10 @@ use crate::response::{
 use crate::server::AppState;
 
 const MAX_WEBSOCKET_RESPONSE_BYTES: usize = 50 * 1024 * 1024;
+/// EC-3: bound inbound WebSocket message and frame sizes to 10 MiB.
+const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
+/// EC-5: bound error messages returned over WebSocket frames.
+const MAX_WEBSOCKET_ERROR_MESSAGE_CHARS: usize = 300;
 
 /// Fixture-owned barrier after event collection, before any socket release.
 #[cfg(any(test, feature = "test-helpers"))]
@@ -130,16 +134,19 @@ pub async fn handle_responses_websocket(
     }
     drop(config);
 
-    websocket.on_upgrade(move |socket| {
-        responses_websocket_loop(
-            socket,
-            state,
-            headers,
-            remote_peer_ip,
-            #[cfg(any(test, feature = "test-helpers"))]
-            release_barrier.map(|extension| extension.0),
-        )
-    })
+    websocket
+        .max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
+        .max_frame_size(MAX_WEBSOCKET_MESSAGE_BYTES)
+        .on_upgrade(move |socket| {
+            responses_websocket_loop(
+                socket,
+                state,
+                headers,
+                remote_peer_ip,
+                #[cfg(any(test, feature = "test-helpers"))]
+                release_barrier.map(|extension| extension.0),
+            )
+        })
 }
 
 async fn responses_websocket_loop(
@@ -608,7 +615,7 @@ fn responses_websocket_events(body: &[u8]) -> Result<Vec<String>, String> {
 }
 
 fn websocket_error_message(body: &[u8]) -> String {
-    serde_json::from_slice::<serde_json::Value>(body)
+    let raw = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|value| {
             value
@@ -617,8 +624,24 @@ fn websocket_error_message(body: &[u8]) -> String {
                 .or_else(|| value.get("error"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
-        })
-        .unwrap_or_else(|| String::from_utf8_lossy(body).trim().to_string())
+        });
+    match raw {
+        Some(message) => {
+            let redacted = mw_core::redaction::redact_text(&message);
+            let cleaned: String = redacted
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(MAX_WEBSOCKET_ERROR_MESSAGE_CHARS)
+                .collect();
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                "upstream request failed".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        None => "upstream request failed".to_string(),
+    }
 }
 
 /// Map a code-bearing proxy policy body (e.g. the request-side DLP 400 with
@@ -675,11 +698,17 @@ async fn send_websocket_error(
     message: &str,
     status: Option<u16>,
 ) -> Result<(), axum::Error> {
+    let scrubbed = mw_core::redaction::redact_text(message);
+    let cleaned: String = scrubbed
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_WEBSOCKET_ERROR_MESSAGE_CHARS)
+        .collect();
     let payload = serde_json::json!({
         "type": "error",
         "error": {
             "type": error_type,
-            "message": message,
+            "message": cleaned.trim(),
             "status": status,
         }
     });
@@ -823,6 +852,9 @@ async fn responses_with_transport(
         }
         let client_stream_requested = request_body_value.as_ref().is_some_and(stream_requested);
         let empty_request = serde_json::Value::Null;
+        if let Err(msg) = crate::response::validate_session_header_strict(&headers) {
+            return super::request_errors::invalid_request_response(WireProtocol::Responses, msg);
+        }
         let mut session_scope = session_scope_from_headers(
             &headers,
             &model,
@@ -869,10 +901,11 @@ async fn responses_with_transport(
             }
         };
         let client_context = crate::extensions::context::client_context_from_headers(&headers);
+        let rate_limit_key = crate::response::rate_limit_bucket_key(&headers, remote_peer_ip);
         let rate_limit_decision =
             state
                 .rate_limiter
-                .check(&session_id, BucketKind::Request, rate_limits);
+                .check(&rate_limit_key, BucketKind::Request, rate_limits);
         if !rate_limit_decision.allowed {
             state.extension_runner.try_enqueue_session_health(
                 crate::extensions::context::SessionHealthEvent {
@@ -2523,5 +2556,19 @@ mod websocket_tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[test]
+    fn ec3_ec5_websocket_bounds_and_error_scrubbing() {
+        assert_eq!(MAX_WEBSOCKET_MESSAGE_BYTES, 10 * 1024 * 1024);
+        let raw_html = b"<html>internal panic sk-ant-api03-secretvalue1234567890</html>";
+        assert_eq!(websocket_error_message(raw_html), "upstream request failed");
+        let long_err = serde_json::json!({
+            "error": {"message": format!("boom\n\t{}", "z".repeat(500))}
+        })
+        .to_string();
+        let scrubbed = websocket_error_message(long_err.as_bytes());
+        assert!(!scrubbed.contains('\n'), "{scrubbed}");
+        assert!(scrubbed.chars().count() <= MAX_WEBSOCKET_ERROR_MESSAGE_CHARS);
     }
 }

@@ -602,9 +602,12 @@ pub(crate) async fn handle_hook_tool_outcome(
         && config.hooks.output_redaction != mw_core::config::HookOutputRedactionMode::Off
         && let Some(raw_val) = parsed.tool_result_raw.as_ref()
     {
-        let payload_len = serde_json::to_vec(raw_val)
-            .map(|b| b.len())
-            .unwrap_or(usize::MAX);
+        let payload_len = match raw_val {
+            serde_json::Value::String(s) => s.len(),
+            other => serde_json::to_vec(other)
+                .map(|b| b.len())
+                .unwrap_or(usize::MAX),
+        };
         if payload_len > MAX_TOOL_RESULT_REDACT_BYTES {
             if config.hooks.output_redaction_fail_policy
                 == mw_core::config::HookOutputRedactionFailPolicy::FailClosed

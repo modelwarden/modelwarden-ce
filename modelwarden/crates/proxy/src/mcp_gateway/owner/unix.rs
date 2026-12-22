@@ -24,6 +24,9 @@ use tokio::{
 const MAX_REQUEST_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CLIENTS: usize = 8;
 const IO_DEADLINE: Duration = Duration::from_secs(2);
+/// R3-M1: fixed-size per-boot random auth token pinning the owner socket
+/// against pathname TOCTOU and same-UID spoofing.
+const OWNER_TOKEN_BYTES: usize = 32;
 
 fn uid() -> u32 {
     // SAFETY: geteuid has no arguments or memory preconditions.
@@ -204,6 +207,9 @@ struct Context {
 }
 
 impl Context {
+    fn token_path(&self) -> PathBuf {
+        self.socket.with_extension("token")
+    }
     fn new(config_path: &Path) -> io::Result<Self> {
         let canonical = fs::canonicalize(config_path)?;
         let metadata = fs::symlink_metadata(&canonical)?;
@@ -233,20 +239,71 @@ impl Context {
         })
     }
 
-    fn check_socket(&self) -> io::Result<()> {
+    fn check_socket(&self) -> io::Result<(u64, u64)> {
         check_directory(&self.runtime)?;
         let metadata = fs::symlink_metadata(&self.socket)?;
         if !metadata.file_type().is_socket() || !private(&metadata) {
             return Err(io::Error::other("unsafe MCP owner socket"));
         }
-        Ok(())
+        Ok((metadata.dev(), metadata.ino()))
     }
+}
+
+fn generate_owner_token() -> [u8; OWNER_TOKEN_BYTES] {
+    let mut token = [0_u8; OWNER_TOKEN_BYTES];
+    token[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    token[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    token
+}
+
+fn write_owner_token(path: &Path, token: &[u8; OWNER_TOKEN_BYTES]) -> io::Result<(u64, u64)> {
+    use std::io::Write;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() && private(&meta) => {
+            fs::remove_file(path)?;
+        }
+        Ok(_) => return Err(io::Error::other("unsafe MCP owner token file")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    file.write_all(token)?;
+    file.sync_all()?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || !private(&meta) {
+        return Err(io::Error::other("unsafe MCP owner token metadata"));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn read_owner_token(path: &Path) -> io::Result<[u8; OWNER_TOKEN_BYTES]> {
+    use std::io::Read;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || !private(&meta) || meta.len() != OWNER_TOKEN_BYTES as u64 {
+        return Err(io::Error::other("unsafe MCP owner token file"));
+    }
+    let mut token = [0_u8; OWNER_TOKEN_BYTES];
+    let mut reader = file;
+    reader.read_exact(&mut token)?;
+    Ok(token)
 }
 
 struct SocketLease {
     _lock: FileLease,
     path: PathBuf,
     identity: (u64, u64),
+    token_path: PathBuf,
+    token_identity: (u64, u64),
+    auth_token: [u8; OWNER_TOKEN_BYTES],
 }
 
 impl Drop for SocketLease {
@@ -257,6 +314,13 @@ impl Drop for SocketLease {
                 && (metadata.dev(), metadata.ino()) == self.identity
         }) {
             let _ = fs::remove_file(&self.path);
+        }
+        if fs::symlink_metadata(&self.token_path).is_ok_and(|metadata| {
+            metadata.file_type().is_file()
+                && private(&metadata)
+                && (metadata.dev(), metadata.ino()) == self.token_identity
+        }) {
+            let _ = fs::remove_file(&self.token_path);
         }
     }
 }
@@ -275,10 +339,16 @@ fn bind(context: &Context) -> io::Result<(UnixListener, SocketLease)> {
     let listener = UnixListener::bind(&context.socket)?;
     fs::set_permissions(&context.socket, fs::Permissions::from_mode(0o600))?;
     let metadata = fs::symlink_metadata(&context.socket)?;
+    let auth_token = generate_owner_token();
+    let token_path = context.token_path();
+    let token_identity = write_owner_token(&token_path, &auth_token)?;
     let lease = SocketLease {
         _lock: lock,
         path: context.socket.clone(),
         identity: (metadata.dev(), metadata.ino()),
+        token_path,
+        token_identity,
+        auth_token,
     };
     Ok((listener, lease))
 }
@@ -360,9 +430,24 @@ async fn write_reply(stream: &mut UnixStream, reply: &OwnerReply) -> io::Result<
     write_frame(stream, &bytes, limit).await
 }
 
-async fn receive(mut stream: UnixStream, context: Arc<Context>, state: AppState) -> io::Result<()> {
+async fn receive(
+    mut stream: UnixStream,
+    context: Arc<Context>,
+    state: AppState,
+    expected_token: [u8; OWNER_TOKEN_BYTES],
+) -> io::Result<()> {
     if stream.peer_cred()?.uid() != uid() {
         return Err(io::Error::other("MCP owner peer rejected"));
+    }
+    let presented_token = tokio::time::timeout(IO_DEADLINE, async {
+        let mut buf = [0_u8; OWNER_TOKEN_BYTES];
+        stream.read_exact(&mut buf).await?;
+        Ok::<_, io::Error>(buf)
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MCP owner token deadline"))??;
+    if !crate::auth::constant_time_eq(&presented_token, &expected_token) {
+        return Err(io::Error::other("MCP owner auth token rejected"));
     }
     let request = tokio::time::timeout(IO_DEADLINE, read_request(&mut stream, &context))
         .await
@@ -448,6 +533,7 @@ pub(super) fn attach(router: axum::Router, state: AppState) -> axum::Router {
             return router;
         }
     };
+    let auth_token = lease.auth_token;
     let context = Arc::new(context);
     let task = tokio::spawn(async move {
         let _lease = lease;
@@ -466,7 +552,7 @@ pub(super) fn attach(router: axum::Router, state: AppState) -> axum::Router {
                         );
                         break;
                     };
-                    clients.spawn(receive(stream, context.clone(), state.clone()));
+                    clients.spawn(receive(stream, context.clone(), state.clone(), auth_token));
                 }
                 _ = clients.join_next(), if !clients.is_empty() => {}
             }
@@ -482,11 +568,17 @@ async fn exchange_inner(
     request: &OwnerRequest,
     contacted: &mut bool,
 ) -> io::Result<OwnerReply> {
-    context.check_socket()?;
+    let sock_id_before = context.check_socket()?;
+    let token = read_owner_token(&context.token_path())?;
     let mut stream = UnixStream::connect(&context.socket).await?;
+    let sock_id_after = context.check_socket()?;
+    if sock_id_before != sock_id_after {
+        return Err(io::Error::other("MCP owner socket changed during connect"));
+    }
     if stream.peer_cred()?.uid() != uid() {
         return Err(io::Error::other("MCP owner receiver rejected"));
     }
+    stream.write_all(&token).await?;
     let bytes = serialize_bounded(request, MAX_REQUEST_BYTES)?;
     write_frame(&mut stream, &bytes, MAX_REQUEST_BYTES).await?;
     // Contact becomes sticky only after peer verification and framed request
@@ -598,12 +690,17 @@ mod tests {
     #[tokio::test]
     async fn exchange_uses_private_context_and_rejects_wrong_reply_identity() {
         let (_directory, _config, context) = world();
-        let (listener, _lease) = bind(&context).unwrap();
+        let (listener, lease) = bind(&context).unwrap();
+        let expected_token = lease.auth_token;
         let seen_context = context.id.clone();
         let server_context = context.clone();
         let wrong = uuid::Uuid::new_v4();
         let server = tokio::spawn(async move {
+            let _lease = lease;
             let (mut stream, _) = listener.accept().await.unwrap();
+            let mut tok = [0_u8; OWNER_TOKEN_BYTES];
+            stream.read_exact(&mut tok).await.unwrap();
+            assert_eq!(tok, expected_token);
             let request = read_request(&mut stream, &server_context).await.unwrap();
             assert_eq!(request.context, seen_context);
             write_reply(
@@ -632,11 +729,16 @@ mod tests {
     #[tokio::test]
     async fn exchange_accepts_a_bounded_matching_reply() {
         let (_directory, _config, context) = world();
-        let (listener, _lease) = bind(&context).unwrap();
+        let (listener, lease) = bind(&context).unwrap();
+        let expected_token = lease.auth_token;
         let server_context = context.clone();
         let id = uuid::Uuid::new_v4();
         let server = tokio::spawn(async move {
+            let _lease = lease;
             let (mut stream, _) = listener.accept().await.unwrap();
+            let mut tok = [0_u8; OWNER_TOKEN_BYTES];
+            stream.read_exact(&mut tok).await.unwrap();
+            assert_eq!(tok, expected_token);
             let request = read_request(&mut stream, &server_context).await.unwrap();
             write_reply(
                 &mut stream,
@@ -789,6 +891,7 @@ mod tests {
         fs::write(&path, "{}").unwrap();
         let context = Context::new(&path).unwrap();
         let (listener, lease) = bind(&context).unwrap();
+        let expected_token = lease.auth_token;
         let mut client = super::super::OwnerClient::new(
             &path,
             &mw_core::config::ModelWardenConfig::default_valid(),
@@ -801,6 +904,9 @@ mod tests {
         let server = tokio::spawn(async move {
             let _lease = lease;
             let (mut stream, _) = listener.accept().await.unwrap();
+            let mut tok = [0_u8; OWNER_TOKEN_BYTES];
+            stream.read_exact(&mut tok).await.unwrap();
+            assert_eq!(tok, expected_token);
             let request = read_request(&mut stream, &context).await.unwrap();
             assert_eq!(request.arguments, json!({"command":"echo uncertain-owner"}));
             // Simulate evaluation followed by connection loss: no reply exists.
@@ -912,5 +1018,20 @@ mod tests {
             "expected allowed verdict for 9th client, got {result:?}"
         );
         drop(holders);
+    }
+
+    #[test]
+    fn r3_m1_owner_token_round_trips_with_0600_mode_and_rejects_wrong_size() {
+        let (_directory, _config, context) = world();
+        fs::create_dir_all(&context.runtime).unwrap();
+        fs::set_permissions(&context.runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        let token_path = context.token_path();
+        let token = generate_owner_token();
+        let _id = write_owner_token(&token_path, &token).unwrap();
+        let meta = fs::symlink_metadata(&token_path).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(read_owner_token(&token_path).unwrap(), token);
+        fs::write(&token_path, b"short").unwrap();
+        assert!(read_owner_token(&token_path).is_err());
     }
 }

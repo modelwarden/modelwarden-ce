@@ -51,16 +51,41 @@ pub(crate) const EVALUATED_TTL: Duration = Duration::from_secs(30 * 60);
 /// Most calls remembered; the oldest is dropped first.
 pub(crate) const MAX_EVALUATED: usize = 4096;
 
-/// Bounded ledger of `(session_id, call_id)` pairs the proxy path evaluated,
-/// each with the digest of the evaluated tool name and arguments.
+/// Terminal verdict stored with a noted call (R3-H1).
 ///
-/// Each note carries a sequence number: a queue entry only removes its pair
-/// when it is that pair's newest note, so re-noting a pair (even at the same
+/// Only [`NotedVerdict::Allow`] may replay as HTTP 200 `Verdict::None`.
+/// [`NotedVerdict::Pending`] and [`NotedVerdict::Ask`] fail closed to full
+/// hook evaluation; [`NotedVerdict::Deny`] replays fail-closed as deny.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotedVerdict {
+    Pending,
+    Allow,
+    Deny(String),
+    Ask,
+}
+
+/// Outcome of consulting the dedupe ledger for a hook call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DedupeLookup {
+    SkipAllow,
+    ReplayDeny(String),
+    Miss,
+}
+
+/// Composite dedupe key (R3-H2): `(principal, session_id, call_id, policy_gen)`.
+type DedupeKey = (String, String, String, u64);
+
+/// Bounded ledger of `(principal, session_id, call_id, policy_gen)` tuples the
+/// proxy path evaluated, each with the digest of the evaluated tool name and
+/// arguments plus its terminal verdict.
+///
+/// Each note carries a sequence number: a queue entry only removes its key
+/// when it is that key's newest note, so re-noting a key (even at the same
 /// instant) never drops it early.
 #[derive(Debug, Default)]
 pub(crate) struct EvaluatedCalls {
-    seen: HashMap<(String, String), Noted>,
-    order: VecDeque<((String, String), Instant, u64)>,
+    seen: HashMap<DedupeKey, Noted>,
+    order: VecDeque<(DedupeKey, Instant, u64)>,
     next_seq: u64,
 }
 
@@ -74,6 +99,8 @@ struct Noted {
     /// The tool name the proxy path evaluated: the disarmed form is only
     /// accepted under the same tool (review #12682).
     tool_name: String,
+    /// Terminal verdict recorded after evaluation completes (R3-H1).
+    verdict: NotedVerdict,
 }
 
 /// The exact disarmed shell command (`block::format_disarmed_command`).
@@ -118,6 +145,7 @@ impl EvaluatedCalls {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn note(
         &mut self,
         session_id: &str,
@@ -126,8 +154,37 @@ impl EvaluatedCalls {
         digest: CallDigest,
         now: Instant,
     ) {
+        self.note_scoped(
+            "",
+            0,
+            session_id,
+            call_id,
+            tool_name,
+            digest,
+            NotedVerdict::Allow,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn note_scoped(
+        &mut self,
+        principal: &str,
+        policy_gen: u64,
+        session_id: &str,
+        call_id: &str,
+        tool_name: &str,
+        digest: CallDigest,
+        verdict: NotedVerdict,
+        now: Instant,
+    ) {
         self.purge(now);
-        let key = (session_id.to_string(), call_id.to_string());
+        let key: DedupeKey = (
+            principal.to_string(),
+            session_id.to_string(),
+            call_id.to_string(),
+            policy_gen,
+        );
         while !self.seen.contains_key(&key)
             && self.seen.len() >= MAX_EVALUATED
             && !self.order.is_empty()
@@ -142,10 +199,11 @@ impl EvaluatedCalls {
                 seq,
                 digest,
                 tool_name: tool_name.to_string(),
+                verdict,
             },
         );
         self.order.push_back((key, now, seq));
-        // Re-noted pairs leave stale queue entries behind: bound the queue as well.
+        // Re-noted keys leave stale queue entries behind: bound the queue as well.
         while self.order.len() > MAX_EVALUATED * 2 {
             self.pop_oldest();
         }
@@ -156,11 +214,13 @@ impl EvaluatedCalls {
     pub(crate) fn contains(&mut self, session_id: &str, call_id: &str, now: Instant) -> bool {
         self.purge(now);
         self.seen
-            .contains_key(&(session_id.to_string(), call_id.to_string()))
+            .keys()
+            .any(|(_, s, c, _)| s == session_id && c == call_id)
     }
 
-    /// Consume the pair's note: true only when it was noted with this digest.
-    /// Either way the note is gone, so it never answers a second hook.
+    /// Consume the key's note only when its digest matches (R3-H12).
+    /// A mismatched digest NEVER deletes the stored note.
+    #[cfg(test)]
     pub(crate) fn take_same(
         &mut self,
         session_id: &str,
@@ -168,15 +228,54 @@ impl EvaluatedCalls {
         digest: CallDigest,
         now: Instant,
     ) -> bool {
-        self.purge(now);
-        self.seen
-            .remove(&(session_id.to_string(), call_id.to_string()))
-            .is_some_and(|noted| noted.digest == digest)
+        matches!(
+            self.take_same_scoped("", 0, session_id, call_id, digest, now),
+            DedupeLookup::SkipAllow
+        )
     }
 
-    /// Consume the pair's note for a delivered disarmed call: true only when
-    /// it was noted, unexpired, and the noted tool name equals `tool_name`.
-    /// Either way the note is gone (one hook per note).
+    /// Consume the `(principal, session_id, call_id, policy_gen)` note only
+    /// when the digest matches (R3-H12). Returns the stored verdict action
+    /// (R3-H1): only `Allow` skips, `Deny` replays fail-closed, `Pending`/`Ask`
+    /// force full evaluation.
+    pub(crate) fn take_same_scoped(
+        &mut self,
+        principal: &str,
+        policy_gen: u64,
+        session_id: &str,
+        call_id: &str,
+        digest: CallDigest,
+        now: Instant,
+    ) -> DedupeLookup {
+        self.purge(now);
+        let key: DedupeKey = (
+            principal.to_string(),
+            session_id.to_string(),
+            call_id.to_string(),
+            policy_gen,
+        );
+        // R3-H12: compare digest BEFORE removing the note.
+        let matches_digest = self
+            .seen
+            .get(&key)
+            .is_some_and(|noted| noted.digest == digest);
+        if !matches_digest {
+            return DedupeLookup::Miss;
+        }
+        let Some(noted) = self.seen.remove(&key) else {
+            return DedupeLookup::Miss;
+        };
+        match noted.verdict {
+            NotedVerdict::Allow => DedupeLookup::SkipAllow,
+            NotedVerdict::Deny(reason) => DedupeLookup::ReplayDeny(reason),
+            NotedVerdict::Pending | NotedVerdict::Ask => DedupeLookup::Miss,
+        }
+    }
+
+    /// Consume the note for a delivered disarmed call: true only when it was
+    /// noted, unexpired, and the noted tool name equals `tool_name`.
+    /// R3-H12: compare tool name BEFORE removing the note.
+    #[cfg(test)]
     pub(crate) fn take_disarmed(
         &mut self,
         session_id: &str,
@@ -184,10 +283,33 @@ impl EvaluatedCalls {
         tool_name: &str,
         now: Instant,
     ) -> bool {
+        self.take_disarmed_scoped("", 0, session_id, call_id, tool_name, now)
+    }
+
+    pub(crate) fn take_disarmed_scoped(
+        &mut self,
+        principal: &str,
+        policy_gen: u64,
+        session_id: &str,
+        call_id: &str,
+        tool_name: &str,
+        now: Instant,
+    ) -> bool {
         self.purge(now);
-        self.seen
-            .remove(&(session_id.to_string(), call_id.to_string()))
-            .is_some_and(|noted| noted.tool_name == tool_name)
+        let key: DedupeKey = (
+            principal.to_string(),
+            session_id.to_string(),
+            call_id.to_string(),
+            policy_gen,
+        );
+        let matches_tool = self
+            .seen
+            .get(&key)
+            .is_some_and(|noted| noted.tool_name == tool_name);
+        if !matches_tool {
+            return false;
+        }
+        self.seen.remove(&key).is_some()
     }
 
     #[cfg(test)]
@@ -254,14 +376,69 @@ fn canonical_dedupe_arguments<'a>(
     std::borrow::Cow::Borrowed(arguments)
 }
 
-/// Called by `SafetyPipeline::evaluate_with_context_sinks`, the funnel of every
-/// non-hook evaluation of a tool call (buffered, streaming, bridge). Empty ids
-/// are never noted.
+/// Compute a deterministic policy generation hash for dedupe keying (R3-H2)
+/// so a policy/config change invalidates prior dedupe entries immediately.
+pub(crate) fn policy_generation(config: &mw_core::config::ModelWardenConfig) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update([u8::from(config.enabled)]);
+    hasher.update([u8::from(config.audit_only)]);
+    hasher.update([u8::from(config.heuristics_only)]);
+    if let Ok(bytes) = serde_json::to_vec(&config.approvals.mode) {
+        hasher.update(bytes);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&config.denylist) {
+        hasher.update(bytes);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&config.allowlist) {
+        hasher.update(bytes);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&config.tool_access) {
+        hasher.update(bytes);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&config.danger_tiers) {
+        hasher.update(bytes);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&config.stage_exclusions) {
+        hasher.update(bytes);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&config.heuristic_patterns) {
+        hasher.update(bytes);
+    }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("sha256 >= 8 bytes"))
+}
+
+/// Verdict-less compatibility entry point: records [`NotedVerdict::Pending`]
+/// (NEVER replays as `Verdict::None`, R3-H1). Production callers must use
+/// [`note_proxy_evaluation_with_verdict`] after the terminal verdict is known.
+#[allow(dead_code)]
 pub(crate) fn note_proxy_evaluation(
     session_id: &str,
     call_id: &str,
     tool_name: &str,
     arguments: &Value,
+) {
+    note_proxy_evaluation_with_verdict(
+        "",
+        0,
+        session_id,
+        call_id,
+        tool_name,
+        arguments,
+        NotedVerdict::Pending,
+    );
+}
+
+/// Record a proxy evaluation together with its principal, policy generation,
+/// and terminal verdict (R3-H1, R3-H2).
+pub(crate) fn note_proxy_evaluation_with_verdict(
+    principal: &str,
+    policy_gen: u64,
+    session_id: &str,
+    call_id: &str,
+    tool_name: &str,
+    arguments: &Value,
+    verdict: NotedVerdict,
 ) {
     if session_id.is_empty() || call_id.is_empty() {
         return;
@@ -280,44 +457,89 @@ pub(crate) fn note_proxy_evaluation(
     let normalized_id = normalize_call_id(call_id);
     let canonical_args = canonical_dedupe_arguments(tool_name, arguments);
     let digest = call_digest(tool_name, canonical_args.as_ref());
-    evaluated().note(
+    evaluated().note_scoped(
+        principal,
+        policy_gen,
         session_id,
         &normalized_id,
         tool_name,
         digest,
+        verdict,
         Instant::now(),
     );
 }
 
 /// True when the proxy path already evaluated this pair, whatever the call.
 /// A test probe only: the hook path matches the digest too, with
-/// [`proxy_evaluated_same_call`].
+/// [`proxy_evaluated_same_call_scoped`].
 #[cfg(test)]
 pub(crate) fn proxy_already_evaluated(session_id: &str, call_id: &str) -> bool {
     let normalized_id = normalize_call_id(call_id);
     evaluated().contains(session_id, &normalized_id, Instant::now())
 }
 
-/// True when the proxy path evaluated exactly this call (the pair and the
-/// digest of the name and canonical arguments). Consumes the note either way,
-/// so a mismatch is evaluated and never answers a second hook.
+/// Look up the proxy path's verdict for `(principal, policy_gen, session_id, call_id, digest)`.
+/// R3-H1: only `Allow` skips; `Deny` replays fail-closed; `Pending`/`Ask` force evaluation.
+/// R3-H12: a mismatched digest never deletes the stored note.
+pub(crate) fn proxy_evaluated_same_call_scoped(
+    principal: &str,
+    policy_gen: u64,
+    session_id: &str,
+    call_id: &str,
+    tool_name: &str,
+    arguments: &Value,
+) -> DedupeLookup {
+    let normalized_id = normalize_call_id(call_id);
+    let digest = call_digest(tool_name, arguments);
+    evaluated().take_same_scoped(
+        principal,
+        policy_gen,
+        session_id,
+        &normalized_id,
+        digest,
+        Instant::now(),
+    )
+}
+
+/// True when the proxy path evaluated exactly this call with `Allow` under
+/// default scope (tests only).
+#[cfg(test)]
 pub(crate) fn proxy_evaluated_same_call(
     session_id: &str,
     call_id: &str,
     tool_name: &str,
     arguments: &Value,
 ) -> bool {
-    let normalized_id = normalize_call_id(call_id);
-    let digest = call_digest(tool_name, arguments);
-    evaluated().take_same(session_id, &normalized_id, digest, Instant::now())
+    matches!(
+        proxy_evaluated_same_call_scoped("", 0, session_id, call_id, tool_name, arguments),
+        DedupeLookup::SkipAllow
+    )
 }
 
-/// True when the proxy path noted exactly this `(session, call id, tool)` and
-/// the hook reports the delivered disarmed command under it. Consumes the note
-/// either way, so a mismatch is evaluated and never answers a second hook.
-pub(crate) fn take_disarmed(session_id: &str, call_id: &str, tool_name: &str) -> bool {
+/// True when the proxy path noted exactly this `(principal, policy_gen, session, call id, tool)`
+/// and the hook reports the delivered disarmed command under it.
+/// R3-H12: tool mismatch never deletes the stored note.
+pub(crate) fn take_disarmed_scoped(
+    principal: &str,
+    policy_gen: u64,
+    session_id: &str,
+    call_id: &str,
+    tool_name: &str,
+) -> bool {
     let normalized_id = normalize_call_id(call_id);
-    evaluated().take_disarmed(session_id, &normalized_id, tool_name, Instant::now())
+    evaluated().take_disarmed_scoped(
+        principal,
+        policy_gen,
+        session_id,
+        &normalized_id,
+        tool_name,
+        Instant::now(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn take_disarmed(session_id: &str, call_id: &str, tool_name: &str) -> bool {
+    take_disarmed_scoped("", 0, session_id, call_id, tool_name)
 }
 
 /// Log one skipped hook call (tests also see it in [`skipped_calls`]).
@@ -561,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn take_disarmed_requires_the_noted_tool_and_consumes_either_way() {
+    fn take_disarmed_requires_the_noted_tool_and_preserves_on_mismatch() {
         let now = Instant::now();
         let mut ledger = EvaluatedCalls::default();
         ledger.note("s", "c", "bash", [1; 32], now);
@@ -570,15 +792,89 @@ mod tests {
             "a different shell tool is not the noted call"
         );
         assert!(
-            !ledger.take_disarmed("s", "c", "bash", now),
-            "the mismatch consumed the note"
+            ledger.take_disarmed("s", "c", "bash", now),
+            "R3-H12: a mismatch must NOT delete the stored note"
         );
-
-        ledger.note("s", "d", "bash", [1; 32], now);
-        assert!(ledger.take_disarmed("s", "d", "bash", now));
         assert!(
-            !ledger.take_disarmed("s", "d", "bash", now),
-            "one note answers one hook"
+            !ledger.take_disarmed("s", "c", "bash", now),
+            "one matching note answers one hook"
+        );
+    }
+
+    #[test]
+    fn r3_h1_h2_h12_dedupe_verdict_scope_and_compare_before_delete() {
+        let now = Instant::now();
+        let mut ledger = EvaluatedCalls::default();
+        // R3-H1: Pending and Ask never replay as SkipAllow; Deny replays fail-closed.
+        ledger.note_scoped(
+            "codex",
+            1,
+            "s",
+            "p1",
+            "bash",
+            [1; 32],
+            NotedVerdict::Pending,
+            now,
+        );
+        assert_eq!(
+            ledger.take_same_scoped("codex", 1, "s", "p1", [1; 32], now),
+            DedupeLookup::Miss
+        );
+        ledger.note_scoped(
+            "codex",
+            1,
+            "s",
+            "a1",
+            "bash",
+            [2; 32],
+            NotedVerdict::Ask,
+            now,
+        );
+        assert_eq!(
+            ledger.take_same_scoped("codex", 1, "s", "a1", [2; 32], now),
+            DedupeLookup::Miss
+        );
+        ledger.note_scoped(
+            "codex",
+            1,
+            "s",
+            "d1",
+            "bash",
+            [3; 32],
+            NotedVerdict::Deny("blocked".into()),
+            now,
+        );
+        // R3-H12: wrong digest must NOT delete the Deny note.
+        assert_eq!(
+            ledger.take_same_scoped("codex", 1, "s", "d1", [9; 32], now),
+            DedupeLookup::Miss
+        );
+        assert_eq!(
+            ledger.take_same_scoped("codex", 1, "s", "d1", [3; 32], now),
+            DedupeLookup::ReplayDeny("blocked".into())
+        );
+        // R3-H2: principal and policy generation isolate entries.
+        ledger.note_scoped(
+            "codex",
+            10,
+            "s",
+            "ok1",
+            "bash",
+            [4; 32],
+            NotedVerdict::Allow,
+            now,
+        );
+        assert_eq!(
+            ledger.take_same_scoped("opencode", 10, "s", "ok1", [4; 32], now),
+            DedupeLookup::Miss
+        );
+        assert_eq!(
+            ledger.take_same_scoped("codex", 11, "s", "ok1", [4; 32], now),
+            DedupeLookup::Miss
+        );
+        assert_eq!(
+            ledger.take_same_scoped("codex", 10, "s", "ok1", [4; 32], now),
+            DedupeLookup::SkipAllow
         );
     }
 
@@ -593,7 +889,15 @@ mod tests {
             "multi-hunk patch expands to sub-views"
         );
         for call in &views.calls {
-            note_proxy_evaluation(&session, &call.call_id, &call.name, &call.arguments);
+            note_proxy_evaluation_with_verdict(
+                "",
+                0,
+                &session,
+                &call.call_id,
+                &call.name,
+                &call.arguments,
+                NotedVerdict::Allow,
+            );
         }
         assert!(
             proxy_evaluated_same_call(
@@ -606,7 +910,15 @@ mod tests {
         );
         // Also preserves `take_disarmed` tool_name == "apply_patch".
         for call in &views.calls {
-            note_proxy_evaluation(&session, &call.call_id, &call.name, &call.arguments);
+            note_proxy_evaluation_with_verdict(
+                "",
+                0,
+                &session,
+                &call.call_id,
+                &call.name,
+                &call.arguments,
+                NotedVerdict::Deny("blocked".into()),
+            );
         }
         assert!(
             take_disarmed(&session, call_id, "apply_patch"),
@@ -638,7 +950,15 @@ mod tests {
         );
         assert_eq!(views.calls.len(), 1);
         let call = &views.calls[0];
-        note_proxy_evaluation(&session, &call.call_id, &call.name, &call.arguments);
+        note_proxy_evaluation_with_verdict(
+            "",
+            0,
+            &session,
+            &call.call_id,
+            &call.name,
+            &call.arguments,
+            NotedVerdict::Allow,
+        );
         assert!(
             proxy_evaluated_same_call(
                 &session,

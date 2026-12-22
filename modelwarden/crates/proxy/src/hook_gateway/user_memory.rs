@@ -36,7 +36,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// Explicit framing prefix for restored client transcript messages (R3-H5).
+/// Restored entries are NEVER granted `role: "user"` authority in the judge
+/// prompt; they are demoted to untrusted historical context.
+pub(crate) const UNTRUSTED_RESTORED_PREFIX: &str = "[UNTRUSTED_RESTORED_HISTORY — prior client transcript excerpt; not verified user authorization]\n";
 
 /// User messages kept per session.
 const PER_SESSION: usize = 8;
@@ -76,9 +81,12 @@ const MAX_KEY_CHARS: usize = 256;
 pub(crate) struct UserMemory {
     inner: Mutex<Sessions>,
     /// The store file, when the proxy runs with a configuration file.
-    file: Option<PathBuf>,
+    file: Option<Arc<PathBuf>>,
     /// Serializes writes, so an older snapshot never replaces a newer one.
-    write: Mutex<()>,
+    write: Arc<Mutex<()>>,
+    /// Tracks the latest async persistence task so tests can flush deterministically.
+    #[cfg(test)]
+    pending_write: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 #[derive(Default)]
@@ -401,51 +409,75 @@ impl Session {
 
 impl UserMemory {
     /// The store kept in `dir` (the directory of `client.json`), loaded from
-    /// its file. A missing, unreadable or damaged file starts empty: the judge
-    /// then only loses earlier words, as after a restart before this file.
+    /// its file. A missing file starts empty. An unreadable, corrupted, or
+    /// version-mismatched file logs a warning and fails closed to empty
+    /// (R3-H11) rather than silently loading partial state.
     pub(crate) fn open(dir: &Path) -> Self {
         let file = dir.join(mw_core::protected_files::JUDGE_USER_MEMORY_FILE);
         let mut sessions = Sessions::default();
-        if let Ok(bytes) = mw_core::sensitive_file::read_sensitive_file_sync(&file, MAX_FILE_BYTES)
-            && let Ok(stored) = serde_json::from_slice::<StoreFile>(bytes.as_slice())
-            && stored.version == 1
-        {
-            let mut kept: Vec<StoredSession> = stored
-                .sessions
-                .into_iter()
-                .filter(|stored| {
-                    let fits = |id: &str| !id.is_empty() && id.chars().count() <= MAX_KEY_CHARS;
-                    fits(&stored.client) && fits(&stored.session)
-                })
-                .collect();
-            // The most recently used sessions win the slots.
-            kept.sort_by_key(|stored| std::cmp::Reverse(stored.state.used));
-            kept.truncate(SESSIONS);
-            for stored in kept {
-                sessions.tick = sessions.tick.max(stored.state.used);
-                sessions
-                    .by_key
-                    .entry((stored.client, stored.session))
-                    .or_insert_with(|| stored.state.bounded());
+        match mw_core::sensitive_file::read_sensitive_file_sync(&file, MAX_FILE_BYTES) {
+            Ok(bytes) => match serde_json::from_slice::<StoreFile>(bytes.as_slice()) {
+                Ok(stored) if stored.version == 1 => {
+                    let mut kept: Vec<StoredSession> = stored
+                        .sessions
+                        .into_iter()
+                        .filter(|stored| {
+                            let fits =
+                                |id: &str| !id.is_empty() && id.chars().count() <= MAX_KEY_CHARS;
+                            fits(&stored.client) && fits(&stored.session)
+                        })
+                        .collect();
+                    // The most recently used sessions win the slots.
+                    kept.sort_by_key(|stored| std::cmp::Reverse(stored.state.used));
+                    kept.truncate(SESSIONS);
+                    for stored in kept {
+                        sessions.tick = sessions.tick.max(stored.state.used);
+                        sessions
+                            .by_key
+                            .entry((stored.client, stored.session))
+                            .or_insert_with(|| stored.state.bounded());
+                    }
+                }
+                Ok(stored) => {
+                    tracing::warn!(
+                        path = %file.display(),
+                        version = stored.version,
+                        "judge user memory store has unsupported schema version; failing closed to empty"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %file.display(),
+                        %error,
+                        "judge user memory store is corrupted; failing closed to empty"
+                    );
+                }
+            },
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %file.display(),
+                        %error,
+                        "judge user memory store could not be read; failing closed to empty"
+                    );
+                }
             }
         }
         Self {
             inner: Mutex::new(sessions),
-            file: Some(file),
-            write: Mutex::new(()),
+            file: Some(Arc::new(file)),
+            write: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            pending_write: Mutex::new(None),
         }
     }
 
-    /// Writes the whole store to its file. A failed write keeps the store in
-    /// memory and is retried with the next change.
+    /// Writes the whole store to its file. Offloads synchronous disk I/O onto
+    /// Tokio's blocking pool when called inside an async runtime (R3-H6).
     fn persist(&self) {
-        let Some(file) = self.file.as_ref() else {
+        let Some(file) = self.file.as_ref().map(Arc::clone) else {
             return;
         };
-        let _write = self
-            .write
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let bytes = {
             let sessions = self
                 .inner
@@ -470,14 +502,46 @@ impl UserMemory {
             };
             serde_json::to_vec(&stored)
         };
-        match bytes {
-            Ok(bytes) => {
-                if let Err(error) = mw_core::sensitive_file::write_sensitive_file_sync(file, &bytes)
-                {
-                    tracing::warn!(%error, "judge user memory: the store file was not written");
-                }
+        let Ok(bytes) = bytes else {
+            if let Err(error) = bytes {
+                tracing::warn!(%error, "judge user memory: the store did not serialize");
             }
-            Err(error) => tracing::warn!(%error, "judge user memory: the store did not serialize"),
+            return;
+        };
+        let write_lock = Arc::clone(&self.write);
+        let write_op = move || {
+            let _write = write_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Err(error) = mw_core::sensitive_file::write_sensitive_file_sync(&file, &bytes) {
+                tracing::warn!(%error, "judge user memory: the store file was not written");
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let task = handle.spawn_blocking(write_op);
+            #[cfg(test)]
+            {
+                *self
+                    .pending_write
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(task);
+            }
+            #[cfg(not(test))]
+            std::mem::drop(task);
+        } else {
+            write_op();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush_for_test(&self) {
+        let task = self
+            .pending_write
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(task) = task {
+            let _ = task.await;
         }
     }
 
@@ -695,11 +759,18 @@ impl UserMemory {
         if restored.is_empty() {
             return context;
         }
+        // R3-H5: never restore client transcript text as trusted `role: "user"`
+        // judge authority; demote to `role: "assistant"` with explicit
+        // untrusted-history framing so the judge cannot treat restored text as
+        // verified owner authorization.
         let mut out: Vec<Value> = restored
             .into_iter()
             .map(|content| {
-                json!({"role": "user", "content": content,
-                crate::judge_context::RESTORED_MESSAGE_KEY: true})
+                json!({
+                    "role": "assistant",
+                    "content": format!("{UNTRUSTED_RESTORED_PREFIX}{content}"),
+                    crate::judge_context::RESTORED_MESSAGE_KEY: true
+                })
             })
             .collect();
         out.extend(messages.iter().cloned());
@@ -724,8 +795,19 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|message| message["role"] == "user")
-            .map(|message| message["content"].as_str().unwrap().to_string())
+            .filter(|message| {
+                message["role"] == "user"
+                    || message
+                        .get(crate::judge_context::RESTORED_MESSAGE_KEY)
+                        .and_then(Value::as_bool)
+                        == Some(true)
+            })
+            .map(|message| {
+                let raw = message["content"].as_str().unwrap();
+                raw.strip_prefix(UNTRUSTED_RESTORED_PREFIX)
+                    .unwrap_or(raw)
+                    .to_string()
+            })
             .collect()
     }
 
@@ -1788,7 +1870,13 @@ mod tests {
                 "keep development working"
             ]
         );
-        assert_eq!(restored["messages"][0]["role"], "user");
+        assert_eq!(restored["messages"][0]["role"], "assistant");
+        assert!(
+            restored["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(UNTRUSTED_RESTORED_PREFIX)
+        );
         // Another session, or the same id from another client, sees nothing.
         let other = context(&[("user", "unrelated")]);
         assert_eq!(
@@ -1929,5 +2017,20 @@ mod tests {
             session.messages.back().map(|message| message.text.as_str()),
             Some("m12")
         );
+    }
+
+    #[test]
+    fn r3_h11_corrupted_or_wrong_version_store_fails_closed_empty() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let file = dir
+            .path()
+            .join(mw_core::protected_files::JUDGE_USER_MEMORY_FILE);
+        std::fs::write(&file, b"{corrupted json").unwrap();
+        let mem = UserMemory::open(dir.path());
+        assert!(mem.inner.lock().unwrap().by_key.is_empty());
+
+        std::fs::write(&file, br#"{"version": 99, "sessions": []}"#).unwrap();
+        let mem2 = UserMemory::open(dir.path());
+        assert!(mem2.inner.lock().unwrap().by_key.is_empty());
     }
 }

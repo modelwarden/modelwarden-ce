@@ -2555,11 +2555,15 @@ async fn a_call_the_proxy_path_already_evaluated_is_answered_none_without_audit(
     let fx = fixture(|_| {}).await;
     let session = unique_session();
     let command = format!("echo {MARKER}");
-    note_proxy_evaluation(
+    let policy_gen = dedupe::policy_generation(&*fx.state.config.read().await);
+    note_proxy_evaluation_with_verdict(
+        "codex",
+        policy_gen,
         &session,
         "call_seen_by_proxy",
         "exec_command",
         &json!({"cmd": command}),
+        NotedVerdict::Allow,
     );
     // Exactly once: the hook does not evaluate (so it cannot deny) and records nothing.
     let (status, body) = post_json(
@@ -2592,7 +2596,15 @@ async fn a_call_the_proxy_path_already_evaluated_is_answered_none_without_audit(
     .await;
     assert_eq!(body["decision"], "deny");
     // Without an explicit tool_use_id there is nothing to match.
-    note_proxy_evaluation(&session, "unused", "exec_command", &json!({"cmd": command}));
+    note_proxy_evaluation_with_verdict(
+        "codex",
+        policy_gen,
+        &session,
+        "unused",
+        "exec_command",
+        &json!({"cmd": command}),
+        NotedVerdict::Allow,
+    );
     let (_, body) = post_json(&fx.router, codex_bash(&session, &command, None)).await;
     assert_eq!(body["decision"], "deny");
     // Only the Codex hook is deduplicated; other clients are evaluated as before.
@@ -2630,12 +2642,16 @@ async fn an_opencode_call_the_proxy_path_evaluated_is_skipped_once_and_only_unch
     let fx = fixture(|_| {}).await;
     let session = unique_session();
     let command = format!("echo {MARKER}");
+    let policy_gen = dedupe::policy_generation(&*fx.state.config.read().await);
     // The proxy path evaluated the call as the model sent it.
-    note_proxy_evaluation(
+    note_proxy_evaluation_with_verdict(
+        "opencode",
+        policy_gen,
         &session,
         "call_routed",
         "bash",
         &json!({"command": command, "description": "Print"}),
+        NotedVerdict::Allow,
     );
     // The hook reports the same call with its keys in another order: answered
     // none without evaluation (the marker would deny) and without an audit row.
@@ -2659,11 +2675,14 @@ async fn an_opencode_call_the_proxy_path_evaluated_is_skipped_once_and_only_unch
     .await;
     assert_eq!(body["decision"], "deny");
     // An earlier plugin rewrote the arguments: evaluated, never skipped.
-    note_proxy_evaluation(
+    note_proxy_evaluation_with_verdict(
+        "opencode",
+        policy_gen,
         &session,
         "call_rewritten",
         "bash",
         &json!({"command": "echo safe"}),
+        NotedVerdict::Allow,
     );
     let (_, body) = post_json(
         &fx.router,
@@ -2676,7 +2695,8 @@ async fn an_opencode_call_the_proxy_path_evaluated_is_skipped_once_and_only_unch
     )
     .await;
     assert_eq!(body["decision"], "deny");
-    // The mismatch consumed the note: the original arguments are evaluated too.
+    // R3-H12: the mismatch did NOT delete the note, so the matching original
+    // arguments are still skipped once (no extra evaluation or audit row).
     let rows = session_rows(&fx.state, &session);
     let (_, body) = post_json(
         &fx.router,
@@ -2689,13 +2709,16 @@ async fn an_opencode_call_the_proxy_path_evaluated_is_skipped_once_and_only_unch
     )
     .await;
     assert_eq!(body, json!({"decision": "none"}));
-    assert_eq!(session_rows(&fx.state, &session), rows + 1);
+    assert_eq!(session_rows(&fx.state, &session), rows);
     // Another tool name is another call: evaluated and audited.
-    note_proxy_evaluation(
+    note_proxy_evaluation_with_verdict(
+        "opencode",
+        policy_gen,
         &session,
         "call_renamed",
         "bash",
         &json!({"command": command}),
+        NotedVerdict::Allow,
     );
     let rows = session_rows(&fx.state, &session);
     let _ = post_json(
@@ -2710,7 +2733,15 @@ async fn an_opencode_call_the_proxy_path_evaluated_is_skipped_once_and_only_unch
     .await;
     assert_eq!(session_rows(&fx.state, &session), rows + 1);
     // Without an explicit tool_use_id there is nothing to match.
-    note_proxy_evaluation(&session, "unused", "bash", &json!({"command": command}));
+    note_proxy_evaluation_with_verdict(
+        "opencode",
+        policy_gen,
+        &session,
+        "unused",
+        "bash",
+        &json!({"command": command}),
+        NotedVerdict::Allow,
+    );
     let (_, body) = post_json(
         &fx.router,
         opencode_call(&session, "bash", json!({"command": command}), None),
@@ -2718,11 +2749,14 @@ async fn an_opencode_call_the_proxy_path_evaluated_is_skipped_once_and_only_unch
     .await;
     assert_eq!(body["decision"], "deny");
     // Claude Code is never deduplicated, even for a noted pair.
-    note_proxy_evaluation(
+    note_proxy_evaluation_with_verdict(
+        "claude-code",
+        policy_gen,
         &session,
         "call_claude",
         "Bash",
         &json!({"command": command}),
+        NotedVerdict::Allow,
     );
     let (_, body) = post_json(
         &fx.router,
@@ -2730,7 +2764,10 @@ async fn an_opencode_call_the_proxy_path_evaluated_is_skipped_once_and_only_unch
     )
     .await;
     assert_eq!(body["decision"], "deny");
-    assert_eq!(dedupe::skipped_calls(&session), vec!["call_routed"]);
+    assert_eq!(
+        dedupe::skipped_calls(&session),
+        vec!["call_routed", "call_rewritten"]
+    );
 }
 
 /// GW-6: a Codex call is skipped only when the proxy path evaluated exactly
@@ -2744,11 +2781,15 @@ async fn a_codex_call_is_skipped_only_for_the_call_the_proxy_path_evaluated() {
     let command = format!("echo {MARKER}");
     // The proxy path evaluated this call, in the shape `map_codex_tool`
     // produces for the hook's `Bash {command}`.
-    note_proxy_evaluation(
+    let policy_gen = dedupe::policy_generation(&*fx.state.config.read().await);
+    note_proxy_evaluation_with_verdict(
+        "codex",
+        policy_gen,
         &session,
         "call_codex",
         "exec_command",
         &json!({"cmd": command}),
+        NotedVerdict::Allow,
     );
     // The identical call is skipped once: no evaluation (the marker would
     // deny) and no audit row.
@@ -2774,11 +2815,14 @@ async fn a_codex_call_is_skipped_only_for_the_call_the_proxy_path_evaluated() {
 
     // The same call id with other arguments is another call: checked, never
     // skipped, however recently the id was noted.
-    note_proxy_evaluation(
+    note_proxy_evaluation_with_verdict(
+        "codex",
+        policy_gen,
         &session,
         "call_reused_id",
         "exec_command",
         &json!({"cmd": "echo other"}),
+        NotedVerdict::Allow,
     );
     let (_, body) = post_json(
         &fx.router,
@@ -2786,8 +2830,8 @@ async fn a_codex_call_is_skipped_only_for_the_call_the_proxy_path_evaluated() {
     )
     .await;
     assert_eq!(body["decision"], "deny", "{body}");
-    // The mismatch consumed the note, so the call it was noted for is
-    // evaluated too (a second audit row, never an unchecked call).
+    // R3-H12: the mismatch did NOT delete the note, so the matching call is
+    // still skipped once (no extra evaluation or audit row).
     let rows = session_rows(&fx.state, &session);
     let (_, body) = post_json(
         &fx.router,
@@ -2795,16 +2839,19 @@ async fn a_codex_call_is_skipped_only_for_the_call_the_proxy_path_evaluated() {
     )
     .await;
     assert_eq!(body["decision"], "none", "{body}");
-    assert_eq!(session_rows(&fx.state, &session), rows + 1);
+    assert_eq!(session_rows(&fx.state, &session), rows);
 
     // Another tool shape (a patch, not a shell call) under the same id is
     // another call too: it is evaluated and leaves its own audit rows rather
     // than being skipped.
-    note_proxy_evaluation(
+    note_proxy_evaluation_with_verdict(
+        "codex",
+        policy_gen,
         &session,
         "call_shape",
         "exec_command",
         &json!({"cmd": command}),
+        NotedVerdict::Allow,
     );
     let patch = "*** Begin Patch\n*** Add File: notes.txt\n+hi\n*** End Patch\n";
     let rows = session_rows(&fx.state, &session);
@@ -2872,20 +2919,20 @@ fn the_call_digest_matches_opencodes_proxy_and_hook_shapes() {
 }
 
 #[test]
-fn the_ledger_consumes_an_opencode_note_whether_or_not_it_matches() {
+fn the_ledger_preserves_an_opencode_note_on_digest_mismatch_and_consumes_on_match() {
     let start = Instant::now();
     let mut ledger = dedupe::EvaluatedCalls::default();
     ledger.note("s", "a", "bash", [7; 32], start);
     assert!(ledger.take_same("s", "a", [7; 32], start));
     assert!(
         !ledger.take_same("s", "a", [7; 32], start),
-        "a note answers one hook"
+        "a matching note answers one hook"
     );
     ledger.note("s", "b", "bash", [7; 32], start);
     assert!(!ledger.take_same("s", "b", [8; 32], start));
     assert!(
-        !ledger.take_same("s", "b", [7; 32], start),
-        "a mismatch consumes the note"
+        ledger.take_same("s", "b", [7; 32], start),
+        "R3-H12: a digest mismatch must NOT delete the stored note"
     );
     ledger.note("s", "c", "bash", [7; 32], start);
     assert!(!ledger.take_same(
@@ -2967,6 +3014,12 @@ async fn the_buffered_proxy_path_notes_its_evaluations_for_the_hook() {
         let mut pipeline = crate::pipeline::template::request_pipeline_for_test(&fx.state);
         // The buffered entry point, as `response::apply_pipeline` reaches it.
         pipeline.set_upstream_context(&ProviderFormat::OpenAI, "route", "", "", "", None);
+        pipeline.set_client_identity(Some(Arc::new(
+            mw_core::client_identity::ClientIdentity::new(
+                "codex",
+                mw_core::client_identity::IdentitySource::SessionHeader,
+            ),
+        )));
         let config = fx.state.config.read().await.clone();
         let result = pipeline
             .process_response(&Uuid::new_v4().to_string(), &session, parsed, &config)
@@ -2974,8 +3027,76 @@ async fn the_buffered_proxy_path_notes_its_evaluations_for_the_hook() {
         assert_eq!(result.evaluations.len(), 1);
     }
     assert!(dedupe::proxy_already_evaluated(&session, call_id));
-    // The hook for the delivered call answers without a second evaluation or row.
+    // R3-H1: a denied buffered call replays fail-closed as deny without a
+    // second evaluation or audit row (never `decision: "none"`).
     let (status, body) = post_json(&fx.router, codex_bash(&session, &command, Some(call_id))).await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::OK,
+            json!({"decision": "deny", "reason": "mw_hook_test_marker"})
+        )
+    );
+    assert!(
+        hook_events(&fx.state)
+            .iter()
+            .all(|event| event.session_id != session)
+    );
+
+    // An allowed buffered call replays as `decision: "none"` without a second
+    // evaluation or audit row.
+    let allow_session = unique_session();
+    let allow_call_id = "chatcmpl-tool-buffered-dedupe-allow";
+    let allow_cmd = "echo buffered-ok";
+    let allow_parsed = crate::intercept::parse_provider_response(
+        ProviderFormat::OpenAI,
+        json!({
+            "id": "chatcmpl-buffered-allow",
+            "object": "chat.completion",
+            "model": "fixture-model",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": allow_call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "exec_command",
+                            "arguments": json!({"cmd": allow_cmd}).to_string()
+                        }
+                    }]
+                }
+            }]
+        }),
+    );
+    {
+        let mut pipeline = crate::pipeline::template::request_pipeline_for_test(&fx.state);
+        pipeline.set_upstream_context(&ProviderFormat::OpenAI, "route", "", "", "", None);
+        pipeline.set_client_identity(Some(Arc::new(
+            mw_core::client_identity::ClientIdentity::new(
+                "codex",
+                mw_core::client_identity::IdentitySource::SessionHeader,
+            ),
+        )));
+        let config = fx.state.config.read().await.clone();
+        let result = pipeline
+            .process_response(
+                &Uuid::new_v4().to_string(),
+                &allow_session,
+                allow_parsed,
+                &config,
+            )
+            .await;
+        assert_eq!(result.evaluations.len(), 1);
+    }
+    let (status, body) = post_json(
+        &fx.router,
+        codex_bash(&allow_session, allow_cmd, Some(allow_call_id)),
+    )
+    .await;
     assert_eq!(
         (status, body),
         (StatusCode::OK, json!({"decision": "none"}))
@@ -2983,7 +3104,7 @@ async fn the_buffered_proxy_path_notes_its_evaluations_for_the_hook() {
     assert!(
         hook_events(&fx.state)
             .iter()
-            .all(|event| event.session_id != session)
+            .all(|event| event.session_id != allow_session)
     );
 }
 
@@ -3569,11 +3690,15 @@ async fn a_pi_call_the_proxy_path_evaluated_is_skipped_once_and_only_unchanged()
         payload["client"] = json!("pi");
         payload
     };
-    note_proxy_evaluation(
+    let policy_gen = dedupe::policy_generation(&*fx.state.config.read().await);
+    note_proxy_evaluation_with_verdict(
+        "pi",
+        policy_gen,
         &session,
         "call_pi_routed",
         "bash",
         &json!({"command": command}),
+        NotedVerdict::Allow,
     );
     let (_, body) = post_json(
         &fx.router,
@@ -3590,11 +3715,14 @@ async fn a_pi_call_the_proxy_path_evaluated_is_skipped_once_and_only_unchanged()
     .await;
     assert_eq!(body["decision"], "deny");
     // Rewritten arguments are evaluated, never skipped.
-    note_proxy_evaluation(
+    note_proxy_evaluation_with_verdict(
+        "pi",
+        policy_gen,
         &session,
         "call_pi_rewritten",
         "bash",
         &json!({"command": "echo safe"}),
+        NotedVerdict::Allow,
     );
     let (_, body) = post_json(
         &fx.router,
@@ -6812,6 +6940,7 @@ async fn the_production_build_keeps_the_user_memory_beside_client_json() {
         SESSION,
         json!({"messages": [{"role": "user", "content": "mw-h2-production-wiring"}]}),
     );
+    built.state.hook_user_memory.flush_for_test().await;
     let file = dir
         .path()
         .join(mw_core::protected_files::JUDGE_USER_MEMORY_FILE);
@@ -7369,7 +7498,16 @@ async fn codex_non_string_apply_patch_fails_closed_and_routed_argv_shell_dedupes
     assert_eq!(body["decision"], "deny", "{body}");
 
     // Routed argv-array shell already evaluated on the proxy path hits dedupe before forced_deny.
-    note_proxy_evaluation(&session, "call_argv_routed", "shell", &argv_input);
+    let policy_gen = dedupe::policy_generation(&*fx.state.config.read().await);
+    note_proxy_evaluation_with_verdict(
+        "codex",
+        policy_gen,
+        &session,
+        "call_argv_routed",
+        "shell",
+        &argv_input,
+        NotedVerdict::Allow,
+    );
     let (status, body) = post_json(
         &fx.router,
         codex_payload(&session, "shell", argv_input, Some("call_argv_routed")),
@@ -7385,7 +7523,15 @@ async fn codex_non_string_apply_patch_fails_closed_and_routed_argv_shell_dedupes
         "*** Begin Patch\n*** Add File: one.txt\n+a\n*** Add File: two.txt\n+b\n*** End Patch\n";
     let views = crate::builtin_items::codex_patch_views(0, "call_mh_patch", patch);
     for call in &views.calls {
-        note_proxy_evaluation(&session, &call.call_id, &call.name, &call.arguments);
+        note_proxy_evaluation_with_verdict(
+            "codex",
+            policy_gen,
+            &session,
+            &call.call_id,
+            &call.name,
+            &call.arguments,
+            NotedVerdict::Allow,
+        );
     }
     let (status, body) = post_json(
         &fx.router,
@@ -7405,11 +7551,14 @@ async fn codex_non_string_apply_patch_fails_closed_and_routed_argv_shell_dedupes
     // Non-label provider call_id (`functions.bash:0`) matches after deterministic normalization.
     let raw_id = "functions.bash:0";
     let normalized = dedupe::normalize_call_id(raw_id);
-    note_proxy_evaluation(
+    note_proxy_evaluation_with_verdict(
+        "codex",
+        policy_gen,
         &session,
         raw_id,
         "exec_command",
         &json!({"cmd": format!("echo {MARKER}")}),
+        NotedVerdict::Allow,
     );
     let (status, body) = post_json(
         &fx.router,

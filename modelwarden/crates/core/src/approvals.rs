@@ -995,6 +995,9 @@ struct Entry {
     decision_source: Option<DecisionSource>,
     /// Redacted actor attribution for delegated/external decisions.
     decision_attribution: Option<DecisionAttribution>,
+    /// True when `target_paths` extraction hit the 64-path cap and dropped
+    /// additional distinct paths (callbacks with path rules fail closed).
+    target_paths_truncated: bool,
 }
 
 impl Entry {
@@ -1104,6 +1107,8 @@ impl std::fmt::Debug for DeferredConsumption {
 struct Grant {
     grant: PreApprovalGrant,
     generation: u64,
+    /// Policy generation active when this grant was issued (bumped on reload).
+    policy_generation: u64,
     /// The decision that made it (`None` for a direct grant).
     source: Option<DecisionSource>,
     /// Unix seconds after which this grant can no longer be taken. Every
@@ -1114,6 +1119,8 @@ struct Grant {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PersistedGrantsFile {
     version: u32,
+    #[serde(default)]
+    policy_generation: u64,
     grants: Vec<PersistedGrantRow>,
 }
 
@@ -1127,6 +1134,12 @@ struct PersistedGrantRow {
     pending_event_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<DecisionSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy_generation: Option<u64>,
+    #[serde(default)]
+    terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
     expires_at: i64,
 }
 
@@ -1182,6 +1195,10 @@ struct SessionCeilingEntry {
 
 struct RegistryInner {
     entries: HashMap<String, Entry>,
+    /// Bounded tombstones for live entries evicted under capacity pressure so
+    /// their tokens remain visibly terminal instead of silently turning `Missing`.
+    evicted_tombstones: HashMap<String, (TerminalStatus, i64, Uuid, Box<PendingApprovalView>)>,
+    evicted_tombstone_order: VecDeque<String>,
     /// Consume-once pre-approvals keyed `(session_id, call_digest, class)`,
     /// valued with the approved call's tool name. Bounded in size and TTL.
     pre_approvals: HashMap<(String, CallDigest, HoldClass), Grant>,
@@ -1191,6 +1208,9 @@ struct RegistryInner {
     /// Bumped by [`DecisionRegistry::invalidate_authority`]. An entry or grant
     /// from an older generation can never approve or be consumed.
     authority_generation: u64,
+    /// Bumped by [`DecisionRegistry::sweep_reload`]. Starts at 1 so persisted
+    /// grant rows without a generation (None or 0) are rejected fail-closed.
+    policy_generation: u64,
     max_entries: usize,
     max_pre_approvals: usize,
     session_ceilings: HashMap<String, SessionCeilingEntry>,
@@ -1209,9 +1229,12 @@ impl Default for RegistryInner {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            evicted_tombstones: HashMap::new(),
+            evicted_tombstone_order: VecDeque::new(),
             pre_approvals: HashMap::new(),
             deadlines: BTreeSet::new(),
             authority_generation: 0,
+            policy_generation: 1,
             max_entries: DEFAULT_MAX_ENTRIES,
             max_pre_approvals: DEFAULT_MAX_PRE_APPROVALS,
             session_ceilings: HashMap::new(),
@@ -1326,9 +1349,12 @@ impl RegistryInner {
     }
     fn sweep_expired_pre_approvals(&mut self, now: i64) -> bool {
         let current = self.authority_generation;
+        let current_policy = self.policy_generation;
         let before = self.pre_approvals.len();
         self.pre_approvals.retain(|_, grant| {
-            grant.generation == current && grant.expires_at.is_none_or(|exp| now < exp)
+            grant.generation == current
+                && grant.policy_generation == current_policy
+                && grant.expires_at.is_none_or(|exp| now < exp)
         });
         self.pre_approvals.len() != before
     }
@@ -1338,12 +1364,16 @@ impl RegistryInner {
             return Ok(());
         };
         let current = self.authority_generation;
+        let current_policy = self.policy_generation;
         let grants: Vec<PersistedGrantRow> = self
             .pre_approvals
             .iter()
             .filter_map(|((session_id, digest, class), grant)| {
                 let expires_at = grant.expires_at?;
-                if grant.generation != current || now >= expires_at {
+                if grant.generation != current
+                    || grant.policy_generation != current_policy
+                    || now >= expires_at
+                {
                     return None;
                 }
                 Some(PersistedGrantRow {
@@ -1353,19 +1383,58 @@ impl RegistryInner {
                     tool_name: grant.grant.tool_name.clone(),
                     pending_event_id: grant.grant.pending_event_id,
                     source: grant.source,
+                    policy_generation: Some(grant.policy_generation),
+                    terminal: false,
+                    status: Some("active".to_string()),
                     expires_at,
                 })
             })
             .collect();
-        let file = PersistedGrantsFile { version: 1, grants };
+        let file = PersistedGrantsFile {
+            version: 1,
+            policy_generation: current_policy,
+            grants,
+        };
         let bytes = serde_json::to_vec(&file).map_err(io::Error::other)?;
         write_tier1_grants_sync(path, &bytes)
     }
 
+    fn record_evicted_tombstone(
+        &mut self,
+        token: String,
+        status: TerminalStatus,
+        resolved_at: i64,
+        view: PendingApprovalView,
+    ) {
+        let pending_event_id = view.pending_event_id;
+        let compact = PendingApprovalView {
+            args_redacted: Value::Null,
+            judge_reasoning: String::new(),
+            audit_context: Box::new(AuditEvent::default()),
+            ..view
+        };
+        let max_tombstones = self.max_entries.max(1);
+        while self.evicted_tombstones.len() >= max_tombstones {
+            if let Some(old_key) = self.evicted_tombstone_order.pop_front() {
+                self.evicted_tombstones.remove(&old_key);
+            } else {
+                self.evicted_tombstones.clear();
+                break;
+            }
+        }
+        self.evicted_tombstone_order.push_back(token.clone());
+        self.evicted_tombstones.insert(
+            token,
+            (status, resolved_at, pending_event_id, Box::new(compact)),
+        );
+    }
+
     /// Evict oldest entries when at `max_entries` so memory stays strictly
     /// bounded: terminal tombstones first (oldest `resolved_at`), then expired
-    /// live entries, then oldest live queued/held entry (denied cleanly).
-    fn evict_for_capacity(&mut self, now: i64) {
+    /// live entries, then oldest live queued/held entry (denied cleanly with a
+    /// recorded tombstone and audit event returned for emission outside the lock).
+    fn evict_for_capacity(&mut self, now: i64) -> Vec<(PendingApprovalView, TerminalStatus, Uuid)> {
+        let mut evicted_events = Vec::new();
         while self.entries.len() >= self.max_entries {
             if let Some(token) = self
                 .entries
@@ -1392,6 +1461,15 @@ impl RegistryInner {
                     let _ = sender.send(ApprovalResolution::Denied {
                         reason: "approval expired".into(),
                     });
+                    let event_id = entry.view.pending_event_id;
+                    let view = entry.view;
+                    self.record_evicted_tombstone(
+                        token,
+                        TerminalStatus::Expired,
+                        now,
+                        view.clone(),
+                    );
+                    evicted_events.push((view, TerminalStatus::Expired, event_id));
                 }
                 continue;
             }
@@ -1415,8 +1493,13 @@ impl RegistryInner {
                 let _ = sender.send(ApprovalResolution::Denied {
                     reason: "approval registry capacity reached".into(),
                 });
+                let event_id = entry.view.pending_event_id;
+                let view = entry.view;
+                self.record_evicted_tombstone(token, TerminalStatus::Denied, now, view.clone());
+                evicted_events.push((view, TerminalStatus::Denied, event_id));
             }
         }
+        evicted_events
     }
 }
 
@@ -1588,8 +1671,23 @@ impl DecisionRegistry {
         match crate::sensitive_file::read_sensitive_file_sync(&path, 8 * 1024 * 1024) {
             Ok(bytes) => match serde_json::from_slice::<PersistedGrantsFile>(bytes.as_slice()) {
                 Ok(file) if file.version == 1 => {
+                    if file.policy_generation > 0 {
+                        inner.policy_generation =
+                            inner.policy_generation.max(file.policy_generation);
+                    }
+                    let current_policy = inner.policy_generation;
                     for row in file.grants {
-                        if now >= row.expires_at {
+                        // Reject expired, terminal, generation-less, or stale-policy rows fail-closed.
+                        if now >= row.expires_at || row.terminal {
+                            continue;
+                        }
+                        if row.status.as_deref().is_some_and(|s| s != "active") {
+                            continue;
+                        }
+                        let Some(row_policy_gen) = row.policy_generation.filter(|g| *g > 0) else {
+                            continue;
+                        };
+                        if row_policy_gen < current_policy {
                             continue;
                         }
                         if inner.pre_approvals.len() >= max_grants {
@@ -1610,6 +1708,7 @@ impl DecisionRegistry {
                                     pending_event_id: row.pending_event_id,
                                 },
                                 generation,
+                                policy_generation: row_policy_gen,
                                 source: row.source,
                                 expires_at: Some(row.expires_at),
                             },
@@ -2103,7 +2202,7 @@ impl DecisionRegistry {
         class: HoldClass,
         audit_context: AuditEvent,
     ) -> RegisteredApproval {
-        match self.register_inner(request, class, audit_context, FloorTerms::default()) {
+        match self.register_inner(request, class, audit_context, FloorTerms::default(), &[]) {
             Ok(registered) => registered,
             Err(_) => unreachable!("only a floored registration is ever refused"),
         }
@@ -2116,6 +2215,32 @@ impl DecisionRegistry {
     /// Deny, whatever `request.expiry_action` says. Every card keeps the floor
     /// keys an operator surface's approval of it ends. Production code reaches
     /// this only through the proxy's `register_or_refuse_repeat`.
+    /// Non-blocking helper projecting a [`PendingApprovalView`] with operator
+    /// custom `redact_keys` for desktop/peer notification cards.
+    pub fn project_pending_view_with_redact_keys(
+        view: &PendingApprovalView,
+        redact_keys: &[String],
+    ) -> PendingApprovalView {
+        if redact_keys.is_empty() {
+            return view.clone();
+        }
+        let mut projected = view.clone();
+        projected.args_redacted = crate::redaction::redact_json(&view.args_redacted, redact_keys);
+        projected.judge_reasoning =
+            crate::redaction::redact_text_with_keys(&view.judge_reasoning, redact_keys);
+        projected.tool_name = crate::redaction::redact_text_with_keys(&view.tool_name, redact_keys);
+        projected.target_paths = view
+            .target_paths
+            .iter()
+            .map(|p| crate::redaction::redact_text_with_keys(p, redact_keys))
+            .collect();
+        projected.audit_context = Box::new(crate::redaction::redact_audit_event(
+            &view.audit_context,
+            redact_keys,
+        ));
+        projected
+    }
+
     pub fn register_with_floor(
         &self,
         request: RegisterRequest,
@@ -2123,7 +2248,20 @@ impl DecisionRegistry {
         audit_context: AuditEvent,
         terms: FloorTerms,
     ) -> Result<RegisteredApproval, PendingRepeat> {
-        self.register_inner(request, class, audit_context, terms)
+        self.register_inner(request, class, audit_context, terms, &[])
+    }
+
+    /// Variant of [`Self::register_with_floor`] applying operator custom `redact_keys`
+    /// in addition to the default redaction set.
+    pub fn register_with_floor_and_redact_keys(
+        &self,
+        request: RegisterRequest,
+        class: HoldClass,
+        audit_context: AuditEvent,
+        terms: FloorTerms,
+        redact_keys: &[String],
+    ) -> Result<RegisteredApproval, PendingRepeat> {
+        self.register_inner(request, class, audit_context, terms, redact_keys)
     }
 
     fn register_inner(
@@ -2132,6 +2270,7 @@ impl DecisionRegistry {
         class: HoldClass,
         audit_context: AuditEvent,
         terms: FloorTerms,
+        extra_redact_keys: &[String],
     ) -> Result<RegisteredApproval, PendingRepeat> {
         let FloorTerms {
             floored,
@@ -2140,10 +2279,19 @@ impl DecisionRegistry {
         if floored {
             request.expiry_action = crate::config::ExpiryAction::Deny;
         }
-        let mut audit_context = crate::redaction::redact_audit_event(
-            &audit_context,
-            crate::redaction::default_effective_redact_keys(),
-        );
+        let effective_keys: Vec<String> = if extra_redact_keys.is_empty() {
+            crate::redaction::default_effective_redact_keys().to_vec()
+        } else {
+            let mut merged = crate::redaction::default_effective_redact_keys().to_vec();
+            for key in extra_redact_keys {
+                if !key.trim().is_empty() {
+                    merged.push(key.clone());
+                }
+            }
+            merged
+        };
+        let mut audit_context =
+            crate::redaction::redact_audit_event(&audit_context, &effective_keys);
         // These are supplied by the registration/lifecycle itself. Do not keep
         // duplicate argument payloads or inherit another approval's identity.
         audit_context.tool_args_redacted = Value::Null;
@@ -2173,7 +2321,7 @@ impl DecisionRegistry {
                 pending_event_id: twin.view.pending_event_id,
             });
         }
-        inner.evict_for_capacity(now);
+        let evicted_events = inner.evict_for_capacity(now);
         let live_holds = Self::count_live_holds(&inner, class);
         let state = if request.want_hold && live_holds < request.max_concurrent_holds.max(1) {
             PendingState::Held
@@ -2182,10 +2330,12 @@ impl DecisionRegistry {
         };
         // Registration is a projection boundary. Callers should redact before
         // constructing this request, but the registry also applies the
-        // default content rules so an empty custom key list cannot retain
-        // copied credentials in pending memory or audit events.
-        let args_redacted = crate::redaction::redact_json(&request.args_redacted, &[]);
-        let judge_reasoning = crate::redaction::redact_text(&request.judge_reasoning);
+        // default content rules (plus any custom keys) so credentials cannot
+        // persist in pending memory or audit events.
+        let args_redacted =
+            crate::redaction::redact_json(&request.args_redacted, extra_redact_keys);
+        let judge_reasoning =
+            crate::redaction::redact_text_with_keys(&request.judge_reasoning, extra_redact_keys);
         let parent_session_id = audit_context
             .client_context
             .as_ref()
@@ -2221,7 +2371,7 @@ impl DecisionRegistry {
             .filter(|s| !s.is_empty())
             .map(crate::redaction::redact_text);
         let base_cwd = cwd.as_deref().or(project_root.as_deref()).map(Path::new);
-        let target_paths = extract_approval_target_paths(
+        let (target_paths, target_paths_truncated) = extract_approval_target_paths_with_truncation(
             &request.tool_name,
             &audit_context.provider,
             &args_redacted,
@@ -2271,6 +2421,7 @@ impl DecisionRegistry {
                 retry_grant_expires_at: None,
                 decision_source: None,
                 decision_attribution: None,
+                target_paths_truncated,
                 view: view.clone(),
             },
         );
@@ -2283,6 +2434,21 @@ impl DecisionRegistry {
             false
         };
         drop(inner);
+
+        for (evicted_view, evicted_status, evicted_event_id) in evicted_events {
+            self.sink.record(self.decision_event_with_expiry(
+                &evicted_view,
+                evicted_status,
+                evicted_event_id,
+                false,
+            ));
+            let _ = self.lifecycle_tx.send(ApprovalLifecycleEvent::Resolved {
+                view: Box::new(evicted_view),
+                status: evicted_status,
+                decision_source: None,
+                attribution: None,
+            });
+        }
 
         self.sink.record(Self::lifecycle_event(
             &view,
@@ -2473,7 +2639,13 @@ impl DecisionRegistry {
                 clear_floor,
                 ..
             } => {
-                let mut event = self.decision_event(&view, final_status, pending_event_id);
+                let mut event = self.decision_event_with_expiry(
+                    &view,
+                    final_status,
+                    pending_event_id,
+                    final_status == TerminalStatus::Expired
+                        && self.was_expiry_released(&view.token),
+                );
                 // A late decision can discover an expiry or authority sweep
                 // before the TTL wheel runs. Preserve the automatic transition's source.
                 let (emitted_source, emitted_attribution) = if !matches!(
@@ -2578,8 +2750,12 @@ impl DecisionRegistry {
             TerminalStatus::Expired,
             approving,
         ) {
-            self.sink
-                .record(self.decision_event(&view, status, pending_event_id));
+            self.sink.record(self.decision_event_with_expiry(
+                &view,
+                status,
+                pending_event_id,
+                self.was_expiry_released(&view.token),
+            ));
             let _ = self.lifecycle_tx.send(ApprovalLifecycleEvent::Resolved {
                 view,
                 status,
@@ -2632,9 +2808,26 @@ impl DecisionRegistry {
         self.clear_pre_approvals();
     }
 
-    /// Config reload: resolve-as-deny + drain in-flight holds. Queued entries
-    /// stay pending and re-evaluate against the new config (decision 1).
+    /// Config reload: resolve-as-deny + drain in-flight holds, advance
+    /// `policy_generation`, and drop pre-approval grants from older policy
+    /// generations. Queued entries stay pending and re-evaluate against the
+    /// new config (decision 1).
     pub fn sweep_reload(&self) {
+        {
+            let now = self.now();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.policy_generation = inner.policy_generation.saturating_add(1);
+            let had_grants = !inner.pre_approvals.is_empty();
+            inner.pre_approvals.clear();
+            if (had_grants || inner.pending_clear_flush)
+                && let Err(error) = inner.flush_cleared_grants(now)
+            {
+                tracing::error!(
+                    kind = ?error.kind(),
+                    "failed to persist cleared pre-approval grants on reload sweep"
+                );
+            }
+        }
         self.sweep_all(TerminalStatus::SweptReload, "config reload", false);
     }
 
@@ -2773,11 +2966,10 @@ impl DecisionRegistry {
         if bounded_exp <= now {
             return;
         }
-        let generation = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .authority_generation;
+        let (generation, policy_generation) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (inner.authority_generation, inner.policy_generation)
+        };
         self.insert_grant(
             session_id,
             call_digest,
@@ -2788,6 +2980,7 @@ impl DecisionRegistry {
                     pending_event_id: None,
                 },
                 generation,
+                policy_generation,
                 source: None,
                 expires_at: Some(bounded_exp),
             },
@@ -2807,6 +3000,11 @@ impl DecisionRegistry {
         generation: u64,
     ) -> bool {
         let now = self.now();
+        let policy_generation = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .policy_generation;
         self.insert_grant(
             session_id,
             call_digest,
@@ -2814,6 +3012,7 @@ impl DecisionRegistry {
             Grant {
                 grant,
                 generation,
+                policy_generation,
                 source: None,
                 expires_at: Some(now.saturating_add(DEFAULT_DIRECT_GRANT_TTL_SECS)),
             },
@@ -3108,6 +3307,7 @@ impl DecisionRegistry {
         tool_name: &str,
         call_digest: CallDigest,
     ) -> Option<PreApprovalGrant> {
+        let now = self.now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let current = inner.authority_generation;
         let entry = inner.entries.get_mut(token)?;
@@ -3118,6 +3318,10 @@ impl DecisionRegistry {
             || entry.call_digest != call_digest
             || entry.generation != current
             || entry.held_approval_consumed
+            || now >= entry.view.expires_at
+            || entry
+                .resolved_at
+                .is_none_or(|resolved_at| resolved_at >= entry.view.expires_at)
             || !matches!(
                 entry.status,
                 EntryStatus::Terminal(TerminalStatus::Approved)
@@ -3195,8 +3399,45 @@ impl DecisionRegistry {
                     decision_attribution: entry.decision_attribution.clone(),
                 },
             },
-            None => TokenStatus::Missing,
+            None => {
+                if let Some((status, resolved_at, pending_event_id, view)) =
+                    inner.evicted_tombstones.get(token)
+                {
+                    return TokenStatus::Decided {
+                        token: token.to_string(),
+                        status: *status,
+                        attempted: None,
+                        pending_event_id: *pending_event_id,
+                        resolved_at: *resolved_at,
+                        view: view.clone(),
+                        released_on_expiry: false,
+                        retry_grant_issued: false,
+                        retry_grant_expires_at: None,
+                        decision_source: None,
+                        decision_attribution: None,
+                    };
+                }
+                TokenStatus::Missing
+            }
         }
+    }
+
+    /// Returns `true` when `token`'s path extraction dropped distinct paths
+    /// beyond the 64-path cap (callbacks with path rules fail closed).
+    pub fn callback_target_paths_truncated(&self, token: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .entries
+            .get(token)
+            .is_some_and(|entry| entry.target_paths_truncated)
+    }
+
+    fn was_expiry_released(&self, token: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .entries
+            .get(token)
+            .is_some_and(|entry| entry.expiry_released)
     }
 
     /// The most recently decided cards, newest first, at most `limit`, only
@@ -3464,6 +3705,7 @@ impl DecisionRegistry {
                             inner.sweep_expired_pre_approvals(now);
                         }
                         if inner.pre_approvals.len() < inner.max_pre_approvals {
+                            let policy_generation = inner.policy_generation;
                             inner.pre_approvals.insert(
                                 key.clone(),
                                 Grant {
@@ -3472,6 +3714,7 @@ impl DecisionRegistry {
                                         pending_event_id: Some(pending_event_id),
                                     },
                                     generation,
+                                    policy_generation,
                                     source: operator_source,
                                     expires_at: Some(grant_expires_at),
                                 },
@@ -3530,13 +3773,31 @@ impl DecisionRegistry {
         status: TerminalStatus,
         pending_event_id: Uuid,
     ) -> AuditEvent {
-        Self::lifecycle_event(
+        self.decision_event_with_expiry(view, status, pending_event_id, false)
+    }
+
+    fn decision_event_with_expiry(
+        &self,
+        view: &PendingApprovalView,
+        status: TerminalStatus,
+        pending_event_id: Uuid,
+        expiry_allowed: bool,
+    ) -> AuditEvent {
+        let mut event = Self::lifecycle_event(
             view,
             Uuid::new_v4(),
             status.audit_final_action(),
             status.as_str(),
             Some(pending_event_id),
-        )
+        );
+        if status == TerminalStatus::Expired {
+            event.enforced_outcome = Some(if expiry_allowed {
+                crate::types::EnforcedOutcome::ExpiredAllowed
+            } else {
+                crate::types::EnforcedOutcome::ExpiredDenied
+            });
+        }
+        event
     }
 
     fn lifecycle_event(
@@ -3587,15 +3848,35 @@ enum CasOutcome {
 /// convenience wrapper around [`crate::redaction::redact_text`] that collapses
 /// control characters onto a single bounded line.
 fn sanitize_bounded_text(raw: &str, max_chars: usize) -> String {
+    sanitize_bounded_text_with_keys(raw, max_chars, &[])
+}
+
+fn sanitize_bounded_text_with_keys(raw: &str, max_chars: usize, redact_keys: &[String]) -> String {
     let single_line: String = raw
         .chars()
+        .filter(|ch| {
+            !matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+                    | '\u{00AD}'
+            )
+        })
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
     let trimmed = single_line.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let redacted = crate::redaction::redact_text(trimmed);
+    let redacted = if redact_keys.is_empty() {
+        crate::redaction::redact_text(trimmed)
+    } else {
+        crate::redaction::redact_text_with_keys(trimmed, redact_keys)
+    };
     let mut out = String::new();
     for ch in redacted.chars().take(max_chars) {
         out.push(ch);
@@ -3651,12 +3932,23 @@ fn derive_verdict_source(event: &AuditEvent) -> Option<String> {
     None
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn extract_approval_target_paths(
     tool_name: &str,
     provider: &str,
     args: &Value,
     cwd: Option<&Path>,
 ) -> Vec<String> {
+    extract_approval_target_paths_with_truncation(tool_name, provider, args, cwd).0
+}
+
+fn extract_approval_target_paths_with_truncation(
+    tool_name: &str,
+    provider: &str,
+    args: &Value,
+    cwd: Option<&Path>,
+) -> (Vec<String>, bool) {
     let mut pre_resolved_paths: Vec<String> = Vec::new();
     let mut raw_paths: Vec<String> = Vec::new();
     let mut effective_cwd: Option<PathBuf> = cwd.map(Path::to_path_buf);
@@ -3770,13 +4062,16 @@ fn extract_approval_target_paths(
     let base_dir = effective_cwd.as_deref().or(cwd);
     let mut seen = BTreeSet::new();
     let mut resolved = Vec::new();
+    let mut truncated = false;
     for canonical in pre_resolved_paths {
         let redacted = crate::redaction::redact_text(&canonical);
-        if !redacted.is_empty() && seen.insert(redacted.clone()) {
+        if !redacted.is_empty() && !seen.contains(&redacted) {
+            if resolved.len() >= 64 {
+                truncated = true;
+                return (resolved, truncated);
+            }
+            seen.insert(redacted.clone());
             resolved.push(redacted);
-        }
-        if resolved.len() >= 64 {
-            return resolved;
         }
     }
     for raw in raw_paths {
@@ -3790,14 +4085,16 @@ fn extract_approval_target_paths(
         }
         let canonical = resolve_lexical_or_canonical(trimmed, base_dir);
         let redacted = crate::redaction::redact_text(&canonical);
-        if !redacted.is_empty() && seen.insert(redacted.clone()) {
+        if !redacted.is_empty() && !seen.contains(&redacted) {
+            if resolved.len() >= 64 {
+                truncated = true;
+                break;
+            }
+            seen.insert(redacted.clone());
             resolved.push(redacted);
         }
-        if resolved.len() >= 64 {
-            break;
-        }
     }
-    resolved
+    (resolved, truncated)
 }
 
 /// Lexically normalize `.` and `..` components without touching the filesystem.
@@ -6496,5 +6793,220 @@ mod security_wave1c_tests {
         );
         let resolution = registered.receiver.await.expect("receiver resolved");
         assert!(matches!(resolution, ApprovalResolution::Denied { .. }));
+    }
+
+    #[test]
+    fn take_claude_code_held_approval_rejects_expired_entry() {
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1_760_000_000));
+        let clk = std::sync::Arc::clone(&clock);
+        let store = std::sync::Arc::new(InMemorySink {
+            store: std::sync::Arc::new(crate::audit::InMemoryAuditStore::new(16)),
+        });
+        let reg = DecisionRegistry::new(store, Duration::from_secs(60)).with_clock(
+            std::sync::Arc::new(move || clk.load(std::sync::atomic::Ordering::Acquire)),
+        );
+        let held = reg.register_with_class(
+            RegisterRequest {
+                session_id: "sess-cc-exp".into(),
+                trace_id: None,
+                tool_name: "Bash".into(),
+                call_id: "c1".into(),
+                args_redacted: serde_json::json!({"command": "echo hi"}),
+                judge_reasoning: "check".into(),
+                ttl_secs: 60,
+                expiry_action: crate::config::ExpiryAction::Deny,
+                want_hold: true,
+                max_concurrent_holds: 4,
+                call_digest: [5u8; 32],
+            },
+            HoldClass::ClaudeCode,
+            AuditEvent::default(),
+        );
+        assert_eq!(
+            reg.operator_decide(&held.token, OperatorDecision::Approve),
+            DecideOutcome::Resolved(TerminalStatus::Approved)
+        );
+        clock.store(1_760_000_120, std::sync::atomic::Ordering::Release);
+        assert!(
+            reg.take_claude_code_held_approval(&held.token, "sess-cc-exp", "Bash", [5u8; 32])
+                .is_none(),
+            "expired ClaudeCode held approval must not be consumable"
+        );
+    }
+
+    #[test]
+    fn sweep_reload_advances_policy_generation_and_persistence_rejects_legacy_rows() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1_760_000_000));
+        let clk = std::sync::Arc::clone(&clock);
+        let reg = DecisionRegistry::new(
+            std::sync::Arc::new(InMemorySink {
+                store: std::sync::Arc::new(crate::audit::InMemoryAuditStore::new(16)),
+            }),
+            Duration::from_secs(60),
+        )
+        .with_clock(std::sync::Arc::new(move || {
+            clk.load(std::sync::atomic::Ordering::Acquire)
+        }));
+        reg.enable_persistence(dir.path()).unwrap();
+        reg.grant_pre_approval("s1", [8u8; 32]);
+        assert_eq!(reg.pre_approval_count(), 1);
+        reg.sweep_reload();
+        assert_eq!(reg.pre_approval_count(), 0);
+        assert!(!reg.take_pre_approval("s1", [8u8; 32]));
+
+        let grants_path = dir.path().join(APPROVALS_GRANTS_FILE);
+        let bad_file = serde_json::json!({
+            "version": 1,
+            "policy_generation": 2,
+            "grants": [
+                {
+                    "session_id": "genless",
+                    "call_digest_hex": encode_call_digest(&[1u8; 32]),
+                    "class": "shared",
+                    "tool_name": "Bash",
+                    "expires_at": 1_760_000_500
+                },
+                {
+                    "session_id": "term",
+                    "call_digest_hex": encode_call_digest(&[2u8; 32]),
+                    "class": "shared",
+                    "tool_name": "Bash",
+                    "policy_generation": 2,
+                    "terminal": true,
+                    "status": "consumed",
+                    "expires_at": 1_760_000_500
+                },
+                {
+                    "session_id": "stale",
+                    "call_digest_hex": encode_call_digest(&[3u8; 32]),
+                    "class": "shared",
+                    "tool_name": "Bash",
+                    "policy_generation": 1,
+                    "status": "active",
+                    "expires_at": 1_760_000_500
+                }
+            ]
+        });
+        crate::sensitive_file::write_sensitive_file_sync(
+            &grants_path,
+            serde_json::to_vec(&bad_file).unwrap().as_slice(),
+        )
+        .unwrap();
+        let reloaded = DecisionRegistry::new(
+            std::sync::Arc::new(InMemorySink {
+                store: std::sync::Arc::new(crate::audit::InMemoryAuditStore::new(16)),
+            }),
+            Duration::from_secs(60),
+        )
+        .with_clock(std::sync::Arc::new(|| 1_760_000_000));
+        reloaded.enable_persistence(dir.path()).unwrap();
+        assert_eq!(reloaded.pre_approval_count(), 0);
+    }
+
+    #[test]
+    fn expiry_audit_event_distinguishes_allow_vs_deny() {
+        for (action, expected) in [
+            (
+                crate::config::ExpiryAction::Allow,
+                crate::types::EnforcedOutcome::ExpiredAllowed,
+            ),
+            (
+                crate::config::ExpiryAction::Deny,
+                crate::types::EnforcedOutcome::ExpiredDenied,
+            ),
+        ] {
+            let audit = std::sync::Arc::new(crate::audit::InMemoryAuditStore::new(16));
+            let reg = DecisionRegistry::new(
+                std::sync::Arc::new(InMemorySink {
+                    store: audit.clone(),
+                }),
+                Duration::from_secs(60),
+            );
+            let r = reg.register(RegisterRequest {
+                session_id: "sess-exp".into(),
+                trace_id: None,
+                tool_name: "Bash".into(),
+                call_id: "c1".into(),
+                args_redacted: serde_json::json!({"command": "echo hi"}),
+                judge_reasoning: "check".into(),
+                ttl_secs: 60,
+                expiry_action: action,
+                want_hold: true,
+                max_concurrent_holds: 4,
+                call_digest: [9u8; 32],
+            });
+            reg.resolve_expiry(&r.token);
+            let ev = audit
+                .events()
+                .into_iter()
+                .find(|e| e.final_action == "approval_expired")
+                .expect("expired audit event");
+            assert_eq!(ev.enforced_outcome, Some(expected));
+        }
+    }
+
+    #[test]
+    fn capacity_eviction_of_live_hold_records_tombstone_and_emits_audit() {
+        let audit = std::sync::Arc::new(crate::audit::InMemoryAuditStore::new(16));
+        let reg = DecisionRegistry::new(
+            std::sync::Arc::new(InMemorySink {
+                store: audit.clone(),
+            }),
+            Duration::from_secs(60),
+        );
+        reg.inner.lock().unwrap().max_entries = 1;
+        let first = reg.register(RegisterRequest {
+            session_id: "s1".into(),
+            trace_id: None,
+            tool_name: "Bash".into(),
+            call_id: "c1".into(),
+            args_redacted: serde_json::json!({"command": "echo 1"}),
+            judge_reasoning: "check".into(),
+            ttl_secs: 60,
+            expiry_action: crate::config::ExpiryAction::Deny,
+            want_hold: true,
+            max_concurrent_holds: 4,
+            call_digest: [10u8; 32],
+        });
+        let _second = reg.register(RegisterRequest {
+            session_id: "s2".into(),
+            trace_id: None,
+            tool_name: "Bash".into(),
+            call_id: "c2".into(),
+            args_redacted: serde_json::json!({"command": "echo 2"}),
+            judge_reasoning: "check".into(),
+            ttl_secs: 60,
+            expiry_action: crate::config::ExpiryAction::Deny,
+            want_hold: true,
+            max_concurrent_holds: 4,
+            call_digest: [11u8; 32],
+        });
+        assert!(matches!(
+            reg.token_status(&first.token),
+            TokenStatus::Decided {
+                status: TerminalStatus::Denied,
+                ..
+            }
+        ));
+        assert!(audit.events().iter().any(|e| {
+            e.session_id == "s1"
+                && e.call_id.as_deref() == Some("c1")
+                && e.final_action == "approval_denied"
+                && e.approval_token.is_none()
+        }));
+    }
+
+    #[test]
+    fn target_path_extraction_flags_truncation_past_64_paths() {
+        let paths: Vec<String> = (0..70).map(|i| format!("/workspace/f-{i}.txt")).collect();
+        let (resolved, truncated) = extract_approval_target_paths_with_truncation(
+            "read_file",
+            "test",
+            &serde_json::json!({ "paths": paths }),
+            None,
+        );
+        assert_eq!(resolved.len(), 64);
+        assert!(truncated);
     }
 }

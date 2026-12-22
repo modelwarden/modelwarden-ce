@@ -297,19 +297,42 @@ fn acquire_lifetime_lock(path: &Path) -> io::Result<File> {
     #[cfg(not(windows))]
     let file = {
         let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
+        options.read(true).write(true).create(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
-        match options.open(path) {
-            Ok(file) => drop(file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+        // Open/create directly in one syscall to avoid create -> drop -> reopen TOCTOU.
+        let file = options.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(invalid_data("runtime lock path is not a regular file"));
         }
-
-        open_protected_file(path, ProtectedFileAccess::ReadWrite)?.into_file()
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid reads the current process credentials.
+            let effective_uid = unsafe { libc::geteuid() };
+            if meta.uid() != effective_uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "runtime lock file owner does not match current user",
+                ));
+            }
+            if meta.mode() & 0o077 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "runtime lock file permissions must be private (0600)",
+                ));
+            }
+            if meta.nlink() != 1 {
+                return Err(invalid_data("runtime lock file must have a single link"));
+            }
+        }
+        file
     };
     if file.metadata()?.len() != 0 {
         return Err(invalid_data("runtime lock file is not empty"));
