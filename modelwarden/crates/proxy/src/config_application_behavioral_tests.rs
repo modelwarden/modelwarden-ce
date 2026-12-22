@@ -104,7 +104,7 @@ async fn behavioral_free_controls_and_publication_preserve_or_reset_the_correct_
         );
         let mut pipeline = request_pipeline(&state);
         let handle = pipeline.behavioral_handle_for(&effective);
-        if step < 2 {
+        if step == 0 {
             assert!(std::sync::Arc::ptr_eq(
                 &original_handle,
                 handle.as_ref().unwrap()

@@ -89,6 +89,11 @@ pub fn failure_code_for_alert(reason: &str) -> Option<&str> {
     ok.then_some(reason)
 }
 
+fn sanitize_cron_status_reason(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(160).collect();
+    crate::redaction::redact_text(&cleaned)
+}
+
 impl CronMonitorStore {
     pub fn new() -> Self {
         Self::from_config_jobs(&default_cron_jobs())
@@ -218,11 +223,12 @@ impl CronMonitorStore {
     fn problem_at(&self, job_name: &str, now: i64) -> Option<CronJobAlertDetail> {
         let def = self.jobs.get(job_name)?;
         let Some(&last) = self.last_tick.get(job_name) else {
-            // R14-B-7: alert when a job never delivers its first tick within
-            // `expected_cadence_secs + grace_secs` of registration.
+            // R14-B-7 / R52-B1: alert when a job never delivers its first tick within
+            // `expected_cadence_secs + grace_secs` of registration (saturating, >= 0).
             let registered = *self.registered_at.get(job_name)?;
-            let elapsed = now - registered;
-            if elapsed > (def.expected_cadence_secs + def.grace_secs) as i64 {
+            let elapsed = now.saturating_sub(registered).max(0);
+            let deadline_secs = def.expected_cadence_secs.saturating_add(def.grace_secs) as i64;
+            if elapsed > deadline_secs {
                 return Some(CronJobAlertDetail {
                     job_name: job_name.to_string(),
                     reason: "missed".to_string(),
@@ -236,8 +242,9 @@ impl CronMonitorStore {
             }
             return None;
         };
-        let elapsed = now - last;
-        let (reason, detail) = if elapsed > (def.expected_cadence_secs + def.grace_secs) as i64 {
+        let elapsed = now.saturating_sub(last).max(0);
+        let deadline_secs = def.expected_cadence_secs.saturating_add(def.grace_secs) as i64;
+        let (reason, detail) = if elapsed > deadline_secs {
             (
                 "missed",
                 format!(
@@ -400,7 +407,7 @@ impl CronMonitorStore {
                             self.last_error
                                 .get(name)
                                 .map_or(CronJobStatus::Healthy, |reason| CronJobStatus::Failed {
-                                    reason: reason.clone(),
+                                    reason: sanitize_cron_status_reason(reason),
                                 }),
                             Some(*ts),
                             Some(ts + def.expected_cadence_secs as i64),

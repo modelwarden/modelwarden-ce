@@ -181,10 +181,21 @@ struct FileLeaseEntry {
     acquired_at_ms: u64,
     last_refreshed_at_ms: u64,
     expires_at_ms: u64,
+    /// Monotonic deadline preventing wall-clock rollbacks from extending leases (R20-L-05).
+    expires_at_mono: Option<std::time::Instant>,
+    /// True when the lease covers descendants under `path` (e.g. `rm -r <dir>`, R20-L-04).
+    recursive: bool,
+    /// Cached Unix `(dev, ino)` captured at acquisition so hardlinks conflict even if unlinked (R20-L-03).
+    #[cfg(unix)]
+    file_id: Option<(u64, u64)>,
     lru_seq: u64,
 }
 
 impl FileLeaseEntry {
+    fn is_expired(&self, now_epoch_ms: u64, mono_now: std::time::Instant) -> bool {
+        self.expires_at_ms <= now_epoch_ms || self.expires_at_mono.is_some_and(|dl| mono_now >= dl)
+    }
+
     fn to_record(&self, now_epoch_ms: u64) -> FileLeaseRecord {
         FileLeaseRecord {
             path: self.path.clone(),
@@ -197,6 +208,19 @@ impl FileLeaseEntry {
             remaining_ttl_ms: self.expires_at_ms.saturating_sub(now_epoch_ms),
         }
     }
+}
+
+fn is_strict_path_ancestor(ancestor: &str, descendant: &str) -> bool {
+    if ancestor == "/" {
+        return descendant.starts_with('/') && descendant.len() > 1;
+    }
+    descendant.starts_with(ancestor) && descendant.as_bytes().get(ancestor.len()) == Some(&b'/')
+}
+
+fn paths_overlap(a: &str, a_recursive: bool, b: &str, b_recursive: bool) -> bool {
+    a == b
+        || (a_recursive && is_strict_path_ancestor(a, b))
+        || (b_recursive && is_strict_path_ancestor(b, a))
 }
 
 #[derive(Debug)]
@@ -233,10 +257,11 @@ impl StoreInner {
     }
 
     fn prune_expired(&mut self, now_epoch_ms: u64) -> usize {
+        let mono_now = std::time::Instant::now();
         let expired: Vec<String> = self
             .by_path
             .iter()
-            .filter(|(_, entry)| entry.expires_at_ms <= now_epoch_ms)
+            .filter(|(_, entry)| entry.is_expired(now_epoch_ms, mono_now))
             .map(|(path, _)| path.clone())
             .collect();
         let count = expired.len();
@@ -286,9 +311,11 @@ impl StoreInner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upsert_same_session(
         &mut self,
         path: String,
+        recursive: bool,
         session_id: &str,
         holder_label: &str,
         client: Option<&str>,
@@ -297,6 +324,13 @@ impl StoreInner {
     ) -> bool {
         let ttl_ms = ttl_ms.max(1);
         let expires_at_ms = now_epoch_ms.saturating_add(ttl_ms);
+        let expires_at_mono =
+            std::time::Instant::now().checked_add(std::time::Duration::from_millis(ttl_ms));
+        #[cfg(unix)]
+        let file_id = Path::new(&path)
+            .is_absolute()
+            .then(|| unix_file_id(&path))
+            .flatten();
         if let Some(existing) = self.by_path.get_mut(&path) {
             let old_seq = existing.lru_seq;
             self.lru_order.remove(&old_seq);
@@ -304,6 +338,12 @@ impl StoreInner {
             if let Some(existing) = self.by_path.get_mut(&path) {
                 existing.last_refreshed_at_ms = now_epoch_ms;
                 existing.expires_at_ms = expires_at_ms;
+                existing.expires_at_mono = expires_at_mono;
+                existing.recursive |= recursive;
+                #[cfg(unix)]
+                if existing.file_id.is_none() {
+                    existing.file_id = file_id;
+                }
                 existing.lru_seq = new_seq;
                 if let Some(c) = client {
                     existing.client = Some(c.to_string());
@@ -330,6 +370,10 @@ impl StoreInner {
                 acquired_at_ms: now_epoch_ms,
                 last_refreshed_at_ms: now_epoch_ms,
                 expires_at_ms,
+                expires_at_mono,
+                recursive,
+                #[cfg(unix)]
+                file_id,
                 lru_seq: seq,
             },
         );
@@ -377,12 +421,32 @@ impl FileLeaseStore {
     ///   blocked calls leave lease state clean; in `Warn`, preserves active conflicting
     ///   holders and acquires/refreshes remaining unheld/owned paths.
     pub fn acquire_or_check(&self, req: AcquireLeaseRequest<'_>) -> FileLeaseAcquireOutcome {
-        self.evaluate_acquire(req, true)
+        self.evaluate_acquire_with_recursive(req, &[], true)
+    }
+
+    /// Additive recursive-aware variant of [`Self::acquire_or_check`] so
+    /// recursive deletes (`rm -r <dir>`) conflict with active leases on
+    /// descendant files and vice versa (R20-L-04).
+    pub fn acquire_or_check_with_recursive(
+        &self,
+        req: AcquireLeaseRequest<'_>,
+        recursive_paths: &[String],
+    ) -> FileLeaseAcquireOutcome {
+        self.evaluate_acquire_with_recursive(req, recursive_paths, true)
     }
 
     fn evaluate_acquire(
         &self,
         req: AcquireLeaseRequest<'_>,
+        commit: bool,
+    ) -> FileLeaseAcquireOutcome {
+        self.evaluate_acquire_with_recursive(req, &[], commit)
+    }
+
+    fn evaluate_acquire_with_recursive(
+        &self,
+        req: AcquireLeaseRequest<'_>,
+        recursive_paths: &[String],
         commit: bool,
     ) -> FileLeaseAcquireOutcome {
         if req.mode == FileLeaseMode::Off {
@@ -395,31 +459,50 @@ impl FileLeaseStore {
         if normalized_paths.is_empty() {
             return FileLeaseAcquireOutcome::NoPaths;
         }
+        let recursive_set: BTreeSet<String> = normalize_unique_paths(recursive_paths, req.cwd)
+            .into_iter()
+            .collect();
 
         let holder_label = redact_session_label(&clean_session);
         let clean_client = sanitize_client_label(req.client);
+        let mono_now = std::time::Instant::now();
 
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.prune_expired(req.now_epoch_ms);
 
         let mut conflicts = Vec::new();
         for path in &normalized_paths {
+            let is_rec = recursive_set.contains(path);
             let mut matched_key: Option<String> = None;
             if inner.by_path.contains_key(path) {
                 matched_key = Some(path.clone());
             } else {
-                // Hardlink/inode alias check on Unix (R18-F2): two absolute
-                // hardlinks pointing at the same `(dev, ino)` share the lease.
+                // Hardlink/inode alias check on Unix (R18-F2 / R20-L-03) and
+                // recursive ancestor/descendant overlap check (R20-L-04).
                 #[cfg(unix)]
-                if Path::new(path).is_absolute()
-                    && let Some(cand_id) = unix_file_id(path)
-                {
-                    for (existing_path, existing) in &inner.by_path {
-                        if existing.session_id != clean_session
-                            && existing.expires_at_ms > req.now_epoch_ms
-                            && Path::new(existing_path).is_absolute()
-                            && unix_file_id(existing_path) == Some(cand_id)
-                        {
+                let cand_id = Path::new(path)
+                    .is_absolute()
+                    .then(|| unix_file_id(path))
+                    .flatten();
+                for (existing_path, existing) in &inner.by_path {
+                    if existing.session_id == clean_session
+                        || existing.is_expired(req.now_epoch_ms, mono_now)
+                    {
+                        continue;
+                    }
+                    if paths_overlap(path, is_rec, existing_path, existing.recursive) {
+                        matched_key = Some(existing_path.clone());
+                        break;
+                    }
+                    #[cfg(unix)]
+                    if let Some(cid) = cand_id {
+                        let existing_id = existing.file_id.or_else(|| {
+                            Path::new(existing_path)
+                                .is_absolute()
+                                .then(|| unix_file_id(existing_path))
+                                .flatten()
+                        });
+                        if existing_id == Some(cid) {
                             matched_key = Some(existing_path.clone());
                             break;
                         }
@@ -429,7 +512,7 @@ impl FileLeaseStore {
             if let Some(key) = matched_key
                 && let Some(existing) = inner.by_path.get(&key)
                 && existing.session_id != clean_session
-                && existing.expires_at_ms > req.now_epoch_ms
+                && !existing.is_expired(req.now_epoch_ms, mono_now)
             {
                 conflicts.push(FileLeaseConflict {
                     path: path.clone(),
@@ -462,14 +545,18 @@ impl FileLeaseStore {
         let mut acquired = Vec::new();
         let mut refreshed = Vec::new();
         for path in normalized_paths {
-            let held_by_other = inner.by_path.get(&path).is_some_and(|existing| {
-                existing.session_id != clean_session && existing.expires_at_ms > req.now_epoch_ms
+            let is_rec = recursive_set.contains(&path);
+            let held_by_other = inner.by_path.iter().any(|(existing_path, existing)| {
+                existing.session_id != clean_session
+                    && !existing.is_expired(req.now_epoch_ms, mono_now)
+                    && paths_overlap(&path, is_rec, existing_path, existing.recursive)
             });
             if held_by_other {
                 continue;
             }
             if inner.upsert_same_session(
                 path.clone(),
+                is_rec,
                 &clean_session,
                 &holder_label,
                 clean_client.as_deref(),
@@ -1662,5 +1749,113 @@ mod tests {
             now_epoch_ms: 1_001,
         });
         assert!(matches!(out2, FileLeaseAcquireOutcome::Conflict { .. }));
+    }
+
+    #[test]
+    fn r20_l04_recursive_delete_conflicts_with_descendant_and_ancestor_leases() {
+        let store = FileLeaseStore::new();
+        let out1 = store.acquire_or_check(AcquireLeaseRequest {
+            session_id: "sess-a",
+            client: None,
+            paths: &["/workspace/sub/file.txt".to_string()],
+            cwd: None,
+            mode: FileLeaseMode::Deny,
+            ttl_ms: 60_000,
+            now_epoch_ms: 1_000,
+        });
+        assert!(matches!(out1, FileLeaseAcquireOutcome::Acquired { .. }));
+
+        // Non-recursive lease on parent does not conflict.
+        let non_rec = store.acquire_or_check(AcquireLeaseRequest {
+            session_id: "sess-b",
+            client: None,
+            paths: &["/workspace/sub".to_string()],
+            cwd: None,
+            mode: FileLeaseMode::Deny,
+            ttl_ms: 60_000,
+            now_epoch_ms: 1_001,
+        });
+        assert!(matches!(non_rec, FileLeaseAcquireOutcome::Acquired { .. }));
+
+        // Recursive delete on parent conflicts with descendant file held by sess-a.
+        let rec_conflict = store.acquire_or_check_with_recursive(
+            AcquireLeaseRequest {
+                session_id: "sess-c",
+                client: None,
+                paths: &["/workspace/sub".to_string()],
+                cwd: None,
+                mode: FileLeaseMode::Deny,
+                ttl_ms: 60_000,
+                now_epoch_ms: 1_002,
+            },
+            &["/workspace/sub".to_string()],
+        );
+        assert!(matches!(
+            rec_conflict,
+            FileLeaseAcquireOutcome::Conflict { .. }
+        ));
+
+        // Conversely, recursive lease held by sess-d blocks descendant writes by sess-e.
+        let out_d = store.acquire_or_check_with_recursive(
+            AcquireLeaseRequest {
+                session_id: "sess-d",
+                client: None,
+                paths: &["/other/dir".to_string()],
+                cwd: None,
+                mode: FileLeaseMode::Deny,
+                ttl_ms: 60_000,
+                now_epoch_ms: 1_003,
+            },
+            &["/other/dir".to_string()],
+        );
+        assert!(matches!(out_d, FileLeaseAcquireOutcome::Acquired { .. }));
+        let desc = store.acquire_or_check(AcquireLeaseRequest {
+            session_id: "sess-e",
+            client: None,
+            paths: &["/other/dir/nested/a.rs".to_string()],
+            cwd: None,
+            mode: FileLeaseMode::Deny,
+            ttl_ms: 60_000,
+            now_epoch_ms: 1_004,
+        });
+        assert!(matches!(desc, FileLeaseAcquireOutcome::Conflict { .. }));
+        // Sibling prefix (`/other/dir2`) must not false-conflict.
+        let sibling = store.acquire_or_check(AcquireLeaseRequest {
+            session_id: "sess-e",
+            client: None,
+            paths: &["/other/dir2/a.rs".to_string()],
+            cwd: None,
+            mode: FileLeaseMode::Deny,
+            ttl_ms: 60_000,
+            now_epoch_ms: 1_005,
+        });
+        assert!(matches!(sibling, FileLeaseAcquireOutcome::Acquired { .. }));
+    }
+
+    #[test]
+    fn r20_l05_monotonic_deadline_expires_lease_even_without_wall_clock_advance() {
+        let store = FileLeaseStore::new();
+        let out1 = store.acquire_or_check(AcquireLeaseRequest {
+            session_id: "sess-a",
+            client: None,
+            paths: &["/tmp/mono-lease.txt".to_string()],
+            cwd: None,
+            mode: FileLeaseMode::Deny,
+            ttl_ms: 20,
+            now_epoch_ms: 1_000,
+        });
+        assert!(matches!(out1, FileLeaseAcquireOutcome::Acquired { .. }));
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        // Wall clock rolls backward, yet monotonic deadline still expires lease.
+        let out2 = store.acquire_or_check(AcquireLeaseRequest {
+            session_id: "sess-b",
+            client: None,
+            paths: &["/tmp/mono-lease.txt".to_string()],
+            cwd: None,
+            mode: FileLeaseMode::Deny,
+            ttl_ms: 60_000,
+            now_epoch_ms: 500,
+        });
+        assert!(matches!(out2, FileLeaseAcquireOutcome::Acquired { .. }));
     }
 }

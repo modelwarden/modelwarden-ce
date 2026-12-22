@@ -961,23 +961,47 @@ where
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+            let mut details = Vec::new();
+            if let Err(error) = child.kill() {
+                tracing::warn!(%error, "failed to kill timed-out Task Scheduler command");
+                details.push(format!("kill failed: {error}"));
+            }
+            if let Err(error) = child.wait() {
+                tracing::warn!(%error, "failed to wait on timed-out Task Scheduler command");
+                details.push(format!("wait failed: {error}"));
+            }
+            if stdout_reader.join().is_err() {
+                tracing::warn!("timed-out Task Scheduler stdout reader panicked");
+            }
+            if stderr_reader.join().is_err() {
+                tracing::warn!("timed-out Task Scheduler stderr reader panicked");
+            }
+            let suffix = if details.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", details.join("; "))
+            };
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Windows Task Scheduler command exceeded its deadline",
+                format!("Windows Task Scheduler command exceeded its deadline{suffix}"),
             ));
         }
         thread::sleep(Duration::from_millis(20));
     };
-    let stdout = stdout_reader
+    let (stdout, stdout_overflow) = stdout_reader
         .join()
         .map_err(|_| io::Error::other("Task Scheduler stdout reader failed"))??;
-    let stderr = stderr_reader
+    let (stderr, stderr_overflow) = stderr_reader
         .join()
         .map_err(|_| io::Error::other("Task Scheduler stderr reader failed"))??;
+    if stdout_overflow || stderr_overflow {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Windows Task Scheduler command output exceeded {MAX_COMMAND_OUTPUT} byte cap (stdout_overflow={stdout_overflow}, stderr_overflow={stderr_overflow})"
+            ),
+        ));
+    }
     Ok(CommandOutput {
         status,
         stdout,
@@ -985,15 +1009,19 @@ where
     })
 }
 
-fn read_capped(mut reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+fn read_capped(mut reader: impl Read, limit: usize) -> io::Result<(Vec<u8>, bool)> {
     let mut captured = Vec::new();
+    let mut overflowed = false;
     let mut buffer = [0u8; 4096];
     loop {
         let count = reader.read(&mut buffer)?;
         if count == 0 {
-            return Ok(captured);
+            return Ok((captured, overflowed));
         }
         let remaining = limit.saturating_sub(captured.len());
+        if count > remaining {
+            overflowed = true;
+        }
         captured.extend_from_slice(&buffer[..count.min(remaining)]);
     }
 }
@@ -1147,5 +1175,18 @@ mod tests {
             decode_task_xml(&[0xfe, 0xff, 0, b'<', 0, b'T', 0, b'/', 0, b'>']).unwrap(),
             "<T/>"
         );
+    }
+
+    #[test]
+    fn read_capped_signals_overflow_and_drains_remaining_bytes() {
+        let exact = vec![b'a'; 16];
+        let (bytes, overflow) = read_capped(exact.as_slice(), 16).unwrap();
+        assert_eq!(bytes.len(), 16);
+        assert!(!overflow);
+
+        let too_large = vec![b'b'; 17];
+        let (bytes, overflow) = read_capped(too_large.as_slice(), 16).unwrap();
+        assert_eq!(bytes.len(), 16);
+        assert!(overflow);
     }
 }

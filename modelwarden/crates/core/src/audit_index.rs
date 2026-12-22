@@ -644,6 +644,7 @@ fn worker_loop(
     let mut next_scan = std::time::Instant::now() + INTERVAL;
     let mut last_wal_checkpoint = std::time::Instant::now();
     let mut consecutive_failures: u32 = 0;
+    let mut no_progress_streak: u32 = 0;
     let mut last_warn: Option<std::time::Instant> = None;
     let mut swept_stale = false;
     let mut waiters: Vec<Reply> = Vec::new();
@@ -716,7 +717,7 @@ fn worker_loop(
                 tracing::info!(removed, "swept stale temporary audit index files");
             }
         }
-        signal.pending_appends.store(0, Ordering::Release);
+        let pending_before = signal.pending_appends.swap(0, Ordering::AcqRel);
         let result: io::Result<bool> = (|| {
             check_cancelled(&cancelled)?;
             let retention_days = retention_days.load(Ordering::Acquire);
@@ -781,7 +782,15 @@ fn worker_loop(
                 consecutive_failures = 0;
                 last_warn = None;
             }
-            next_scan = std::time::Instant::now() + INTERVAL;
+            if matches!(result, Ok(false)) && pending_before >= BATCH_ROWS {
+                // R20-L-07: Back off when notified of appends that produced no
+                // complete-line progress (e.g. persistent incomplete tail).
+                no_progress_streak = no_progress_streak.saturating_add(1);
+                next_scan = std::time::Instant::now() + failure_backoff(no_progress_streak);
+            } else {
+                no_progress_streak = 0;
+                next_scan = std::time::Instant::now() + INTERVAL;
+            }
             for reply in waiters.drain(..) {
                 let _ = reply.send(Ok(()));
             }
@@ -1124,7 +1133,7 @@ impl Database {
                 let ro_len = meta.len();
                 let ro_mtime = modification_stamp(modified);
                 if cursor.identity == ro_identity
-                    && cursor.offset == ro_len
+                    && cursor.offset <= ro_len
                     && cursor.source_len == ro_len
                     && cursor.mtime == ro_mtime
                 {
@@ -1205,11 +1214,11 @@ impl Database {
         drop(guard);
         if !reset
             && previous.as_ref().is_some_and(|cursor| {
-                offset == end && end == cursor.source_len && source_mtime == cursor.mtime
+                offset <= end && end == cursor.source_len && source_mtime == cursor.mtime
             })
         {
             return Ok(false);
-        } // Unchanged complete file: no WAL write/fsync.
+        } // Unchanged file (complete or unchanged incomplete tail): no WAL write/fsync.
         if reset {
             self.reset_day(name, file_no, cancelled)?;
             offset = 0;
@@ -1228,7 +1237,7 @@ impl Database {
             encoding: DayEncoding::Plain,
             stored_tail: "",
         };
-        self.index_lines(
+        let advanced = self.index_lines(
             &mut reader,
             &scan,
             ScanStart {
@@ -1238,7 +1247,7 @@ impl Database {
             },
             cancelled,
         )?;
-        Ok(true)
+        Ok(reset || advanced)
     }
 
     fn read_cursor(&self, name: &str) -> io::Result<Option<CursorState>> {
@@ -1396,6 +1405,7 @@ impl Database {
                 },
                 cancelled,
             )
+            .map(|_| ())
         })();
         match result {
             Err(error) if undecodable(&error) => self.mark_uncovered(scan),
@@ -1427,12 +1437,13 @@ impl Database {
         scan: &DayScan<'_>,
         start: ScanStart,
         cancelled: &AtomicBool,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let ScanStart {
             mut offset,
             mut line_number,
             mut cursor_tail,
         } = start;
+        let start_offset = offset;
         loop {
             check_cancelled(cancelled)?;
             let tx = self.conn.transaction().map_err(sql_error)?;
@@ -1519,7 +1530,7 @@ impl Database {
                 break;
             }
         }
-        Ok(())
+        Ok(offset > start_offset)
     }
 }
 
@@ -3271,8 +3282,12 @@ fn validate_open_file_against_cursor(
                 || cursor.identity != identity_text
                 || len < cursor.source_len
                 || cursor.offset > len
-                || (len == cursor.source_len && mtime != cursor.mtime)
             {
+                return Err(Fallback::Behind);
+            }
+            // R20-L-08: Always compare mtime and revalidate checkpoint on any
+            // change rather than skipping mtime validation when the file grew.
+            if mtime != cursor.mtime && len == cursor.source_len {
                 return Err(Fallback::Behind);
             }
             let start = cursor.offset - cursor.offset.min(CHECKPOINT_BYTES as u64);

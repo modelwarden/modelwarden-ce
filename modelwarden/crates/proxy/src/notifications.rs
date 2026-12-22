@@ -447,6 +447,87 @@ impl SlackSender {
     }
 }
 
+/// Neutralize Slack special broadcasts (`<!here>`, `<!channel>`, `<!everyone>`,
+/// `<!subteam^...>`) and user/role mentions (`<@...>`) without losing
+/// human-readable alert text.
+fn neutralize_slack_mentions(input: &str) -> String {
+    input
+        .replace("<!", "<\u{200B}!")
+        .replace("<@", "<\u{200B}@")
+}
+
+/// Neutralize Discord broadcast (`@everyone`, `@here`, case-insensitive) and
+/// user/role mentions (`<@...>`, `<@!...>`, `<@&...>`) without losing
+/// human-readable alert text.
+fn neutralize_discord_mentions(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find('@') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let lower_after = after.to_ascii_lowercase();
+        if pos > 0 && rest.as_bytes()[pos - 1] == b'<' {
+            out.push('\u{200B}');
+            out.push('@');
+            if lower_after.starts_with("everyone") || lower_after.starts_with("here") {
+                out.push('\u{200B}');
+            }
+        } else if lower_after.starts_with("everyone") || lower_after.starts_with("here") {
+            out.push('@');
+            out.push('\u{200B}');
+        } else {
+            out.push('@');
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn slack_payload(event: &AlertEvent) -> serde_json::Value {
+    let severity = match event.status {
+        mw_core::observability::AlertStatus::Firing => "danger",
+        mw_core::observability::AlertStatus::Resolved => "good",
+    };
+    json!({
+        "attachments": [{
+            "color": severity,
+            "title": format!("ModelWarden Alert: {}", neutralize_slack_mentions(&event.rule_name)),
+            "text": neutralize_slack_mentions(&event.message),
+            "fields": [
+                {"title": "Metric", "value": format!("{:?}", event.metric_type), "short": true},
+                {"title": "Value", "value": format!("{:.2}", event.metric_value), "short": true},
+                {"title": "Threshold", "value": format!("{:.2}", event.threshold), "short": true},
+                {"title": "Status", "value": format!("{:?}", event.status), "short": true},
+            ],
+            "ts": event.triggered_at,
+        }]
+    })
+}
+
+fn discord_payload(event: &AlertEvent) -> serde_json::Value {
+    let color = match event.status {
+        mw_core::observability::AlertStatus::Firing => 0xFF0000,
+        mw_core::observability::AlertStatus::Resolved => 0x00FF00,
+    };
+    json!({
+        "allowed_mentions": { "parse": [] },
+        "embeds": [{
+            "title": format!("ModelWarden Alert: {}", neutralize_discord_mentions(&event.rule_name)),
+            "description": neutralize_discord_mentions(&event.message),
+            "color": color,
+            "fields": [
+                {"name": "Metric", "value": format!("{:?}", event.metric_type), "inline": true},
+                {"name": "Value", "value": format!("{:.2}", event.metric_value), "inline": true},
+                {"name": "Threshold", "value": format!("{:.2}", event.threshold), "inline": true},
+                {"name": "Status", "value": format!("{:?}", event.status), "inline": true},
+            ],
+            "timestamp": chrono::DateTime::from_timestamp(event.triggered_at, 0)
+                .map(|timestamp| timestamp.to_rfc3339()),
+        }]
+    })
+}
+
 #[async_trait]
 impl NotificationSender for SlackSender {
     fn channel_kind(&self) -> AlertChannel {
@@ -460,24 +541,7 @@ impl NotificationSender for SlackSender {
     async fn send(&self, event: &AlertEvent) -> Result<(), NotificationError> {
         require_prepared(&self.config)?;
         let event = redact_alert_event(event, &self.redact_keys);
-        let severity = match event.status {
-            mw_core::observability::AlertStatus::Firing => "danger",
-            mw_core::observability::AlertStatus::Resolved => "good",
-        };
-        let payload = json!({
-            "attachments": [{
-                "color": severity,
-                "title": format!("ModelWarden Alert: {}", event.rule_name),
-                "text": event.message,
-                "fields": [
-                    {"title": "Metric", "value": format!("{:?}", event.metric_type), "short": true},
-                    {"title": "Value", "value": format!("{:.2}", event.metric_value), "short": true},
-                    {"title": "Threshold", "value": format!("{:.2}", event.threshold), "short": true},
-                    {"title": "Status", "value": format!("{:?}", event.status), "short": true},
-                ],
-                "ts": event.triggered_at,
-            }]
-        });
+        let payload = slack_payload(&event);
         Self::post(
             &self.client,
             &self.config,
@@ -550,25 +614,7 @@ impl NotificationSender for DiscordSender {
     async fn send(&self, event: &AlertEvent) -> Result<(), NotificationError> {
         require_prepared(&self.config)?;
         let event = redact_alert_event(event, &self.redact_keys);
-        let color = match event.status {
-            mw_core::observability::AlertStatus::Firing => 0xFF0000,
-            mw_core::observability::AlertStatus::Resolved => 0x00FF00,
-        };
-        let payload = json!({
-            "embeds": [{
-                "title": format!("ModelWarden Alert: {}", event.rule_name),
-                "description": event.message,
-                "color": color,
-                "fields": [
-                    {"name": "Metric", "value": format!("{:?}", event.metric_type), "inline": true},
-                    {"name": "Value", "value": format!("{:.2}", event.metric_value), "inline": true},
-                    {"name": "Threshold", "value": format!("{:.2}", event.threshold), "inline": true},
-                    {"name": "Status", "value": format!("{:?}", event.status), "inline": true},
-                ],
-                "timestamp": chrono::DateTime::from_timestamp(event.triggered_at, 0)
-                    .map(|timestamp| timestamp.to_rfc3339()),
-            }]
-        });
+        let payload = discord_payload(&event);
         send_http_json(
             &self.client,
             &self.config,
@@ -1057,6 +1103,39 @@ mod tests {
         let sender = DiscordSender::new(config);
         let result = sender.send(&test_event()).await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn slack_and_discord_payloads_neutralize_mentions() {
+        let mut event = test_event();
+        event.rule_name = "<!here> @everyone <@U12345>".into();
+        event.message = "<!channel> <!everyone> <@!98765> <@&555> <@everyone> @Here alert".into();
+
+        let slack = slack_payload(&event);
+        let slack_text = slack.to_string();
+        for forbidden in [
+            "<!here>",
+            "<!channel>",
+            "<!everyone>",
+            "<@!98765>",
+            "<@&555>",
+            "<@U12345>",
+        ] {
+            assert!(
+                !slack_text.contains(forbidden),
+                "Slack payload must neutralize {forbidden}: {slack_text}"
+            );
+        }
+
+        let discord = discord_payload(&event);
+        assert_eq!(discord["allowed_mentions"]["parse"], json!([]));
+        let discord_text = discord.to_string();
+        for forbidden in ["@everyone", "@Here", "<@U12345>", "<@!98765>", "<@&555>"] {
+            assert!(
+                !discord_text.contains(forbidden),
+                "Discord payload must neutralize {forbidden}: {discord_text}"
+            );
+        }
     }
 
     #[tokio::test]

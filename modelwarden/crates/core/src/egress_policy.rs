@@ -254,6 +254,13 @@ impl Default for EgressPolicy {
     }
 }
 
+fn fail_closed_reqwest_error() -> reqwest::Error {
+    // Unclosed IPv6 bracket is guaranteed invalid per RFC 3986, returning a
+    // `reqwest::Error` cleanly without panicking.
+    reqwest::Proxy::all("http://[::1")
+        .expect_err("syntactically invalid proxy URL always yields reqwest::Error")
+}
+
 impl EgressPolicy {
     /// Fail-closed default: blocks metadata, link-local, unspecified, multicast,
     /// IPv4-mapped wrappers, loopback, and private RFC1918/ULA unless opted in.
@@ -670,12 +677,11 @@ impl EgressPolicy {
         ) {
             Ok(tls_config) => tls_config,
             Err(err) => {
-                // Fail closed (R4-17) instead of silently falling back to reqwest default TLS.
+                // Fail closed (R4-17 / R20-I-01) by propagating Err without panicking.
                 tracing::error!(
                     "refusing to build EgressPolicy HTTP client after TLS configuration error: {err}"
                 );
-                reqwest::Proxy::all("")?;
-                panic!("failed to construct reqwest::Error after TLS config failure: {err}");
+                return Err(fail_closed_reqwest_error());
             }
         };
         builder = builder.use_preconfigured_tls(tls_config);
@@ -684,11 +690,11 @@ impl EgressPolicy {
                 &proxy_url,
                 crate::egress::self_listener(),
             ) {
+                // Fail closed (R21-03) by propagating Err without panicking.
                 tracing::error!(
                     "refusing to build EgressPolicy HTTP client with invalid egress_proxy: {err}"
                 );
-                reqwest::Proxy::all("")?;
-                panic!("failed to construct reqwest::Error after egress_proxy failure: {err}");
+                return Err(fail_closed_reqwest_error());
             }
             let proxy = reqwest::Proxy::all(&proxy_url)?;
             builder = builder.proxy(proxy);
@@ -1249,6 +1255,7 @@ mod tests {
         lookups.store(0, Ordering::SeqCst);
         let ok_url = Url::parse(&format!("http://alias.example.test:{allowed_port}/ok")).unwrap();
         let client = policy.build_http_client(None, None).unwrap();
+        assert!(fail_closed_reqwest_error().is_builder());
         let addrs = policy.resolve_http_url(&ok_url, true).await.unwrap();
         let resp = policy
             .scope_pinned_dns("alias.example.test", addrs, client.get(ok_url).send())

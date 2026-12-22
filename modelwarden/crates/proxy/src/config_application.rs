@@ -83,9 +83,29 @@ fn process_home_dir() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+fn add_approvals_grants_file(
+    protected: &mut mw_core::protected_files::ProtectedFiles,
+    config_path: &std::path::Path,
+    discovery: &std::path::Path,
+) {
+    let config_dir = config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    protected.add_secret(&config_dir.join(mw_core::approvals::APPROVALS_GRANTS_FILE));
+    if let Some(discovery_dir) = discovery
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && discovery_dir != config_dir
+    {
+        protected.add_secret(&discovery_dir.join(mw_core::approvals::APPROVALS_GRANTS_FILE));
+    }
+}
+
 /// Build the complete install-wide [`mw_core::protected_files::ProtectedFiles`]
 /// set for `config` at `config_path`, including config-anchored secrets,
-/// sidecars, backups, and the operator auth store.
+/// sidecars, backups, the operator auth store, and persisted approvals grants
+/// (`approvals-grants.json`).
 pub(crate) fn build_install_protected_files(
     config: &ModelWardenConfig,
     config_path: &std::path::Path,
@@ -98,6 +118,7 @@ pub(crate) fn build_install_protected_files(
         home.as_deref(),
     )
     .with_config_anchored_secrets(config_path, config);
+    add_approvals_grants_file(&mut protected, config_path, &discovery);
     if let Some(store) = mw_core::dashboard_auth_store::StorePaths::for_config(config_path) {
         protected = protected.with_dashboard_auth_store(&store);
     }
@@ -142,6 +163,7 @@ pub(crate) fn register_owner_mode_paths(config: &ModelWardenConfig, config_path:
         home.as_deref(),
     )
     .with_config_anchored_secrets(config_path, config);
+    add_approvals_grants_file(&mut owner_modes, config_path, &discovery);
     if let Some(pin) = mw_core::discovery_pin::pin_file(config_path) {
         owner_modes = owner_modes.with_discovery_pin(&pin);
     }
@@ -1817,6 +1839,35 @@ mod tests {
         assert_eq!(
             notification_channels(),
             [AlertChannel::Email, AlertChannel::Webhook]
+        );
+    }
+
+    #[test]
+    fn approvals_grants_file_is_protected_in_install_and_owner_modes() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let cfg = ModelWardenConfig::default_valid();
+        let discovery = crate::client_discovery::discovery_path(&cfg, &config_path);
+        let install = build_install_protected_files(&cfg, &config_path);
+        assert!(
+            install
+                .paths()
+                .iter()
+                .any(|p| p.ends_with(mw_core::approvals::APPROVALS_GRANTS_FILE)),
+            "install protected files must include {}",
+            mw_core::approvals::APPROVALS_GRANTS_FILE
+        );
+        let mut owner_modes =
+            mw_core::protected_files::ProtectedFiles::for_owner_modes(&discovery, None, None)
+                .with_config_anchored_secrets(&config_path, &cfg);
+        add_approvals_grants_file(&mut owner_modes, &config_path, &discovery);
+        assert!(
+            owner_modes
+                .paths()
+                .iter()
+                .any(|p| p.ends_with(mw_core::approvals::APPROVALS_GRANTS_FILE)),
+            "owner_modes protected files must include {}",
+            mw_core::approvals::APPROVALS_GRANTS_FILE
         );
     }
 }

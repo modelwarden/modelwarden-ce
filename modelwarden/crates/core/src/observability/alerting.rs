@@ -39,6 +39,10 @@ pub enum ComparisonOperator {
 
 impl ComparisonOperator {
     pub fn evaluate(&self, value: f64, threshold: f64) -> bool {
+        // R51-A1: Guard against NaN / Infinity comparisons.
+        if !value.is_finite() || !threshold.is_finite() {
+            return false;
+        }
         match self {
             ComparisonOperator::GreaterThan => value > threshold,
             ComparisonOperator::LessThan => value < threshold,
@@ -47,6 +51,21 @@ impl ComparisonOperator {
         }
     }
 }
+
+/// R51-A2: Strip control characters (replacing CR/LF/TAB with space) and bound length.
+fn sanitize_alert_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(512));
+    for ch in raw.chars().take(512) {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+const MAX_ALERT_MAP_ENTRIES: usize = 1024;
 
 // Keep established two-decimal messages when exact, but do not round away
 // a meaningful threshold or a value close to a comparison boundary.
@@ -468,6 +487,11 @@ impl AlertStore {
         now_unix: i64,
         detail: Option<&str>,
     ) -> Option<AlertEvent> {
+        if !metric_value.is_finite() {
+            return None;
+        }
+        let sanitized_detail = detail.map(sanitize_alert_text);
+        let detail = sanitized_detail.as_deref();
         let authored_allowed = self.authored_rules_allowed();
         let active_len = if authored_allowed {
             self.rules.len()
@@ -723,7 +747,10 @@ impl AlertStore {
         }
     }
 
-    pub fn record_event(&mut self, event: AlertEvent) {
+    pub fn record_event(&mut self, mut event: AlertEvent) {
+        event.rule_name = sanitize_alert_text(&event.rule_name);
+        event.message = sanitize_alert_text(&event.message);
+        event.subject = event.subject.as_deref().map(sanitize_alert_text);
         self.history.push_back(event);
         self.prune_history();
     }
@@ -750,6 +777,13 @@ impl AlertStore {
         message: &str,
         now_unix: i64,
     ) -> Vec<AlertEvent> {
+        if !metric_value.is_finite() {
+            return Vec::new();
+        }
+        let subject = sanitize_alert_text(subject);
+        let subject = subject.as_str();
+        let message = sanitize_alert_text(message);
+        let message = message.as_str();
         let rule_ids: std::collections::HashSet<String> = self
             .get_rules()
             .iter()
@@ -904,28 +938,42 @@ impl AlertStore {
     pub fn restore_checkpoint_at(&mut self, checkpoint: AlertStoreCheckpoint, now_unix: i64) {
         self.history = checkpoint.history.into_iter().collect();
         self.prune_history();
-        // Drop future-dated cooldown timestamps so a forged or clock-skewed
-        // checkpoint cannot permanently suppress alerts after restart.
+        // Drop future-dated cooldown timestamps and bound cardinality (R51-A3)
+        // so a forged or clock-skewed checkpoint cannot suppress alerts or exhaust memory.
         self.last_fired = checkpoint
             .last_fired
             .into_iter()
             .filter(|(_, ts)| *ts <= now_unix)
+            .take(MAX_ALERT_MAP_ENTRIES)
             .collect();
         self.last_resolved = checkpoint
             .last_resolved
             .into_iter()
             .filter(|(_, ts)| *ts <= now_unix)
+            .take(MAX_ALERT_MAP_ENTRIES)
             .collect();
         self.subject_fired = checkpoint
             .subject_fired
             .into_iter()
             .filter(|(_, _, ts)| *ts <= now_unix)
-            .map(|(rule_id, subject, ts)| ((rule_id, subject), ts))
+            .take(MAX_ALERT_MAP_ENTRIES)
+            .map(|(rule_id, subject, ts)| {
+                (
+                    (sanitize_alert_text(&rule_id), sanitize_alert_text(&subject)),
+                    ts,
+                )
+            })
             .collect();
         self.subject_open = checkpoint
             .subject_open
             .into_iter()
-            .map(|(rule_id, subject, state)| ((rule_id, subject), state))
+            .take(MAX_ALERT_MAP_ENTRIES)
+            .map(|(rule_id, subject, state)| {
+                (
+                    (sanitize_alert_text(&rule_id), sanitize_alert_text(&subject)),
+                    sanitize_alert_text(&state),
+                )
+            })
             .collect();
     }
 

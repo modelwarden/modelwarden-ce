@@ -43,17 +43,20 @@ pub enum UnclosedPolicy {
     SingleLine,
 }
 
-/// A key (bare, quoted or escaped-quoted), `:` or `=`, then `[` or `{`.
+/// A key (bare, quoted or escaped-quoted at arbitrary JSON escape depth), `:` or
+/// `=`, then `[` or `{`. Supports bounded whitespace-separated key names.
 static CONTAINER_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(\\?["']?)([A-Za-z0-9_.-]+)\\?["']?\s*[=:]\s*([\[{])"#)
-        .expect("static secret container field")
+    Regex::new(
+        r#"(?:(\\*)(["']))?([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+){0,3})(?:\\*["'])?\s*[=:]\s*([\[{])"#,
+    )
+    .expect("static secret container field")
 });
 
 /// A YAML key that opens a block: `key:` (optionally a list item's key)
 /// with nothing after it on the line. Supports raw and JSON-escaped quotes.
 static YAML_BLOCK_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"^([ \t]*)(?:-[ \t]+)?(?:\\?["'])?([A-Za-z0-9_.-]+)(?:\\?["'])?[ \t]*:[ \t]*(?:#.*)?$"#,
+        r#"^([ \t]*)(?:-[ \t]+)?(?:\\*["'])?([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+){0,3})(?:\\*["'])?[ \t]*:[ \t]*(?:#.*)?$"#,
     )
     .expect("static yaml block key")
 });
@@ -61,7 +64,7 @@ static YAML_BLOCK_KEY: LazyLock<Regex> = LazyLock::new(|| {
 /// A YAML line inside a block: `- item` or `name: value`.
 static YAML_ITEM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"^([ \t]*)(-[ \t]+|(?:\\?["'])?[A-Za-z0-9_.-]+(?:\\?["'])?[ \t]*:[ \t]+)(.*?)[ \t]*$"#,
+        r#"^([ \t]*)(-[ \t]+|(?:\\*["'])?[A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+){0,3}(?:\\*["'])?[ \t]*:[ \t]+)(.*?)[ \t]*$"#,
     )
     .expect("static yaml item")
 });
@@ -142,6 +145,25 @@ fn fold_confusables_for_containers(text: &str) -> Option<(String, Vec<usize>, Ve
     changed.then_some((folded, starts, ends))
 }
 
+/// Effective JSON-escaping backslash count before a `"` delimiter:
+/// depth 0 -> `0`, depth 1 (`\"`) -> `1`, depth 2 (`\\\"`) -> `3`,
+/// depth 3 (`\\\\\\\"`) -> `7`, etc. Even runs decode to depth 0.
+fn effective_quote_escapes(raw_bs: usize, quote: Option<&str>) -> usize {
+    if quote != Some("\"") {
+        return 0;
+    }
+    let mut k = 0usize;
+    let mut r = raw_bs;
+    while r % 2 == 1 {
+        k = k.saturating_mul(2).saturating_add(1);
+        if k >= 127 {
+            break;
+        }
+        r = (r - 1) / 2;
+    }
+    k
+}
+
 fn mask_homoglyph_bracketed(
     text: &str,
     mask: &str,
@@ -160,16 +182,19 @@ fn mask_homoglyph_bracketed(
     while search < folded.len()
         && let Some(found) = CONTAINER_FIELD.captures_at(&folded, search)
     {
-        let key_m = found.get(2).expect("container key");
-        let open_folded = found.get(3).expect("container bracket").start();
+        let key_m = found.get(3).expect("container key");
+        let open_folded = found.get(4).expect("container bracket").start();
         let orig_k_s = starts[key_m.start()];
         let orig_k_e = ends[key_m.end() - 1];
         if &text[orig_k_s..orig_k_e] == key_m.as_str() || !is_secret_name(key_m.as_str()) {
             search = open_folded + 1;
             continue;
         }
-        let escaped = found[1].starts_with('\\');
-        let end_folded = container_end(folded.as_bytes(), open_folded, escaped, policy);
+        let quote_k = effective_quote_escapes(
+            found.get(1).map_or(0, |m| m.as_str().len()),
+            found.get(2).map(|m| m.as_str()),
+        );
+        let end_folded = container_end(folded.as_bytes(), open_folded, quote_k, policy);
         if folded[open_folded..end_folded].eq_ignore_ascii_case("[REDACTED]") {
             search = end_folded;
             continue;
@@ -220,14 +245,17 @@ fn mask_bracketed(
     while search < text.len()
         && let Some(found) = CONTAINER_FIELD.captures_at(text, search)
     {
-        let open = found.get(3).expect("container bracket").start();
-        if !is_secret_name(&found[2]) {
+        let open = found.get(4).expect("container bracket").start();
+        if !is_secret_name(&found[3]) {
             // Look inside: a secret field may be nested in this one.
             search = open + 1;
             continue;
         }
-        let escaped = found[1].starts_with('\\');
-        let end = container_end(text.as_bytes(), open, escaped, policy);
+        let quote_k = effective_quote_escapes(
+            found.get(1).map_or(0, |m| m.as_str().len()),
+            found.get(2).map(|m| m.as_str()),
+        );
+        let end = container_end(text.as_bytes(), open, quote_k, policy);
         if text[open..end].eq_ignore_ascii_case("[REDACTED]") {
             // An earlier redactor's marker, not a list.
             search = end;
@@ -236,7 +264,7 @@ fn mask_bracketed(
         out.push_str(&text[cursor..open]);
         out.push_str(&mask_values(
             &text[open..end],
-            escaped,
+            quote_k,
             mask,
             policy,
             mask_value,
@@ -249,31 +277,36 @@ fn mask_bracketed(
 }
 
 /// Whether `index` starts a raw line break (`\n`, `\r`) or a JSON-escaped line
-/// break (`\n`, `\r` preceded by an even number of earlier backslashes, i.e.,
-/// an unescaped `\`).
+/// break at escape depth `quote_k` (`\n` at k=1, `\\n` at k=3, `\\\\n` at k=7).
 fn is_line_break_with_backslashes(
     bytes: &[u8],
     index: usize,
     backslashes: usize,
-    escaped: bool,
+    quote_k: usize,
 ) -> bool {
     if matches!(bytes[index], b'\n' | b'\r') {
         return true;
     }
-    escaped
-        && bytes[index] == b'\\'
-        && matches!(bytes.get(index + 1), Some(b'n' | b'r'))
-        && backslashes.is_multiple_of(2)
+    if quote_k == 0 || bytes[index] != b'\\' {
+        return false;
+    }
+    let unit = quote_k.div_ceil(2);
+    let period = quote_k + 1;
+    let mut run = backslashes + 1;
+    let mut look = index + 1;
+    while look < bytes.len() && bytes[look] == b'\\' && run < unit {
+        run += 1;
+        look += 1;
+    }
+    matches!(bytes.get(look), Some(b'n' | b'r')) && run % period == unit
 }
 
 /// Whether a quote byte directly preceded by `backslashes` backslashes delimits
-/// a string. In raw text a quote preceded by an even number of backslashes
-/// does. In escaped JSON a `"` delimits when one backslash precedes it (three
-/// is a quote inside the escaped string); a `'` is never escaped by the outer
-/// layer.
-fn is_delimiter_with_backslashes(quote: u8, backslashes: usize, escaped: bool) -> bool {
-    if escaped && quote == b'"' {
-        backslashes % 4 == 1
+/// a string at escape depth `quote_k` (`k=0` raw, `k=1` once-escaped `\"`,
+/// `k=3` twice-escaped `\\\"`, `k=7` thrice-escaped `\\\\\\\"`).
+fn is_delimiter_with_backslashes(quote: u8, backslashes: usize, quote_k: usize) -> bool {
+    if quote_k > 0 && quote == b'"' {
+        backslashes % (2 * quote_k + 2) == quote_k
     } else {
         backslashes.is_multiple_of(2)
     }
@@ -286,7 +319,7 @@ fn is_delimiter_with_backslashes(quote: u8, backslashes: usize, escaped: bool) -
 fn string_end(
     bytes: &[u8],
     open: usize,
-    escaped: bool,
+    quote_k: usize,
     policy: UnclosedPolicy,
 ) -> (usize, bool, usize) {
     let quote = bytes[open];
@@ -295,11 +328,11 @@ fn string_end(
     let mut first_line_break: Option<(usize, usize)> = None;
     while index < bytes.len() {
         let b = bytes[index];
-        if b == quote && is_delimiter_with_backslashes(b, backslashes, escaped) {
+        if b == quote && is_delimiter_with_backslashes(b, backslashes, quote_k) {
             return (index + 1, true, 0);
         }
         if first_line_break.is_none()
-            && is_line_break_with_backslashes(bytes, index, backslashes, escaped)
+            && is_line_break_with_backslashes(bytes, index, backslashes, quote_k)
         {
             first_line_break = Some((index, backslashes));
         }
@@ -322,14 +355,18 @@ fn string_end(
 /// Whether an unquoted line inside an unclosed Judge container still looks like
 /// JSON / Python / YAML container element syntax rather than a trailing shell
 /// command or SQL statement (BUG-014-01 vs Incident #3983 truncated configs).
-fn is_container_continuation_line(line: &str, escaped: bool) -> bool {
+fn is_container_continuation_line(line: &str, quote_k: usize) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return true;
     }
+    let starts_escaped_quote = quote_k > 0
+        && trimmed.len() > quote_k
+        && trimmed.as_bytes()[..quote_k].iter().all(|&b| b == b'\\')
+        && trimmed.as_bytes()[quote_k] == b'"';
     let starts_container_item = trimmed.starts_with('"')
         || trimmed.starts_with('\'')
-        || (escaped && trimmed.starts_with("\\\""))
+        || starts_escaped_quote
         || trimmed.starts_with('{')
         || trimmed.starts_with('[')
         || trimmed.starts_with('}')
@@ -352,7 +389,7 @@ fn is_container_continuation_line(line: &str, escaped: bool) -> bool {
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = in_quote {
-            if b == q && is_delimiter_with_backslashes(b, backslashes, escaped) {
+            if b == q && is_delimiter_with_backslashes(b, backslashes, quote_k) {
                 in_quote = None;
             }
             if b == b'\\' {
@@ -363,7 +400,7 @@ fn is_container_continuation_line(line: &str, escaped: bool) -> bool {
             i += 1;
             continue;
         }
-        if matches!(b, b'"' | b'\'') && is_delimiter_with_backslashes(b, backslashes, escaped) {
+        if matches!(b, b'"' | b'\'') && is_delimiter_with_backslashes(b, backslashes, quote_k) {
             in_quote = Some(b);
             backslashes = 0;
             i += 1;
@@ -390,7 +427,7 @@ fn is_container_continuation_line(line: &str, escaped: bool) -> bool {
 /// items (preserving Incident #3983 masking on truncated multi-line configs),
 /// while stopping immediately before any unquoted shell command separator or
 /// non-container attack line (BUG-014-01).
-fn bounded_unclosed_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
+fn bounded_unclosed_end(bytes: &[u8], open: usize, quote_k: usize) -> usize {
     let text = match std::str::from_utf8(bytes) {
         Ok(s) => s,
         Err(_) => return open + 1,
@@ -403,7 +440,7 @@ fn bounded_unclosed_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
         let mut line_end = index;
         let mut line_bs = 0usize;
         while line_end < bytes.len()
-            && !is_line_break_with_backslashes(bytes, line_end, line_bs, escaped)
+            && !is_line_break_with_backslashes(bytes, line_end, line_bs, quote_k)
         {
             if bytes[line_end] == b'\\' {
                 line_bs += 1;
@@ -424,7 +461,7 @@ fn bounded_unclosed_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
             while k < lb.len() {
                 let b = lb[k];
                 if let Some(q) = in_q {
-                    if b == q && is_delimiter_with_backslashes(b, k_bs, escaped) {
+                    if b == q && is_delimiter_with_backslashes(b, k_bs, quote_k) {
                         in_q = None;
                     }
                     if b == b'\\' {
@@ -435,7 +472,7 @@ fn bounded_unclosed_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
                     k += 1;
                     continue;
                 }
-                if matches!(b, b'"' | b'\'') && is_delimiter_with_backslashes(b, k_bs, escaped) {
+                if matches!(b, b'"' | b'\'') && is_delimiter_with_backslashes(b, k_bs, quote_k) {
                     in_q = Some(b);
                     k_bs = 0;
                     k += 1;
@@ -458,7 +495,7 @@ fn bounded_unclosed_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
                 // Unclosed quote on the opening line never crosses to later lines.
                 return line_end;
             }
-        } else if !is_container_continuation_line(line, escaped) {
+        } else if !is_container_continuation_line(line, quote_k) {
             return line_start;
         }
 
@@ -474,10 +511,16 @@ fn bounded_unclosed_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
             }
         } else if bytes[index] == b'\n' {
             index += 1;
-        } else if escaped && bytes[index] == b'\\' {
-            index += 2;
-            if bytes.get(index) == Some(&b'\\') && bytes.get(index + 1) == Some(&b'n') {
-                index += 2;
+        } else if quote_k > 0 && bytes[index] == b'\\' {
+            let unit = quote_k.div_ceil(2);
+            let skip = (unit + 1).min(bytes.len() - index);
+            index += skip;
+            if bytes.get(index - 1) == Some(&b'r')
+                && bytes.len().saturating_sub(index) > unit
+                && bytes[index..index + unit].iter().all(|&b| b == b'\\')
+                && bytes.get(index + unit) == Some(&b'n')
+            {
+                index += unit + 1;
             }
         }
     }
@@ -486,14 +529,14 @@ fn bounded_unclosed_end(bytes: &[u8], open: usize, escaped: bool) -> usize {
 
 /// The index just past the container that opens at `open`: its balanced
 /// close, or bounded per `policy` when it never closes.
-fn container_end(bytes: &[u8], open: usize, escaped: bool, policy: UnclosedPolicy) -> usize {
+fn container_end(bytes: &[u8], open: usize, quote_k: usize, policy: UnclosedPolicy) -> usize {
     let mut depth = 0usize;
     let mut index = open;
     let mut backslashes = 0usize;
     while index < bytes.len() {
         let b = bytes[index];
-        if matches!(b, b'"' | b'\'') && is_delimiter_with_backslashes(b, backslashes, escaped) {
-            let (next, closed, next_bs) = string_end(bytes, index, escaped, policy);
+        if matches!(b, b'"' | b'\'') && is_delimiter_with_backslashes(b, backslashes, quote_k) {
+            let (next, closed, next_bs) = string_end(bytes, index, quote_k, policy);
             if !closed && policy == UnclosedPolicy::SingleLine {
                 // An unclosed quote inside a Judge container cannot swallow
                 // later lines or later commands.
@@ -522,24 +565,28 @@ fn container_end(bytes: &[u8], open: usize, escaped: bool, policy: UnclosedPolic
     }
     match policy {
         UnclosedPolicy::ToEndOfText => bytes.len(),
-        UnclosedPolicy::SingleLine => bounded_unclosed_end(bytes, open, escaped),
+        UnclosedPolicy::SingleLine => bounded_unclosed_end(bytes, open, quote_k),
     }
 }
 
 /// Whether what follows `from` (after spaces and line breaks, raw or
-/// escaped) is a `:`, which makes the string before it an object key.
+/// escaped at any depth) is a `:`, which makes the string before it an object key.
 fn followed_by_colon(container: &str, from: usize) -> bool {
     let mut rest = &container[from..];
     loop {
-        let trimmed = rest
-            .trim_start_matches([' ', '\t', '\r', '\n'])
-            .trim_start_matches("\\n")
-            .trim_start_matches("\\r")
-            .trim_start_matches("\\t");
-        if trimmed.len() == rest.len() {
-            return trimmed.starts_with(':');
+        let trimmed = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        let after_esc = {
+            let bs = trimmed.bytes().take_while(|&b| b == b'\\').count();
+            if bs > 0 && matches!(trimmed.as_bytes().get(bs), Some(b'n' | b'r' | b't')) {
+                &trimmed[bs + 1..]
+            } else {
+                trimmed
+            }
+        };
+        if after_esc.len() == rest.len() {
+            return after_esc.starts_with(':');
         }
-        rest = trimmed;
+        rest = after_esc;
     }
 }
 
@@ -561,7 +608,7 @@ fn is_bare_token_byte(byte: u8) -> bool {
 /// string, so the shape still parses.
 fn mask_values(
     container: &str,
-    escaped: bool,
+    quote_k: usize,
     mask: &str,
     policy: UnclosedPolicy,
     mask_value: &impl Fn(&str) -> Option<String>,
@@ -573,12 +620,16 @@ fn mask_values(
     let mut backslashes = 0usize;
     while index < bytes.len() {
         let b = bytes[index];
-        if matches!(b, b'"' | b'\'') && is_delimiter_with_backslashes(b, backslashes, escaped) {
+        if matches!(b, b'"' | b'\'') && is_delimiter_with_backslashes(b, backslashes, quote_k) {
             let quote = b;
-            // An escaped `"` delimiter is `\"`: its backslash belongs to it.
-            let delimiter_len = if escaped && quote == b'"' { 2 } else { 1 };
+            // An escaped `"` delimiter at depth k has `k` preceding backslashes.
+            let delimiter_len = if quote_k > 0 && quote == b'"' {
+                quote_k + 1
+            } else {
+                1
+            };
             let inner_start = index + 1;
-            let (close, closed, close_bs) = string_end(bytes, index, escaped, policy);
+            let (close, closed, close_bs) = string_end(bytes, index, quote_k, policy);
             let inner_end = if closed {
                 (close - delimiter_len).max(inner_start)
             } else {
@@ -606,12 +657,13 @@ fn mask_values(
             // escaped text any other backslash escapes the *full UTF-8 scalar*
             // following it (never `index += 2`, which slices mid-codepoint on
             // multi-byte scalars like `\é` — BUG-014-01).
-            let delimiter_next = bytes.get(index + 1) == Some(&b'"')
-                && is_delimiter_with_backslashes(b'"', backslashes + 1, escaped);
+            let delimiter_next = quote_k > 0
+                && bytes.get(index + 1) == Some(&b'"')
+                && is_delimiter_with_backslashes(b'"', backslashes + 1, quote_k);
             // The pair is the backslash and the whole next character, which
             // can be 2 to 4 bytes: a fixed 2-byte step could land inside it,
             // and the token slice below would then panic.
-            if delimiter_next || !escaped {
+            if delimiter_next || quote_k == 0 {
                 index += 1;
                 backslashes += 1;
             } else {
@@ -647,10 +699,15 @@ fn mask_values(
                 if out.ends_with('\\') {
                     out.push_str(&replacement);
                 } else {
-                    let quote = if escaped { "\\\"" } else { "\"" };
-                    out.push_str(quote);
+                    for _ in 0..quote_k {
+                        out.push('\\');
+                    }
+                    out.push('"');
                     out.push_str(&replacement);
-                    out.push_str(quote);
+                    for _ in 0..quote_k {
+                        out.push('\\');
+                    }
+                    out.push('"');
                 }
                 cursor = end;
             }
@@ -1292,5 +1349,38 @@ mod tests {
                 masked.escape_default()
             );
         }
+    }
+
+    #[test]
+    fn escaped_containers_at_depths_0_1_2_3_inside_non_json_wrappers_are_masked() {
+        let mut payload = format!(r#"{{"api_keys":["{A}","{B}"],"ok":true}}"#);
+        for depth in 0..=3 {
+            let wrapped = format!("log prefix [{depth}] {payload} tail");
+            let masked = mask_all(&wrapped);
+            assert!(
+                !masked.contains(A) && !masked.contains(B),
+                "depth {depth} leaked secret: {masked}"
+            );
+            assert!(
+                masked.contains("log prefix") && masked.contains("tail"),
+                "depth {depth} altered wrapper: {masked}"
+            );
+            payload = serde_json::to_string(&payload).unwrap();
+            // Strip outer JSON quotes to simulate a non-JSON wrapper around escaped content.
+            payload = payload[1..payload.len() - 1].to_string();
+        }
+    }
+
+    #[test]
+    fn whitespace_separated_container_key_is_masked() {
+        let wrapped = format!(r#"{{"api key":["{A}","{B}"],"models":["m1"]}}"#);
+        let masked = mask_secret_containers(
+            &wrapped,
+            M,
+            crate::secret_corpus::is_built_in_sensitive_key,
+            |_| Some(M.to_owned()),
+        );
+        assert_clean(&masked);
+        assert!(masked.contains(r#""models":["m1"]"#), "{masked}");
     }
 }

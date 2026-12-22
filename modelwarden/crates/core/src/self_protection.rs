@@ -654,7 +654,7 @@ struct PersistedStateV2 {
 }
 
 /// RFC 2104 HMAC-SHA256 using `sha2::Sha256`.
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     const BLOCK_SIZE: usize = 64;
     let mut padded_key = [0u8; BLOCK_SIZE];
     if key.len() > BLOCK_SIZE {

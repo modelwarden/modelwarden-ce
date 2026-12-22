@@ -323,6 +323,15 @@ mod tests {
         m.insert("/home/".into(), "home".into());
         let result = resolve_longest_prefix("/home/user", &m);
         assert_eq!(result, Some((&"/home/".into(), &"home".into())));
+
+        // R21-06: Trailing slashes must not inflate prefix rank over a deeper path.
+        let mut ranked: BTreeMap<String, String> = BTreeMap::new();
+        ranked.insert("/a///////".into(), "shallow".into());
+        ranked.insert("/a/b".into(), "deeper".into());
+        assert_eq!(
+            resolve_longest_prefix("/a/b/c", &ranked),
+            Some((&"/a/b".into(), &"deeper".into()))
+        );
     }
 
     // ---------------------------------------------------------------

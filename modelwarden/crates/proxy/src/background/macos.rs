@@ -456,9 +456,13 @@ fn plist(spec: &NormalizedSpec) -> io::Result<String> {
             "LaunchAgent template is bound to the package-owned shared executable",
         ));
     }
-    let config = path_text(&spec.config_path, "config")?;
-    let log = path_text(&spec.log_path, "log path")?;
-    let error_log = path_text(&spec.error_log_path, "error log path")?;
+    let config = reject_plist_control_chars(path_text(&spec.config_path, "config")?, "config")?;
+    let log = reject_plist_control_chars(path_text(&spec.log_path, "log path")?, "log path")?;
+    let error_log = reject_plist_control_chars(
+        path_text(&spec.error_log_path, "error log path")?,
+        "error log path",
+    )?;
+    reject_plist_control_chars(executable, "proxy executable")?;
     let mut rendered = LAUNCH_AGENT_TEMPLATE
         .lines()
         .map(str::trim)
@@ -492,6 +496,16 @@ fn plist(spec: &NormalizedSpec) -> io::Result<String> {
     Ok(rendered)
 }
 
+fn reject_plist_control_chars<'a>(text: &'a str, label: &str) -> io::Result<&'a str> {
+    if text.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} contains control characters disallowed in plist XML"),
+        ));
+    }
+    Ok(text)
+}
+
 fn plist_escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
@@ -501,6 +515,10 @@ fn plist_escape(text: &str) -> String {
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&apos;"),
+            '\t' => escaped.push_str("&#x9;"),
+            '\n' => escaped.push_str("&#xA;"),
+            '\r' => escaped.push_str("&#xD;"),
+            character if (character as u32) < 0x20 => escaped.push('\u{FFFD}'),
             character => escaped.push(character),
         }
     }
@@ -579,22 +597,37 @@ fn xml_unescape(text: &str) -> Option<String> {
     Some(output)
 }
 
+fn parse_launchd_running(stdout: &[u8]) -> Option<bool> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut explicit_stopped = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(state) = line.strip_prefix("state = ") {
+            let state = state.trim().to_ascii_lowercase();
+            if state == "running" {
+                return Some(true);
+            }
+            if matches!(
+                state.as_str(),
+                "not running" | "waiting" | "spawn scheduled" | "exited" | "stopped" | "inactive"
+            ) {
+                explicit_stopped = true;
+            }
+        } else if line.strip_prefix("pid = ").is_some_and(|pid| {
+            pid.split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<u32>().ok())
+                .is_some_and(|pid| pid > 0)
+        }) {
+            return Some(true);
+        }
+    }
+    if explicit_stopped { Some(false) } else { None }
+}
+
 fn launchd_running(spec: &NormalizedSpec) -> io::Result<Option<bool>> {
     match print_service(spec) {
-        Ok(output) => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let running = text.lines().any(|line| {
-                let line = line.trim();
-                line.starts_with("state = running")
-                    || line.strip_prefix("pid = ").is_some_and(|pid| {
-                        pid.split_whitespace()
-                            .next()
-                            .and_then(|value| value.parse::<u32>().ok())
-                            .is_some_and(|pid| pid > 0)
-                    })
-            });
-            Ok(Some(running))
-        }
+        Ok(output) => Ok(parse_launchd_running(&output.stdout)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(false)),
         Err(error) => Err(error),
     }
@@ -833,6 +866,30 @@ mod tests {
         assert_eq!(
             registration_path_drift(contents.as_bytes(), &spec),
             (true, false)
+        );
+    }
+
+    #[test]
+    fn plist_rejects_and_sanitizes_control_bytes() {
+        let mut spec = fixture_spec();
+        spec.config_path = PathBuf::from("/Users/Alice/bad\u{0001}config.json");
+        let err = plist(&spec).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let escaped = plist_escape("a\tb\nc\rd\u{0001}e");
+        assert_eq!(escaped, "a&#x9;b&#xA;c&#xD;d\u{FFFD}e");
+        assert!(!escaped.bytes().any(|b| b < 0x20));
+    }
+
+    #[test]
+    fn parse_launchd_running_returns_none_for_unparseable_output() {
+        assert_eq!(parse_launchd_running(b"state = running\n"), Some(true));
+        assert_eq!(parse_launchd_running(b"pid = 4242\n"), Some(true));
+        assert_eq!(parse_launchd_running(b"state = not running\n"), Some(false));
+        assert_eq!(parse_launchd_running(b"state = waiting\n"), Some(false));
+        assert_eq!(parse_launchd_running(b""), None);
+        assert_eq!(
+            parse_launchd_running(b"unexpected launchctl format\n"),
+            None
         );
     }
 }

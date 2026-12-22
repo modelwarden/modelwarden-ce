@@ -116,11 +116,13 @@ impl NotificationDispatcher {
                 ));
             }
         }
+        let mut task_meta = std::collections::HashMap::with_capacity(selected.len());
         for (idx, (sender, name, kind)) in selected.into_iter().enumerate() {
             let ev = shared_event.clone();
             let max_retries = self.max_retries;
             let base_delay = self.retry_base_delay;
-            set.spawn(async move {
+            let task_name = name.clone();
+            let handle = set.spawn(async move {
                 (
                     idx,
                     name,
@@ -128,13 +130,26 @@ impl NotificationDispatcher {
                     Self::send_with_retries(sender, ev, max_retries, base_delay).await,
                 )
             });
+            task_meta.insert(handle.id(), (idx, task_name, kind));
         }
         let mut ordered = Vec::new();
-        while let Some(joined) = set.join_next().await {
+        while let Some(joined) = set.join_next_with_id().await {
             match joined {
-                Ok((idx, _, _, res)) => ordered.push((idx, res)),
+                Ok((_, (idx, _, _, res))) => ordered.push((idx, res)),
                 Err(err) => {
+                    // R53-A1: Surface panicked/cancelled sender tasks as Internal failure results.
                     tracing::error!(error = %err, "notification dispatch task panicked or cancelled");
+                    if let Some((idx, channel_name, channel_kind)) = task_meta.remove(&err.id()) {
+                        ordered.push((
+                            idx,
+                            NotificationResult {
+                                channel_name,
+                                channel_kind,
+                                success: false,
+                                error: Some(NotificationErrorKind::Internal),
+                            },
+                        ));
+                    }
                 }
             }
         }
@@ -528,5 +543,42 @@ mod tests {
         assert!(!results[1].success, "config error must not succeed");
         assert_eq!(flaky_attempts.load(Ordering::Acquire), 3);
         assert_eq!(config_attempts.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_reports_internal_error_when_sender_task_panics() {
+        struct PanicSender;
+        #[async_trait]
+        impl NotificationSender for PanicSender {
+            fn channel_kind(&self) -> AlertChannel {
+                AlertChannel::Webhook
+            }
+            fn name(&self) -> &str {
+                "panic-hook"
+            }
+            async fn send(&self, _: &AlertEvent) -> Result<(), NotificationError> {
+                panic!("simulated sender panic");
+            }
+        }
+        let dispatcher = NotificationDispatcher::with_senders(vec![Box::new(PanicSender)]);
+        let event = AlertEvent {
+            id: "panic".into(),
+            rule_id: "r".into(),
+            rule_name: "r".into(),
+            metric_type: crate::observability::AlertMetricType::TotalCalls,
+            metric_value: 1.0,
+            threshold: 0.0,
+            comparison: "GreaterThan".into(),
+            triggered_at: 0,
+            resolved_at: None,
+            status: crate::observability::AlertStatus::Firing,
+            message: "msg".into(),
+            subject: None,
+        };
+        let results = dispatcher.dispatch(&event, &[AlertChannel::Webhook]).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].channel_name, "panic-hook");
+        assert!(!results[0].success);
+        assert_eq!(results[0].error, Some(NotificationErrorKind::Internal));
     }
 }

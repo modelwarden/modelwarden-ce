@@ -397,8 +397,19 @@ impl RepeatFloor {
                         "{REPEAT_FLOOR_FILE}.corrupt-{now_unix}-{}",
                         Uuid::new_v4()
                     ));
-                    let _ =
-                        crate::sensitive_file::quarantine_non_symlink_file_sync(&path, &quarantine);
+                    if let Err(error) =
+                        crate::sensitive_file::quarantine_non_symlink_file_sync(&path, &quarantine)
+                    {
+                        self.persist_error_count.fetch_add(1, Ordering::AcqRel);
+                        *self
+                            .last_persist_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                            "failed to quarantine corrupt repeat-floor file: {error}"
+                        ));
+                        tracing::error!(kind = ?error.kind(), "failed to quarantine corrupt repeat-floor file");
+                        return Err(error);
+                    }
                 }
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

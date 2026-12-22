@@ -193,8 +193,14 @@ fn ensure_systemd_user_dir(unit_path: &Path) -> io::Result<()> {
             "systemd unit path has no parent directory",
         ));
     };
-    if fs::symlink_metadata(user_dir).is_ok() {
-        return Ok(());
+    if let Ok(metadata) = fs::symlink_metadata(user_dir) {
+        if metadata.is_dir() {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "systemd user unit directory path exists and is not a directory",
+        ));
     }
     mw_core::sensitive_file::create_private_directory_tree(user_dir)
 }
@@ -306,7 +312,13 @@ fn registration_path_drift(unit_bytes: &[u8], spec: &NormalizedSpec) -> (bool, b
     )
 }
 
-fn run_systemctl(args: &[&str], timeout: Duration) -> io::Result<String> {
+struct SystemctlOutput {
+    status: std::process::ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_systemctl_output(args: &[&str], timeout: Duration) -> io::Result<SystemctlOutput> {
     let mut child = Command::new("systemctl")
         .args(args)
         .stdin(Stdio::null())
@@ -320,15 +332,11 @@ fn run_systemctl(args: &[&str], timeout: Duration) -> io::Result<String> {
     loop {
         if let Some(status) = child.try_wait()? {
             let output = child.wait_with_output()?;
-            if status.success() {
-                return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-            }
-            return Err(io::Error::other(format!(
-                "systemctl {} exited {}: {}",
-                args.join(" "),
+            return Ok(SystemctlOutput {
                 status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -342,15 +350,37 @@ fn run_systemctl(args: &[&str], timeout: Duration) -> io::Result<String> {
     }
 }
 
-fn query_active_state(unit_name: &str) -> io::Result<Option<bool>> {
-    match run_systemctl(
-        &["--user", "is-active", "--quiet", unit_name],
-        SYSTEMCTL_TIMEOUT,
-    ) {
-        Ok(_) => Ok(Some(true)),
-        Err(error) if error.kind() == io::ErrorKind::Other => Ok(Some(false)),
-        Err(error) => Err(error),
+fn run_systemctl(args: &[&str], timeout: Duration) -> io::Result<String> {
+    let output = run_systemctl_output(args, timeout)?;
+    if output.status.success() {
+        return Ok(output.stdout);
     }
+    Err(io::Error::other(format!(
+        "systemctl {} exited {}: {}",
+        args.join(" "),
+        output.status,
+        output.stderr.trim()
+    )))
+}
+
+fn parse_active_state(success: bool, stdout: &str, code: Option<i32>) -> Option<bool> {
+    let state = stdout.trim().to_ascii_lowercase();
+    match state.as_str() {
+        "active" | "reloading" | "activating" => Some(true),
+        "inactive" | "failed" => Some(false),
+        "unknown" if code == Some(4) => Some(false),
+        _ if success && state.is_empty() => Some(true),
+        _ => None,
+    }
+}
+
+fn query_active_state(unit_name: &str) -> io::Result<Option<bool>> {
+    let output = run_systemctl_output(&["--user", "is-active", unit_name], SYSTEMCTL_TIMEOUT)?;
+    Ok(parse_active_state(
+        output.status.success(),
+        &output.stdout,
+        output.status.code(),
+    ))
 }
 
 fn wait_for_stopped(unit_name: &str, timeout: Duration) {
@@ -435,5 +465,42 @@ mod tests {
 
         mw_core::sensitive_file::write_protected_file_sync(&unit_path, b"[Unit]\n")
             .expect("write_protected_file_sync must accept newly created 0700 systemd/user");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_systemd_user_dir_rejects_symlink_and_regular_file() {
+        let root = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let target = root.path().join("real-target");
+        fs::create_dir(&target).unwrap();
+        let link = root.path().join("user-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = ensure_systemd_user_dir(&link.join("unit.service")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let file = root.path().join("user-file");
+        fs::write(&file, b"not-a-dir").unwrap();
+        let err = ensure_systemd_user_dir(&file.join("unit.service")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn parse_active_state_distinguishes_inactive_failed_and_unknown_errors() {
+        assert_eq!(parse_active_state(true, "active\n", Some(0)), Some(true));
+        assert_eq!(
+            parse_active_state(false, "activating\n", Some(3)),
+            Some(true)
+        );
+        assert_eq!(
+            parse_active_state(false, "inactive\n", Some(3)),
+            Some(false)
+        );
+        assert_eq!(parse_active_state(false, "failed\n", Some(3)), Some(false));
+        assert_eq!(parse_active_state(false, "unknown\n", Some(4)), Some(false));
+        // Unexpected exit code or empty error output must report unknown (None),
+        // not falsely assert the service is stopped.
+        assert_eq!(parse_active_state(false, "", Some(1)), None);
+        assert_eq!(parse_active_state(false, "unknown\n", Some(1)), None);
+        assert_eq!(parse_active_state(false, "deactivating\n", Some(3)), None);
     }
 }

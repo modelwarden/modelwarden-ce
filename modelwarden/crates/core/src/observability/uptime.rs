@@ -118,6 +118,12 @@ impl UptimeStore {
             .unwrap_or(1.0)
     }
 
+    /// Additive optional variant distinguishing never-checked endpoints (`None`)
+    /// from genuinely 100%-up endpoints (`Some(1.0)`) (R52-B3).
+    pub fn uptime_percentage_opt(&self, endpoint_name: &str) -> Option<f64> {
+        self.endpoint_uptime.get(endpoint_name).copied()
+    }
+
     pub fn last_status_for(&self, endpoint_name: &str) -> Option<UptimeStatus> {
         self.last_status.get(endpoint_name).copied()
     }
@@ -166,10 +172,39 @@ impl UptimeStore {
     pub fn restore_checkpoint(&mut self, checkpoint: UptimeCheckpoint) {
         self.results = checkpoint.results.into_iter().collect();
         self.prune();
-        self.last_status = checkpoint.last_status;
-        self.last_transition = checkpoint.last_transition;
-        self.endpoint_uptime = checkpoint.endpoint_uptime;
+        // R52-B4: Scope restored status maps to endpoints retained in bounded history.
+        let retained: std::collections::HashSet<String> = self
+            .results
+            .iter()
+            .map(|r| r.endpoint_name.clone())
+            .collect();
+        self.last_status = checkpoint
+            .last_status
+            .into_iter()
+            .filter(|(name, _)| retained.contains(name))
+            .collect();
+        self.last_transition = checkpoint
+            .last_transition
+            .into_iter()
+            .filter(|(name, _)| retained.contains(name))
+            .collect();
+        self.endpoint_uptime = checkpoint
+            .endpoint_uptime
+            .into_iter()
+            .filter(|(name, _)| retained.contains(name))
+            .collect();
         self.recompute_uptime();
+    }
+
+    /// Scoped checkpoint restore filtering history and state maps to currently
+    /// configured endpoints (R52-B4).
+    pub fn restore_checkpoint_for_endpoints(
+        &mut self,
+        checkpoint: UptimeCheckpoint,
+        configured: &[crate::config::uptime::UptimeEndpoint],
+    ) {
+        self.restore_checkpoint(checkpoint);
+        self.retain_endpoints(configured);
     }
 
     fn prune(&mut self) {
@@ -304,7 +339,7 @@ impl UptimeStore {
 
                 UptimeEndpointState {
                     name: ep.name.clone(),
-                    url: ep.url.clone(),
+                    url: crate::config::uptime::sanitize_uptime_url_for_display(&ep.url),
                     method: ep.method.clone(),
                     interval_seconds: ep.interval_seconds,
                     last_status: status_str.to_string(),
@@ -625,5 +660,38 @@ mod tests {
         };
 
         assert!(!store.overview(&config).enabled);
+    }
+
+    #[test]
+    fn r52_b3_b4_b5_opt_percentage_scoped_restore_and_sanitized_overview_url() {
+        let mut store = UptimeStore::new();
+        assert_eq!(store.uptime_percentage_opt("missing"), None);
+        assert_eq!(store.uptime_percentage("missing"), 1.0);
+        let t = now();
+        let config = UptimeMonitoringConfig {
+            enabled: true,
+            endpoints: vec![crate::config::uptime::UptimeEndpoint {
+                name: "ep".into(),
+                url: "https://user:pw@ep.example.test/health?token=SECRET123#frag".into(),
+                method: "GET".into(),
+                expected_status_min: 200,
+                expected_status_max: 299,
+                timeout_secs: 10,
+                interval_seconds: 60,
+            }],
+        };
+        store.record_check(make_result(UptimeStatus::Up, "ep", Some(200), 10, t));
+        let ov = store.overview(&config);
+        assert!(!ov.endpoints[0].url.contains("pw"));
+        assert!(!ov.endpoints[0].url.contains("SECRET123"));
+        assert!(!ov.endpoints[0].url.contains("frag"));
+
+        let mut cp = store.export_checkpoint();
+        cp.last_status
+            .insert("stale-orphan".into(), UptimeStatus::Down);
+        let mut restored = UptimeStore::new();
+        restored.restore_checkpoint_for_endpoints(cp, &config.endpoints);
+        assert_eq!(restored.last_status_for("stale-orphan"), None);
+        assert_eq!(restored.uptime_percentage_opt("ep"), Some(1.0));
     }
 }

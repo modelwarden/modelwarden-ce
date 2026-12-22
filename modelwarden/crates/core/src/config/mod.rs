@@ -857,8 +857,8 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     if !(1..=3_650).contains(&config.logging.retention_days) {
         errors.push("logging.retention_days must be between 1 and 3650".into());
     }
-    if !(1..=3_650).contains(&config.session_replay.retention_days) {
-        errors.push("session_replay.retention_days must be between 1 and 3650".into());
+    if config.session_replay.retention_days > 3_650 {
+        errors.push("session_replay.retention_days must be between 0 and 3650".into());
     }
     if let Some(ref interaction_log) = config.dashboard.interaction_log
         && (interaction_log.trim().is_empty() || has_path_traversal(interaction_log))

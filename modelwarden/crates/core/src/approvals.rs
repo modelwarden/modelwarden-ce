@@ -29,6 +29,10 @@ use std::time::Duration;
 
 /// Persisted Tier-1 store for active queued consume-once pre-approval grants.
 pub const APPROVALS_GRANTS_FILE: &str = "approvals-grants.json";
+/// Local 0600 HMAC-SHA256 key authenticating [`APPROVALS_GRANTS_FILE`] (R20-M-04).
+pub const APPROVALS_GRANTS_KEY_FILE: &str = "approvals-grants.key";
+/// Hard upper bound on persisted grant lifetime (7 days, R20-L-05).
+const MAX_PERSISTED_GRANT_LIFETIME_SECS: i64 = 7 * 24 * 3600;
 /// Default cap on total retained entries (live + tombstones) in `DecisionRegistry`.
 pub const DEFAULT_MAX_ENTRIES: usize = 8_192;
 /// Default cap on active consume-once pre-approval grants in `DecisionRegistry`.
@@ -1111,9 +1115,43 @@ struct Grant {
     policy_generation: u64,
     /// The decision that made it (`None` for a direct grant).
     source: Option<DecisionSource>,
+    /// Unix seconds when this grant was issued (R20-L-05).
+    issued_at: i64,
     /// Unix seconds after which this grant can no longer be taken. Every
     /// grant (both Shared and ClaudeCode) carries a bounded expiry.
     expires_at: Option<i64>,
+    /// Monotonic runtime deadline guarding against wall-clock rollback (R20-L-05).
+    monotonic_deadline: Option<std::time::Instant>,
+}
+
+impl Grant {
+    fn is_live(&self, now: i64, mono_now: std::time::Instant) -> bool {
+        self.expires_at.is_none_or(|exp| now < exp)
+            && self.monotonic_deadline.is_none_or(|dl| mono_now < dl)
+    }
+}
+
+fn grant_monotonic_deadline(now: i64, expires_at: i64) -> Option<std::time::Instant> {
+    let remaining = expires_at.saturating_sub(now).max(0) as u64;
+    std::time::Instant::now().checked_add(Duration::from_secs(remaining))
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn compute_grants_mac(key: &[u8; 32], file: &PersistedGrantsFile) -> io::Result<String> {
+    let payload = serde_json::to_vec(file).map_err(io::Error::other)?;
+    let mut message = Vec::with_capacity(23 + payload.len());
+    message.extend_from_slice(b"mw-approvals-grants-v1\0");
+    message.extend_from_slice(&payload);
+    Ok(encode_call_digest(&crate::self_protection::hmac_sha256(
+        key, &message,
+    )))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1125,6 +1163,15 @@ struct PersistedGrantsFile {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedGrantsEnvelope {
+    version: u32,
+    #[serde(default)]
+    policy_generation: u64,
+    grants: Vec<PersistedGrantRow>,
+    mac_hex: String,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct PersistedGrantRow {
     session_id: String,
     call_digest_hex: String,
@@ -1134,12 +1181,16 @@ struct PersistedGrantRow {
     pending_event_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<DecisionSource>,
+    #[serde(default)]
+    generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     policy_generation: Option<u64>,
     #[serde(default)]
     terminal: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<String>,
+    #[serde(default)]
+    issued_at: i64,
     expires_at: i64,
 }
 
@@ -1220,6 +1271,7 @@ struct RegistryInner {
     max_approvals_per_session: u32,
     max_asks_per_session_per_minute: u32,
     persist_path: Option<PathBuf>,
+    persist_mac_key: Option<[u8; 32]>,
     persist_error_count: u64,
     last_persist_error: Option<String>,
     pending_clear_flush: bool,
@@ -1244,6 +1296,7 @@ impl Default for RegistryInner {
             max_approvals_per_session: 0,
             max_asks_per_session_per_minute: 0,
             persist_path: None,
+            persist_mac_key: None,
             persist_error_count: 0,
             last_persist_error: None,
             pending_clear_flush: false,
@@ -1366,11 +1419,12 @@ impl RegistryInner {
     fn sweep_expired_pre_approvals(&mut self, now: i64) -> bool {
         let current = self.authority_generation;
         let current_policy = self.policy_generation;
+        let mono_now = std::time::Instant::now();
         let before = self.pre_approvals.len();
         self.pre_approvals.retain(|_, grant| {
             grant.generation == current
                 && grant.policy_generation == current_policy
-                && grant.expires_at.is_none_or(|exp| now < exp)
+                && grant.is_live(now, mono_now)
         });
         self.pre_approvals.len() != before
     }
@@ -1379,8 +1433,13 @@ impl RegistryInner {
         let Some(path) = self.persist_path.as_ref() else {
             return Ok(());
         };
+        let mac_key = self
+            .persist_mac_key
+            .as_ref()
+            .ok_or_else(|| io::Error::other("approvals grants MAC key unavailable"))?;
         let current = self.authority_generation;
         let current_policy = self.policy_generation;
+        let mono_now = std::time::Instant::now();
         let grants: Vec<PersistedGrantRow> = self
             .pre_approvals
             .iter()
@@ -1388,8 +1447,18 @@ impl RegistryInner {
                 let expires_at = grant.expires_at?;
                 if grant.generation != current
                     || grant.policy_generation != current_policy
-                    || now >= expires_at
+                    || !grant.is_live(now, mono_now)
                 {
+                    return None;
+                }
+                let issued_at = if grant.issued_at > 0 {
+                    grant.issued_at
+                } else {
+                    now
+                };
+                let bounded_exp =
+                    expires_at.min(issued_at.saturating_add(MAX_PERSISTED_GRANT_LIFETIME_SECS));
+                if now >= bounded_exp {
                     return None;
                 }
                 Some(PersistedGrantRow {
@@ -1399,10 +1468,12 @@ impl RegistryInner {
                     tool_name: grant.grant.tool_name.clone(),
                     pending_event_id: grant.grant.pending_event_id,
                     source: grant.source,
+                    generation: grant.generation,
                     policy_generation: Some(grant.policy_generation),
                     terminal: false,
                     status: Some("active".to_string()),
-                    expires_at,
+                    issued_at,
+                    expires_at: bounded_exp,
                 })
             })
             .collect();
@@ -1411,7 +1482,14 @@ impl RegistryInner {
             policy_generation: current_policy,
             grants,
         };
-        let bytes = serde_json::to_vec(&file).map_err(io::Error::other)?;
+        let mac_hex = compute_grants_mac(mac_key, &file)?;
+        let envelope = PersistedGrantsEnvelope {
+            version: file.version,
+            policy_generation: file.policy_generation,
+            grants: file.grants,
+            mac_hex,
+        };
+        let bytes = serde_json::to_vec(&envelope).map_err(io::Error::other)?;
         write_tier1_grants_sync(path, &bytes)
     }
 
@@ -1680,69 +1758,148 @@ impl DecisionRegistry {
     pub fn enable_persistence(&self, dir: &Path) -> io::Result<()> {
         crate::sensitive_file::create_private_directory_tree(dir)?;
         let path = dir.join(APPROVALS_GRANTS_FILE);
+        let key_path = dir.join(APPROVALS_GRANTS_KEY_FILE);
         let now = self.now();
+        let (mac_key, key_created) =
+            match crate::sensitive_file::read_sensitive_file_sync(&key_path, 64) {
+                Ok(bytes) if bytes.len() == 32 => {
+                    let mut key = [0u8; 32];
+                    key.copy_from_slice(&bytes);
+                    (key, false)
+                }
+                Ok(_) => {
+                    let quarantine = dir.join(format!(
+                        "{APPROVALS_GRANTS_KEY_FILE}.corrupt-{now}-{}",
+                        Uuid::new_v4()
+                    ));
+                    crate::sensitive_file::quarantine_non_symlink_file_sync(
+                        &key_path,
+                        &quarantine,
+                    )?;
+                    let mut key = [0u8; 32];
+                    getrandom::fill(&mut key).map_err(|e| io::Error::other(e.to_string()))?;
+                    crate::sensitive_file::write_sensitive_file_sync(&key_path, &key)?;
+                    (key, true)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let mut key = [0u8; 32];
+                    getrandom::fill(&mut key).map_err(|e| io::Error::other(e.to_string()))?;
+                    crate::sensitive_file::write_sensitive_file_sync(&key_path, &key)?;
+                    (key, true)
+                }
+                Err(error) => return Err(error),
+            };
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let generation = inner.authority_generation;
         let max_grants = inner.max_pre_approvals;
         match crate::sensitive_file::read_sensitive_file_sync(&path, 8 * 1024 * 1024) {
-            Ok(bytes) => match serde_json::from_slice::<PersistedGrantsFile>(bytes.as_slice()) {
-                Ok(file) if file.version == 1 => {
-                    if file.policy_generation > 0 {
-                        inner.policy_generation =
-                            inner.policy_generation.max(file.policy_generation);
+            Ok(bytes) => {
+                let verified_file = if key_created {
+                    None
+                } else {
+                    match serde_json::from_slice::<PersistedGrantsEnvelope>(bytes.as_slice()) {
+                        Ok(env) if env.version == 1 => {
+                            let file = PersistedGrantsFile {
+                                version: env.version,
+                                policy_generation: env.policy_generation,
+                                grants: env.grants,
+                            };
+                            match (
+                                decode_call_digest(&env.mac_hex),
+                                compute_grants_mac(&mac_key, &file)
+                                    .ok()
+                                    .and_then(|hex| decode_call_digest(&hex)),
+                            ) {
+                                (Some(actual), Some(expected))
+                                    if constant_time_eq_32(&actual, &expected) =>
+                                {
+                                    Some(file)
+                                }
+                                _ => None,
+                            }
+                        }
+                        Ok(_) | Err(_) => None,
                     }
-                    let current_policy = inner.policy_generation;
-                    for row in file.grants {
-                        // Reject expired, terminal, generation-less, or stale-policy rows fail-closed.
-                        if now >= row.expires_at || row.terminal {
-                            continue;
+                };
+                match verified_file {
+                    Some(file) => {
+                        if file.policy_generation > 0 {
+                            inner.policy_generation =
+                                inner.policy_generation.max(file.policy_generation);
                         }
-                        if row.status.as_deref().is_some_and(|s| s != "active") {
-                            continue;
-                        }
-                        let Some(row_policy_gen) = row.policy_generation.filter(|g| *g > 0) else {
-                            continue;
-                        };
-                        if row_policy_gen < current_policy {
-                            continue;
-                        }
-                        if inner.pre_approvals.len() >= max_grants {
-                            break;
-                        }
-                        let Some(digest) = decode_call_digest(&row.call_digest_hex) else {
-                            continue;
-                        };
-                        let key = (row.session_id, digest, row.class);
-                        if inner.pre_approvals.contains_key(&key) {
-                            continue;
-                        }
-                        inner.pre_approvals.insert(
-                            key,
-                            Grant {
-                                grant: PreApprovalGrant {
-                                    tool_name: row.tool_name,
-                                    pending_event_id: row.pending_event_id,
+                        let current_policy = inner.policy_generation;
+                        for row in file.grants {
+                            // Reject expired, terminal, generation-less, wrong-gen, excessive-lifetime, or stale-policy rows fail-closed.
+                            if now >= row.expires_at || row.terminal {
+                                continue;
+                            }
+                            if row.generation != generation {
+                                continue;
+                            }
+                            if row.issued_at <= 0
+                                || row.issued_at > now.saturating_add(300)
+                                || row.expires_at <= row.issued_at
+                                || row.expires_at.saturating_sub(row.issued_at)
+                                    > MAX_PERSISTED_GRANT_LIFETIME_SECS
+                            {
+                                continue;
+                            }
+                            if row.status.as_deref().is_some_and(|s| s != "active") {
+                                continue;
+                            }
+                            let Some(row_policy_gen) = row.policy_generation.filter(|g| *g > 0)
+                            else {
+                                continue;
+                            };
+                            if row_policy_gen < current_policy {
+                                continue;
+                            }
+                            if inner.pre_approvals.len() >= max_grants {
+                                break;
+                            }
+                            let Some(digest) = decode_call_digest(&row.call_digest_hex) else {
+                                continue;
+                            };
+                            let key = (row.session_id, digest, row.class);
+                            if inner.pre_approvals.contains_key(&key) {
+                                continue;
+                            }
+                            inner.pre_approvals.insert(
+                                key,
+                                Grant {
+                                    grant: PreApprovalGrant {
+                                        tool_name: row.tool_name,
+                                        pending_event_id: row.pending_event_id,
+                                    },
+                                    generation,
+                                    policy_generation: row_policy_gen,
+                                    source: row.source,
+                                    issued_at: row.issued_at,
+                                    expires_at: Some(row.expires_at),
+                                    monotonic_deadline: grant_monotonic_deadline(
+                                        now,
+                                        row.expires_at,
+                                    ),
                                 },
-                                generation,
-                                policy_generation: row_policy_gen,
-                                source: row.source,
-                                expires_at: Some(row.expires_at),
-                            },
+                            );
+                        }
+                    }
+                    None => {
+                        let quarantine = dir.join(format!(
+                            "{APPROVALS_GRANTS_FILE}.corrupt-{now}-{}",
+                            Uuid::new_v4()
+                        ));
+                        let _ = crate::sensitive_file::quarantine_non_symlink_file_sync(
+                            &path,
+                            &quarantine,
                         );
                     }
                 }
-                Ok(_) | Err(_) => {
-                    let quarantine = dir.join(format!(
-                        "{APPROVALS_GRANTS_FILE}.corrupt-{now}-{}",
-                        Uuid::new_v4()
-                    ));
-                    let _ =
-                        crate::sensitive_file::quarantine_non_symlink_file_sync(&path, &quarantine);
-                }
-            },
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
+        inner.persist_mac_key = Some(mac_key);
         inner.persist_path = Some(path);
         Ok(())
     }
@@ -2998,7 +3155,9 @@ impl DecisionRegistry {
                 generation,
                 policy_generation,
                 source: None,
+                issued_at: now,
                 expires_at: Some(bounded_exp),
+                monotonic_deadline: grant_monotonic_deadline(now, bounded_exp),
             },
         );
     }
@@ -3021,6 +3180,7 @@ impl DecisionRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .policy_generation;
+        let exp = now.saturating_add(DEFAULT_DIRECT_GRANT_TTL_SECS);
         self.insert_grant(
             session_id,
             call_digest,
@@ -3030,7 +3190,9 @@ impl DecisionRegistry {
                 generation,
                 policy_generation,
                 source: None,
-                expires_at: Some(now.saturating_add(DEFAULT_DIRECT_GRANT_TTL_SECS)),
+                issued_at: now,
+                expires_at: Some(exp),
+                monotonic_deadline: grant_monotonic_deadline(now, exp),
             },
         )
     }
@@ -3050,9 +3212,10 @@ impl DecisionRegistry {
             return false;
         }
         let key = (session_id.to_string(), call_digest, class);
+        let mono_now = std::time::Instant::now();
         if let Some(existing) = inner.pre_approvals.get(&key) {
             let active = existing.generation == inner.authority_generation
-                && existing.expires_at.is_none_or(|exp| now < exp);
+                && existing.is_live(now, mono_now);
             if active {
                 return false;
             }
@@ -3191,7 +3354,7 @@ impl DecisionRegistry {
             }
             let key = (session_id.to_string(), call_digest, HoldClass::Shared);
             let grant = inner.pre_approvals.remove(&key)?;
-            if grant.generation != current || grant.expires_at.is_some_and(|exp| now >= exp) {
+            if grant.generation != current || !grant.is_live(now, std::time::Instant::now()) {
                 let _ = inner.persist_pre_approvals(now);
                 return None;
             }
@@ -3279,7 +3442,7 @@ impl DecisionRegistry {
             let key = (session_id.to_string(), call_digest, HoldClass::ClaudeCode);
             let existing = inner.pre_approvals.get(&key)?;
             // Evict expired or stale-generation grant regardless of tool_name.
-            if existing.generation != current || existing.expires_at.is_some_and(|exp| now >= exp) {
+            if existing.generation != current || !existing.is_live(now, std::time::Instant::now()) {
                 inner.pre_approvals.remove(&key);
                 let _ = inner.persist_pre_approvals(now);
                 return None;
@@ -3671,9 +3834,9 @@ impl DecisionRegistry {
                     let tool_name = entry.view.tool_name.clone();
                     let pending_event_id = entry.view.pending_event_id;
                     let generation = entry.generation;
+                    let mono_now = std::time::Instant::now();
                     let active_collision = inner.pre_approvals.get(&key).is_some_and(|existing| {
-                        existing.generation == current
-                            && existing.expires_at.is_none_or(|exp| now < exp)
+                        existing.generation == current && existing.is_live(now, mono_now)
                     });
                     if active_collision {
                         tracing::warn!(
@@ -3703,7 +3866,12 @@ impl DecisionRegistry {
                                     generation,
                                     policy_generation,
                                     source: operator_source,
+                                    issued_at: now,
                                     expires_at: Some(grant_expires_at),
+                                    monotonic_deadline: grant_monotonic_deadline(
+                                        now,
+                                        grant_expires_at,
+                                    ),
                                 },
                             );
                             match inner.persist_pre_approvals(now) {
@@ -6374,6 +6542,99 @@ mod tests {
     }
 
     #[test]
+    fn r20_m04_l05_grants_hmac_envelope_tamper_and_lifetime_rejection() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1_760_000_000));
+        let make_reg = || {
+            let clk = std::sync::Arc::clone(&clock);
+            let reg = DecisionRegistry::new(
+                std::sync::Arc::new(InMemorySink {
+                    store: std::sync::Arc::new(crate::audit::InMemoryAuditStore::new(16)),
+                }),
+                Duration::from_secs(60),
+            )
+            .with_clock(std::sync::Arc::new(move || {
+                clk.load(std::sync::atomic::Ordering::Acquire)
+            }));
+            reg.enable_persistence(dir.path()).unwrap();
+            reg
+        };
+
+        let reg = make_reg();
+        let d1 = [9u8; 32];
+        reg.grant_pre_approval("s1", d1);
+        assert!(dir.path().join(APPROVALS_GRANTS_KEY_FILE).exists());
+
+        // Valid signed grant survives restart.
+        let reloaded_ok = make_reg();
+        assert_eq!(reloaded_ok.pre_approval_count(), 1);
+
+        // Tampering with expires_at without re-signing fails closed and quarantines file.
+        let grants_path = dir.path().join(APPROVALS_GRANTS_FILE);
+        let raw = std::fs::read(&grants_path).unwrap();
+        let mut val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        val["grants"][0]["expires_at"] = serde_json::json!(1_760_000_999);
+        crate::sensitive_file::write_sensitive_file_sync(
+            &grants_path,
+            serde_json::to_vec(&val).unwrap().as_slice(),
+        )
+        .unwrap();
+        let reloaded_tampered = make_reg();
+        assert_eq!(reloaded_tampered.pre_approval_count(), 0);
+
+        // Even with a valid HMAC, excessive lifetime (> MAX_PERSISTED_GRANT_LIFETIME_SECS) is rejected.
+        let key_bytes = std::fs::read(dir.path().join(APPROVALS_GRANTS_KEY_FILE)).unwrap();
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&key_bytes);
+        let too_long = PersistedGrantsFile {
+            version: 1,
+            policy_generation: 1,
+            grants: vec![PersistedGrantRow {
+                session_id: "s1".into(),
+                call_digest_hex: encode_call_digest(&d1),
+                class: HoldClass::Shared,
+                tool_name: "Bash".into(),
+                pending_event_id: None,
+                source: None,
+                generation: 0,
+                policy_generation: Some(1),
+                terminal: false,
+                status: Some("active".into()),
+                issued_at: 1_760_000_000,
+                expires_at: 1_760_000_000 + MAX_PERSISTED_GRANT_LIFETIME_SECS + 1,
+            }],
+        };
+        let mac_hex = compute_grants_mac(&key, &too_long).unwrap();
+        let env = PersistedGrantsEnvelope {
+            version: too_long.version,
+            policy_generation: too_long.policy_generation,
+            grants: too_long.grants,
+            mac_hex,
+        };
+        crate::sensitive_file::write_sensitive_file_sync(
+            &grants_path,
+            serde_json::to_vec(&env).unwrap().as_slice(),
+        )
+        .unwrap();
+        let reloaded_excess = make_reg();
+        assert_eq!(reloaded_excess.pre_approval_count(), 0);
+
+        // Monotonic deadline expiration rejects grant even if wall clock never advances.
+        let mono_reg = make_reg();
+        let d2 = [7u8; 32];
+        mono_reg.grant_pre_approval("s2", d2);
+        {
+            let mut inner = mono_reg.inner.lock().unwrap();
+            let g = inner
+                .pre_approvals
+                .get_mut(&("s2".to_string(), d2, HoldClass::Shared))
+                .unwrap();
+            g.monotonic_deadline = Some(std::time::Instant::now() - Duration::from_secs(1));
+        }
+        assert!(!mono_reg.take_pre_approval("s2", d2));
+    }
+
+    #[test]
     fn lexical_normalize_handles_root_escape_and_consecutive_relative_parent_dirs() {
         assert_eq!(
             lexical_normalize_path(Path::new("/../secret/a/b")),
@@ -6945,6 +7206,99 @@ mod security_wave1c_tests {
         .with_clock(std::sync::Arc::new(|| 1_760_000_000));
         reloaded.enable_persistence(dir.path()).unwrap();
         assert_eq!(reloaded.pre_approval_count(), 0);
+    }
+
+    #[test]
+    fn r20_m04_l05_grants_hmac_envelope_tamper_and_lifetime_rejection() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1_760_000_000));
+        let make_reg = || {
+            let clk = std::sync::Arc::clone(&clock);
+            let reg = DecisionRegistry::new(
+                std::sync::Arc::new(InMemorySink {
+                    store: std::sync::Arc::new(crate::audit::InMemoryAuditStore::new(16)),
+                }),
+                Duration::from_secs(60),
+            )
+            .with_clock(std::sync::Arc::new(move || {
+                clk.load(std::sync::atomic::Ordering::Acquire)
+            }));
+            reg.enable_persistence(dir.path()).unwrap();
+            reg
+        };
+
+        let reg = make_reg();
+        let d1 = [9u8; 32];
+        reg.grant_pre_approval("s1", d1);
+        assert!(dir.path().join(APPROVALS_GRANTS_KEY_FILE).exists());
+
+        // Valid signed grant survives restart.
+        let reloaded_ok = make_reg();
+        assert_eq!(reloaded_ok.pre_approval_count(), 1);
+
+        // Tampering with expires_at without re-signing fails closed and quarantines file.
+        let grants_path = dir.path().join(APPROVALS_GRANTS_FILE);
+        let raw = std::fs::read(&grants_path).unwrap();
+        let mut val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        val["grants"][0]["expires_at"] = serde_json::json!(1_760_000_999);
+        crate::sensitive_file::write_sensitive_file_sync(
+            &grants_path,
+            serde_json::to_vec(&val).unwrap().as_slice(),
+        )
+        .unwrap();
+        let reloaded_tampered = make_reg();
+        assert_eq!(reloaded_tampered.pre_approval_count(), 0);
+
+        // Even with a valid HMAC, excessive lifetime (> MAX_PERSISTED_GRANT_LIFETIME_SECS) is rejected.
+        let key_bytes = std::fs::read(dir.path().join(APPROVALS_GRANTS_KEY_FILE)).unwrap();
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&key_bytes);
+        let too_long = PersistedGrantsFile {
+            version: 1,
+            policy_generation: 1,
+            grants: vec![PersistedGrantRow {
+                session_id: "s1".into(),
+                call_digest_hex: encode_call_digest(&d1),
+                class: HoldClass::Shared,
+                tool_name: "Bash".into(),
+                pending_event_id: None,
+                source: None,
+                generation: 0,
+                policy_generation: Some(1),
+                terminal: false,
+                status: Some("active".into()),
+                issued_at: 1_760_000_000,
+                expires_at: 1_760_000_000 + MAX_PERSISTED_GRANT_LIFETIME_SECS + 1,
+            }],
+        };
+        let mac_hex = compute_grants_mac(&key, &too_long).unwrap();
+        let env = PersistedGrantsEnvelope {
+            version: too_long.version,
+            policy_generation: too_long.policy_generation,
+            grants: too_long.grants,
+            mac_hex,
+        };
+        crate::sensitive_file::write_sensitive_file_sync(
+            &grants_path,
+            serde_json::to_vec(&env).unwrap().as_slice(),
+        )
+        .unwrap();
+        let reloaded_excess = make_reg();
+        assert_eq!(reloaded_excess.pre_approval_count(), 0);
+
+        // Monotonic deadline expiration rejects grant even if wall clock never advances.
+        let mono_reg = make_reg();
+        let d2 = [7u8; 32];
+        mono_reg.grant_pre_approval("s2", d2);
+        {
+            let mut inner = mono_reg.inner.lock().unwrap();
+            let g = inner
+                .pre_approvals
+                .get_mut(&("s2".to_string(), d2, HoldClass::Shared))
+                .unwrap();
+            g.monotonic_deadline = Some(std::time::Instant::now() - Duration::from_secs(1));
+        }
+        assert!(!mono_reg.take_pre_approval("s2", d2));
     }
 
     #[test]

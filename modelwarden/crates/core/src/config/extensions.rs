@@ -236,6 +236,8 @@ pub const MAX_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_EXTENSION_HOOKS: usize = 64;
 /// Maximum length of an extension hook name.
 pub const MAX_HOOK_NAME_LEN: usize = 64;
+/// Maximum length of a wildcard pattern (`tool_filter` / `denied_target_sessions`).
+pub const MAX_WILDCARD_PATTERN_LEN: usize = 128;
 /// Default concurrent calls permitted per extension hook.
 pub const DEFAULT_HOOK_MAX_CONCURRENCY: usize = 4;
 /// Hard upper bound for per-hook `max_concurrency`.
@@ -737,6 +739,16 @@ impl ExtensionsConfig {
                     "{prefix}.max_decisions_per_hour must be at least 1"
                 ));
             }
+            if hook.tool_filter.iter().any(|entry| {
+                let trimmed = entry.trim();
+                trimmed.is_empty()
+                    || entry.contains('\0')
+                    || trimmed.chars().count() > MAX_WILDCARD_PATTERN_LEN
+            }) {
+                errors.push(format!(
+                    "{prefix}.tool_filter entries must be non-empty, contain no NUL bytes, and be at most {MAX_WILDCARD_PATTERN_LEN} characters"
+                ));
+            }
             for (field_name, list) in [
                 ("allowed_workdirs", &hook.allowed_workdirs),
                 ("denied_paths", &hook.denied_paths),
@@ -1015,15 +1027,25 @@ where
 }
 
 /// Simple `*`-wildcard matcher (case-insensitive) for `tool_filter`.
+/// Caps pattern length and collapses consecutive `*` to prevent abusive patterns.
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     let pattern = pattern.trim();
-    if pattern.is_empty() {
+    if pattern.is_empty() || pattern.chars().count() > MAX_WILDCARD_PATTERN_LEN {
         return false;
     }
     if pattern == "*" {
         return true;
     }
-    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let mut p: Vec<char> = Vec::with_capacity(pattern.len());
+    for ch in pattern.to_ascii_lowercase().chars() {
+        if ch == '*' && p.last() == Some(&'*') {
+            continue;
+        }
+        p.push(ch);
+    }
+    if p.len() == 1 && p[0] == '*' {
+        return true;
+    }
     let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None, 0usize);
@@ -1349,5 +1371,48 @@ mod tests {
                 "<redacted>".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn validate_rejects_blank_and_overlong_tool_filter_entries() {
+        let mut cfg = ExtensionsConfig {
+            enabled: true,
+            hooks: vec![ExtensionHookConfig {
+                name: "bad-filter".into(),
+                enabled: true,
+                point: ExtensionPoint::PreToolEvaluate,
+                transport: ExtensionTransport::Stdio {
+                    command: "true".into(),
+                    args: vec![],
+                    env_allowlist: vec![],
+                    env_refs: BTreeMap::new(),
+                    worker_mode: StdioWorkerMode::PerCall,
+                    max_concurrency: None,
+                    max_requests: None,
+                },
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                on_error: ExtensionOnError::Deny,
+                tool_filter: vec!["   ".into()],
+                callback_secret_ref: None,
+                require_distinct_actor_session: false,
+                expires_at: None,
+                max_decisions_per_hour: None,
+                deny_floored: None,
+                allowed_workdirs: vec![],
+                denied_paths: vec![],
+                denied_target_sessions: vec![],
+            }],
+            ..Default::default()
+        };
+        let errs = cfg.validate();
+        assert!(errs.iter().any(|e| e.contains("tool_filter")));
+        cfg.hooks[0].tool_filter = vec!["a".repeat(MAX_WILDCARD_PATTERN_LEN + 1)];
+        let errs = cfg.validate();
+        assert!(errs.iter().any(|e| e.contains("tool_filter")));
+        assert!(!wildcard_match(
+            &"a*".repeat(MAX_WILDCARD_PATTERN_LEN),
+            "aaaa"
+        ));
+        assert!(wildcard_match("mcp:***:*", "mcp:github:read"));
     }
 }

@@ -128,6 +128,9 @@ impl ProtectedFiles {
         // Peer-cluster shared secret and sync state sidecar beside discovery_dir.
         set.add_secret(&ledger_dir.join(crate::config::PEER_CLUSTER_SECRET_FILE));
         set.add_secret(&ledger_dir.join(crate::config::PEER_CLUSTER_STATE_FILE));
+        // Persisted consume-once approval grants and HMAC key (R20-M-04).
+        set.add_secret(&ledger_dir.join(crate::approvals::APPROVALS_GRANTS_FILE));
+        set.add_secret(&ledger_dir.join(crate::approvals::APPROVALS_GRANTS_KEY_FILE));
         set
     }
 
@@ -169,6 +172,8 @@ impl ProtectedFiles {
             set.add_secret(&directory.join(crate::config::PEER_CLUSTER_STATE_FILE));
             set.add_secret(&directory.join(crate::mcp_pins::MCP_TOOL_PINS_FILE));
             set.add_file(&directory.join(crate::mcp_pins::MCP_TOOL_PINS_LOCK_FILE));
+            set.add_secret(&directory.join(crate::approvals::APPROVALS_GRANTS_FILE));
+            set.add_secret(&directory.join(crate::approvals::APPROVALS_GRANTS_KEY_FILE));
             set.add_dir(&directory.join("peers"));
         }
         // Discovery can contain an inline client key in legacy installs.
@@ -249,6 +254,8 @@ impl ProtectedFiles {
         self.add_secret(&config_dir.join(crate::config::PEER_CLUSTER_STATE_FILE));
         self.add_secret(&config_dir.join(crate::mcp_pins::MCP_TOOL_PINS_FILE));
         self.add_file(&config_dir.join(crate::mcp_pins::MCP_TOOL_PINS_LOCK_FILE));
+        self.add_secret(&config_dir.join(crate::approvals::APPROVALS_GRANTS_FILE));
+        self.add_secret(&config_dir.join(crate::approvals::APPROVALS_GRANTS_KEY_FILE));
         self.add_dir(&config_dir.join("peers"));
         self.add_secret(&config_dir.join(".self-protection-state.pending"));
         self.add_file(&config_dir.join("license-state.json"));
@@ -1568,5 +1575,21 @@ mod tests {
             win.normalize_absolute(r"C:\mw\config.json "),
             win.normalize_absolute(r"C:\mw\config.json")
         );
+    }
+
+    #[test]
+    fn approvals_grants_and_key_are_registered_as_protected_secrets() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let discovery_path = dir.path().join("client.json");
+        let grants_path = dir.path().join(crate::approvals::APPROVALS_GRANTS_FILE);
+        let key_path = dir.path().join(crate::approvals::APPROVALS_GRANTS_KEY_FILE);
+        let install = ProtectedFiles::for_install(&config_path, &discovery_path, None);
+        let owner_modes = ProtectedFiles::for_owner_modes(&discovery_path, None, None);
+        for p in [grants_path, key_path] {
+            let s = p.to_string_lossy();
+            assert!(install.is_secret(&s), "install must protect {s}");
+            assert!(owner_modes.is_secret(&s), "owner_modes must protect {s}");
+        }
     }
 }

@@ -24,11 +24,24 @@ impl WelfordRunningStats {
     }
 
     pub fn update(&mut self, value: f64) {
-        self.count += 1;
+        // R54-A1: Keep Welford state strictly finite and non-negative.
+        if !value.is_finite() {
+            return;
+        }
+        let next_count = self.count.saturating_add(1);
         let delta = value - self.mean;
-        self.mean += delta / self.count as f64;
-        let delta2 = value - self.mean;
-        self.m2 += delta * delta2;
+        let next_mean = self.mean + delta / next_count as f64;
+        let delta2 = value - next_mean;
+        let next_m2 = self.m2 + delta * delta2;
+        if next_mean.is_finite() && next_m2.is_finite() && next_m2 >= 0.0 {
+            self.count = next_count;
+            self.mean = next_mean;
+            self.m2 = next_m2;
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.mean.is_finite() && self.m2.is_finite() && self.m2 >= 0.0
     }
 
     pub fn count(&self) -> u64 {
@@ -36,14 +49,19 @@ impl WelfordRunningStats {
     }
 
     pub fn mean(&self) -> f64 {
-        if self.count == 0 { 0.0 } else { self.mean }
+        if self.count == 0 || !self.mean.is_finite() {
+            0.0
+        } else {
+            self.mean
+        }
     }
 
     pub fn variance(&self) -> f64 {
-        if self.count < 2 {
+        if self.count < 2 || !self.m2.is_finite() || self.m2 < 0.0 {
             0.0
         } else {
-            self.m2 / self.count as f64
+            let v = self.m2 / self.count as f64;
+            if v.is_finite() && v >= 0.0 { v } else { 0.0 }
         }
     }
 
@@ -133,7 +151,7 @@ impl BaselineStore {
         if hour_bucket < 24 {
             baseline.hourly[hour_bucket].update(value);
         }
-        baseline.last_updated = timestamp;
+        baseline.last_updated = baseline.last_updated.max(timestamp);
     }
 
     pub fn get_baseline(
@@ -193,7 +211,17 @@ impl BaselineStore {
             if self.baselines.len() >= self.max_keys {
                 break;
             }
-            if now_unix.saturating_sub(entry.baseline.last_updated) < self.ttl_seconds {
+            // R54-A1: Reject checkpoints with non-finite or negative Welford state.
+            let stats_valid = entry.baseline.running.is_valid()
+                && entry
+                    .baseline
+                    .hourly
+                    .iter()
+                    .all(WelfordRunningStats::is_valid);
+            if stats_valid
+                && entry.baseline.last_updated <= now_unix.saturating_add(300)
+                && now_unix.saturating_sub(entry.baseline.last_updated) < self.ttl_seconds
+            {
                 self.baselines
                     .insert((entry.metric_type, entry.key), entry.baseline);
             }
@@ -255,11 +283,25 @@ pub struct AnomalyDetector {
     previous_snapshot: Option<ObservabilityMetricSnapshot>,
 }
 
+fn sanitize_anomaly_config(mut config: AnomalyConfig) -> AnomalyConfig {
+    // R54-A2: Validate/sanitize thresholds so NaN/Inf/non-positive config cannot break detection.
+    if !config.z_score_threshold.is_finite() || config.z_score_threshold <= 0.0 {
+        config.z_score_threshold = 3.0;
+    }
+    if !config.rate_change_factor.is_finite() || config.rate_change_factor <= 0.0 {
+        config.rate_change_factor = 10.0;
+    }
+    if config.window_minutes == 0 {
+        config.window_minutes = 5;
+    }
+    config
+}
+
 impl AnomalyDetector {
     pub fn new(config: AnomalyConfig) -> Self {
         Self {
             baseline_store: BaselineStore::new(1000, 86400),
-            config,
+            config: sanitize_anomaly_config(config),
             previous_snapshot: None,
         }
     }
@@ -277,7 +319,7 @@ impl AnomalyDetector {
     }
 
     pub fn update_config(&mut self, config: AnomalyConfig) {
-        self.config = config;
+        self.config = sanitize_anomaly_config(config);
     }
 
     pub fn export_checkpoint(&self) -> BaselineCheckpoint {

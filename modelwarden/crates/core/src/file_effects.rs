@@ -55,6 +55,31 @@ pub struct FileEffectTarget {
     pub destination: Option<String>,
 }
 
+/// Return targets of `rm` commands carrying a recursive flag (`-r`, `-R`,
+/// `--recursive`, or combined short flags like `-rf`). Additive helper so
+/// [`FileEffect`] stays backwards-compatible for sibling crates.
+pub fn rm_recursive_delete_targets(facts: &CommandFacts) -> Vec<String> {
+    let mut out = Vec::new();
+    for execution in facts.executions.iter().filter(|execution| execution.local) {
+        if execution.program.normalized != "rm" {
+            continue;
+        }
+        let argv = &execution.argv;
+        let is_recursive = short_flag(argv, 'r')
+            || short_flag(argv, 'R')
+            || argv.iter().any(|word| word == "--recursive");
+        if !is_recursive {
+            continue;
+        }
+        for target in operands(argv, &[]) {
+            if !target.trim().is_empty() {
+                out.push(target.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// The files `facts` say the command affects: write redirections, then each
 /// local execution's own argv, in order.
 pub fn file_effects(facts: &CommandFacts) -> Vec<FileEffectTarget> {
@@ -589,9 +614,12 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
                     .any(|word| word == "--in-place" || word.starts_with("--in-place=")) =>
         {
             let mut files = operands(argv, &["-e", "-f", "--expression", "--file"]);
-            // Without `-e`/`-f`, the first operand is the script itself.
+            // Without `-e`/`-f` (separate or attached `-es/a/b/`, `-fscript`),
+            // the first operand is the script itself.
             let scripted = argv.iter().any(|word| {
                 matches!(word.as_str(), "-e" | "-f" | "--expression" | "--file")
+                    || (word.starts_with("-e") && word.len() > 2)
+                    || (word.starts_with("-f") && word.len() > 2)
                     || word.starts_with("--expression=")
                     || word.starts_with("--file=")
             });
@@ -3186,5 +3214,24 @@ mod tests {
         assert!(check_git("git config filter.evil.smudge /tmp/s"));
         assert!(check_git("git -c ' CORE.SSHCOMMAND '=evil status"));
         assert!(check_git("git -c remote.origin.uploadpack=/tmp/u fetch"));
+    }
+
+    #[test]
+    fn r20_l02_l04_sed_attached_expr_and_rm_recursive_targets() {
+        assert_eq!(
+            effects("sed -i -es/a/b/ /t/target.txt"),
+            vec![("/t/target.txt".into(), FileEffect::EditInPlace)]
+        );
+        assert_eq!(
+            effects("sed -i -f/t/script.sed /t/target.txt"),
+            vec![("/t/target.txt".into(), FileEffect::EditInPlace)]
+        );
+        let facts = FactsCache::new().get(Dialect::PosixShell, "rm -rf /t/dir /t/other");
+        assert_eq!(
+            rm_recursive_delete_targets(&facts),
+            vec!["/t/dir".to_string(), "/t/other".to_string()]
+        );
+        let non_rec = FactsCache::new().get(Dialect::PosixShell, "rm -f /t/file");
+        assert!(rm_recursive_delete_targets(&non_rec).is_empty());
     }
 }

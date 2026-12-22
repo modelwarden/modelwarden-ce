@@ -44,7 +44,7 @@ impl ValueKind {
 /// The built-in secret words, as the built-in field rule reads them.
 macro_rules! built_in_words {
     () => {
-        "token|password|passwd|secret|api[_-]?key|access[_-]?key|credential"
+        "token|password|passwd|secret|api[_ \t-]?key|access[_ \t-]?key|credential"
     };
 }
 
@@ -72,7 +72,7 @@ static REFERENCE_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         "(?i)(?:",
         built_in_words!(),
-        ")[_-](?:refs?|type)$|token[_-](?:url|prefix)$"
+        ")[_ \t-]+(?:refs?|type)$|token[_ \t-]+(?:url|prefix)$"
     ))
     .expect("static secret reference name")
 });
@@ -103,15 +103,18 @@ pub(super) fn masks_field(name: &str, kind: ValueKind, context: &RedactionContex
 /// the separator. White space around the colon may be written as JSON escapes
 /// at any depth (`\"password\":\t\"v\"`), so the value starts after them.
 static QUOTED_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b([a-z0-9_.-]+)(\\*)(["'])((?:\s|\\+[tnr])*:(?:\s|\\+[tnr])*)"#)
-        .expect("static quoted field name")
+    Regex::new(
+        r#"(?i)\b([a-z0-9_.-]+(?:[ \t]+[a-z0-9_.-]+){0,3})(\\*)(["'])((?:\s|\\+[tnr])*:(?:\s|\\+[tnr])*)"#,
+    )
+    .expect("static quoted field name")
 });
 
 /// A quoted field name ahead, as [`QUOTED_NAME`] reads one, its opening quote
 /// escaped, plain or absent: where the text of a string that never closes stops
 /// ([`unclosed_run_end`]).
 static FIELD_AHEAD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\A\\*["']?[a-z0-9_.-]+\\*["'](?:\s|\\+[tnr])*:"#).expect("static field ahead")
+    Regex::new(r#"(?i)\A\\*["']?[a-z0-9_.-]+(?:[ \t]+[a-z0-9_.-]+){0,3}\\*["'](?:\s|\\+[tnr])*:"#)
+        .expect("static field ahead")
 });
 
 /// A JSON number, `true`, `false` or `null`, whole.
@@ -990,6 +993,31 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn whitespace_separated_secret_field_names_are_masked_preserving_telemetry() {
+        let secret = "fx71c2d9e4b7z8";
+        for text in [
+            format!(r#"{{"api key": "{secret}"}}"#),
+            format!(r#"{{"access key": "{secret}"}}"#),
+            format!(r#"{{"private key": "{secret}"}}"#),
+            format!(r#"{{"client secret": "{secret}"}}"#),
+            format!(r#"{{"auth token": "{secret}"}}"#),
+            format!(r#"log="{{\"api key\":\"{secret}\"}}""#),
+        ] {
+            let out = crate::redaction::redact_text(&text);
+            assert!(!out.contains(secret), "leaked secret for {text}: {out}");
+        }
+        for telemetry in [
+            r#"{"max tokens": 4096}"#,
+            r#"{"token count": 128}"#,
+            r#"{"page token": "cursor-abc123"}"#,
+            r#"{"api key ref": "env:OPENAI_API_KEY"}"#,
+        ] {
+            let out = crate::redaction::redact_text(telemetry);
+            assert_eq!(out, telemetry, "clobbered telemetry/ref {telemetry}: {out}");
         }
     }
 }

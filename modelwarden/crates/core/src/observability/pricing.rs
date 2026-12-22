@@ -808,6 +808,14 @@ impl PricingTable {
             length,
         );
         let price = price.as_ref();
+        // R50-A2: Reject non-finite or negative base rates as unpriced.
+        if !price.input_per_1k_tokens.is_finite()
+            || price.input_per_1k_tokens < 0.0
+            || !price.output_per_1k_tokens.is_finite()
+            || price.output_per_1k_tokens < 0.0
+        {
+            return unpriced_cost();
+        }
         let rates = cache_rates(
             price,
             catalog.anthropic_bindings.get(provider),

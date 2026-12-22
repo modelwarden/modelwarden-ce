@@ -1399,6 +1399,17 @@ fn load_state(
                 }
                 match parse_chain_entry_strict(&line) {
                     Ok(entry) => {
+                        if !ended_with_newline {
+                            // R20-L-06: Reject/quarantine unterminated final records so
+                            // subsequent appends never concatenate `}{...`.
+                            if validator.records_checked > 0 {
+                                torn_tail = Some(line.into_bytes());
+                                break;
+                            }
+                            return Err(invalid_data(
+                                "unterminated final audit chain record rejected",
+                            ));
+                        }
                         validator
                             .push(&entry)
                             .map_err(|(_, msg)| invalid_data(msg))?;
@@ -2129,8 +2140,15 @@ impl ChainVerifier {
         loop {
             match read_bounded_line_with_meta(&mut reader, MAX_CHAIN_LINE_BYTES) {
                 Ok(None) => break,
-                Ok(Some((line, _, _))) => {
+                Ok(Some((line, ended_with_newline, _))) => {
                     if line.trim().is_empty() {
+                        continue;
+                    }
+                    if !ended_with_newline {
+                        // R20-L-06: An unterminated final record is not a valid JSONL entry.
+                        report.trailing_corrupt_lines =
+                            report.trailing_corrupt_lines.saturating_add(1);
+                        corrupt_seen = true;
                         continue;
                     }
                     match parse_chain_entry_strict(&line) {
@@ -2998,7 +3016,7 @@ mod digest_identity_tests {
         let line = rows(&path).remove(0);
         let public = key().verifying_key().to_bytes();
         assert!(
-            ChainVerifier::verify_snapshot(line.as_bytes(), &public)
+            ChainVerifier::verify_snapshot(format!("{line}\n").as_bytes(), &public)
                 .0
                 .valid
         );
@@ -3007,7 +3025,8 @@ mod digest_identity_tests {
             forged.event_id = replacement;
             // Only the public entry hash is recomputed; the signature is kept.
             forged.entry_hash = hash_string(&forged.canonical_entry_string());
-            let bytes = serde_json::to_vec(&forged).unwrap();
+            let mut bytes = serde_json::to_vec(&forged).unwrap();
+            bytes.push(b'\n');
             let (report, tip) = ChainVerifier::verify_snapshot(&bytes, &public);
             assert!(!report.valid, "{replacement:?}");
             assert!(tip.is_none());
@@ -3345,6 +3364,53 @@ mod cross_process_tests {
         let entry = w1.append(&serde_json::json!({"n": 4})).unwrap();
         assert_eq!(entry.seq, 5);
         assert!(ChainVerifier::verify(&path2, &key().verifying_key().to_bytes()).valid);
+    }
+
+    #[test]
+    fn r20_l06_unterminated_final_record_is_rejected_and_quarantined() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("audit_chain_unterm.jsonl");
+        let w = AuditChainWriter::new(&path, 1, key()).unwrap();
+        w.append(&serde_json::json!({"n": 1})).unwrap();
+        w.append(&serde_json::json!({"n": 2})).unwrap();
+        drop(w);
+
+        // Append an untipped unterminated tail after the committed tip record.
+        let mut with_tail = fs::read(&path).unwrap();
+        with_tail.extend_from_slice(br#"{"seq":99,"corrupt_unterminated":true}"#);
+        crate::sensitive_file::write_protected_file_sync(&path, &with_tail).unwrap();
+
+        // Streaming verifier must reject the unterminated trailing record.
+        let report = ChainVerifier::verify(&path, &key().verifying_key().to_bytes());
+        assert!(!report.valid);
+        assert_eq!(report.trailing_corrupt_lines, 1);
+
+        // Re-opening quarantines the untipped unterminated tail cleanly so the
+        // next append never concatenates `}{...`.
+        let w2 = AuditChainWriter::new(&path, 1, key()).unwrap();
+        let e3 = w2.append(&serde_json::json!({"n": 3})).unwrap();
+        assert_eq!(e3.seq, 3);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("}{"), "must not glue JSON lines: {text}");
+        let report2 = ChainVerifier::verify(&path, &key().verifying_key().to_bytes());
+        assert!(report2.valid);
+        drop(w2);
+
+        // Stripping the newline from the already-tipped final signed record
+        // must fail verification AND refuse writer reopen (no silent rollback).
+        let mut bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.pop(), Some(b'\n'));
+        crate::sensitive_file::write_protected_file_sync(&path, &bytes).unwrap();
+        let report3 = ChainVerifier::verify(&path, &key().verifying_key().to_bytes());
+        assert!(!report3.valid);
+        assert_eq!(report3.trailing_corrupt_lines, 1);
+        let err = AuditChainWriter::new(&path, 1, key())
+            .err()
+            .expect("must refuse rolling back a signed high-water tip record");
+        assert!(
+            err.to_string().contains("suffix truncation"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

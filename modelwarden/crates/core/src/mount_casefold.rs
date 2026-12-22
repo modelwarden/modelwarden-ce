@@ -156,8 +156,23 @@ fn ancestor_has_casefold_flag(start: &Path) -> bool {
         let mut flags: libc::c_long = 0;
         // SAFETY: `fd` is an open directory descriptor and `flags` is writable `c_long`.
         let rc = unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS as _, &mut flags) };
+        let ioctl_errno = if rc != 0 {
+            std::io::Error::last_os_error().raw_os_error()
+        } else {
+            None
+        };
         unsafe { libc::close(fd) };
         if rc == 0 && (flags & FS_CASEFOLD_FL) != 0 {
+            return true;
+        }
+        // R21-05: Fail closed (conservative deny-side overmatch) when ioctl fails
+        // for a reason other than "flags unsupported on this filesystem".
+        if rc != 0
+            && !matches!(
+                ioctl_errno,
+                Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::EINVAL)
+            )
+        {
             return true;
         }
     }

@@ -65,7 +65,7 @@ static SECRET_FIELD_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*)\s*[=:]\s*)(\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"']+)"#,
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word)\s*[=:]\s*)(\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"']+)"#,
     ))
     .expect("static secret field rule")
 });
@@ -77,7 +77,7 @@ static SECRET_FIELD_RULE_KEEP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*)\s*[=:]\s*)(\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word)\s*[=:]\s*)(\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
     ))
     .expect("static secret field keep rule")
 });
@@ -164,7 +164,7 @@ static FAST_CONTENT_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
         r"github_pat_|gh[pousr]_|glpat-|AIza|xox[abprse]-|xoxe\.|xapp-|dckr_pat_|AGE-SECRET-KEY-1|hf_|npm_|pypi-|eyJ",
         r"\$argon2|\$2[aby]\$",
         r"(?i)(?:bearer|basic)",
-        r"(?i)(?:token|password|passwd|passphrase|secret|api[_-]?key|access[_-]?key|credential|authorization|cookie|private[_-]?key|privatekey|hmac[_-]?key|hmackey|admin[_-]?bearer)",
+        r"(?i)(?:token|password|passwd|passphrase|pass[ \t]+word|secret|api[_ \t-]?key|access[_ \t-]?key|secret[_ \t-]?key|private[_ \t-]?key|signing[_ \t-]?key|encryption[_ \t-]?key|master[_ \t-]?key|credential|authorization|cookie|privatekey|hmac[_-]?key|hmackey|admin[_-]?bearer)",
         r"://[^\s/]+@",
         r"(?i)(?:https?|wss?|ftp|ftps|smtps?):(?:\\|/\\|\\/)[^\s/]*@",
         r"//[^\s/\\:@]*:[^\s/\\]+@",
@@ -5420,5 +5420,23 @@ mod tests {
 
         // Sanity: plain token still redacts.
         assert_eq!(redact_text(&full_sk), "<redacted>");
+    }
+
+    #[test]
+    fn raw_whitespace_separated_secret_fields_are_redacted() {
+        let secret = "fx71c2d9e4b7z8";
+        for input in [
+            format!("api key: {secret}"),
+            format!("access key={secret}"),
+            format!("private key: {secret}"),
+            format!("client secret: {secret}"),
+            format!("auth token: {secret}"),
+            format!("pass word={secret}"),
+        ] {
+            let out = redact_text(&input);
+            assert!(!out.contains(secret), "leaked {secret} in {input} -> {out}");
+        }
+        assert_eq!(redact_text("max tokens: 4096"), "max tokens: 4096");
+        assert_eq!(redact_text("token count: 12"), "token count: 12");
     }
 }

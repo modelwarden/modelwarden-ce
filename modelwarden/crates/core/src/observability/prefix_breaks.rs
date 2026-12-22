@@ -284,13 +284,19 @@ impl PrefixBreakTracker {
             total_wasted_tokens =
                 total_wasted_tokens.saturating_add(event.wasted_cache_write_tokens);
             if event.estimated_wasted_usd.is_finite() && event.estimated_wasted_usd >= 0.0 {
-                total_wasted_usd += event.estimated_wasted_usd;
+                let next_total = total_wasted_usd + event.estimated_wasted_usd;
+                if next_total.is_finite() {
+                    total_wasted_usd = next_total;
+                }
             }
             let entry = by_cause_map.entry(event.cause).or_insert((0, 0, 0.0));
             entry.0 = entry.0.saturating_add(1);
             entry.1 = entry.1.saturating_add(event.wasted_cache_write_tokens);
             if event.estimated_wasted_usd.is_finite() && event.estimated_wasted_usd >= 0.0 {
-                entry.2 += event.estimated_wasted_usd;
+                let next_bucket = entry.2 + event.estimated_wasted_usd;
+                if next_bucket.is_finite() {
+                    entry.2 = next_bucket;
+                }
             }
             if recent_events.len() < MAX_RECENT_EVENTS_IN_RESPONSE {
                 recent_events.push(event.clone());

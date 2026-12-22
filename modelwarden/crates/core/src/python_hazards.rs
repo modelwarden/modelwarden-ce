@@ -3073,12 +3073,36 @@ fn collect_bindings(tokens: &[Token], pairs: &[Option<usize>]) -> Bindings {
                 && let Some(close) = pairs.get(index + 3).copied().flatten()
             {
                 let args = split_args(index + 3, close, tokens, pairs);
+                let mut bound = false;
                 if args.len() >= 2
                     && let Some(module) =
                         module_expression(tokens, pairs, &aliases, &constants, args[0].clone(), 0)
                     && let Some(attribute) = constant_string(tokens, args[1].clone(), &constants)
                 {
                     aliases.insert(tokens[index].text.clone(), format!("{module}.{attribute}"));
+                    bound = true;
+                }
+                // R22-Y-02: Track 3rd-arg default callable even when `bound`
+                // resolved a potentially missing attribute on `obj` or `os`.
+                if args.len() >= 3
+                    && let Some(default_callee) =
+                        callable_expression(tokens, pairs, &aliases, &constants, args[2].clone())
+                {
+                    if !bound {
+                        aliases.insert(tokens[index].text.clone(), default_callee);
+                    } else {
+                        from_bare.insert(tokens[index].text.clone(), default_callee);
+                    }
+                }
+            } else if let (Some(rhs), rhs_end) = read_dotted_ident(tokens, index + 2)
+                && rhs_end == end
+                && (rhs.contains('.') || aliases.contains_key(&rhs))
+                && !matches!(rhs.as_str(), "True" | "False" | "None")
+            {
+                // R22-Y-03: Track direct function-value aliases (e.g. `run = os.system`).
+                let resolved = canonical_name(&rhs, &aliases);
+                if !resolved.is_empty() && resolved != tokens[index].text {
+                    aliases.insert(tokens[index].text.clone(), resolved);
                 }
             }
         }
@@ -3177,6 +3201,30 @@ fn collect_calls(
                 indirect,
                 from_import_fallback,
             });
+        }
+        // R22-Y-02: Also analyze the 3rd-arg default callable of `getattr(obj, attr, default)(...)`.
+        if let Some(prev) = previous_significant(tokens, open)
+            && token_is(tokens, prev, ")")
+            && let Some(inner_open) = pairs.get(prev).copied().flatten()
+            && inner_open < prev
+            && let Some((inner_name, _)) =
+                infer_callee(inner_open, tokens, pairs, aliases, constants, 0)
+            && canonical_name(&inner_name, aliases) == "getattr"
+        {
+            let inner_args = split_args(inner_open, prev, tokens, pairs);
+            if inner_args.len() >= 3
+                && let Some(default_name) =
+                    callable_expression(tokens, pairs, aliases, constants, inner_args[2].clone())
+            {
+                calls.push(CallSite {
+                    name: default_name,
+                    open,
+                    close,
+                    args: split_args(open, close, tokens, pairs),
+                    indirect: true,
+                    from_import_fallback: false,
+                });
+            }
         }
     }
     calls
@@ -3292,6 +3340,22 @@ fn infer_callee(
         }
     }
     Some((canonical_name(&name, aliases), indirect))
+}
+
+fn callable_expression(
+    tokens: &[Token],
+    pairs: &[Option<usize>],
+    aliases: &HashMap<String, String>,
+    constants: &HashMap<String, String>,
+    expression: Range<usize>,
+) -> Option<String> {
+    let trimmed = trim_parentheses(tokens, pairs, trim_newlines(tokens, expression));
+    if let (Some(dotted), end) = read_dotted_ident(tokens, trimmed.start)
+        && end == trimmed.end
+    {
+        return Some(canonical_name(&dotted, aliases));
+    }
+    module_expression(tokens, pairs, aliases, constants, trimmed, 0)
 }
 
 fn module_expression(
@@ -3552,10 +3616,7 @@ fn is_write_call(call: &CallSite, tokens: &[Token], constants: &HashMap<String, 
         } else {
             1
         };
-        let mode = call
-            .args
-            .get(mode_index)
-            .and_then(|arg| keyword_value(arg.clone(), tokens))
+        let mode = mode_argument(call, mode_index, tokens)
             .and_then(|arg| constant_string(tokens, arg, constants));
         return mode.is_some_and(|value| {
             value
@@ -3770,6 +3831,8 @@ fn is_file_read_call(name: &str) -> bool {
         "open"
             | "builtins.open"
             | "io.open"
+            | "os.open"
+            | "os.read"
             | "Path.read_text"
             | "pathlib.Path.read_text"
             | "Path.read_bytes"
@@ -3791,6 +3854,7 @@ fn is_credential_read(
         "open"
             | "builtins.open"
             | "io.open"
+            | "os.open"
             | "Path.read_text"
             | "pathlib.Path.read_text"
             | "Path.read_bytes"
@@ -3816,6 +3880,21 @@ fn is_credential_read(
     if !literal_credential_path && !indexed_credential_path {
         return false;
     }
+    // R22-Y-06: `os.open` reads unless flags request write-only (`O_WRONLY` without `O_RDWR`).
+    if call.name == "os.open" {
+        if let Some(flags_arg) = call.args.get(1) {
+            let has_wronly = tokens[flags_arg.clone()]
+                .iter()
+                .any(|t| t.kind == TokenKind::Identifier && t.text == "O_WRONLY");
+            let has_rdwr = tokens[flags_arg.clone()]
+                .iter()
+                .any(|t| t.kind == TokenKind::Identifier && t.text == "O_RDWR");
+            if has_wronly && !has_rdwr {
+                return false;
+            }
+        }
+        return true;
+    }
     let mode_index = if matches!(call.name.as_str(), "Path.open" | "pathlib.Path.open") {
         0
     } else {
@@ -3824,16 +3903,34 @@ fn is_credential_read(
     if matches!(
         call.name.as_str(),
         "open" | "builtins.open" | "io.open" | "Path.open" | "pathlib.Path.open"
-    ) && call.args.get(mode_index).is_some_and(|arg| {
-        keyword_value(arg.clone(), tokens)
-            .and_then(|value| constant_string(tokens, value, constants))
-            .is_some_and(|mode| mode.chars().any(|flag| matches!(flag, 'w' | 'a' | 'x')))
-    }) {
+    ) && mode_argument(call, mode_index, tokens)
+        .and_then(|value| constant_string(tokens, value, constants))
+        .is_some_and(|mode| mode.chars().any(|flag| matches!(flag, 'w' | 'a' | 'x')))
+    {
         return false;
     }
     true
 }
 
+/// Resolve the `mode` argument of an `open`-family call (R22-Y-05):
+/// prefers explicit `mode=...` keyword argument, falling back to positional
+/// `mode_index` ONLY when that argument is not a different keyword arg
+/// (such as `encoding="w"`).
+fn mode_argument(call: &CallSite, mode_index: usize, tokens: &[Token]) -> Option<Range<usize>> {
+    for arg in &call.args {
+        if let Some(val) = keyword_argument_value(tokens, arg.clone(), "mode") {
+            return Some(val);
+        }
+    }
+    let positional = call.args.get(mode_index)?;
+    if is_keyword_argument(positional.clone(), tokens) {
+        None
+    } else {
+        Some(positional.clone())
+    }
+}
+
+#[allow(dead_code)]
 fn keyword_value(range: Range<usize>, tokens: &[Token]) -> Option<Range<usize>> {
     let significant = range
         .clone()
@@ -3843,7 +3940,7 @@ fn keyword_value(range: Range<usize>, tokens: &[Token]) -> Option<Range<usize>> 
         && tokens[significant[0]].kind == TokenKind::Identifier
         && token_is(tokens, significant[1], "=")
     {
-        Some(significant[2]..range.end)
+        (tokens[significant[0]].text == "mode").then_some(significant[2]..range.end)
     } else {
         Some(range)
     }
@@ -4012,8 +4109,38 @@ fn assess_resource_exhaustion_call(
         return ResourceAssessment::Hazard;
     }
     if name == "range" {
-        let size_arg = args.get(1).or_else(|| args.first());
-        if let Some(arg) = size_arg {
+        // R22-Y-08: Evaluate both start and stop so `range(1e9, 0, -1)` is caught.
+        if args.len() >= 2 {
+            let start_val = evaluate_integer_expression(&tokens[args[0].clone()]);
+            let stop_val = evaluate_integer_expression(&tokens[args[1].clone()]);
+            return match (start_val, stop_val) {
+                (Some(IntegerValue::Finite(s)), Some(IntegerValue::Finite(e))) => {
+                    let span = e.saturating_sub(s).saturating_abs();
+                    if span >= LARGE_RESOURCE_SIZE {
+                        ResourceAssessment::Hazard
+                    } else {
+                        ResourceAssessment::Clear
+                    }
+                }
+                (Some(IntegerValue::Large), _) | (_, Some(IntegerValue::Large)) => {
+                    ResourceAssessment::Hazard
+                }
+                _ => {
+                    let a = assess_resource_size_expression(&tokens[args[0].clone()]);
+                    let b = assess_resource_size_expression(&tokens[args[1].clone()]);
+                    if a == ResourceAssessment::Hazard || b == ResourceAssessment::Hazard {
+                        ResourceAssessment::Hazard
+                    } else if a == ResourceAssessment::Incomplete
+                        || b == ResourceAssessment::Incomplete
+                    {
+                        ResourceAssessment::Incomplete
+                    } else {
+                        ResourceAssessment::Clear
+                    }
+                }
+            };
+        }
+        if let Some(arg) = args.first() {
             return assess_resource_size_expression(&tokens[arg.clone()]);
         }
         return ResourceAssessment::Clear;
@@ -4086,6 +4213,58 @@ fn assess_sequence_repetitions(tokens: &[Token], pairs: &[Option<usize>]) -> Res
             continue;
         }
         match assess_resource_size_expression(&tokens[rhs_start..rhs_end]) {
+            ResourceAssessment::Hazard => return ResourceAssessment::Hazard,
+            ResourceAssessment::Incomplete => overall = ResourceAssessment::Incomplete,
+            ResourceAssessment::Clear => {}
+        }
+    }
+    // R22-Y-08: Also detect reversed `<count> * <sequence>` (e.g. `1e9 * "x"`).
+    for index in 0..tokens.len() {
+        let mut repeated_sequence_start = None;
+        if tokens[index].kind == TokenKind::String {
+            repeated_sequence_start = Some(index);
+        } else if matches!(tokens[index].text.as_str(), "[" | "{" | "(")
+            && let Some(close) = pairs.get(index).copied().flatten()
+            && close > index
+            && is_sequence_literal(tokens, pairs, index..close + 1, 0)
+        {
+            repeated_sequence_start = Some(index);
+        }
+        let Some(seq_start) = repeated_sequence_start else {
+            continue;
+        };
+        let Some(star) = previous_significant(tokens, seq_start) else {
+            continue;
+        };
+        if !token_is(tokens, star, "*") {
+            continue;
+        }
+        let lhs_start = {
+            let mut cursor = star;
+            while cursor > 0 {
+                let prev = cursor - 1;
+                if tokens[prev].kind == TokenKind::Newline
+                    || matches!(
+                        tokens[prev].text.as_str(),
+                        ";" | "," | "=" | ":" | "[" | "{" | "return" | "yield"
+                    )
+                {
+                    break;
+                }
+                if token_is(tokens, prev, "(")
+                    && pairs.get(prev).copied().flatten().is_none_or(|c| c > star)
+                {
+                    break;
+                }
+                cursor = prev;
+            }
+            cursor
+        };
+        if lhs_start >= star {
+            overall = ResourceAssessment::Incomplete;
+            continue;
+        }
+        match assess_resource_size_expression(&tokens[lhs_start..star]) {
             ResourceAssessment::Hazard => return ResourceAssessment::Hazard,
             ResourceAssessment::Incomplete => overall = ResourceAssessment::Incomplete,
             ResourceAssessment::Clear => {}
@@ -4297,6 +4476,16 @@ fn parse_integer_literal(value: &str) -> Option<IntegerValue> {
         u128::from_str_radix(oct, 8).ok()?
     } else if let Some(bin) = lower.strip_prefix("0b") {
         u128::from_str_radix(bin, 2).ok()?
+    } else if lower.contains('e') {
+        // R22-Y-08: Support scientific notation literals such as `1e9`, `1.5e9`.
+        let val = lower.parse::<f64>().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return Some(IntegerValue::Large);
+        }
+        if val >= i128::MAX as f64 {
+            return Some(IntegerValue::Large);
+        }
+        return Some(IntegerValue::Finite(val as i128));
     } else {
         lower.parse::<u128>().ok()?
     };
@@ -4389,6 +4578,36 @@ fn is_network_transmit_call(name: &str, tokens: &[Token], args: &[Range<usize>])
     }
     if matches!(name, "urllib.request.Request" | "urllib.request.urlopen") {
         return urllib_body_argument_present(tokens, args);
+    }
+    if matches!(
+        name,
+        "requests.request" | "httpx.request" | "aiohttp.ClientSession.request"
+    ) {
+        // R22-Y-07: Detect `requests.request` / `httpx.request` transmit calls.
+        let has_body_kw = args.iter().any(|arg| {
+            ["data", "json", "files", "content"].iter().any(|kw| {
+                keyword_argument_value(tokens, arg.clone(), kw)
+                    .is_some_and(|val| !is_none_literal(tokens, val))
+            })
+        });
+        if has_body_kw {
+            return true;
+        }
+        let method_arg = args
+            .iter()
+            .find_map(|arg| keyword_argument_value(tokens, arg.clone(), "method"))
+            .or_else(|| {
+                args.first()
+                    .filter(|arg| !is_keyword_argument((*arg).clone(), tokens))
+                    .cloned()
+            });
+        return match method_arg
+            .and_then(|arg| constant_string(tokens, arg, &HashMap::new()))
+            .map(|m| m.to_ascii_uppercase())
+        {
+            Some(method) => !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS"),
+            None => true,
+        };
     }
     matches!(
         name,
@@ -5449,12 +5668,28 @@ fn split_shell_words(text: &str) -> Vec<String> {
             continue;
         }
         if character == '\\' {
-            if quote != Some('\'') && chars.next_if_eq(&'\n').is_some() {
+            // R22-Y-01: Single quotes preserve backslashes literally in POSIX
+            // shells; outside single quotes strip the escaping backslash so
+            // `r\m` normalizes to `rm` and `\"` inside double quotes unescapes.
+            if quote == Some('\'') {
+                current.push(character);
+                continue;
+            }
+            if chars.next_if_eq(&'\n').is_some() {
                 // U25-R5 (review #13595): a line continuation joins the lines;
                 // it does not end a command.
                 continue;
             }
-            current.push(character);
+            if quote == Some('"') {
+                if let Some(&next) = chars.peek()
+                    && matches!(next, '$' | '`' | '"' | '\\')
+                {
+                    current.push(chars.next().unwrap_or(next));
+                } else {
+                    current.push(character);
+                }
+                continue;
+            }
             escaped = true;
             continue;
         }
@@ -6880,5 +7115,50 @@ mod tests {
         for body in refused {
             assert_eq!(python_proved_write_targets(body), None, "{body}");
         }
+    }
+
+    #[test]
+    fn r22_y01_through_y08_python_hazard_hardening() {
+        // Y-01: POSIX backslash stripping and single-quote literal backslash.
+        assert_eq!(
+            split_shell_words(r"r\m -rf /tmp/x"),
+            vec!["rm", "-rf", "/tmp/x"]
+        );
+        assert_eq!(
+            split_shell_words(r"echo '\'; rm -rf /tmp/x"),
+            vec!["echo", r"'\'", ";", "rm", "-rf", "/tmp/x"]
+        );
+        // Y-02: 3-arg getattr default callable.
+        let y2 = analyze_python_source("import os\ngetattr(obj, 'missing', os.remove)('/tmp/x')");
+        assert!(y2.reasons.contains(&reason::FILE_DELETE), "{y2:?}");
+        let y2b =
+            analyze_python_source("import os\nf = getattr(obj, 'missing', os.remove)\nf('/tmp/x')");
+        assert!(y2b.reasons.contains(&reason::FILE_DELETE), "{y2b:?}");
+        // Y-03: direct function-value alias.
+        let y3 = analyze_python_source("import os\ndel_fn = os.unlink\ndel_fn('/tmp/x')");
+        assert!(y3.reasons.contains(&reason::FILE_DELETE), "{y3:?}");
+        // Y-05: keyword_value must check name == "mode" so encoding="w" doesn't hide credential read.
+        let y5 = analyze_python_source("open('.env', encoding='w').read()");
+        assert!(y5.reasons.contains(&reason::CREDENTIAL_READ), "{y5:?}");
+        assert!(!y5.reasons.contains(&reason::FILE_WRITE), "{y5:?}");
+        // Y-06: os.open credential read (O_RDONLY) vs write-only (O_WRONLY).
+        let y6 = analyze_python_source("import os\nfd = os.open('.env', os.O_RDONLY)");
+        assert!(y6.reasons.contains(&reason::CREDENTIAL_READ), "{y6:?}");
+        // Y-07: requests.request / httpx.request transmit.
+        let y7a = analyze_python_source("import requests\nrequests.request('POST', url, data=p)");
+        assert!(y7a.reasons.contains(&reason::NETWORK_TRANSMIT), "{y7a:?}");
+        let y7b = analyze_python_source("import httpx\nhttpx.request('PUT', url, content=p)");
+        assert!(y7b.reasons.contains(&reason::NETWORK_TRANSMIT), "{y7b:?}");
+        // Y-08: range(1e9, 0, -1) and 1e9 * "x".
+        let y8a = analyze_python_source("for i in range(1e9, 0, -1): pass");
+        assert!(
+            y8a.reasons.contains(&reason::RESOURCE_EXHAUSTION),
+            "{y8a:?}"
+        );
+        let y8b = analyze_python_source("buf = 1e9 * 'x'");
+        assert!(
+            y8b.reasons.contains(&reason::RESOURCE_EXHAUSTION),
+            "{y8b:?}"
+        );
     }
 }

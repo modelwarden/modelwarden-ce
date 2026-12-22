@@ -538,6 +538,8 @@ struct PemReplacement {
     base64_lines: usize,
     /// Whether this replaces the entire BEGIN..END block (vs. body-only lines).
     whole_block: bool,
+    /// Whether the forward scan cap was exhausted before seeing END.
+    truncated: bool,
 }
 
 /// Maximum number of lines to scan forward from a BEGIN marker looking for its
@@ -566,6 +568,7 @@ fn analyze_pem_at(
                     end: abs_end_end,
                     base64_lines: 1,
                     whole_block: true,
+                    truncated: false,
                 }],
                 abs_end_end,
             );
@@ -621,9 +624,11 @@ fn analyze_pem_at(
     let mut seen_base64 = false;
     let mut in_headers = !inline_first;
     let mut found_end: Option<usize> = None;
+    let mut broke_early = false;
 
     for _ in 0..MAX_PEM_SCAN_LINES {
         if cur >= text.len() {
+            broke_early = true;
             break;
         }
         let (ls, le, next, has_break, _) = next_pem_line(text, cur);
@@ -632,6 +637,7 @@ fn analyze_pem_at(
 
         // Stop before a nested/subsequent BEGIN marker.
         if BEGIN_RE.is_match(raw_line) || SSH2_BEGIN_RE.is_match(raw_line) {
+            broke_early = true;
             break;
         }
 
@@ -678,6 +684,7 @@ fn analyze_pem_at(
                 kind: LineKind::Blank,
             });
             if !has_break {
+                broke_early = true;
                 break;
             }
             cur = next;
@@ -692,6 +699,7 @@ fn analyze_pem_at(
                 kind: LineKind::Header,
             });
             if !has_break {
+                broke_early = true;
                 break;
             }
             cur = next;
@@ -729,6 +737,7 @@ fn analyze_pem_at(
                     .min(ls.saturating_add(b64_len).saturating_add(4096)),
             );
             if !end_re.is_match(&text[ls + b64_len..lookahead_end]) {
+                broke_early = true;
                 break;
             }
         } else {
@@ -743,14 +752,37 @@ fn analyze_pem_at(
             let lookahead_end =
                 text.floor_char_boundary(text.len().min(next.saturating_add(16_384)));
             if !end_re.is_match(&text[next..lookahead_end]) {
+                broke_early = true;
                 break;
             }
         }
 
         if !has_break {
+            broke_early = true;
             break;
         }
         cur = next;
+    }
+
+    // R20-M-03: If the 512-line forward scan cap was exhausted after BEGIN
+    // without observing END or stopping early at EOF/NonPem, fail closed by
+    // masking/quarantining the entire candidate tail rather than dropping the
+    // replacement or emitting a header-only span.
+    if found_end.is_none() && !broke_early && cur < text.len() {
+        let base64_count = lines
+            .iter()
+            .filter(|line| matches!(line.kind, LineKind::Base64 { .. }))
+            .count();
+        return (
+            vec![PemReplacement {
+                start: begin_start,
+                end: text.len(),
+                base64_lines: base64_count,
+                whole_block: true,
+                truncated: true,
+            }],
+            text.len(),
+        );
     }
 
     let b64_slices: Vec<&str> = lines
@@ -790,6 +822,7 @@ fn analyze_pem_at(
                     end: end_abs,
                     base64_lines: base64_count,
                     whole_block: true,
+                    truncated: false,
                 }],
                 end_abs,
             );
@@ -823,6 +856,7 @@ fn analyze_pem_at(
                             end: run_end,
                             base64_lines: run_b64_lines,
                             whole_block: false,
+                            truncated: false,
                         });
                         run_b64_lines = 0;
                     }
@@ -835,6 +869,7 @@ fn analyze_pem_at(
                         end: run_end,
                         base64_lines: run_b64_lines,
                         whole_block: false,
+                        truncated: false,
                     });
                     run_b64_lines = 0;
                 }
@@ -845,6 +880,7 @@ fn analyze_pem_at(
                             end: run_end,
                             base64_lines: run_b64_lines,
                             whole_block: false,
+                            truncated: false,
                         });
                         run_b64_lines = 0;
                     }
@@ -857,6 +893,7 @@ fn analyze_pem_at(
                 end: run_end,
                 base64_lines: run_b64_lines,
                 whole_block: false,
+                truncated: false,
             });
         }
         return (replacements, end_abs);
@@ -916,6 +953,7 @@ fn analyze_pem_at(
             end: body_end,
             base64_lines: base64_count,
             whole_block: false,
+            truncated: false,
         }],
         advance_to.max(body_end),
     )
@@ -925,7 +963,9 @@ fn format_placeholder(style: PemMaskStyle, rep: &PemReplacement) -> String {
     match style {
         PemMaskStyle::ZeroLeak => crate::secret_corpus::MASK.to_owned(),
         PemMaskStyle::TypedJudge => {
-            if rep.base64_lines > 0 {
+            if rep.truncated {
+                "<redacted:pem-block truncated=true>".to_owned()
+            } else if rep.base64_lines > 0 {
                 format!("<redacted:pem-block lines={}>", rep.base64_lines)
             } else {
                 "<redacted:pem-header>".to_owned()
@@ -1239,5 +1279,33 @@ mod tests {
             pem_array_element_indices(&[Some(elem0.as_str()), Some(elem1.as_str())]),
             vec![0, 1]
         );
+    }
+
+    #[test]
+    fn scan_cap_exhaustion_after_511_512_513_blank_lines_masks_entire_tail() {
+        let dash = "-----";
+        let secret_body = "MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA";
+        for blanks in [511usize, 512, 513] {
+            let pem = format!(
+                "{dash}BEGIN RSA PRIVATE KEY{dash}\n{}{secret_body}\n{dash}END RSA PRIVATE KEY{dash}",
+                "\n".repeat(blanks)
+            );
+            let judge = mask_private_key_blocks(&pem, PemMaskStyle::TypedJudge);
+            assert!(
+                !judge.contains(secret_body),
+                "judge leaked key after {blanks} blank lines: {judge}"
+            );
+            assert!(
+                judge.contains("truncated=true"),
+                "expected truncated placeholder after {blanks} blank lines: {judge}"
+            );
+            let zero = mask_private_key_blocks(&pem, PemMaskStyle::ZeroLeak);
+            assert_eq!(zero, "<redacted>", "zero-leak failed for {blanks} blanks");
+            assert_eq!(
+                find_pem_spans(&pem),
+                vec![(0, pem.len())],
+                "span must cover entire tail for {blanks} blanks"
+            );
+        }
     }
 }

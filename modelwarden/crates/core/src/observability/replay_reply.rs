@@ -669,8 +669,11 @@ fn anthropic_usage(usage: &Value) -> Usage {
     let created = number(usage, "cache_creation_input_tokens");
     Usage {
         // Anthropic counts cached input apart from `input_tokens`; the page shows the total sent.
-        input: number(usage, "input_tokens")
-            .map(|input| input + read.unwrap_or(0) + created.unwrap_or(0)),
+        input: number(usage, "input_tokens").map(|input| {
+            input
+                .saturating_add(read.unwrap_or(0))
+                .saturating_add(created.unwrap_or(0))
+        }),
         cached: read,
         output: number(usage, "output_tokens"),
         reasoning: None,
@@ -691,7 +694,7 @@ fn gemini_usage(usage: &Value) -> Usage {
         input: number(usage, "promptTokenCount"),
         cached: number(usage, "cachedContentTokenCount"),
         output: number(usage, "candidatesTokenCount")
-            .map(|output| output + number(usage, "thoughtsTokenCount").unwrap_or(0)),
+            .map(|output| output.saturating_add(number(usage, "thoughtsTokenCount").unwrap_or(0))),
         reasoning: number(usage, "thoughtsTokenCount"),
     }
 }

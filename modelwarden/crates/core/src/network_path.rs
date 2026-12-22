@@ -83,7 +83,12 @@ fn namespaced(after: &str, drive_is_local: bool) -> Option<NetworkTarget> {
     {
         return None;
     }
-    if bytes.len() > 3 && after[..3].eq_ignore_ascii_case("UNC") && is_separator(bytes[3]) {
+    if after
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC"))
+        && bytes.get(3).is_some_and(|&byte| is_separator(byte))
+    {
         return Some(share(&after[4..]));
     }
     Some(NetworkTarget::Device)
@@ -338,6 +343,24 @@ mod tests {
                 "{text}: std now parses an NT prefix; extend the agreement table"
             );
             assert_eq!(network_target(text, true), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn multibyte_utf8_after_namespace_prefix_never_panics() {
+        for text in [
+            r"\\?\éx",
+            r"\\?\éa\b",
+            r"\??\漢字",
+            r"\\.\😀\pipe",
+            r"\\?\ü\n\c",
+            r"\\?\éUNC\host.example.test\share",
+        ] {
+            assert_eq!(
+                network_target(text, true),
+                Some(NetworkTarget::Device),
+                "{text}"
+            );
         }
     }
 }

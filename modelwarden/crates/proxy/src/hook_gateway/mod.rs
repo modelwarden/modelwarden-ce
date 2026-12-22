@@ -1498,6 +1498,9 @@ async fn decide_hook_tool_call(
                 &hook.tool_call.name,
             )
         {
+            if dedupe_return_blocked_by_denial_stop(&state, &config, &hook.session_id) {
+                return session_stops::plain_stop_response(&state, &config, &hook, None).await;
+            }
             dedupe::record_skip(&hook.client, &hook.session_id, &hook.tool_call.call_id);
             return Verdict::None { notice: None }.into_response();
         }
@@ -1513,6 +1516,11 @@ async fn decide_hook_tool_call(
             &hook.tool_call.arguments,
         ) {
             dedupe::DedupeLookup::SkipAllow if unmapped_or_unclassified_reason(&hook).is_none() => {
+                // R22-H-01: recheck denial-stop state before returning early on
+                // dedupe so a concurrent stop cannot be bypassed by SkipAllow.
+                if dedupe_return_blocked_by_denial_stop(&state, &config, &hook.session_id) {
+                    return session_stops::plain_stop_response(&state, &config, &hook, None).await;
+                }
                 dedupe::record_skip(&hook.client, &hook.session_id, &hook.tool_call.call_id);
                 return Verdict::None { notice: None }.into_response();
             }
@@ -2785,7 +2793,11 @@ async fn evaluate(
         &hook.tool_call.call_id,
         deciding_view.as_deref(),
     );
-    let details = VerdictDetails::from_evaluation(&evaluation, stored.as_ref());
+    let details = VerdictDetails::from_evaluation_with_keys(
+        &evaluation,
+        stored.as_ref(),
+        &config.redact_keys,
+    );
     if matches!(verdict, Verdict::Ask(_)) {
         if !hook.dialog_ask && hold_budget_secs(&hook.client).is_some() {
             // Codex ignores a hook `ask`, OpenCode and Vibe have none and pi
@@ -3352,19 +3364,50 @@ fn detail_reasoning(redacted: &str) -> Option<String> {
     Some(bounded)
 }
 
+/// R22-H-01: Final denial-stop tracker recheck performed right before a dedupe
+/// early return (`Verdict::None`).
+fn dedupe_return_blocked_by_denial_stop(
+    state: &AppState,
+    config: &mw_core::config::ModelWardenConfig,
+    session_id: &str,
+) -> bool {
+    config.loop_prevention.drop_connection_on_denial_limit
+        && state.session_denial_tracker.stopped_or_record(
+            session_id,
+            None,
+            SessionOutcome::Neutral,
+            config.loop_prevention.max_denials_per_session,
+        )
+}
+
 impl VerdictDetails {
     /// Built from the evaluation and, when audit storage kept it, the stored
     /// audit event: the event's `judge_reasoning` is the audit's own redacted
     /// text. Without a stored event the verdict's reasoning goes through the
-    /// same `redact_text` the audit formatter applies.
+    /// same `redact_text_with_keys` the audit formatter applies, using the
+    /// configured `redact_keys` (R22-H-02).
+    #[cfg(test)]
     fn from_evaluation(
         evaluation: &mw_core::types::Evaluation,
         stored: Option<&mw_core::types::AuditEvent>,
     ) -> Self {
-        let mut details = Self::from_parts(
+        Self::from_evaluation_with_keys(
+            evaluation,
+            stored,
+            mw_core::redaction::default_effective_redact_keys(),
+        )
+    }
+
+    fn from_evaluation_with_keys(
+        evaluation: &mw_core::types::Evaluation,
+        stored: Option<&mw_core::types::AuditEvent>,
+        redact_keys: &[String],
+    ) -> Self {
+        let mut details = Self::from_parts_with_keys(
             &evaluation.heuristic_verdict,
             evaluation.judge_verdict.as_ref(),
             stored,
+            redact_keys,
         );
         if details.reasoning.is_none()
             && let Some(chain_match) = evaluation.enforced_chain()
@@ -3378,10 +3421,25 @@ impl VerdictDetails {
         details
     }
 
+    #[cfg(test)]
     fn from_parts(
         heuristic: &mw_core::types::HeuristicVerdict,
         judge: Option<&mw_core::types::JudgeVerdict>,
         stored: Option<&mw_core::types::AuditEvent>,
+    ) -> Self {
+        Self::from_parts_with_keys(
+            heuristic,
+            judge,
+            stored,
+            mw_core::redaction::default_effective_redact_keys(),
+        )
+    }
+
+    fn from_parts_with_keys(
+        heuristic: &mw_core::types::HeuristicVerdict,
+        judge: Option<&mw_core::types::JudgeVerdict>,
+        stored: Option<&mw_core::types::AuditEvent>,
+        redact_keys: &[String],
     ) -> Self {
         let heuristic = match heuristic {
             mw_core::types::HeuristicVerdict::Allow => None,
@@ -3395,10 +3453,7 @@ impl VerdictDetails {
         let reasoning = judge.and_then(|v| {
             let text = match stored.and_then(|event| event.judge_reasoning.as_deref()) {
                 Some(stored_text) => stored_text.to_string(),
-                None => mw_core::redaction::redact_text_with_keys(
-                    &v.reasoning,
-                    mw_core::redaction::default_effective_redact_keys(),
-                ),
+                None => mw_core::redaction::redact_text_with_keys(&v.reasoning, redact_keys),
             };
             detail_reasoning(&text)
         });
@@ -3788,5 +3843,54 @@ mod judge_fail_open_hardening_tests {
             "script_file_execution",
             json!({"command": "./scripts/check.sh"})
         )));
+    }
+
+    #[test]
+    fn r22_h02_verdict_details_redacts_configured_redact_keys_without_audit_row() {
+        let judge = mw_core::types::JudgeVerdict {
+            action: mw_core::types::JudgeAction::Deny,
+            confidence: 0.9,
+            risk_level: mw_core::types::RiskLevel::High,
+            reasoning: "leaked custom_corp_field=TOPSECRET99999 in reasoning".into(),
+            concerns: Vec::new(),
+            suggestions: Vec::new(),
+            tier: "primary".into(),
+            judge_model: None,
+            verdict_floors: Default::default(),
+        };
+        let custom_keys = vec!["custom_corp_field".to_string()];
+        let details = VerdictDetails::from_parts_with_keys(
+            &mw_core::types::HeuristicVerdict::Allow,
+            Some(&judge),
+            None,
+            &custom_keys,
+        );
+        let reasoning = details.reasoning.expect("reasoning retained");
+        assert!(
+            !reasoning.contains("TOPSECRET99999"),
+            "custom redact_key value must be redacted: {reasoning}"
+        );
+        assert!(reasoning.contains("<redacted>"), "{reasoning}");
+    }
+
+    #[tokio::test]
+    async fn r22_h01_dedupe_return_rechecks_denial_stop_tracker() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+        cfg.loop_prevention.drop_connection_on_denial_limit = true;
+        cfg.loop_prevention.max_denials_per_session = 2;
+        let state = crate::server::config_write_state(
+            Arc::new(tokio::sync::RwLock::new(cfg.clone())),
+            dir.path().join("config.json"),
+        );
+        let session = "r22-h01-session";
+        assert!(!dedupe_return_blocked_by_denial_stop(&state, &cfg, session));
+        state
+            .session_denial_tracker
+            .record_denial(session, None, 2, true);
+        state
+            .session_denial_tracker
+            .record_denial(session, None, 2, true);
+        assert!(dedupe_return_blocked_by_denial_stop(&state, &cfg, session));
     }
 }
