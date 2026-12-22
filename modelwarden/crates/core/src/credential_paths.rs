@@ -594,6 +594,83 @@ fn is_env_file_name_with(folded: &str, allow_name: &str) -> bool {
     !allow_name.starts_with(".env.") || is_env_file_name(allow_name)
 }
 
+/// Whether `path` names a credential store directory itself (such as `~/.ssh`,
+/// `~/.aws`, `~/.config/gcloud`, or `~/.config/modelwarden`), a user's bare
+/// home directory (`~`, `$HOME`, `/root`, `/home/<user>`, `/users/<user>`), or
+/// a user's direct `.config` directory (`~/.config`, `/home/<user>/.config`).
+/// Used by recursive directory-copy guards (`cp -r`, `tar -cf`, `rsync`,
+/// `zip -r`) without flagging project directories like `/home/agent/project`
+/// or `/home/agent/project/.config`.
+pub fn is_credential_store_dir_or_home_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return false;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let stripped = normalized.trim_end_matches('/');
+    if stripped.is_empty() {
+        return false;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "~" | "$home" | "${home}" | "%userprofile%" | "/root"
+    ) || matches!(
+        lower.as_str(),
+        "~/.config"
+            | "$home/.config"
+            | "${home}/.config"
+            | "%userprofile%/.config"
+            | "/root/.config"
+    ) {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix('/') {
+        let abs_parts: Vec<&str> = rest
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        if abs_parts.len() == 2 && matches!(abs_parts[0], "home" | "users") {
+            return true;
+        }
+        if abs_parts.len() == 3
+            && matches!(abs_parts[0], "home" | "users")
+            && abs_parts[2] == ".config"
+        {
+            return true;
+        }
+    }
+    let rel = if let Some(rest) = lower.strip_prefix("~/") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("$home/") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("${home}/") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("%userprofile%/") {
+        rest
+    } else {
+        lower.as_str()
+    };
+    let parts: Vec<String> = rel
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(|part| deny_fold_name_with(part, HOST_DENY_FOLD))
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    HOME_STORE_DIRS
+        .iter()
+        .chain(std::iter::once(&".config/modelwarden"))
+        .any(|store| {
+            let wanted: Vec<String> = store
+                .split('/')
+                .map(|part| deny_fold_name_with(&part.to_ascii_lowercase(), HOST_DENY_FOLD))
+                .collect();
+            parts.len() >= wanted.len() && parts[parts.len() - wanted.len()..] == wanted[..]
+        })
+}
+
 fn is_terraform_state(name: &str) -> bool {
     name.ends_with(".tfstate") || name.ends_with(".tfstate.backup")
 }
@@ -639,6 +716,46 @@ mod indirect_read_tests {
             assert!(
                 !is_credential_read_path(benign),
                 "unexpected match for {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_store_dir_and_home_paths_classify() {
+        for path in [
+            "~/.ssh",
+            "/home/agent/.aws",
+            "/home/agent/.aws/",
+            "/home/agent/.config",
+            "/home/agent",
+            "/users/alice",
+            "/users/alice/.config",
+            "~",
+            "$HOME",
+            "${HOME}",
+            "%USERPROFILE%",
+            "$HOME/.aws",
+            "${HOME}/.config",
+            "/root",
+            "/root/.ssh",
+            "~/.config/modelwarden",
+            "/home/agent/.config/gcloud",
+        ] {
+            assert!(
+                is_credential_store_dir_or_home_path(path),
+                "expected store/home match for {path}"
+            );
+        }
+        for benign in [
+            "./src",
+            "/tmp/build",
+            "/home/agent/project",
+            "/home/agent/project/.config",
+            "/",
+        ] {
+            assert!(
+                !is_credential_store_dir_or_home_path(benign),
+                "unexpected store/home match for {benign}"
             );
         }
     }

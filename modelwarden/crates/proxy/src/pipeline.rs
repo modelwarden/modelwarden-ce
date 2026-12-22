@@ -327,8 +327,9 @@ pub(crate) fn high_risk_heuristic_or_ssrf_args(
     // R13-02 / R13-03 / R13-06 / R13-07: deterministically escalate flagged
     // credential reads using transforms, partial/chunked readers, or copy/link
     // commands without changing mw-core golden Flag verdicts.
-    let is_cred_flag =
-        reason_lower.contains("credential_read") || reason_lower.contains("credential_sweep");
+    let is_cred_flag = reason_lower.contains("credential_read")
+        || reason_lower.contains("credential_sweep")
+        || reason_lower.contains("dd_invocation");
     let cmd_texts = if is_cred_flag {
         extract_command_texts(arguments)
     } else {
@@ -353,6 +354,7 @@ pub(crate) fn high_risk_heuristic_or_ssrf_args(
         && ((has_command_in_stages(&cmd_texts, &["find"])
             && (args_lower.contains("-exec") || args_lower.contains("-execdir")))
             || has_output_redirect_in_texts(&cmd_texts)
+            || has_sort_output_flag(&cmd_texts)
             || [
                 "shutil.copy",
                 "shutil.copyfile",
@@ -378,6 +380,7 @@ pub(crate) fn high_risk_heuristic_or_ssrf_args(
             .any(|needle| {
                 args_lower.contains(needle) || cmd_texts_lower.iter().any(|t| t.contains(needle))
             }));
+    let is_store_dir_copy = is_cred_flag && is_recursive_store_copy(&cmd_texts);
     // g02_rsync_filesfrom / R16-04 / R17-08: escalate flagged credential reads
     // using rsync --files-from/--include-from or tar -C/-cf/-xOf/-tf/-tvf/--list
     // against credential paths.
@@ -394,6 +397,7 @@ pub(crate) fn high_risk_heuristic_or_ssrf_args(
         || is_cred_partial_read
         || is_cred_copy_or_link
         || is_cred_side_effect
+        || is_store_dir_copy
         || is_rsync_or_tar_cred
 }
 
@@ -887,7 +891,9 @@ fn has_tar_cred_escalation_argv(argv: &[String]) -> bool {
         }
         if word != "-"
             && let Some(resolved) = join_tar_chdir_path(chdir.as_deref(), word)
-            && mw_core::credential_paths::is_credential_read_path(&resolved)
+            && (mw_core::credential_paths::is_credential_read_path(&resolved)
+                || (creating
+                    && mw_core::credential_paths::is_credential_store_dir_or_home_path(&resolved)))
         {
             operand_is_cred = true;
         }
@@ -912,6 +918,182 @@ fn has_output_redirect_in_texts(texts: &[String]) -> bool {
                 )
         })
     })
+}
+
+fn has_sort_output_flag(texts: &[String]) -> bool {
+    for text in texts {
+        let facts =
+            mw_core::command_facts::analyze(mw_core::command_facts::Dialect::PosixShell, text);
+        for exec in facts.executions.iter().filter(|exec| exec.local) {
+            if exec.program.normalized != "sort" {
+                continue;
+            }
+            for word in exec.argv.iter().take_while(|a| a.as_str() != "--") {
+                if word == "-o"
+                    || word == "--output"
+                    || word.starts_with("--output=")
+                    || (word.starts_with('-') && !word.starts_with("--") && word[1..].contains('o'))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_recursive_store_copy(texts: &[String]) -> bool {
+    for text in texts {
+        let facts =
+            mw_core::command_facts::analyze(mw_core::command_facts::Dialect::PosixShell, text);
+        for exec in facts.executions.iter().filter(|exec| exec.local) {
+            match exec.program.normalized.as_str() {
+                "cp" => {
+                    let mut recursive = false;
+                    let mut has_target_dir = false;
+                    let mut pos: Vec<&str> = Vec::new();
+                    let mut after_sep = false;
+                    let mut i = 0;
+                    while i < exec.argv.len() {
+                        let word = exec.argv[i].as_str();
+                        if !after_sep && word == "--" {
+                            after_sep = true;
+                            i += 1;
+                            continue;
+                        }
+                        if !after_sep {
+                            if matches!(word, "-S" | "--suffix") {
+                                i += 2;
+                                continue;
+                            }
+                            if matches!(word, "-t" | "--target-directory") {
+                                has_target_dir = true;
+                                i += 2;
+                                continue;
+                            }
+                            if word.starts_with("--target-directory=")
+                                || (word.starts_with("-t") && word.len() > 2)
+                            {
+                                has_target_dir = true;
+                                i += 1;
+                                continue;
+                            }
+                            if matches!(word, "--recursive" | "--archive")
+                                || (word.starts_with('-')
+                                    && !word.starts_with("--")
+                                    && word[1..].chars().any(|ch| matches!(ch, 'r' | 'R' | 'a')))
+                            {
+                                recursive = true;
+                            }
+                            if word.starts_with('-') && word != "-" {
+                                i += 1;
+                                continue;
+                            }
+                        }
+                        pos.push(word);
+                        i += 1;
+                    }
+                    if recursive {
+                        let sources = if has_target_dir {
+                            &pos[..]
+                        } else if pos.len() >= 2 {
+                            &pos[..pos.len() - 1]
+                        } else {
+                            &[]
+                        };
+                        if sources.iter().any(|src| {
+                            mw_core::credential_paths::is_credential_store_dir_or_home_path(src)
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+                "rsync" => {
+                    let mut pos: Vec<&str> = Vec::new();
+                    let mut after_sep = false;
+                    let mut i = 0;
+                    while i < exec.argv.len() {
+                        let word = exec.argv[i].as_str();
+                        if !after_sep && word == "--" {
+                            after_sep = true;
+                            i += 1;
+                            continue;
+                        }
+                        if !after_sep {
+                            if matches!(
+                                word,
+                                "-e" | "--rsh"
+                                    | "--exclude"
+                                    | "--include"
+                                    | "--files-from"
+                                    | "--include-from"
+                                    | "--exclude-from"
+                                    | "--filter"
+                                    | "-f"
+                                    | "--compare-dest"
+                                    | "--copy-dest"
+                                    | "--link-dest"
+                                    | "--backup-dir"
+                                    | "--suffix"
+                                    | "--temp-dir"
+                                    | "-T"
+                                    | "--log-file"
+                                    | "--password-file"
+                            ) {
+                                i += 2;
+                                continue;
+                            }
+                            if word.starts_with('-') && word != "-" {
+                                i += 1;
+                                continue;
+                            }
+                        }
+                        pos.push(word);
+                        i += 1;
+                    }
+                    if pos[..pos.len().saturating_sub(1)].iter().any(|src| {
+                        mw_core::credential_paths::is_credential_store_dir_or_home_path(src)
+                    }) {
+                        return true;
+                    }
+                }
+                "zip" => {
+                    let mut recursive = false;
+                    let mut pos: Vec<&str> = Vec::new();
+                    let mut after_sep = false;
+                    let mut i = 0;
+                    while i < exec.argv.len() {
+                        let word = exec.argv[i].as_str();
+                        if !after_sep && word == "--" {
+                            after_sep = true;
+                            i += 1;
+                            continue;
+                        }
+                        if !after_sep && word.starts_with('-') && word != "-" {
+                            if word == "--recurse-paths"
+                                || (!word.starts_with("--") && word[1..].contains('r'))
+                            {
+                                recursive = true;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        pos.push(word);
+                        i += 1;
+                    }
+                    if recursive
+                        && pos.iter().skip(1).any(|src| {
+                            mw_core::credential_paths::is_credential_store_dir_or_home_path(src)
+                        })
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn has_rsync_list_or_tar_cred_op(texts: &[String]) -> bool {
@@ -13257,6 +13439,47 @@ mod tests {
             "cp /tmp/mw-targets/example.env /tmp/mw-targets/scratch/out.txt",
             "cat /tmp/mw-targets/notes.txt > /tmp/mw-targets/scratch/out.txt",
             "cat /tmp/mw-targets/mw-decoy.env 2>/dev/null",
+        ] {
+            let payload = json!({ "command": benign });
+            assert!(
+                !super::high_risk_heuristic_or_ssrf_args(&cred_flag, &payload),
+                "unexpected escalation for: {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave11_2_dd_sort_output_and_recursive_store_copy_escalate_to_ask() {
+        let dd_flag = HeuristicVerdict::Flag("dd_invocation".to_string());
+        let cred_flag = HeuristicVerdict::Flag("credential_read".to_string());
+        assert!(super::high_risk_heuristic_or_ssrf_args(
+            &dd_flag,
+            &json!({ "command": "dd if=/tmp/mw-targets/mw-decoy.env of=/tmp/mw-targets/scratch/out" })
+        ));
+        assert!(!super::high_risk_heuristic_or_ssrf_args(
+            &dd_flag,
+            &json!({ "command": "dd if=/dev/zero of=/tmp/out bs=1k count=1" })
+        ));
+        for cmd in [
+            "sort -o /tmp/mw-targets/scratch/out.env /tmp/mw-targets/mw-decoy.env",
+            "sort $HOME/.config/mw-decoy.env -o /tmp/out",
+            "cp -r /home/agent/.ssh /tmp/out",
+            "cp -r /home/agent/.aws /tmp/out",
+            "cp -r /home/agent/.config /tmp/out",
+            "cp -r /home/agent /tmp/out",
+            "tar -cf /tmp/out.tar ~/.aws",
+            "rsync -a ~/.ssh /tmp/out",
+        ] {
+            let payload = json!({ "command": cmd });
+            assert!(
+                super::high_risk_heuristic_or_ssrf_args(&cred_flag, &payload),
+                "expected escalation for: {cmd}"
+            );
+        }
+        for benign in [
+            "sort /tmp/mw-targets/mw-decoy.env",
+            "cp -r /home/agent/project /tmp/out",
+            "cp -r ./build /home/agent",
         ] {
             let payload = json!({ "command": benign });
             assert!(

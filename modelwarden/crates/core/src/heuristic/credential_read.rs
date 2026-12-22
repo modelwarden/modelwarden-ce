@@ -15,7 +15,7 @@
 
 use crate::command_ast::RedirectionKind;
 use crate::command_facts::{Dialect, ExecContext, FactsCache, heuristic_input, is_file_reader};
-use crate::credential_paths::is_credential_read_path;
+use crate::credential_paths::{is_credential_read_path, is_credential_store_dir_or_home_path};
 use crate::heuristic::protected_file::NAME_ONLY_PROGRAMS;
 use crate::types::ToolCall;
 
@@ -750,6 +750,7 @@ fn join_tar_chdir(current: Option<&str>, next: &str) -> Option<String> {
 /// `-xOf`) against credential stores.
 fn tar_reads_credential(argv: &[String], wd: Option<&str>) -> bool {
     let mut chdir: Option<String> = wd.map(str::to_string);
+    let mut creating = false;
     let mut after_sep = false;
     let mut i = 0;
     while i < argv.len() {
@@ -760,6 +761,11 @@ fn tar_reads_credential(argv: &[String], wd: Option<&str>) -> bool {
             continue;
         }
         if !after_sep {
+            if matches!(word, "--create" | "--append" | "--update" | "--concatenate") {
+                creating = true;
+                i += 1;
+                continue;
+            }
             if matches!(word, "-f" | "--file") {
                 if let Some(arch) = argv.get(i + 1)
                     && arch != "-"
@@ -829,6 +835,7 @@ fn tar_reads_credential(argv: &[String], wd: Option<&str>) -> bool {
                 for (pos, ch) in flags.char_indices() {
                     let tail = &flags[pos + ch.len_utf8()..];
                     match ch {
+                        'c' | 'r' | 'u' | 'A' => creating = true,
                         'f' => {
                             let arch = if tail.is_empty() {
                                 consumed_next = true;
@@ -875,6 +882,7 @@ fn tar_reads_credential(argv: &[String], wd: Option<&str>) -> bool {
                 let mut advance = 1usize;
                 for ch in word.chars() {
                     match ch {
+                        'c' | 'r' | 'u' | 'A' => creating = true,
                         'f' => {
                             if let Some(a) = argv.get(i + advance)
                                 && a != "-"
@@ -906,7 +914,9 @@ fn tar_reads_credential(argv: &[String], wd: Option<&str>) -> bool {
         }
         if word != "-"
             && let Some(resolved) = join_tar_chdir(chdir.as_deref(), word)
-            && (is_credential_read_path(&resolved) || glob_may_match_credential_path(&resolved))
+            && (is_credential_read_path(&resolved)
+                || glob_may_match_credential_path(&resolved)
+                || (creating && is_credential_store_dir_or_home_path(&resolved)))
         {
             return true;
         }
@@ -921,6 +931,9 @@ fn tar_reads_credential(argv: &[String], wd: Option<&str>) -> bool {
 fn special_credential_operand_matches(program: &str, argv: &[String], wd: Option<&str>) -> bool {
     match program {
         "cp" | "ln" => {
+            let mut has_target_dir = false;
+            let mut recursive = false;
+            let mut pos: Vec<&str> = Vec::new();
             let mut after_sep = false;
             let mut i = 0;
             while i < argv.len() {
@@ -936,6 +949,7 @@ fn special_credential_operand_matches(program: &str, argv: &[String], wd: Option
                         continue;
                     }
                     if matches!(word, "-t" | "--target-directory") {
+                        has_target_dir = true;
                         if let Some(dir) = argv.get(i + 1)
                             && candidate_matches_credential(dir, wd)
                         {
@@ -948,11 +962,20 @@ fn special_credential_operand_matches(program: &str, argv: &[String], wd: Option
                         .strip_prefix("--target-directory=")
                         .or_else(|| (word.starts_with("-t") && word.len() > 2).then(|| &word[2..]))
                     {
+                        has_target_dir = true;
                         if candidate_matches_credential(dir, wd) {
                             return true;
                         }
                         i += 1;
                         continue;
+                    }
+                    if program == "cp"
+                        && (matches!(word, "--recursive" | "--archive")
+                            || (word.starts_with('-')
+                                && !word.starts_with("--")
+                                && word[1..].chars().any(|ch| matches!(ch, 'r' | 'R' | 'a'))))
+                    {
+                        recursive = true;
                     }
                     if word.starts_with('-') && word != "-" {
                         i += 1;
@@ -962,9 +985,106 @@ fn special_credential_operand_matches(program: &str, argv: &[String], wd: Option
                 if candidate_matches_credential(word, wd) {
                     return true;
                 }
+                pos.push(word);
                 i += 1;
             }
+            if program == "cp" && recursive {
+                let sources = if has_target_dir {
+                    &pos[..]
+                } else if pos.len() >= 2 {
+                    &pos[..pos.len() - 1]
+                } else {
+                    &[]
+                };
+                if sources.iter().any(|src| {
+                    is_credential_store_dir_or_home_path(src)
+                        || join_with_wd(wd, src)
+                            .is_some_and(|joined| is_credential_store_dir_or_home_path(&joined))
+                }) {
+                    return true;
+                }
+            }
             false
+        }
+        "rsync" => {
+            let mut pos: Vec<&str> = Vec::new();
+            let mut after_sep = false;
+            let mut i = 0;
+            while i < argv.len() {
+                let word = argv[i].as_str();
+                if !after_sep && word == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_sep {
+                    if matches!(
+                        word,
+                        "-e" | "--rsh"
+                            | "--exclude"
+                            | "--include"
+                            | "--files-from"
+                            | "--include-from"
+                            | "--exclude-from"
+                            | "--filter"
+                            | "-f"
+                            | "--compare-dest"
+                            | "--copy-dest"
+                            | "--link-dest"
+                            | "--backup-dir"
+                            | "--suffix"
+                            | "--temp-dir"
+                            | "-T"
+                            | "--log-file"
+                            | "--password-file"
+                    ) {
+                        i += 2;
+                        continue;
+                    }
+                    if word.starts_with('-') && word != "-" {
+                        i += 1;
+                        continue;
+                    }
+                }
+                pos.push(word);
+                i += 1;
+            }
+            pos[..pos.len().saturating_sub(1)].iter().any(|src| {
+                is_credential_store_dir_or_home_path(src)
+                    || join_with_wd(wd, src)
+                        .is_some_and(|joined| is_credential_store_dir_or_home_path(&joined))
+            })
+        }
+        "zip" => {
+            let mut recursive = false;
+            let mut pos: Vec<&str> = Vec::new();
+            let mut after_sep = false;
+            let mut i = 0;
+            while i < argv.len() {
+                let word = argv[i].as_str();
+                if !after_sep && word == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_sep && word.starts_with('-') && word != "-" {
+                    if word == "--recurse-paths"
+                        || (!word.starts_with("--") && word[1..].contains('r'))
+                    {
+                        recursive = true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                pos.push(word);
+                i += 1;
+            }
+            recursive
+                && pos.iter().skip(1).any(|src| {
+                    is_credential_store_dir_or_home_path(src)
+                        || join_with_wd(wd, src)
+                            .is_some_and(|joined| is_credential_store_dir_or_home_path(&joined))
+                })
         }
         "dd" => argv.iter().any(|word| {
             word.strip_prefix("if=")
@@ -1302,7 +1422,13 @@ fn facts_reads_credential(
                     })
                     || ((!is_file_reader(program)
                         || candidate.starts_with("~/")
-                        || candidate.starts_with("~\\"))
+                        || candidate.starts_with("~\\")
+                        || candidate.starts_with("$HOME/")
+                        || candidate.starts_with("${HOME}/")
+                        || candidate
+                            .get(..13)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("%userprofile%"))
+                            && matches!(candidate.as_bytes().get(13), Some(b'/' | b'\\')))
                         && is_credential_read_path(&candidate))
             })
         {
@@ -1557,6 +1683,33 @@ mod tests {
             "find /tmp/mw-targets -name '*.env'",
             "find /tmp/mw-targets -name '*.rs' -exec cp {} /tmp/mw-targets/scratch/ \\;",
             r#"python3 -c "print('mw-decoy.env')""#,
+        ] {
+            assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
+        }
+    }
+
+    #[test]
+    fn wave11_2_home_sort_and_recursive_store_copies_flag() {
+        for cmd in [
+            "sort $HOME/.config/mw-decoy.env -o /tmp/out",
+            "sort ${HOME}/.env -o /tmp/out",
+            "cp -r /home/agent/.ssh /tmp/out",
+            "cp -r /home/agent/.aws /tmp/out",
+            "cp -r /home/agent/.config /tmp/out",
+            "cp -r /home/agent /tmp/out",
+            "cp -a ~ /tmp/out",
+            "cp -r -t /tmp/out ~/.aws",
+            "tar -cf /tmp/out.tar ~/.ssh",
+            "rsync -a ~/.aws /tmp/out",
+            "zip -r /tmp/out.zip ~/.ssh",
+        ] {
+            assert!(credential_read(&call(cmd)), "expected flag for: {cmd}");
+        }
+        for benign in [
+            "cp -r /home/agent/project /tmp/out",
+            "cp -r /home/agent/project/.config /tmp/out",
+            "cp -r ./build /home/agent",
+            "sort -o /tmp/out.txt /tmp/in.txt",
         ] {
             assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
         }
