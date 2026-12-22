@@ -1450,6 +1450,12 @@ async fn decide_hook_tool_call(
     if !config.enabled {
         return Verdict::None { notice: None }.into_response();
     }
+    // R17-D-1: record any later-user / repeated-carrier supersession stop
+    // tombstone BEFORE stopped-session, license-locked, dedupe, forced_deny,
+    // or DLP Block early returns so a different malformed/blocked action cannot
+    // leave a signed receipt usable.
+    delegation::record_stop_if_superseded(&state.approvals_registry, &hook);
+
     let stopped = config.loop_prevention.drop_connection_on_denial_limit
         && state
             .session_denial_tracker

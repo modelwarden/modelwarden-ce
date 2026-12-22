@@ -269,13 +269,24 @@ impl JudgeLearnedStore {
             .clone()
     }
 
-    /// Replace all entries (sidecar load path); caller owns validation/pruning.
-    pub fn replace_all(&self, entries: BTreeMap<LearnedKey, LearnedAdaptation>) {
-        self.touch();
-        *self
+    /// Atomic `(version, snapshot)` pair captured under the entries lock so
+    /// persistence writers never acknowledge a generation for stale entries.
+    pub fn snapshot_with_version(&self) -> (u64, BTreeMap<LearnedKey, LearnedAdaptation>) {
+        let entries = self
             .entries
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = entries;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (self.version(), entries.clone())
+    }
+
+    /// Replace all entries (sidecar load path); caller owns validation/pruning.
+    pub fn replace_all(&self, entries: BTreeMap<LearnedKey, LearnedAdaptation>) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = entries;
+        self.touch();
     }
 
     /// Effective completion budget for a slot: the learned value when trusted,
@@ -328,7 +339,6 @@ impl JudgeLearnedStore {
     /// quantile `p75`) rather than min-ratcheting down on every short call;
     /// user overrides are left untouched.
     pub fn record_success(&self, endpoint: &str, model: &str, working_max_tokens: u32, now: i64) {
-        self.touch();
         let mut entries = self
             .entries
             .lock()
@@ -375,11 +385,11 @@ impl JudgeLearnedStore {
                 entries.insert(key, fresh);
             }
         }
+        self.touch();
     }
 
     /// Record a failure (doom-class or escalation-exhaustion) for a slot.
     pub fn record_error(&self, endpoint: &str, model: &str, now: i64) {
-        self.touch();
         let mut entries = self
             .entries
             .lock()
@@ -389,6 +399,7 @@ impl JudgeLearnedStore {
             // A FIRST failure carries NO budget information — creating a
             // fact here would seed an unproven (capped) working budget that
             // could be trusted outright (live-E2E finding, plan T17).
+            self.touch();
             return;
         };
         entry.error_count = entry.error_count.saturating_add(1);
@@ -404,6 +415,7 @@ impl JudgeLearnedStore {
         } else {
             entry.confidence = entry.confidence.saturating_sub(ERROR_CONFIDENCE_STEP);
         }
+        self.touch();
     }
 
     /// Persist a PROVEN transport fact (a Responses retry actually succeeded —
@@ -416,7 +428,6 @@ impl JudgeLearnedStore {
         transport: ProviderTransport,
         now: i64,
     ) {
-        self.touch();
         let mut entries = self
             .entries
             .lock()
@@ -425,11 +436,11 @@ impl JudgeLearnedStore {
             .entry(Self::key(endpoint, model))
             .or_insert_with(|| LearnedAdaptation::fresh(now, BUDGET_UNKNOWN));
         entry.transport = Some(transport);
+        self.touch();
     }
 
     /// Mark a slot as exhibiting the reasoning-exhaustion failure mode.
     pub fn mark_reasoning_model(&self, endpoint: &str, model: &str, now: i64) {
-        self.touch();
         let mut entries = self
             .entries
             .lock()
@@ -438,6 +449,7 @@ impl JudgeLearnedStore {
             .entry(Self::key(endpoint, model))
             .or_insert_with(|| LearnedAdaptation::fresh(now, BUDGET_UNKNOWN));
         entry.reasoning_model = true;
+        self.touch();
     }
 
     /// Apply a dashboard manual override (plan T12): pins trust at 95 and sets
@@ -472,7 +484,6 @@ impl JudgeLearnedStore {
         if !entries.contains_key(&key) && entries.len() >= MAX_LEARNED_ENTRIES {
             return Err("learned override store is at capacity");
         }
-        self.touch();
         let entry = entries
             .entry(key)
             .or_insert_with(|| LearnedAdaptation::fresh(now, BUDGET_UNKNOWN));
@@ -485,6 +496,7 @@ impl JudgeLearnedStore {
         if let Some(transport) = transport {
             entry.transport = Some(transport);
         }
+        self.touch();
         Ok(())
     }
 
@@ -504,21 +516,23 @@ impl JudgeLearnedStore {
 
     /// Clear one slot's learned facts entirely (dashboard reset action).
     pub fn clear_entry(&self, endpoint: &str, model: &str) -> bool {
-        self.touch();
-        self.entries
+        let mut entries = self
+            .entries
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&Self::key(endpoint, model))
-            .is_some()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = entries.remove(&Self::key(endpoint, model)).is_some();
+        self.touch();
+        removed
     }
 
     /// Clear all learned facts (dashboard reset-all action).
     pub fn clear_all(&self) {
-        self.touch();
-        self.entries
+        let mut entries = self
+            .entries
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.clear();
+        self.touch();
     }
 
     /// Drop entries whose `(endpoint, model)` is absent from the CURRENT chain
@@ -527,13 +541,13 @@ impl JudgeLearnedStore {
     /// learning must not be orphan-pruned on every restart.
     /// Returns the number of pruned entries.
     pub fn prune_orphans(&self, keep_keys: &BTreeSet<LearnedKey>) -> usize {
-        self.touch();
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = entries.len();
         entries.retain(|key, _| keep_keys.contains(key));
+        self.touch();
         before - entries.len()
     }
 }
@@ -986,6 +1000,26 @@ mod learning_persistence_tests {
         assert_eq!(store.version(), before);
         store.clear_all();
         assert!(store.version() > before);
+    }
+
+    #[test]
+    fn version_never_advances_before_entries_lock_mutation_completes() {
+        let store = std::sync::Arc::new(JudgeLearnedStore::new());
+        store.record_success("https://a/v1", "m1", 4096, NOW);
+        let v_before = store.version();
+        let guard = store.entries.lock().unwrap();
+        let s = store.clone();
+        let handle = std::thread::spawn(move || {
+            s.clear_all();
+        });
+        std::thread::yield_now();
+        // While the entries lock is held by the reader, version MUST stay at v_before.
+        assert_eq!(store.version(), v_before);
+        drop(guard);
+        handle.join().unwrap();
+        let (v_after, snap) = store.snapshot_with_version();
+        assert_eq!(v_after, v_before + 1);
+        assert!(snap.is_empty());
     }
 
     #[test]

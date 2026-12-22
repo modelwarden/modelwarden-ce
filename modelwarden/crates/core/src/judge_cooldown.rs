@@ -166,6 +166,11 @@ pub struct HalfOpenPermit<'a> {
 }
 
 impl HalfOpenPermit<'_> {
+    /// Monotonic lease token identifying this Half-Open probe acquisition.
+    pub fn lease_id(&self) -> u64 {
+        self.lease_id
+    }
+
     /// Explicitly release this Half-Open permit early.
     pub fn release(mut self) {
         self.released = true;
@@ -510,6 +515,32 @@ impl JudgeCooldownStore {
         account_scope: &str,
         now: i64,
     ) -> Option<i64> {
+        self.record_doom_scoped_inner(endpoint, model, account_scope, now, None, false)
+    }
+
+    /// Lease-aware variant of [`Self::record_doom_scoped`]: when an active
+    /// Half-Open probe lease exists with a different `lease_id`, ignores the
+    /// stale failure so it cannot clear or overwrite the newer probe lease.
+    pub fn record_doom_scoped_with_lease(
+        &self,
+        endpoint: &str,
+        model: &str,
+        account_scope: &str,
+        now: i64,
+        lease_id: Option<u64>,
+    ) -> Option<i64> {
+        self.record_doom_scoped_inner(endpoint, model, account_scope, now, lease_id, true)
+    }
+
+    fn record_doom_scoped_inner(
+        &self,
+        endpoint: &str,
+        model: &str,
+        account_scope: &str,
+        now: i64,
+        lease_id: Option<u64>,
+        enforce_lease: bool,
+    ) -> Option<i64> {
         let mut slots = self.lock_slots();
         if slots.len() > 256 {
             Self::prune_stale_locked(&mut slots, now);
@@ -517,6 +548,12 @@ impl JudgeCooldownStore {
         let slot = slots
             .entry(Self::key(endpoint, model, account_scope))
             .or_default();
+        if enforce_lease
+            && let Some(active) = slot.half_open_lease
+            && lease_id != Some(active)
+        {
+            return None;
+        }
         // A Half-Open probe that failed ends its lease and re-opens the slot.
         slot.half_open_lease = None;
         let entry = slot.doom.get_or_insert(CooldownEntry {
@@ -549,6 +586,27 @@ impl JudgeCooldownStore {
     /// Scoped [`Self::record_success`] for one `(endpoint, model, account_scope)` slot.
     pub fn record_success_scoped(&self, endpoint: &str, model: &str, account_scope: &str) {
         self.reset_slot_scoped(endpoint, model, account_scope);
+    }
+
+    /// Lease-aware variant of [`Self::record_success_scoped`]: when an active
+    /// Half-Open probe lease exists with a different `lease_id`, leaves the
+    /// slot and its active probe lease intact.
+    pub fn record_success_scoped_with_lease(
+        &self,
+        endpoint: &str,
+        model: &str,
+        account_scope: &str,
+        lease_id: Option<u64>,
+    ) {
+        let key = Self::key(endpoint, model, account_scope);
+        let mut slots = self.lock_slots();
+        if let Some(slot) = slots.get(&key)
+            && let Some(active) = slot.half_open_lease
+            && lease_id != Some(active)
+        {
+            return;
+        }
+        slots.remove(&key);
     }
 
     /// Reset all breaker, throttle, and Half-Open lease state for every account
@@ -594,6 +652,51 @@ impl JudgeCooldownStore {
         now: i64,
         retry_after_secs: Option<u64>,
     ) -> Option<i64> {
+        self.record_rate_limited_scoped_inner(
+            endpoint,
+            model,
+            account_scope,
+            now,
+            retry_after_secs,
+            None,
+            false,
+        )
+    }
+
+    /// Lease-aware variant of [`Self::record_rate_limited_scoped`]: when an
+    /// active Half-Open probe lease exists with a different `lease_id`, leaves
+    /// the slot and its active probe lease intact.
+    pub fn record_rate_limited_scoped_with_lease(
+        &self,
+        endpoint: &str,
+        model: &str,
+        account_scope: &str,
+        now: i64,
+        retry_after_secs: Option<u64>,
+        lease_id: Option<u64>,
+    ) -> Option<i64> {
+        self.record_rate_limited_scoped_inner(
+            endpoint,
+            model,
+            account_scope,
+            now,
+            retry_after_secs,
+            lease_id,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_rate_limited_scoped_inner(
+        &self,
+        endpoint: &str,
+        model: &str,
+        account_scope: &str,
+        now: i64,
+        retry_after_secs: Option<u64>,
+        lease_id: Option<u64>,
+        enforce_lease: bool,
+    ) -> Option<i64> {
         let mut slots = self.lock_slots();
         if slots.len() > 256 {
             Self::prune_stale_locked(&mut slots, now);
@@ -601,6 +704,12 @@ impl JudgeCooldownStore {
         let slot = slots
             .entry(Self::key(endpoint, model, account_scope))
             .or_default();
+        if enforce_lease
+            && let Some(active) = slot.half_open_lease
+            && lease_id != Some(active)
+        {
+            return None;
+        }
         // A Half-Open probe that hit 429 ends its lease and re-enters backoff.
         slot.half_open_lease = None;
         let entry = slot
@@ -1864,6 +1973,77 @@ mod tests {
         assert_eq!(
             store.circuit_state(ENDPOINT_A, MODEL_1, until + 1),
             SlotCircuitState::HalfOpenReady { throttled: false }
+        );
+    }
+
+    #[test]
+    fn r17_j2_stale_attempt_cannot_clear_or_overwrite_active_half_open_lease() {
+        let store = JudgeCooldownStore::new();
+        let now = 1_800_000_000;
+        let scope = "acct-a";
+        store.record_doom_scoped(ENDPOINT_A, MODEL_1, scope, now);
+        let until = store
+            .record_doom_scoped(ENDPOINT_A, MODEL_1, scope, now)
+            .unwrap();
+
+        let permit_a = match store.try_acquire_slot_scoped(ENDPOINT_A, MODEL_1, scope, until, false)
+        {
+            SlotAcquisition::HalfOpenProbe(permit) => permit,
+            other => panic!("expected HalfOpenProbe, got {other:?}"),
+        };
+        let lease_a = permit_a.lease_id();
+        let stale_lease = lease_a.wrapping_add(99);
+
+        // Older attempt B (no lease or mismatched lease) cannot clear or overwrite A.
+        store.record_success_scoped_with_lease(ENDPOINT_A, MODEL_1, scope, None);
+        store.record_success_scoped_with_lease(ENDPOINT_A, MODEL_1, scope, Some(stale_lease));
+        assert_eq!(
+            store.record_doom_scoped_with_lease(ENDPOINT_A, MODEL_1, scope, until + 1, None),
+            None
+        );
+        assert_eq!(
+            store.record_doom_scoped_with_lease(
+                ENDPOINT_A,
+                MODEL_1,
+                scope,
+                until + 1,
+                Some(stale_lease)
+            ),
+            None
+        );
+        assert_eq!(
+            store.record_rate_limited_scoped_with_lease(
+                ENDPOINT_A,
+                MODEL_1,
+                scope,
+                until + 1,
+                Some(60),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            store.record_rate_limited_scoped_with_lease(
+                ENDPOINT_A,
+                MODEL_1,
+                scope,
+                until + 1,
+                Some(60),
+                Some(stale_lease)
+            ),
+            None
+        );
+        assert_eq!(
+            store.circuit_state_scoped(ENDPOINT_A, MODEL_1, scope, until + 1),
+            SlotCircuitState::HalfOpenProbing { throttled: false }
+        );
+
+        // The actual lease owner A CAN close the breaker.
+        store.record_success_scoped_with_lease(ENDPOINT_A, MODEL_1, scope, Some(lease_a));
+        drop(permit_a);
+        assert_eq!(
+            store.circuit_state_scoped(ENDPOINT_A, MODEL_1, scope, until + 1),
+            SlotCircuitState::Closed
         );
     }
 }

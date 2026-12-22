@@ -1,5 +1,5 @@
 use mw_core::judge_core::JudgeAttemptError;
-use mw_core::judge_driver::run_provider_attempt_for_format_routed_full;
+use mw_core::judge_driver::run_provider_attempt_for_format_routed_full_with_lease;
 use mw_core::judge_observation::{JudgeFailureCause, JudgeProviderFailure};
 use mw_core::observability::error_monitoring::{
     ErrorCategory, ErrorReport, ErrorSeverity, ErrorStore,
@@ -518,7 +518,7 @@ pub(crate) async fn call_judge_with_stores_impl(
         // are tried instead of skipped with a stale timestamp.
         let account_scope = resolved.judge_account_scope();
         let slot_now = now_fn();
-        let (_half_open_permit, is_half_open_probe) = match stores.cooldown.try_acquire_slot_scoped(
+        let (half_open_permit, is_half_open_probe) = match stores.cooldown.try_acquire_slot_scoped(
             &resolved.endpoint,
             &resolved.model,
             &account_scope,
@@ -616,7 +616,7 @@ pub(crate) async fn call_judge_with_stores_impl(
         let outcome = {
             let client_ref = client;
             let resolved_slot = resolved;
-            run_provider_attempt_for_format_routed_full(
+            run_provider_attempt_for_format_routed_full_with_lease(
                 stores.learned,
                 stores.cooldown,
                 true,
@@ -629,6 +629,7 @@ pub(crate) async fn call_judge_with_stores_impl(
                 soft_deadline_exceeded,
                 &messages,
                 false,
+                half_open_permit.as_ref().map(|permit| permit.lease_id()),
                 now_fn,
                 move |url: String, body: Value| {
                     let send = send_exchange_with_retries(
@@ -720,12 +721,13 @@ pub(crate) async fn call_judge_with_stores_impl(
                     // No doom (plan T7); a backoff, recorded here and never by
                     // the shared driver, so a debug click on the live stores
                     // backs no slot off (review #27319).
-                    stores.cooldown.record_rate_limited_scoped(
+                    stores.cooldown.record_rate_limited_scoped_with_lease(
                         &resolved.endpoint,
                         &resolved.model,
                         &account_scope,
                         now_fn(),
                         outcome.retry_after_secs,
+                        half_open_permit.as_ref().map(|permit| permit.lease_id()),
                     );
                 }
                 tracing::warn!(

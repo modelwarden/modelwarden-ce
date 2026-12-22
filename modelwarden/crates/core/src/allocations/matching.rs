@@ -872,13 +872,21 @@ fn inline_execution(command: &Subcommand) -> bool {
             || (is_ps
                 && (value.eq_ignore_ascii_case("-executionpolicy")
                     || value.eq_ignore_ascii_case("-ep")
+                    || value.eq_ignore_ascii_case("-ex")
                     || value.eq_ignore_ascii_case("-workingdirectory")
                     || value.eq_ignore_ascii_case("-wd")
+                    || value.eq_ignore_ascii_case("-wo")
                     || value.eq_ignore_ascii_case("-inputformat")
+                    || value.eq_ignore_ascii_case("-inp")
+                    || value.eq_ignore_ascii_case("-if")
                     || value.eq_ignore_ascii_case("-outputformat")
+                    || value.eq_ignore_ascii_case("-of")
+                    || value.eq_ignore_ascii_case("-o")
                     || value.eq_ignore_ascii_case("-windowstyle")
+                    || value.eq_ignore_ascii_case("-w")
                     || value.eq_ignore_ascii_case("-version")
                     || value.eq_ignore_ascii_case("-settingsfile")
+                    || value.eq_ignore_ascii_case("-settings")
                     || value.eq_ignore_ascii_case("-configurationname")));
         index += if consumes_value { 2 } else { 1 };
     }

@@ -51,6 +51,10 @@ struct ScopedTransportRecord {
     transport: LearnedTransport,
 }
 
+/// Schema version for `scoped` entries. Version 2 keys entries by canonical
+/// scheme, host, effective port, path, and SHA-256 digests of query/userinfo.
+const SCOPED_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct LearnedFile {
     #[serde(rename = "models", default)]
@@ -60,9 +64,13 @@ struct LearnedFile {
     /// field fall back to HashMap-key order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     order: Vec<String>,
-    /// Origin-scoped learned transports (oldest-first). Scoped entries are
-    /// isolated per `(endpoint_origin, model)` so learning on one gateway
-    /// never mutates another gateway serving the same model ID.
+    /// Version of `scoped` endpoint keys. Legacy origin-only entries (< 2)
+    /// are ignored on load so distinct path/query variants never collide.
+    #[serde(default)]
+    scoped_schema_version: u32,
+    /// Endpoint-scoped learned transports (oldest-first). Scoped entries are
+    /// isolated per canonical `(endpoint_scope, model)` so learning on one
+    /// gateway or path/query variant never mutates another.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     scoped: Vec<ScopedTransportRecord>,
 }
@@ -95,25 +103,105 @@ fn normalize_model(model: &str) -> String {
     model.trim().to_ascii_lowercase()
 }
 
+fn sha256_hex(input: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(input);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 pub(crate) fn scope_endpoint(endpoint: &str) -> String {
     let trimmed = endpoint.trim();
     if let Ok(parsed) = reqwest::Url::parse(trimmed)
         && let Some(host) = parsed.host_str()
     {
-        return match parsed.port() {
-            Some(port) => format!(
-                "{}://{}:{port}",
-                parsed.scheme().to_ascii_lowercase(),
-                host.to_ascii_lowercase()
-            ),
-            None => format!(
-                "{}://{}",
-                parsed.scheme().to_ascii_lowercase(),
-                host.to_ascii_lowercase()
-            ),
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = host.to_ascii_lowercase();
+        let path = if parsed.path().is_empty() {
+            "/"
+        } else {
+            parsed.path()
         };
+        let mut scoped = match parsed.port_or_known_default().or_else(|| parsed.port()) {
+            Some(port) => format!("{scheme}://{host}:{port}{path}"),
+            None => format!("{scheme}://{host}{path}"),
+        };
+        if let Some(query) = parsed.query() {
+            scoped.push_str("?qsha256=");
+            scoped.push_str(&sha256_hex(query.as_bytes()));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let mut userinfo = Vec::new();
+            userinfo.extend_from_slice(parsed.username().as_bytes());
+            userinfo.push(0);
+            if let Some(pw) = parsed.password() {
+                userinfo.extend_from_slice(pw.as_bytes());
+            }
+            scoped.push_str("#usha256=");
+            scoped.push_str(&sha256_hex(&userinfo));
+        }
+        return scoped;
     }
     trimmed.to_ascii_lowercase()
+}
+
+fn is_64_lower_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn normalize_persisted_scoped_endpoint(endpoint: &str) -> Option<String> {
+    let trimmed = endpoint.trim();
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let host = parsed.host_str()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let query = match parsed.query() {
+        None => None,
+        Some(q) => {
+            let hex = q.strip_prefix("qsha256=")?;
+            if !is_64_lower_hex(hex) {
+                return None;
+            }
+            Some(q)
+        }
+    };
+    let fragment = match parsed.fragment() {
+        None => None,
+        Some(f) => {
+            let hex = f.strip_prefix("usha256=")?;
+            if !is_64_lower_hex(hex) {
+                return None;
+            }
+            Some(f)
+        }
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    let path = if parsed.path().is_empty() {
+        "/"
+    } else {
+        parsed.path()
+    };
+    let mut scoped = match parsed.port_or_known_default().or_else(|| parsed.port()) {
+        Some(port) => format!("{scheme}://{host}:{port}{path}"),
+        None => format!("{scheme}://{host}{path}"),
+    };
+    if let Some(q) = query {
+        scoped.push('?');
+        scoped.push_str(q);
+    }
+    if let Some(f) = fragment {
+        scoped.push('#');
+        scoped.push_str(f);
+    }
+    Some(scoped)
 }
 
 struct ParsedLearnedFile {
@@ -161,16 +249,26 @@ fn parse_file(content: &str) -> Result<ParsedLearnedFile, String> {
 
     let mut scoped = HashMap::new();
     let mut scoped_order = Vec::new();
-    for record in file.scoped {
-        let endpoint = scope_endpoint(&record.endpoint);
-        let model = normalize_model(&record.model);
-        if endpoint.is_empty() || model.is_empty() {
-            continue;
+    if file.scoped_schema_version >= SCOPED_SCHEMA_VERSION {
+        for record in file.scoped {
+            let Some(endpoint) = normalize_persisted_scoped_endpoint(&record.endpoint) else {
+                continue;
+            };
+            let model = normalize_model(&record.model);
+            if model.is_empty() {
+                continue;
+            }
+            let key = (endpoint, model);
+            scoped_order.retain(|existing| existing != &key);
+            scoped_order.push(key.clone());
+            scoped.insert(key, record.transport);
         }
-        let key = (endpoint, model);
-        scoped_order.retain(|existing| existing != &key);
-        scoped_order.push(key.clone());
-        scoped.insert(key, record.transport);
+    } else if !file.scoped.is_empty() {
+        tracing::info!(
+            version = file.scoped_schema_version,
+            dropped = file.scoped.len(),
+            "ignoring legacy origin-only learned transport entries"
+        );
     }
     if scoped_order.len() > MAX_LEARNED_MODELS {
         let keep_from = scoped_order.len() - MAX_LEARNED_MODELS;
@@ -429,6 +527,7 @@ impl LearnedTransportStore {
         let file = LearnedFile {
             models,
             order: inner.order.clone(),
+            scoped_schema_version: SCOPED_SCHEMA_VERSION,
             scoped,
         };
         let serialized = match serde_json::to_string_pretty(&file) {
@@ -844,5 +943,78 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn scope_endpoint_isolates_path_query_and_userinfo_without_raw_secrets() {
+        let store = LearnedTransportStore {
+            inner: Mutex::new(LearningStateInner::default()),
+        };
+        let ep_a = "https://api.example.test/v1/chat?tenant=secret-a";
+        let ep_b = "https://api.example.test/v1/chat?tenant=secret-b";
+        let ep_c = "https://api.example.test/v2/messages?tenant=secret-a";
+        let ep_u = "https://user-a:pass-a@api.example.test/v1/chat?tenant=secret-a";
+
+        for ep in [ep_a, ep_b, ep_c, ep_u] {
+            let scoped = scope_endpoint(ep);
+            assert!(!scoped.contains("secret-a"), "{scoped}");
+            assert!(!scoped.contains("secret-b"), "{scoped}");
+            assert!(!scoped.contains("user-a"), "{scoped}");
+            assert!(!scoped.contains("pass-a"), "{scoped}");
+        }
+        assert_ne!(scope_endpoint(ep_a), scope_endpoint(ep_b));
+        assert_ne!(scope_endpoint(ep_a), scope_endpoint(ep_c));
+        assert_ne!(scope_endpoint(ep_a), scope_endpoint(ep_u));
+        assert_eq!(
+            scope_endpoint("HTTPS://API.EXAMPLE.TEST:443/v1/chat?tenant=secret-a"),
+            scope_endpoint(ep_a)
+        );
+
+        assert!(store.learn_for_endpoint(ep_a, "shared-model", LearnedTransport::Messages));
+        assert_eq!(
+            store.lookup_for_endpoint(ep_a, "shared-model"),
+            Some(LearnedTransport::Messages)
+        );
+        assert_eq!(store.lookup_for_endpoint(ep_b, "shared-model"), None);
+        assert_eq!(store.lookup_for_endpoint(ep_c, "shared-model"), None);
+        assert_eq!(store.lookup_for_endpoint(ep_u, "shared-model"), None);
+
+        // Legacy origin-only scoped entries (< v2) are ignored on load.
+        let legacy = r#"{"models":{},"scoped":[{"endpoint":"https://api.example.test","model":"shared-model","transport":"messages"}]}"#;
+        let parsed = parse_file(legacy).unwrap();
+        assert!(parsed.scoped.is_empty());
+
+        // Current v2 entries round-trip.
+        let path = temp_path("scoped-v2");
+        let _ = std::fs::remove_file(&path);
+        let writer = LearnedTransportStore {
+            inner: Mutex::new(LearningStateInner::default()),
+        };
+        writer.load_from_path(&path);
+        writer.learn_for_endpoint(ep_a, "shared-model", LearnedTransport::Messages);
+        writer.learn_for_endpoint(ep_u, "shared-model", LearnedTransport::ChatCompletions);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("secret-a"), "{raw}");
+        assert!(!raw.contains("user-a"), "{raw}");
+        assert!(!raw.contains("pass-a"), "{raw}");
+        let reader = LearnedTransportStore {
+            inner: Mutex::new(LearningStateInner::default()),
+        };
+        reader.load_from_path(&path);
+        assert_eq!(
+            reader.lookup_for_endpoint(ep_a, "shared-model"),
+            Some(LearnedTransport::Messages)
+        );
+        assert_eq!(
+            reader.lookup_for_endpoint(ep_u, "shared-model"),
+            Some(LearnedTransport::ChatCompletions)
+        );
+        assert_eq!(reader.lookup_for_endpoint(ep_b, "shared-model"), None);
+
+        // Tampered v2 entries carrying raw userinfo/query or malformed digests are rejected.
+        let tampered = r#"{"models":{},"scoped_schema_version":2,"scoped":[{"endpoint":"https://api.example.test:443/v1/chat?tenant=secret-a","model":"m","transport":"messages"},{"endpoint":"https://user-a:pass-a@api.example.test:443/v1/chat","model":"m","transport":"messages"},{"endpoint":"https://api.example.test:443/v1/chat?qsha256=not-hex","model":"m","transport":"messages"},{"endpoint":"https://api.example.test:443/v1/chat#usha256=ABCDEF","model":"m","transport":"messages"}]}"#;
+        let parsed_tampered = parse_file(tampered).unwrap();
+        assert!(parsed_tampered.scoped.is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -114,9 +114,12 @@ export const DEFAULT_CONNECT_TIMEOUT_MS = 1_500;
 export const DEFAULT_FAILOVER_COOLDOWN_MS = 15_000;
 const CA_CERT_MAX_BYTES = 128 * 1024;
 const ENDPOINT_HEALTH_MAX_BYTES = 16 * 1024;
-/** Default fail-open deadline for one post_agent / stop check (clamped 1..=30 s). */
+/** Host `post_agent` timeout in ai.mistral.vibe/hooks.toml (15 s) and flush margin. */
+export const POST_AGENT_HOOK_TIMEOUT_MS = 15_000;
+export const POST_AGENT_FLUSH_MARGIN_MS = 500;
+/** Default fail-open deadline for one post_agent / stop check (clamped 1..=14.5 s). */
 export const STOP_HTTP_TIMEOUT_MS = 10_000;
-export const STOP_MAX_TIMEOUT_MS = 30_000;
+export const STOP_MAX_TIMEOUT_MS = POST_AGENT_HOOK_TIMEOUT_MS - POST_AGENT_FLUSH_MARGIN_MS;
 export const STOP_FINAL_RESPONSE_MAX_BYTES = 16 * 1024;
 
 export function resolveStopTimeoutMs(env = process.env) {
@@ -2842,7 +2845,7 @@ async function postAgent(env) {
   // A closed pipe must not turn into a crash (non-zero exit).
   process.stdout.on("error", () => {});
   const timeoutMs = resolveStopTimeoutMs(env);
-  hardTimer = setTimeout(quiet, timeoutMs + 500);
+  hardTimer = setTimeout(quiet, Math.min(POST_AGENT_HOOK_TIMEOUT_MS, timeoutMs + POST_AGENT_FLUSH_MARGIN_MS));
   hardTimer.unref();
   try {
     const input = JSON.parse(readFileSync(0, "utf8"));

@@ -365,6 +365,21 @@ pub fn record_terminal_failure_scoped(
     cooldown.record_doom_scoped(endpoint, model, account_scope, now);
 }
 
+/// Lease-aware variant of [`record_terminal_failure_scoped`] that avoids
+/// clearing or overwriting a newer Half-Open probe lease held by another attempt.
+pub fn record_terminal_failure_scoped_with_lease(
+    learned: &JudgeLearnedStore,
+    cooldown: &JudgeCooldownStore,
+    endpoint: &str,
+    model: &str,
+    account_scope: &str,
+    lease_id: Option<u64>,
+    now: i64,
+) {
+    learned.record_error(endpoint, model, now);
+    cooldown.record_doom_scoped_with_lease(endpoint, model, account_scope, now, lease_id);
+}
+
 /// Attempt-failure bookkeeping aware of account-specific auth/credential errors:
 /// `401`/`403` and OAuth/credential rejections still doom and cool the failing
 /// `(endpoint, model, account_scope)` slot, but do NOT decay shared
@@ -382,6 +397,24 @@ pub fn record_attempt_failure_scoped(
         learned.record_error(endpoint, model, now);
     }
     cooldown.record_doom_scoped(endpoint, model, account_scope, now);
+}
+
+/// Lease-aware variant of [`record_attempt_failure_scoped`].
+#[allow(clippy::too_many_arguments)]
+pub fn record_attempt_failure_scoped_with_lease(
+    learned: &JudgeLearnedStore,
+    cooldown: &JudgeCooldownStore,
+    endpoint: &str,
+    model: &str,
+    account_scope: &str,
+    error: &JudgeAttemptError,
+    lease_id: Option<u64>,
+    now: i64,
+) {
+    if !error.is_auth_error() {
+        learned.record_error(endpoint, model, now);
+    }
+    cooldown.record_doom_scoped_with_lease(endpoint, model, account_scope, now, lease_id);
 }
 
 /// A provider's HTTP failure as warning text: the status, then the
@@ -794,6 +827,98 @@ where
     SF: Future<Output = Result<Value, SendFailure>>,
     C: Fn() -> i64,
 {
+    run_provider_attempt_for_format_routed_full_inner(
+        learned,
+        cooldown,
+        ignore_cooling,
+        endpoint,
+        model,
+        account_scope,
+        format,
+        config_default_max_tokens,
+        model_parameters,
+        soft_deadline_exceeded,
+        messages,
+        include_tools,
+        None,
+        !ignore_cooling,
+        now_fn,
+        sender,
+    )
+    .await
+}
+
+/// Lease-aware variant of [`run_provider_attempt_for_format_routed_full`] for
+/// callers that already acquired a [`crate::judge_cooldown::HalfOpenPermit`]
+/// before invoking the driver (passing `owner_lease_id = permit.as_ref().map(|p| p.lease_id())`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_provider_attempt_for_format_routed_full_with_lease<S, SF, C>(
+    learned: &JudgeLearnedStore,
+    cooldown: &JudgeCooldownStore,
+    ignore_cooling: bool,
+    endpoint: &str,
+    model: &str,
+    account_scope: &str,
+    format: &ProviderFormat,
+    config_default_max_tokens: u32,
+    model_parameters: Option<&crate::config::ModelParameters>,
+    soft_deadline_exceeded: &(dyn Fn() -> bool + Send + Sync),
+    messages: &[JudgeWireMessage],
+    include_tools: bool,
+    owner_lease_id: Option<u64>,
+    now_fn: C,
+    sender: S,
+) -> ProviderAttemptOutcome
+where
+    S: Fn(String, Value) -> SF,
+    SF: Future<Output = Result<Value, SendFailure>>,
+    C: Fn() -> i64,
+{
+    run_provider_attempt_for_format_routed_full_inner(
+        learned,
+        cooldown,
+        ignore_cooling,
+        endpoint,
+        model,
+        account_scope,
+        format,
+        config_default_max_tokens,
+        model_parameters,
+        soft_deadline_exceeded,
+        messages,
+        include_tools,
+        owner_lease_id,
+        true,
+        now_fn,
+        sender,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_provider_attempt_for_format_routed_full_inner<S, SF, C>(
+    learned: &JudgeLearnedStore,
+    cooldown: &JudgeCooldownStore,
+    ignore_cooling: bool,
+    endpoint: &str,
+    model: &str,
+    account_scope: &str,
+    format: &ProviderFormat,
+    config_default_max_tokens: u32,
+    model_parameters: Option<&crate::config::ModelParameters>,
+    soft_deadline_exceeded: &(dyn Fn() -> bool + Send + Sync),
+    messages: &[JudgeWireMessage],
+    include_tools: bool,
+    owner_lease_id: Option<u64>,
+    enforce_lease: bool,
+    now_fn: C,
+    sender: S,
+) -> ProviderAttemptOutcome
+where
+    S: Fn(String, Value) -> SF,
+    SF: Future<Output = Result<Value, SendFailure>>,
+    C: Fn() -> i64,
+{
     let start_now = now_fn();
     // Per-slot circuit-breaker / rate-limit gate with RAII Drop-safe
     // single-flight Half-Open lease. Callers that already acquired a slot via
@@ -822,6 +947,8 @@ where
             return ProviderAttemptOutcome::cooled(until.unwrap_or(start_now));
         }
     };
+    let active_lease_id =
+        owner_lease_id.or_else(|| _half_open_permit.as_ref().map(|p| p.lease_id()));
 
     let base_budget = initial_budget(
         learned,
@@ -868,14 +995,26 @@ where
         let Some(url) = judge_request_url(endpoint, model, transport) else {
             // Only a pinned Gemini slot can lack a URL; the same slot fails on
             // every attempt, so it cools down like any terminal failure.
-            record_terminal_failure_scoped(
-                learned,
-                cooldown,
-                endpoint,
-                model,
-                account_scope,
-                now_fn(),
-            );
+            if enforce_lease {
+                record_terminal_failure_scoped_with_lease(
+                    learned,
+                    cooldown,
+                    endpoint,
+                    model,
+                    account_scope,
+                    active_lease_id,
+                    now_fn(),
+                );
+            } else {
+                record_terminal_failure_scoped(
+                    learned,
+                    cooldown,
+                    endpoint,
+                    model,
+                    account_scope,
+                    now_fn(),
+                );
+            }
             return ProviderAttemptOutcome::failed(
                 INVALID_GEMINI_ENDPOINT.to_string(),
                 attempts,
@@ -927,7 +1066,16 @@ where
                     learned.learn_transport(endpoint, model, transport, done_now);
                 }
                 learned.record_success(endpoint, model, ladder.current, done_now);
-                cooldown.record_success_scoped(endpoint, model, account_scope);
+                if enforce_lease {
+                    cooldown.record_success_scoped_with_lease(
+                        endpoint,
+                        model,
+                        account_scope,
+                        active_lease_id,
+                    );
+                } else {
+                    cooldown.record_success_scoped(endpoint, model, account_scope);
+                }
                 if salvaged {
                     learned.mark_reasoning_model(endpoint, model, done_now);
                 }
@@ -1005,15 +1153,28 @@ where
                     };
                 }
                 if error.counts_toward_slot_doom() {
-                    record_attempt_failure_scoped(
-                        learned,
-                        cooldown,
-                        endpoint,
-                        model,
-                        account_scope,
-                        &error,
-                        done_now,
-                    );
+                    if enforce_lease {
+                        record_attempt_failure_scoped_with_lease(
+                            learned,
+                            cooldown,
+                            endpoint,
+                            model,
+                            account_scope,
+                            &error,
+                            active_lease_id,
+                            done_now,
+                        );
+                    } else {
+                        record_attempt_failure_scoped(
+                            learned,
+                            cooldown,
+                            endpoint,
+                            model,
+                            account_scope,
+                            &error,
+                            done_now,
+                        );
+                    }
                 }
                 return ProviderAttemptOutcome::failed(
                     display_error(&error),
@@ -1048,14 +1209,26 @@ where
                     rungs_used += 1;
                     continue;
                 }
-                record_terminal_failure_scoped(
-                    learned,
-                    cooldown,
-                    endpoint,
-                    model,
-                    account_scope,
-                    done_now,
-                );
+                if enforce_lease {
+                    record_terminal_failure_scoped_with_lease(
+                        learned,
+                        cooldown,
+                        endpoint,
+                        model,
+                        account_scope,
+                        active_lease_id,
+                        done_now,
+                    );
+                } else {
+                    record_terminal_failure_scoped(
+                        learned,
+                        cooldown,
+                        endpoint,
+                        model,
+                        account_scope,
+                        done_now,
+                    );
+                }
                 return ProviderAttemptOutcome::failed(
                     format!(
                         "no judge verdict at any budget rung ({} tokens max tried)",

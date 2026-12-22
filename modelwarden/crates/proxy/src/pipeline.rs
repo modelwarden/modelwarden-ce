@@ -2513,7 +2513,8 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         let sinks = ContextSinks::new(
             ContextSinkConfig::from(&config.context_sinks),
             NoopContextSinkCollector,
-        );
+        )
+        .with_redaction(&config.redact_keys, &config.dlp);
         self.process_response_with_context_sinks(
             trace_id,
             session_id,
@@ -3305,7 +3306,8 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         let sinks = ContextSinks::new(
             ContextSinkConfig::default(),
             WrapperContextSinkCollector::new(&wrapper),
-        );
+        )
+        .with_redaction(&config.redact_keys, &config.dlp);
         let facts = mw_core::command_facts::FactsCache::default();
         let stage = self
             .judge_stage(JudgeStageInput {
@@ -3470,7 +3472,8 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         let sinks = ContextSinks::new(
             ContextSinkConfig::from(&effective_config.context_sinks),
             WrapperContextSinkCollector::new(wrapper.as_ref()),
-        );
+        )
+        .with_redaction(&effective_config.redact_keys, &effective_config.dlp);
         let eval = self
             .evaluate_with_context_sinks(
                 trace_id,
@@ -6092,10 +6095,6 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             }
             // BUG-019-07: hydrate standing grants BEFORE acquiring any judge slot so
             // slow local filesystem checks never hold scarce concurrency permits.
-            context.verified_delegation = self
-                .delegation_review
-                .as_ref()
-                .and_then(|r| r.at_judge(session_id, tool_call, config));
 
             // Waiting and fail-fast paths acquire their permit only after all
             // context/disk hydration finishes (BUG-019-07 / S-2).
@@ -6149,6 +6148,13 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     }
                 }
             }
+            // R17-D-2: consume a single-use delegation receipt only AFTER judge
+            // capacity has been acquired and the post-permit kill-switch check
+            // passed, so saturation or pre-verdict exits never burn the proof.
+            context.verified_delegation = self
+                .delegation_review
+                .as_ref()
+                .and_then(|r| r.at_judge(session_id, tool_call, config));
             // BUG-019-11: build constitution, rendered prompt, shape, and digest ONCE
             // per evaluation and share via `Arc<PreparedJudgePrompt>` + task-local scope.
             let prepared_prompt = Arc::new(crate::judge_context::PreparedJudgePrompt::prepare(

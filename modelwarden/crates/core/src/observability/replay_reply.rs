@@ -183,35 +183,94 @@ pub fn unread_search_text(body: &Value, redact_keys: &[String]) -> String {
 
 // ---- the derived, assembled form ------------------------------------------------------------------------------
 
+/// Hard input byte cap for [`assemble`] before reading/redacting a stored reply.
+const MAX_ASSEMBLE_INPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of tool calls retained during replay assembly/clipping.
+const MAX_CLIPPED_TOOL_CALLS: usize = 64;
+/// Maximum character length of clipped tool-call `id`, `name`, and `finish_reason`.
+const MAX_CLIPPED_META_CHARS: usize = 256;
+
+struct BoundedLenWriter {
+    len: usize,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedLenWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.len.saturating_add(buf.len());
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "limit exceeded",
+            ));
+        }
+        self.len = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn fits_within<T: serde::Serialize>(value: &T, max_bytes: usize) -> bool {
+    let mut writer = BoundedLenWriter {
+        len: 0,
+        limit: max_bytes,
+    };
+    serde_json::to_writer(&mut writer, value).is_ok()
+}
+
+#[derive(serde::Serialize)]
+struct WrappedAssembled<'a> {
+    replay_truncated: bool,
+    replay_assembled: &'a Value,
+}
+
 /// The cut-body value with an assembled reply, redacted and serialized within `max_bytes`; `None` when the stored
 /// reply cannot be read (the caller then keeps today's bare marker) or cannot be made to fit.
 pub fn assemble(body: &Value, redact_keys: &[String], max_bytes: usize) -> Option<Value> {
-    if is_cut(body) {
+    if is_cut(body) || !fits_within(body, MAX_ASSEMBLE_INPUT_BYTES) {
         return None;
     }
-    let ReplyRead::Read(reply) = read_reply(body) else {
+    let ReplyRead::Read(mut reply) = read_reply(body) else {
         return None;
     };
+    let omitted_calls = reply.calls.len().saturating_sub(MAX_CLIPPED_TOOL_CALLS);
+    if omitted_calls > 0 {
+        reply.calls.truncate(MAX_CLIPPED_TOOL_CALLS);
+        reply.clipped = true;
+    }
     // Redact the whole strings first, so a secret split across deltas is matched once joined; clipping after it
     // can only remove text.
-    let assembled = crate::redaction::redact_json(&assembled_value(&reply), redact_keys);
+    let mut assembled = crate::redaction::redact_json(&assembled_value(&reply), redact_keys);
+    if omitted_calls > 0 {
+        assembled["clipped"] = Value::Bool(true);
+        assembled["tool_calls_omitted"] = Value::from(omitted_calls);
+    }
     let wrap = |assembled: Value| {
         let mut body = Map::new();
         body.insert(TRUNCATED_KEY.to_owned(), Value::Bool(true));
         body.insert(ASSEMBLED_KEY.to_owned(), assembled);
         Value::Object(body)
     };
-    let fits =
-        |value: &Value| serde_json::to_string(value).is_ok_and(|text| text.len() <= max_bytes);
-    let whole = wrap(assembled.clone());
-    if fits(&whole) {
-        return Some(whole);
+    let fits_ref = |value: &Value| {
+        fits_within(
+            &WrappedAssembled {
+                replay_truncated: true,
+                replay_assembled: value,
+            },
+            max_bytes,
+        )
+    };
+    if fits_ref(&assembled) {
+        return Some(wrap(assembled));
     }
     let mut room = max_bytes / 2;
     while room >= 512 {
-        let clipped = wrap(clip_assembled(&assembled, room));
-        if fits(&clipped) {
-            return Some(clipped);
+        let clipped = clip_assembled(&assembled, room);
+        if fits_ref(&clipped) {
+            return Some(wrap(clipped));
         }
         room /= 2;
     }
@@ -242,34 +301,73 @@ fn assembled_value(reply: &Reply) -> Value {
     })
 }
 
-/// Shortens the long strings of an assembled reply to about `room` characters in all and marks it clipped.
+/// Shortens the long strings and tool-call list/metadata of an assembled reply
+/// to about `room` characters in all without cloning the unclipped `Value`, and
+/// marks it clipped.
 fn clip_assembled(assembled: &Value, room: usize) -> Value {
-    let mut clipped = assembled.clone();
-    let calls = clipped["tool_calls"].as_array().map_or(0, Vec::len);
-    let share = room / (2 + calls).max(1);
-    for key in ["text", "reasoning"] {
-        if let Some(text) = clipped[key].as_str() {
-            clipped[key] = clip_string(text, share, 0);
+    let mut clipped = Map::with_capacity(11);
+    for key in ["derived", "streamed", "events", "incomplete", "usage"] {
+        if let Some(value) = assembled.get(key) {
+            clipped.insert(key.to_owned(), value.clone());
         }
     }
-    if let Some(calls) = clipped["tool_calls"].as_array_mut() {
-        for call in calls {
-            if call["arguments"].to_string().len() > share {
+    let existing_omitted = assembled
+        .get("tool_calls_omitted")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let raw_calls = assembled.get("tool_calls").and_then(Value::as_array);
+    let max_calls = (room / 128).clamp(1, MAX_CLIPPED_TOOL_CALLS);
+    let keep_calls = raw_calls.map_or(0, |calls| calls.len().min(max_calls));
+    let share = room / (2 + keep_calls).max(1);
+    let meta_limit = (share / 2).clamp(MIN_PART, MAX_CLIPPED_META_CHARS);
+
+    for key in ["text", "reasoning"] {
+        if let Some(text) = assembled.get(key).and_then(Value::as_str) {
+            clipped.insert(key.to_owned(), clip_string(text, share, 0));
+        }
+    }
+    if let Some(reason) = assembled.get("finish_reason").and_then(Value::as_str) {
+        clipped.insert(
+            "finish_reason".to_owned(),
+            Value::String(clip_text(reason, meta_limit)),
+        );
+    }
+
+    let mut kept_calls = Vec::with_capacity(keep_calls);
+    let mut omitted = existing_omitted;
+    if let Some(calls) = raw_calls {
+        omitted = omitted.saturating_add(calls.len().saturating_sub(keep_calls));
+        let arg_limit = share.saturating_mul(4).max(MIN_PART * 16);
+        for call in calls.iter().take(keep_calls) {
+            let id = Value::String(clip_text(str_at(call, "id"), meta_limit));
+            let name = Value::String(clip_text(str_at(call, "name"), meta_limit));
+            let raw_args = call.get("arguments").unwrap_or(&Value::Null);
+            let arguments = if fits_within(raw_args, share) {
+                raw_args.clone()
+            } else {
                 // Clipped inside its own shape, never into a JSON text: member names stay members, so a key
                 // configured later still masks its value when the reply is read (review #19497 finding 1). Arguments
                 // whose names and punctuation alone outgrow the room several times over are left out.
-                let arguments = clip_structure(&call["arguments"], share, 0);
-                call["arguments"] =
-                    if arguments.to_string().len() <= share.saturating_mul(4).max(MIN_PART * 16) {
-                        arguments
-                    } else {
-                        Value::Null
-                    };
-            }
+                let clipped_args = clip_structure(raw_args, share, 0);
+                if fits_within(&clipped_args, arg_limit) {
+                    clipped_args
+                } else {
+                    Value::Null
+                }
+            };
+            kept_calls.push(json!({
+                "id": id,
+                "name": name,
+                "arguments": arguments,
+            }));
         }
     }
-    clipped["clipped"] = Value::Bool(true);
-    clipped
+    clipped.insert("tool_calls".to_owned(), Value::Array(kept_calls));
+    if omitted > 0 {
+        clipped.insert("tool_calls_omitted".to_owned(), Value::from(omitted));
+    }
+    clipped.insert("clipped".to_owned(), Value::Bool(true));
+    Value::Object(clipped)
 }
 
 /// The least one clipped string or one kept member or item is given.
@@ -739,12 +837,15 @@ fn stream_reply(text: &str) -> ReplyRead {
             known += 1;
             openai_chunk(choices, &event, &mut reply, &mut partial);
         } else if let Some(kind) = event.get("type").and_then(Value::as_str) {
-            known += 1;
-            if kind.starts_with("response.") {
-                ended |= responses_event(kind, &event, &mut reply, &mut partial, &mut completed);
+            let (recognized, is_end) = if kind.starts_with("response.") {
+                responses_event(kind, &event, &mut reply, &mut partial, &mut completed)
             } else {
-                ended |= anthropic_event(kind, &event, &mut reply, &mut partial);
+                anthropic_event(kind, &event, &mut reply, &mut partial)
+            };
+            if recognized {
+                known += 1;
             }
+            ended |= is_end;
         } else if let Some(candidates) = event.get("candidates").and_then(Value::as_array) {
             known += 1;
             gemini_chunk(candidates, &event, &mut reply);
@@ -832,13 +933,15 @@ fn openai_chunk(choices: &[Value], chunk: &Value, reply: &mut Reply, partial: &m
 /// The partial-call slot of a streamed legacy `delta.function_call`, apart from every `tool_calls` index.
 const LEGACY_CALL_SLOT: u64 = u64::MAX;
 
-/// Returns true at the stream's end marker. `signature_delta` and redacted thinking are opaque and never read.
+/// Returns `(recognized, ended)`. `signature_delta` and redacted thinking are
+/// opaque and never read; unknown event types return `(false, false)` so raw
+/// search fallback is preserved.
 fn anthropic_event(
     kind: &str,
     event: &Value,
     reply: &mut Reply,
     partial: &mut PartialCalls,
-) -> bool {
+) -> (bool, bool) {
     match kind {
         "message_start" => reply
             .usage
@@ -872,6 +975,7 @@ fn anthropic_event(
                 _ => {}
             }
         }
+        "content_block_stop" | "ping" => {}
         "message_delta" => {
             if let Some(reason) = event["delta"].get("stop_reason").and_then(Value::as_str) {
                 reply.finish_reason = reason.to_owned();
@@ -881,20 +985,21 @@ fn anthropic_event(
                 reply.usage.output = Some(output);
             }
         }
-        "message_stop" => return true,
-        _ => {}
+        "message_stop" => return (true, true),
+        _ => return (false, false),
     }
-    false
+    (true, false)
 }
 
-/// Returns true at the stream's end marker.
+/// Returns `(recognized, ended)`. Unknown event types return `(false, false)`
+/// so raw search fallback is preserved.
 fn responses_event(
     kind: &str,
     event: &Value,
     reply: &mut Reply,
     partial: &mut PartialCalls,
     completed: &mut Option<Value>,
-) -> bool {
+) -> (bool, bool) {
     match kind {
         "response.output_text.delta" => reply.text.push_str(str_at(event, "delta")),
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
@@ -929,13 +1034,24 @@ fn responses_event(
             let index = number(event, "output_index").unwrap_or(0);
             partial.entry(index).2.push_str(str_at(event, "delta"));
         }
+        "response.created"
+        | "response.in_progress"
+        | "response.content_part.added"
+        | "response.content_part.done"
+        | "response.output_text.done"
+        | "response.function_call_arguments.done"
+        | "response.reasoning_summary_part.added"
+        | "response.reasoning_summary_part.done"
+        | "response.reasoning_summary_text.done"
+        | "response.reasoning_text.done"
+        | "response.custom_tool_call_input.done" => {}
         "response.completed" | "response.incomplete" | "response.failed" => {
             *completed = Some(event["response"].clone());
-            return true;
+            return (true, true);
         }
-        _ => {}
+        _ => return (false, false),
     }
-    false
+    (true, false)
 }
 
 #[cfg(test)]

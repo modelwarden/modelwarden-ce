@@ -83,15 +83,17 @@ fn handle_stop_evaluate(params: Value) -> Result<Value, (i64, &'static str)> {
     }
     let Some(ledger) = parsed.ledger else {
         return Ok(json!({
-            "action": StopGuardAction::Allow.as_str(),
-            "challenge": Value::Null,
-            "triggers": [],
-            "code": "no_ledger_snapshot",
+            "action": StopGuardAction::Bounce.as_str(),
+            "challenge": "Missing required ledger snapshot; completion cannot be cleared without execution evidence.",
+            "triggers": ["missing_ledger_snapshot"],
+            "code": "missing_ledger_snapshot",
             "rule_id": EXTENSION_RULE_ID,
-            "tags": ["completion_guard", "read_only"],
+            "tags": ["completion_guard", "missing_ledger_snapshot"],
         }));
     };
-    let policy = parsed.policy.unwrap_or_default();
+    let Some(policy) = parsed.policy else {
+        return Err((-32602, "Missing required policy"));
+    };
     let outcome = evaluate_completion_gate(&ledger, &parsed.final_response, &policy);
     let code = match outcome.action {
         StopGuardAction::Allow => {
@@ -561,5 +563,47 @@ mod tests {
         assert_eq!(second["id"], "after-oversized");
         assert_eq!(second["result"]["action"], "allow");
         assert_eq!(second["result"]["code"], "dry_run_ok");
+    }
+
+    #[test]
+    fn r29_d1_non_dry_run_fails_closed_without_ledger_and_rejects_absent_policy() {
+        let missing_ledger = json!({
+            "jsonrpc": "2.0",
+            "id": "no-ledger",
+            "method": "mw.extension.stop_evaluate.v1",
+            "params": {
+                "final_response": "All done.",
+                "policy": CompletionGatePolicy::default()
+            }
+        });
+        let resp = handle_jsonrpc_line(&missing_ledger.to_string());
+        assert_eq!(resp["result"]["action"], "bounce");
+        assert_eq!(resp["result"]["code"], "missing_ledger_snapshot");
+
+        let missing_policy = json!({
+            "jsonrpc": "2.0",
+            "id": "no-policy",
+            "method": "mw.extension.stop_evaluate.v1",
+            "params": {
+                "final_response": "All done.",
+                "ledger": {
+                    "client": "claude-code",
+                    "session_id": "sess-1",
+                    "task_epoch": 1,
+                    "files_read": [],
+                    "files_edited": [],
+                    "tests_run": 0,
+                    "tests_after_last_edit": 0,
+                    "builds_after_last_edit": 0,
+                    "failed_commands": 0,
+                    "unresolved_failed_commands": 0,
+                    "blocked_calls": 0,
+                    "total_tool_calls": 0,
+                    "bounces_used_in_task": 0
+                }
+            }
+        });
+        let resp_policy = handle_jsonrpc_line(&missing_policy.to_string());
+        assert_eq!(resp_policy["error"]["code"], -32602);
     }
 }

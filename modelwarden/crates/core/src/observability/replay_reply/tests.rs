@@ -449,3 +449,62 @@ fn an_unread_pretty_printed_json_document_is_searched_as_one_document() {
     assert!(!text.contains("amber kestrel"), "{text}");
     assert!(text.contains("plain words"), "{text}");
 }
+
+#[test]
+fn r17_o4_clip_assembled_bounds_tool_call_ids_names_and_count() {
+    let calls: Vec<Value> = (0..120)
+        .map(|i| {
+            json!({
+                "id": format!("id-{i}-{}", "a".repeat(2000)),
+                "type": "function",
+                "function": {
+                    "name": format!("fn-{i}-{}", "b".repeat(2000)),
+                    "arguments": "{\"ok\":true}"
+                }
+            })
+        })
+        .collect();
+    let body = json!({
+        "choices": [{
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": "hello",
+                "tool_calls": calls
+            }
+        }]
+    });
+    let receipt = assemble(&body, &[], 8 * 1024).expect("clipped to fit");
+    let serialized = serde_json::to_string(&receipt).unwrap();
+    assert!(serialized.len() <= 8 * 1024, "len={}", serialized.len());
+    assert_eq!(assembled_of(&receipt)["clipped"], true);
+    assert!(
+        assembled_of(&receipt)["tool_calls"]
+            .as_array()
+            .unwrap()
+            .len()
+            <= MAX_CLIPPED_TOOL_CALLS
+    );
+    assert!(
+        assembled_of(&receipt)["tool_calls_omitted"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+}
+
+#[test]
+fn r17_o5_unknown_top_level_sse_type_stays_unreadable_for_raw_fallback() {
+    let body = Value::String(
+        "data: {\"type\":\"future.event\",\"value\":\"SYNTH_MARKER\"}\n\n".to_owned(),
+    );
+    assert_eq!(read_reply(&body), ReplyRead::Unreadable);
+    assert!(unread_search_text(&body, &[]).contains("SYNTH_MARKER"));
+    assert_eq!(assemble(&body, &[], 64 * 1024), None);
+
+    let future_response = Value::String(
+        "data: {\"type\":\"response.future_event\",\"value\":\"SYNTH_MARKER\"}\n\n".to_owned(),
+    );
+    assert_eq!(read_reply(&future_response), ReplyRead::Unreadable);
+}

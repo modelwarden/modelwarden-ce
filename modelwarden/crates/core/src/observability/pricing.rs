@@ -54,12 +54,14 @@ impl ModelPrice {
                 cache.write_per_1k_tokens,
                 cache.write_1h_per_1k_tokens,
             ];
-            if rates
-                .into_iter()
-                .flatten()
-                .any(|rate| !rate.is_finite() || rate < 0.0)
-            {
-                errors.push(format!("tiers[{index}] has a negative or non-finite rate"));
+            if rates.into_iter().flatten().any(|rate| {
+                !rate.is_finite()
+                    || !(0.0..=crate::config::MAX_PRICE_PER_1K_TOKENS).contains(&rate)
+                    || (rate > 0.0 && (!(rate / 1000.0).is_finite() || rate / 1000.0 == 0.0))
+            }) {
+                errors.push(format!(
+                    "tiers[{index}] has a negative, non-finite, or out-of-range rate"
+                ));
             }
         }
         errors
@@ -503,8 +505,66 @@ fn long_prompt_price<'a>(
     )
 }
 
+/// Smallest positive rounded cost quantum ($0.000001) so a positive rate
+/// with nonzero tokens never rounds down to zero while still claiming `unpriced: false`.
+const MIN_POSITIVE_COST_QUANTUM: f64 = 1e-6;
+
+fn safe_round_cost(v: f64) -> Option<f64> {
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    let rounded = (v * 1_000_000.0).round() / 1_000_000.0;
+    (rounded.is_finite() && rounded >= 0.0).then_some(rounded)
+}
+
+fn checked_raw_per_1k_cost(tokens: u64, rate: f64) -> Option<f64> {
+    if !rate.is_finite() || rate < 0.0 {
+        return None;
+    }
+    if tokens == 0 || rate == 0.0 {
+        return Some(0.0);
+    }
+    let per_token = rate / 1000.0;
+    if !per_token.is_finite() {
+        return None;
+    }
+    let raw = (tokens as f64) * per_token;
+    (raw.is_finite() && raw >= 0.0).then_some(raw)
+}
+
+fn round_bucket_cost(raw: f64) -> Option<f64> {
+    let rounded = safe_round_cost(raw)?;
+    if raw > 0.0 && rounded == 0.0 {
+        Some(MIN_POSITIVE_COST_QUANTUM)
+    } else {
+        Some(rounded)
+    }
+}
+
+fn checked_per_1k_cost(tokens: u64, rate: f64) -> Option<f64> {
+    round_bucket_cost(checked_raw_per_1k_cost(tokens, rate)?)
+}
+
+fn checked_add_raw_costs(parts: &[f64]) -> Option<f64> {
+    let mut sum = 0.0f64;
+    for &part in parts {
+        if !part.is_finite() || part < 0.0 {
+            return None;
+        }
+        sum += part;
+        if !sum.is_finite() || sum < 0.0 {
+            return None;
+        }
+    }
+    Some(sum)
+}
+
+fn checked_add_costs(parts: &[f64]) -> Option<f64> {
+    round_bucket_cost(checked_add_raw_costs(parts)?)
+}
+
 pub(crate) fn round_cost(v: f64) -> f64 {
-    (v * 1_000_000.0).round() / 1_000_000.0
+    safe_round_cost(v).unwrap_or(0.0)
 }
 
 impl PricingTable {
@@ -712,21 +772,22 @@ impl PricingTable {
         upstream_model: Option<&str>,
         at_unix: i64,
     ) -> ComputedCost {
+        let unpriced_cost = || ComputedCost {
+            prompt_cost: 0.0,
+            completion_cost: 0.0,
+            cache_cost: 0.0,
+            total_cost: 0.0,
+            unpriced: true,
+            currency: None,
+            source: None,
+            cache_estimated: false,
+            model_estimated: false,
+            long_prompt_estimated: false,
+        };
         let Some((price, source, model_estimated)) =
             self.lookup_for_record_at(catalog, provider, model, upstream_model, at_unix)
         else {
-            return ComputedCost {
-                prompt_cost: 0.0,
-                completion_cost: 0.0,
-                cache_cost: 0.0,
-                total_cost: 0.0,
-                unpriced: true,
-                currency: None,
-                source: None,
-                cache_estimated: false,
-                model_estimated: false,
-                long_prompt_estimated: false,
-            };
+            return unpriced_cost();
         };
         // Long-prompt tiers (#4379): the same model choice as the base price
         // decides the list and any threshold, per request.
@@ -747,7 +808,6 @@ impl PricingTable {
             length,
         );
         let price = price.as_ref();
-        let per_1k = |tokens: u64, rate: f64| (tokens as f64) * (rate / 1000.0);
         let rates = cache_rates(
             price,
             catalog.anthropic_bindings.get(provider),
@@ -764,24 +824,46 @@ impl PricingTable {
                 } else {
                     (prompt_tokens, cache.read)
                 };
-                let cost = per_1k(write_default, rates.write.0)
-                    + per_1k(write_1h, rates.write_1h.0)
-                    + per_1k(cached_read, rates.read.0);
+                let (Some(wd_raw), Some(w1h_raw), Some(r_raw), Some(p_raw)) = (
+                    checked_raw_per_1k_cost(write_default, rates.write.0),
+                    checked_raw_per_1k_cost(write_1h, rates.write_1h.0),
+                    checked_raw_per_1k_cost(cached_read, rates.read.0),
+                    checked_raw_per_1k_cost(billable_prompt, input),
+                ) else {
+                    return unpriced_cost();
+                };
+                let (Some(p_cost), Some(c_cost)) = (
+                    round_bucket_cost(p_raw),
+                    checked_add_raw_costs(&[wd_raw, w1h_raw, r_raw]).and_then(round_bucket_cost),
+                ) else {
+                    return unpriced_cost();
+                };
                 let estimated = (write_default > 0 && rates.write.1)
                     || (write_1h > 0 && rates.write_1h.1)
                     || (cached_read > 0 && rates.read.1);
-                (per_1k(billable_prompt, input), cost, estimated)
+                (p_cost, c_cost, estimated)
             }
-            None => (per_1k(prompt_tokens, input), 0.0, false),
+            None => {
+                let Some(p_cost) = checked_per_1k_cost(prompt_tokens, input) else {
+                    return unpriced_cost();
+                };
+                (p_cost, 0.0, false)
+            }
         };
-        let prompt_cost = round_cost(prompt_cost);
-        let completion_cost = round_cost(per_1k(completion_tokens, price.output_per_1k_tokens));
-        let cache_cost = round_cost(cache_cost);
+        let Some(completion_cost) =
+            checked_per_1k_cost(completion_tokens, price.output_per_1k_tokens)
+        else {
+            return unpriced_cost();
+        };
+        let Some(total_cost) = checked_add_costs(&[prompt_cost, completion_cost, cache_cost])
+        else {
+            return unpriced_cost();
+        };
         ComputedCost {
             prompt_cost,
             completion_cost,
             cache_cost,
-            total_cost: round_cost(prompt_cost + completion_cost + cache_cost),
+            total_cost,
             unpriced: false,
             currency: Some(price.currency.clone()),
             source: Some(source),
@@ -1684,5 +1766,94 @@ mod tests {
                 .input_per_1k_tokens,
             2.0
         );
+    }
+
+    #[test]
+    fn r17_o1_tiny_and_overflowing_rates_never_collapse_to_zero_priced() {
+        let huge_table = PricingTable {
+            default_unknown_model_price: None,
+            models: vec![ModelPriceEntry {
+                provider: "p1".into(),
+                model: "m1".into(),
+                price: ModelPrice {
+                    input_per_1k_tokens: 1e305,
+                    output_per_1k_tokens: 0.002,
+                    currency: "USD".into(),
+                    cache: None,
+                    tiers: Vec::new(),
+                },
+                effective_from: None,
+            }],
+        };
+        let huge = huge_table.compute_cost_with_cache_at(
+            &CatalogPrices::default(),
+            "p1",
+            "m1",
+            1000,
+            1000,
+            CacheTokens::default(),
+            None,
+            1_797_200_000,
+        );
+        assert!(huge.unpriced);
+        assert_eq!(huge.currency, None);
+
+        let tiny_table = PricingTable {
+            default_unknown_model_price: None,
+            models: vec![ModelPriceEntry {
+                provider: "p1".into(),
+                model: "m1".into(),
+                price: ModelPrice {
+                    input_per_1k_tokens: 1e-9,
+                    output_per_1k_tokens: 1e-9,
+                    currency: "USD".into(),
+                    cache: None,
+                    tiers: Vec::new(),
+                },
+                effective_from: None,
+            }],
+        };
+        let tiny = tiny_table.compute_cost_with_cache_at(
+            &CatalogPrices::default(),
+            "p1",
+            "m1",
+            1000,
+            1000,
+            CacheTokens::default(),
+            None,
+            1_797_200_000,
+        );
+        assert!(!tiny.unpriced);
+        assert!(tiny.prompt_cost > 0.0);
+        assert!(tiny.completion_cost > 0.0);
+        assert!(tiny.total_cost > 0.0);
+
+        let free_table = PricingTable {
+            default_unknown_model_price: None,
+            models: vec![ModelPriceEntry {
+                provider: "p1".into(),
+                model: "m1".into(),
+                price: ModelPrice {
+                    input_per_1k_tokens: 0.0,
+                    output_per_1k_tokens: 0.0,
+                    currency: "USD".into(),
+                    cache: None,
+                    tiers: Vec::new(),
+                },
+                effective_from: None,
+            }],
+        };
+        let free = free_table.compute_cost_with_cache_at(
+            &CatalogPrices::default(),
+            "p1",
+            "m1",
+            1000,
+            1000,
+            CacheTokens::default(),
+            None,
+            1_797_200_000,
+        );
+        assert!(!free.unpriced);
+        assert_eq!(free.total_cost, 0.0);
     }
 }

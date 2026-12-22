@@ -1485,7 +1485,10 @@ impl OpenAiOAuthLoginSession {
                     return Err(AuthorizationRejected(err));
                 }
                 Ok(ParsedCallback::Callback(callback)) => {
-                    if callback.state != self.state {
+                    if !crate::auth::constant_time_eq(
+                        callback.state.as_bytes(),
+                        self.state.as_bytes(),
+                    ) {
                         let body =
                             "ModelWarden OpenAI OAuth state mismatch. You can close this tab.";
                         write_callback_response(&mut stream, 400, body)
@@ -3664,5 +3667,76 @@ mod tests {
             ..cred
         };
         assert!(stale.expires_within(now, 60));
+    }
+
+    #[tokio::test]
+    async fn r32_b1_receive_authorization_code_rejects_mismatched_state_and_accepts_match() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn make_session(expected_state: &str) -> (u16, OpenAiOAuthLoginSession) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let session = OpenAiOAuthLoginSession {
+                client_id: "cid".into(),
+                client_secret: None,
+                token_url: "https://auth.example.test/token".into(),
+                scopes: vec![],
+                credential_path: PathBuf::from("unused.json"),
+                credential_slot: Arc::new(RefreshSlot {
+                    state: Arc::new(Mutex::new(RefreshSlotState {
+                        last_failure: None,
+                        needs_sign_in: None,
+                        generation: Arc::new(()),
+                    })),
+                }),
+                credential_generation: Arc::new(()),
+                timeout_secs: 5,
+                redirect_uri: format!("http://127.0.0.1:{port}/auth/callback"),
+                state: expected_state.into(),
+                code_verifier: "v".repeat(64),
+                authorization_url: "https://auth.example.test/authorize".into(),
+                listener,
+                ipv6_listener: None,
+            };
+            (port, session)
+        }
+
+        let (port_bad, session_bad) = make_session("expected-state-123").await;
+        let client_bad = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port_bad))
+                .await
+                .unwrap();
+            stream
+                .write_all(b"GET /auth/callback?code=abc&state=wrong-state-456 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp).await;
+            resp
+        });
+        let err = session_bad.receive_authorization_code().await.unwrap_err();
+        assert!(matches!(
+            err,
+            OpenAiOAuthLoginError::AuthorizationRejected(_)
+        ));
+        let bad_resp = client_bad.await.unwrap();
+        assert!(bad_resp.starts_with("HTTP/1.1 400"), "{bad_resp}");
+
+        let (port_ok, session_ok) = make_session("expected-state-123").await;
+        let client_ok = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port_ok))
+                .await
+                .unwrap();
+            stream
+                .write_all(b"GET /auth/callback?code=good-code&state=expected-state-123 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp).await;
+            resp
+        });
+        let code = session_ok.receive_authorization_code().await.unwrap();
+        assert_eq!(code, "good-code");
+        let _ = client_ok.await.unwrap();
     }
 }

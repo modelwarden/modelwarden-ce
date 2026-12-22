@@ -275,26 +275,37 @@ fn write_owner_token(path: &Path, token: &[u8; OWNER_TOKEN_BYTES]) -> io::Result
     file.write_all(token)?;
     file.sync_all()?;
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() || !private(&meta) {
+    if !meta.file_type().is_file() || !private(&meta) || meta.nlink() != 1 {
         return Err(io::Error::other("unsafe MCP owner token metadata"));
     }
     Ok((meta.dev(), meta.ino()))
 }
 
-fn read_owner_token(path: &Path) -> io::Result<[u8; OWNER_TOKEN_BYTES]> {
+fn read_owner_token_with_identity(
+    path: &Path,
+) -> io::Result<([u8; OWNER_TOKEN_BYTES], (u64, u64))> {
     use std::io::Read;
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() || !private(&meta) || meta.len() != OWNER_TOKEN_BYTES as u64 {
+    if !meta.file_type().is_file()
+        || !private(&meta)
+        || meta.nlink() != 1
+        || meta.len() != OWNER_TOKEN_BYTES as u64
+    {
         return Err(io::Error::other("unsafe MCP owner token file"));
     }
     let mut token = [0_u8; OWNER_TOKEN_BYTES];
     let mut reader = file;
     reader.read_exact(&mut token)?;
-    Ok(token)
+    Ok((token, (meta.dev(), meta.ino())))
+}
+
+#[cfg(test)]
+fn read_owner_token(path: &Path) -> io::Result<[u8; OWNER_TOKEN_BYTES]> {
+    read_owner_token_with_identity(path).map(|(token, _)| token)
 }
 
 struct SocketLease {
@@ -369,7 +380,32 @@ async fn read_frame(stream: &mut UnixStream, limit: usize) -> io::Result<Vec<u8>
     Ok(bytes)
 }
 
-async fn write_frame(stream: &mut UnixStream, bytes: &[u8], limit: usize) -> io::Result<()> {
+async fn read_frame_exact(stream: &mut UnixStream, limit: usize) -> io::Result<Vec<u8>> {
+    let mut header = [0_u8; 4];
+    stream.read_exact(&mut header).await?;
+    let length = u32::from_be_bytes(header) as usize;
+    if length == 0 || length > limit {
+        return Err(io::Error::other("MCP owner frame size rejected"));
+    }
+    let mut bytes = vec![0_u8; length];
+    stream.read_exact(&mut bytes).await?;
+    // Reject any immediately buffered trailing bytes without waiting for EOF so
+    // the client can keep its write half open for disconnect detection.
+    let mut trailing = [0_u8; 1];
+    match stream.try_read(&mut trailing) {
+        Ok(0) => {}
+        Ok(_) => return Err(io::Error::other("MCP owner trailing frame data rejected")),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+        Err(err) => return Err(err),
+    }
+    Ok(bytes)
+}
+
+async fn write_frame_keep_open(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    limit: usize,
+) -> io::Result<()> {
     if bytes.is_empty() || bytes.len() > limit || bytes.len() > u32::MAX as usize {
         return Err(io::Error::other("MCP owner frame size rejected"));
     }
@@ -377,6 +413,17 @@ async fn write_frame(stream: &mut UnixStream, bytes: &[u8], limit: usize) -> io:
         .write_all(&(bytes.len() as u32).to_be_bytes())
         .await?;
     stream.write_all(bytes).await?;
+    stream.flush().await
+}
+
+async fn wait_client_disconnect(stream: &mut UnixStream) {
+    let mut byte = [0_u8; 1];
+    // EOF (Ok(0)), read error, or unexpected trailing bytes all cancel owner work.
+    let _ = stream.read(&mut byte).await;
+}
+
+async fn write_frame(stream: &mut UnixStream, bytes: &[u8], limit: usize) -> io::Result<()> {
+    write_frame_keep_open(stream, bytes, limit).await?;
     stream.shutdown().await
 }
 
@@ -415,7 +462,7 @@ fn serialize_bounded(value: &impl serde::Serialize, limit: usize) -> io::Result<
 }
 
 async fn read_request(stream: &mut UnixStream, context: &Context) -> io::Result<OwnerRequest> {
-    let bytes = read_frame(stream, MAX_REQUEST_BYTES).await?;
+    let bytes = read_frame_exact(stream, MAX_REQUEST_BYTES).await?;
     let request: OwnerRequest = serde_json::from_slice(&bytes)
         .map_err(|_| io::Error::other("invalid MCP owner request"))?;
     if !request.valid_context(&context.id) {
@@ -454,12 +501,26 @@ async fn receive(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MCP owner receive deadline"))??;
     let eval_deadline = super::evaluation_deadline(&state).await;
     let eval_deadline_at = tokio::time::Instant::now() + eval_deadline;
-    let reply = tokio::time::timeout_at(
-        eval_deadline_at,
-        evaluate_with_deadline(&state, request, Some(eval_deadline_at)),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MCP owner evaluation deadline"))?;
+    // R18-M-3: propagate client disconnect/timeout cancellation immediately to
+    // owner evaluation so HeldMcpApprovalGuard withdraws pending approval cards
+    // and no late conflicting audit row or approval card survives fallback.
+    let reply = tokio::select! {
+        biased;
+        () = wait_client_disconnect(&mut stream) => {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "MCP owner client disconnected before reply",
+            ));
+        }
+        res = tokio::time::timeout_at(
+            eval_deadline_at,
+            evaluate_with_deadline(&state, request, Some(eval_deadline_at)),
+        ) => {
+            res.map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "MCP owner evaluation deadline")
+            })?
+        }
+    };
     tokio::time::timeout(IO_DEADLINE, write_reply(&mut stream, &reply))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MCP owner write deadline"))?
@@ -569,18 +630,24 @@ async fn exchange_inner(
     contacted: &mut bool,
 ) -> io::Result<OwnerReply> {
     let sock_id_before = context.check_socket()?;
-    let token = read_owner_token(&context.token_path())?;
+    let (token, token_id_before) = read_owner_token_with_identity(&context.token_path())?;
     let mut stream = UnixStream::connect(&context.socket).await?;
     let sock_id_after = context.check_socket()?;
     if sock_id_before != sock_id_after {
         return Err(io::Error::other("MCP owner socket changed during connect"));
+    }
+    let (token_after, token_id_after) = read_owner_token_with_identity(&context.token_path())?;
+    if token_id_before != token_id_after || !crate::auth::constant_time_eq(&token, &token_after) {
+        return Err(io::Error::other("MCP owner token changed during connect"));
     }
     if stream.peer_cred()?.uid() != uid() {
         return Err(io::Error::other("MCP owner receiver rejected"));
     }
     stream.write_all(&token).await?;
     let bytes = serialize_bounded(request, MAX_REQUEST_BYTES)?;
-    write_frame(&mut stream, &bytes, MAX_REQUEST_BYTES).await?;
+    // Keep the client write half open while awaiting the reply so the server
+    // detects client timeout/disconnect immediately via EOF/error.
+    write_frame_keep_open(&mut stream, &bytes, MAX_REQUEST_BYTES).await?;
     // Contact becomes sticky only after peer verification and framed request
     // delivery: a rejected peer or pre-delivery failure does not poison the
     // client, while a lost reply after delivery never enables offline fallback.
@@ -1033,5 +1100,38 @@ mod tests {
         assert_eq!(read_owner_token(&token_path).unwrap(), token);
         fs::write(&token_path, b"short").unwrap();
         assert!(read_owner_token(&token_path).is_err());
+
+        // Hardlinked token file must be rejected.
+        let _id = write_owner_token(&token_path, &token).unwrap();
+        let link_path = context.runtime.join("token.hardlink");
+        fs::hard_link(&token_path, &link_path).unwrap();
+        assert!(read_owner_token(&token_path).is_err());
+        let _ = fs::remove_file(&link_path);
+    }
+
+    #[tokio::test]
+    async fn r18_m3_wait_client_disconnect_fires_on_drop_and_stays_pending_when_open() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let payload = br#"{"hello":1}"#;
+        write_frame_keep_open(&mut client, payload, 1024)
+            .await
+            .unwrap();
+        let got = read_frame_exact(&mut server, 1024).await.unwrap();
+        assert_eq!(got, payload);
+
+        let stayed_open = tokio::time::timeout(
+            Duration::from_millis(50),
+            wait_client_disconnect(&mut server),
+        )
+        .await;
+        assert!(
+            stayed_open.is_err(),
+            "disconnect waiter must not fire while client write half remains open"
+        );
+
+        drop(client);
+        let closed =
+            tokio::time::timeout(Duration::from_secs(2), wait_client_disconnect(&mut server)).await;
+        assert!(closed.is_ok(), "disconnect waiter must fire on client drop");
     }
 }

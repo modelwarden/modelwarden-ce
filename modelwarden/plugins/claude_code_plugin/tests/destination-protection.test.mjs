@@ -43,7 +43,7 @@ function fixture(destination, extraPorts = []) {
   const packageRoot = path.join(root, "package");
   cpSync(path.join(PACKAGE, "modelwarden-cc"), path.join(packageRoot, "modelwarden-cc"), { recursive: true });
   const hooks = path.join(packageRoot, "modelwarden-cc", "hooks");
-  writeFileSync(path.join(hooks, "defaults.json"), JSON.stringify({ proxy_url: destination.url }));
+  writeFileSync(path.join(hooks, "defaults.json"), JSON.stringify({ proxy_url: destination.url }), { mode: 0o644 });
   const env = { PATH: process.env.PATH, HOME: root,
     MODELWARDEN_DISCOVERY_FILE: path.join(root, "config", "missing-discovery.json"),
     MODELWARDEN_CLIENT_API_KEY: SECRET,

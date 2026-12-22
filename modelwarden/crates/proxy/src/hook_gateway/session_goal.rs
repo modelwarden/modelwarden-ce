@@ -128,14 +128,13 @@ pub(crate) async fn handle_hook_session_goal(
     body: Bytes,
 ) -> Response {
     let body = super::surrogates::replace_lone_surrogate_escapes(body);
+    let is_remote = crate::response::remote_peer_ip_from_connect_info(connect_info)
+        .is_some_and(|ip| !ip.is_loopback());
     let has_key = {
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
         let has_key = client_key.key_for_config(&config).ok().flatten().is_some();
-        if !has_key
-            && crate::response::remote_peer_ip_from_connect_info(connect_info)
-                .is_some_and(|ip| !ip.is_loopback())
-        {
+        if !has_key && is_remote {
             return error(StatusCode::UNAUTHORIZED, "API key required");
         }
         if !validate_api_key(&headers, &config, &client_key)
@@ -221,6 +220,15 @@ pub(crate) async fn handle_hook_session_goal(
     }
     let session_id = super::client_session_id(&req.client, &req.session_id);
     let action = req.action.as_deref().unwrap_or("set");
+    // Do not allow non-loopback callers to pin a session goal via the client
+    // API key alone (matches session_judge_instructions R19-B1 / R20-B).
+    if is_remote && action != "clear" {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "remote_goal_forbidden",
+            "remote callers cannot pin a session goal",
+        );
+    }
     match action {
         "clear" => {
             let cleared = state.session_goals.clear_explicit(&req.client, &session_id);
@@ -258,14 +266,13 @@ pub(crate) async fn handle_hook_session_goal_delete(
     body: Bytes,
 ) -> Response {
     let body = super::surrogates::replace_lone_surrogate_escapes(body);
+    let is_remote = crate::response::remote_peer_ip_from_connect_info(connect_info)
+        .is_some_and(|ip| !ip.is_loopback());
     let has_key = {
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
         let has_key = client_key.key_for_config(&config).ok().flatten().is_some();
-        if !has_key
-            && crate::response::remote_peer_ip_from_connect_info(connect_info)
-                .is_some_and(|ip| !ip.is_loopback())
-        {
+        if !has_key && is_remote {
             return error(StatusCode::UNAUTHORIZED, "API key required");
         }
         if !validate_api_key(&headers, &config, &client_key)
@@ -367,5 +374,48 @@ mod tests {
                 .iter()
                 .any(|(origin, client)| *origin == "opencode_command" && *client == "opencode")
         );
+    }
+
+    #[tokio::test]
+    async fn s3_remote_peer_cannot_pin_session_goal_but_can_clear_and_loopback_can_set() {
+        let mut config = mw_core::config::ModelWardenConfig::default_valid();
+        config.api_key = "client-key-secret".into();
+        let state = crate::server::test_state(config);
+        let mk_headers = || {
+            let mut h = HeaderMap::new();
+            h.insert("content-type", "application/json".parse().unwrap());
+            h.insert("authorization", "Bearer client-key-secret".parse().unwrap());
+            h
+        };
+        let remote_peer = Some(axum::Extension(axum::extract::ConnectInfo(
+            crate::response::PeerConnectAddr("172.17.0.2:12345".parse().unwrap()),
+        )));
+        let loopback_peer = Some(axum::Extension(axum::extract::ConnectInfo(
+            crate::response::PeerConnectAddr("127.0.0.1:12345".parse().unwrap()),
+        )));
+        let set_body = Bytes::from_static(
+            br#"{"client":"claude_code","session_id":"sess-remote-1","action":"set","origin":"user_prompt_submit","goal":"read only"}"#,
+        );
+        let clear_body = Bytes::from_static(
+            br#"{"client":"claude_code","session_id":"sess-remote-1","action":"clear","origin":"user_prompt_submit"}"#,
+        );
+
+        let remote_set = handle_hook_session_goal(
+            State(state.clone()),
+            remote_peer,
+            mk_headers(),
+            set_body.clone(),
+        )
+        .await;
+        assert_eq!(remote_set.status(), StatusCode::FORBIDDEN);
+
+        let remote_clear =
+            handle_hook_session_goal(State(state.clone()), remote_peer, mk_headers(), clear_body)
+                .await;
+        assert_eq!(remote_clear.status(), StatusCode::OK);
+
+        let local_set =
+            handle_hook_session_goal(State(state), loopback_peer, mk_headers(), set_body).await;
+        assert_eq!(local_set.status(), StatusCode::OK);
     }
 }

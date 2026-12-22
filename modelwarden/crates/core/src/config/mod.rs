@@ -96,7 +96,7 @@ pub use self::presets::{
     PresetValues, all_presets, apply_group_patch, apply_preset, detect_matching_preset,
     preset_groups, snapshot_preset_values,
 };
-pub use self::pricing::PricingConfig;
+pub use self::pricing::{MAX_PRICE_PER_1K_TOKENS, PricingConfig};
 pub use self::prompt_caching::{AnthropicCacheTtl, PromptCachingConfig};
 pub use self::provider::{
     ANTHROPIC_OFFICIAL_ORIGIN, CHATGPT_OFFICIAL_ORIGIN, CapabilityDeclaration, ModalitySet,

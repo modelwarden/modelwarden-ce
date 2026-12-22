@@ -48,6 +48,7 @@ MIN_REFRESH_INTERVAL_SECONDS = 5
 MAX_REFRESH_INTERVAL_SECONDS = 86_400
 DEFAULT_TIMEOUT_SECONDS = 10.0
 MAX_STATE_BYTES = 256 * 1024
+MAX_CONFIG_BYTES = 4 * 1024 * 1024
 MAX_CREDENTIAL_BYTES = 16 * 1024
 LOCK_TIMEOUT_SECONDS = 5.0
 PROVIDER_ID = "modelwarden"
@@ -432,14 +433,16 @@ def _restore_snapshots(
     snapshots: Mapping[Path, FileSnapshot],
     *,
     preserve_backups: Mapping[Path, set[Path]] | None = None,
+    created_backups: Mapping[Path, FileSnapshot] | None = None,
     published: Mapping[Path, FileSnapshot] | None = None,
     desired: Mapping[Path, FileSnapshot] | None = None,
 ) -> None:
+    del preserve_backups  # R11-18: never glob-delete unrecognized concurrent backups.
     failures = False
     conflicts = False
     for path, snapshot in reversed(tuple(snapshots.items())):
         try:
-            current = _snapshot_file(path, max(4 * 1024 * 1024, len(snapshot.content) + 1))
+            current = _snapshot_file(path, max(MAX_CONFIG_BYTES, len(snapshot.content) + 1))
             if _snapshot_matches(current, snapshot, identity=True):
                 continue
             expected_published = published.get(path) if published is not None else None
@@ -464,23 +467,17 @@ def _restore_snapshots(
                 conflicts = True
             else:
                 failures = True
-    # The catalog/config writer intentionally leaves a timestamped recovery
-    # copy on replacement.  A failed transaction must not leave a new backup
-    # that makes the managed tree look partially committed.  Backups that
-    # predated the transaction are retained.
-    if preserve_backups:
-        for target, before in preserve_backups.items():
+    # Only remove backup files explicitly created by this transaction after
+    # verifying their captured identity and contents. Concurrent backups left
+    # by any other writer stay untouched.
+    if created_backups:
+        for backup_path, expected_backup in reversed(tuple(created_backups.items())):
             try:
-                candidates = target.parent.glob(f"{target.name}.bak-*")
-            except OSError:
-                failures = True
-                continue
-            for candidate in candidates:
-                if candidate in before:
-                    continue
-                try:
-                    _remove_regular_file(candidate)
-                except ControllerError:
+                _remove_regular_file(backup_path, expected=expected_backup)
+            except ControllerError as error:
+                if error.code == "config_conflict":
+                    conflicts = True
+                else:
                     failures = True
     if conflicts:
         raise _error(
@@ -489,6 +486,18 @@ def _restore_snapshots(
         )
     if failures:
         raise _error("filesystem_error", "ModelWarden Codex setup rollback was incomplete")
+
+
+def _track_created_backup(
+    created_backups: dict[Path, FileSnapshot],
+    result: str,
+    limit: int,
+) -> None:
+    backup = _backup_from_result(result)
+    if backup is None:
+        return
+    backup_path = Path(backup)
+    created_backups[backup_path] = _snapshot_file(backup_path, limit)
 
 
 def _backup_snapshot(*paths: Path) -> dict[Path, set[Path]]:
@@ -667,6 +676,8 @@ def _read_state(
             raise _error("state_error", "ModelWarden Codex root config path does not match CODEX_HOME")
         if state.get("native_cache_path") not in {None, str(paths.native_cache)}:
             raise _error("state_error", "ModelWarden Codex native cache path does not match CODEX_HOME")
+        if not isinstance(state.get("active"), bool):
+            raise _error("state_error", "ModelWarden Codex active state is invalid")
     if schema_version == LEGACY_SCHEMA_VERSION:
         # Version 1 installations written before catalog integrity was added
         # have no hash. Adopt their existing bounded catalog once, then write
@@ -694,19 +705,25 @@ def _read_state(
     return state
 
 
+def _encode_state(state: Mapping[str, Any], *, extra_margin: int = 0) -> bytes:
+    try:
+        content = (json.dumps(state, ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise _error("state_error", "ModelWarden Codex state could not be encoded") from exc
+    if len(content) + extra_margin > MAX_STATE_BYTES:
+        raise _error("state_error", "ModelWarden Codex state exceeds its size bound")
+    return content
+
+
 def _write_state(
     paths: Paths,
     state: Mapping[str, Any],
     *,
     expected: FileSnapshot | None = None,
-) -> None:
-    try:
-        content = (json.dumps(state, ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    except (TypeError, ValueError) as exc:
-        raise _error("state_error", "ModelWarden Codex state could not be encoded") from exc
-    if len(content) > MAX_STATE_BYTES:
-        raise _error("state_error", "ModelWarden Codex state exceeds its size bound")
+) -> bytes:
+    content = _encode_state(state)
     _atomic_private_write(paths.state, content, 0o600, expected=expected)
+    return content
 
 
 def _read_credential_file(path: Path) -> str:
@@ -1417,8 +1434,10 @@ def _decode_root_snapshot(activation: Mapping[str, Any]) -> FileSnapshot:
         except UnicodeDecodeError as exc:
             raise _error("state_error", "ModelWarden Codex original root snapshot is invalid") from exc
     expected_hash = activation.get("original_root_sha256")
-    if expected_hash is not None and (
-        not isinstance(expected_hash, str) or hashlib.sha256(content).hexdigest() != expected_hash
+    if (
+        not isinstance(expected_hash, str)
+        or not SHA256_HEX_RE.match(expected_hash)
+        or hashlib.sha256(content).hexdigest() != expected_hash
     ):
         raise _error("state_error", "ModelWarden Codex original root snapshot integrity is invalid")
     return FileSnapshot(existed=existed, content=content, mode=mode)
@@ -1511,6 +1530,7 @@ def _write_config(
             rendered,
             expected=expected.destination_token() if expected is not None else None,
             expected_exists=expected.existed if expected is not None else None,
+            max_bytes=MAX_CONFIG_BYTES,
         )
     except CATALOG.CatalogError as exc:
         raise _error("filesystem_error", str(exc)) from exc
@@ -1555,6 +1575,7 @@ def _write_catalog(
             rendered,
             expected=expected.destination_token() if expected is not None else None,
             expected_exists=expected.existed if expected is not None else None,
+            max_bytes=CATALOG.MAX_RESPONSE_BYTES,
         )
     except CATALOG.CatalogError as exc:
         raise _error("filesystem_error", str(exc)) from exc
@@ -1676,6 +1697,7 @@ def _write_config_path(
             expected_exists=expected.existed if expected is not None else None,
             mode=mode,
             directory_lock=not _on_windows(),
+            max_bytes=MAX_CONFIG_BYTES,
         )
     except CATALOG.CatalogError as exc:
         raise _error("filesystem_error", str(exc)) from exc
@@ -1890,17 +1912,19 @@ def setup(
                     "the migrated ModelWarden installation is active; deactivate it before changing setup values",
                 )
             previous_state = _migrate_global_locked(paths, previous_state, deadline=deadline)
-        auth_source_configured = any(
-            os.environ.get(name) is not None
+        if disable_auth and any(
+            os.environ.get(name)
             for name in ("MODELWARDEN_CLIENT_API_KEY", "MODELWARDEN_CLIENT_API_KEY_FILE")
+        ):
+            raise _error("credential_error", "--disable-auth conflicts with a configured client credential")
+        # R11-28: resolve managed-file credentials BEFORE checking active auth transitions.
+        credential = (
+            None
+            if disable_auth
+            else _credential_from_environment(paths, reuse_managed=previous_state is not None)
         )
         auth_state_changes = previous_state is not None and (
-            (previous_state.get("auth_enabled") is True and disable_auth)
-            or (
-                previous_state.get("auth_enabled") is not True
-                and not disable_auth
-                and auth_source_configured
-            )
+            (credential is not None) != (previous_state.get("auth_enabled") is True)
         )
         if previous_state is not None and previous_state.get("schema_version") == SCHEMA_VERSION and previous_state.get("active") is True and (
             model != previous_state.get("selected_model")
@@ -1913,16 +1937,6 @@ def setup(
                 "config_conflict",
                 "the ModelWarden profile is active in the root config; deactivate it before changing setup values",
             )
-        if disable_auth and any(
-            os.environ.get(name)
-            for name in ("MODELWARDEN_CLIENT_API_KEY", "MODELWARDEN_CLIENT_API_KEY_FILE")
-        ):
-            raise _error("credential_error", "--disable-auth conflicts with a configured client credential")
-        credential = (
-            None
-            if disable_auth
-            else _credential_from_environment(paths, reuse_managed=previous_state is not None)
-        )
         catalog, rendered_catalog = _fetch_catalog(
             base_url,
             credential,
@@ -1948,22 +1962,72 @@ def setup(
             paths.catalog: _snapshot_file(paths.catalog, CATALOG.MAX_RESPONSE_BYTES),
             paths.auth_helper: _snapshot_file(paths.auth_helper, len(AUTH_HELPER) + 4096),
             paths.credential: _snapshot_file(paths.credential, MAX_CREDENTIAL_BYTES),
-            paths.config: _snapshot_file(paths.config, 4 * 1024 * 1024),
+            paths.config: _snapshot_file(paths.config, MAX_CONFIG_BYTES),
             paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
         }
-        backup_snapshots = _backup_snapshot(paths.catalog, paths.config)
+        # R11-30: preflight rendered outputs and provisional state size before the first write.
+        if len(rendered_catalog) > CATALOG.MAX_RESPONSE_BYTES:
+            raise _error("catalog_error", "rendered Codex catalog exceeds its size bound")
+        if len(rendered_config) > MAX_CONFIG_BYTES:
+            raise _error("config_error", "rendered Codex profile exceeds its size bound")
+        credential_bytes = (credential + "\n").encode("utf-8") if credential is not None else b""
+        if credential is not None and len(credential_bytes) > MAX_CREDENTIAL_BYTES:
+            raise _error("credential_error", "client credential exceeds its size bound")
+        provisional_state = _base_state(
+            paths,
+            base_url=base_url,
+            interval=interval,
+            model=model,
+            effort=effort,
+            originals=originals,
+            managed=managed,
+            block=block,
+            auth_enabled=credential is not None,
+            rendered_catalog=rendered_catalog,
+            rendered_config=rendered_config,
+            owned_backups=(
+                list(previous_state.get("owned_backups", []))
+                if previous_state is not None and isinstance(previous_state.get("owned_backups"), list)
+                else []
+            ),
+        )
+        if previous_state is not None and previous_state.get("active") is True:
+            provisional_state["active"] = True
+            provisional_state["activation"] = previous_state.get("activation")
+            provisional_state["active_profile_sha256"] = hashlib.sha256(rendered_config).hexdigest()
+        _encode_state(provisional_state, extra_margin=1024)
+        desired: dict[Path, FileSnapshot] = {
+            paths.catalog: FileSnapshot(
+                existed=True,
+                content=rendered_catalog,
+                mode=snapshots[paths.catalog].mode if snapshots[paths.catalog].existed else 0o600,
+            ),
+            paths.auth_helper: FileSnapshot(existed=True, content=AUTH_HELPER, mode=0o700),
+            paths.credential: (
+                FileSnapshot(existed=True, content=credential_bytes, mode=0o600)
+                if credential is not None
+                else FileSnapshot(existed=False, content=b"", mode=0o600)
+            ),
+            paths.config: FileSnapshot(
+                existed=True,
+                content=rendered_config,
+                mode=snapshots[paths.config].mode if snapshots[paths.config].existed else 0o600,
+            ),
+        }
+        created_backups: dict[Path, FileSnapshot] = {}
         _require_config_unchanged(paths, raw_config)
         published: dict[Path, FileSnapshot] = {}
         try:
             _check_deadline(deadline)
             catalog_result = _write_catalog(paths, rendered_catalog, expected=snapshots[paths.catalog])
+            _track_created_backup(created_backups, catalog_result, CATALOG.MAX_RESPONSE_BYTES)
             _capture_published(published, paths.catalog, CATALOG.MAX_RESPONSE_BYTES)
             _atomic_private_write(paths.auth_helper, AUTH_HELPER, 0o700, expected=snapshots[paths.auth_helper])
             _capture_published(published, paths.auth_helper, len(AUTH_HELPER) + 4096)
             if credential is not None:
                 _atomic_private_write(
                     paths.credential,
-                    (credential + "\n").encode("utf-8"),
+                    credential_bytes,
                     0o600,
                     expected=snapshots[paths.credential],
                 )
@@ -1971,34 +2035,12 @@ def setup(
                 _remove_regular_file(paths.credential, expected=snapshots[paths.credential])
             _capture_published(published, paths.credential, MAX_CREDENTIAL_BYTES)
             config_result = _write_config(paths, rendered_config, expected=snapshots[paths.config])
-            _capture_published(published, paths.config, 4 * 1024 * 1024)
-            state = _base_state(
-                paths,
-                base_url=base_url,
-                interval=interval,
-                model=model,
-                effort=effort,
-                originals=originals,
-                managed=managed,
-                block=block,
-                auth_enabled=credential is not None,
-                rendered_catalog=rendered_catalog,
-                rendered_config=rendered_config,
-                owned_backups=(
-                    list(previous_state.get("owned_backups", []))
-                    if previous_state is not None and isinstance(previous_state.get("owned_backups"), list)
-                    else []
-                ),
-            )
+            _track_created_backup(created_backups, config_result, MAX_CONFIG_BYTES)
+            _capture_published(published, paths.config, MAX_CONFIG_BYTES)
+            state = dict(provisional_state)
             _record_owned_backup(state, catalog_result)
             _record_owned_backup(state, config_result)
-            if previous_state is not None and previous_state.get("active") is True:
-                # A same-value setup after guarded migration keeps the root
-                # activation relationship; the shared catalog path remains
-                # valid for both profile and root consumers.
-                state["active"] = True
-                state["activation"] = previous_state.get("activation")
-                state["active_profile_sha256"] = hashlib.sha256(rendered_config).hexdigest()
+            desired[paths.state] = FileSnapshot(existed=True, content=_encode_state(state), mode=0o600)
             _write_state(paths, state, expected=snapshots[paths.state])
             _capture_published(published, paths.state, MAX_STATE_BYTES)
             _check_deadline(deadline)
@@ -2006,8 +2048,9 @@ def setup(
             try:
                 _restore_snapshots(
                     snapshots,
-                    preserve_backups=backup_snapshots,
+                    created_backups=created_backups,
                     published=published,
+                    desired=desired,
                 )
             except ControllerError as rollback_error:
                 raise rollback_error from original_error
@@ -2115,22 +2158,42 @@ def _refresh_locked(
         raise
 
     published: dict[Path, FileSnapshot] = {}
+    created_backups: dict[Path, FileSnapshot] = {}
+    if len(rendered) > CATALOG.MAX_RESPONSE_BYTES:
+        raise _error("catalog_error", "rendered Codex catalog exceeds its size bound")
+    credential_bytes = (credential + "\n").encode("utf-8") if credential is not None else b""
+    if credential is not None and len(credential_bytes) > MAX_CREDENTIAL_BYTES:
+        raise _error("credential_error", "client credential exceeds its size bound")
+    provisional_state = dict(state)
+    provisional_state["catalog_sha256"] = hashlib.sha256(rendered).hexdigest()
+    provisional_state["last_refresh_success_unix"] = int(time.time())
+    provisional_state["last_refresh_error"] = None
+    _encode_state(provisional_state, extra_margin=512)
+    desired: dict[Path, FileSnapshot] = {
+        paths.catalog: FileSnapshot(
+            existed=True,
+            content=rendered,
+            mode=snapshots[paths.catalog].mode if snapshots[paths.catalog].existed else 0o600,
+        ),
+    }
+    if credential is not None:
+        desired[paths.credential] = FileSnapshot(existed=True, content=credential_bytes, mode=0o600)
     try:
         _check_deadline(deadline)
         result = _write_catalog(paths, rendered, expected=snapshots[paths.catalog])
+        _track_created_backup(created_backups, result, CATALOG.MAX_RESPONSE_BYTES)
         _capture_published(published, paths.catalog, CATALOG.MAX_RESPONSE_BYTES)
         if credential is not None:
             _atomic_private_write(
                 paths.credential,
-                (credential + "\n").encode("utf-8"),
+                credential_bytes,
                 0o600,
                 expected=snapshots[paths.credential],
             )
             _capture_published(published, paths.credential, MAX_CREDENTIAL_BYTES)
-        _record_owned_backup(state, result)
-        state["catalog_sha256"] = hashlib.sha256(rendered).hexdigest()
-        state["last_refresh_success_unix"] = int(time.time())
-        state["last_refresh_error"] = None
+        _record_owned_backup(provisional_state, result)
+        state = provisional_state
+        desired[paths.state] = FileSnapshot(existed=True, content=_encode_state(state), mode=0o600)
         _write_state(paths, state, expected=snapshots[paths.state])
         _capture_published(published, paths.state, MAX_STATE_BYTES)
         _check_deadline(deadline)
@@ -2149,8 +2212,9 @@ def _refresh_locked(
         try:
             _restore_snapshots(
                 snapshots,
-                preserve_backups=backup_snapshots,
+                created_backups=created_backups,
                 published=published,
+                desired=desired,
             )
         except ControllerError as rollback_error:
             raise rollback_error from exc
@@ -2211,12 +2275,8 @@ def select(
         assert state is not None
         catalog = _load_catalog_file(paths, state)
         selected = _selectable(catalog, model, effort)
-        raw_config, text, parsed = _read_config(paths)
-        without_block, block = _managed_block(text)
-        if block is None or hashlib.sha256(block.encode("utf-8")).hexdigest() != state.get("provider_block_sha256"):
-            raise _error("config_conflict", "the managed ModelWarden provider block was changed outside the plugin")
-        if parsed.get("model_provider") != PROVIDER_ID or parsed.get("model_catalog_json") != str(paths.catalog):
-            raise _error("config_conflict", "Codex ModelWarden provider or catalog selection was changed outside the plugin")
+        # R11-33: revalidate the full profile hash after refresh.
+        raw_config, without_block, _parsed, block = _profile_state_valid(paths, state)
         managed_value = state.get("managed")
         if not isinstance(managed_value, dict):
             raise _error("state_error", "ModelWarden Codex managed settings are invalid")
@@ -2229,23 +2289,38 @@ def select(
             updated += "\n"
         updated += block.lstrip("\n")
         _parse_config(updated)
+        updated_bytes = updated.encode("utf-8")
+        if len(updated_bytes) > MAX_CONFIG_BYTES:
+            raise _error("config_error", "rendered Codex profile exceeds its size bound")
         snapshots = {
-            paths.config: _snapshot_file(paths.config, 4 * 1024 * 1024),
+            paths.config: _snapshot_file(paths.config, MAX_CONFIG_BYTES),
             paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
         }
-        backup_snapshots = _backup_snapshot(paths.config)
+        provisional_state = dict(state)
+        provisional_state["selected_model"] = model
+        provisional_state["selected_effort"] = effort
+        provisional_state["managed"] = managed
+        provisional_state["profile_sha256"] = hashlib.sha256(updated_bytes).hexdigest()
+        _encode_state(provisional_state, extra_margin=512)
+        desired: dict[Path, FileSnapshot] = {
+            paths.config: FileSnapshot(
+                existed=True,
+                content=updated_bytes,
+                mode=snapshots[paths.config].mode if snapshots[paths.config].existed else 0o600,
+            ),
+        }
+        created_backups: dict[Path, FileSnapshot] = {}
         _require_config_unchanged(paths, raw_config)
         published: dict[Path, FileSnapshot] = {}
         try:
             _check_deadline(deadline)
-            config_result = _write_config(paths, updated.encode("utf-8"), expected=snapshots[paths.config])
-            _capture_published(published, paths.config, 4 * 1024 * 1024)
+            config_result = _write_config(paths, updated_bytes, expected=snapshots[paths.config])
+            _track_created_backup(created_backups, config_result, MAX_CONFIG_BYTES)
+            _capture_published(published, paths.config, MAX_CONFIG_BYTES)
             _check_deadline(deadline)
-            state["selected_model"] = model
-            state["selected_effort"] = effort
-            state["managed"] = managed
-            state["profile_sha256"] = hashlib.sha256(updated.encode("utf-8")).hexdigest()
+            state = provisional_state
             _record_owned_backup(state, config_result)
+            desired[paths.state] = FileSnapshot(existed=True, content=_encode_state(state), mode=0o600)
             _write_state(paths, state, expected=snapshots[paths.state])
             _capture_published(published, paths.state, MAX_STATE_BYTES)
             _check_deadline(deadline)
@@ -2253,8 +2328,9 @@ def select(
             try:
                 _restore_snapshots(
                     snapshots,
-                    preserve_backups=backup_snapshots,
+                    created_backups=created_backups,
                     published=published,
+                    desired=desired,
                 )
             except ControllerError as rollback_error:
                 raise rollback_error from original_error
@@ -2269,6 +2345,25 @@ def select(
         "new_thread_required": True,
         "message": "Start a new Codex process or thread to consume the selected profile values",
     }
+
+
+def _assert_root_has_no_managed_provider(paths: Paths) -> None:
+    """R11-34: ensure inactive state is consistent with root config."""
+    if _regular_file(paths.root_config, missing_ok=True) is None:
+        return
+    _raw_root, root_text, parsed_root = _read_config(paths, paths.root_config)
+    if (
+        _active_marker_block(root_text) is not None
+        or parsed_root.get("model_provider") == PROVIDER_ID
+        or (
+            isinstance(parsed_root.get("model_providers"), dict)
+            and PROVIDER_ID in parsed_root.get("model_providers", {})
+        )
+    ):
+        raise _error(
+            "config_conflict",
+            "Codex root config still contains a ModelWarden provider while state is inactive",
+        )
 
 
 def status(*, codex_home: str | Path | None = None, deadline: float | None = None) -> dict[str, Any]:
@@ -2303,6 +2398,8 @@ def status(*, codex_home: str | Path | None = None, deadline: float | None = Non
                     activation,
                     _managed_provider_table(profile_parsed),
                 )
+            else:
+                _assert_root_has_no_managed_provider(paths)
         catalog = _load_catalog_file(paths, state)
         _check_deadline(deadline)
         models: list[dict[str, Any]] = []
@@ -2420,35 +2517,45 @@ def activate(*, codex_home: str | Path | None = None, deadline: float | None = N
         updated = _append_provider_block(updated, profile_block)
         _parse_config(updated)
         snapshots = {
-            paths.root_config: _snapshot_file(paths.root_config, 4 * 1024 * 1024),
+            paths.root_config: _snapshot_file(paths.root_config, MAX_CONFIG_BYTES),
             paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
         }
-        backups = _backup_snapshot(paths.root_config)
+        updated_bytes = updated.encode("utf-8")
+        if len(updated_bytes) > MAX_CONFIG_BYTES:
+            raise _error("config_error", "rendered Codex root config exceeds its size bound")
+        active_mode = snapshots[paths.root_config].mode if snapshots[paths.root_config].existed else 0o600
+        provisional_state = dict(state)
+        provisional_state["active"] = True
+        provisional_state["activation"] = _snapshot_activation(
+            snapshots[paths.root_config],
+            active_content=updated_bytes,
+            active_mode=active_mode,
+            managed=managed,
+            provider_block=profile_block,
+            original_values=_original_values(parsed_root),
+            original_provider_block=existing_block,
+        )
+        provisional_state["active_profile_sha256"] = hashlib.sha256(profile_raw).hexdigest()
+        _encode_state(provisional_state, extra_margin=512)
+        desired: dict[Path, FileSnapshot] = {
+            paths.root_config: FileSnapshot(existed=True, content=updated_bytes, mode=active_mode),
+        }
+        created_backups: dict[Path, FileSnapshot] = {}
         _require_path_unchanged(paths.config, profile_raw)
         _require_path_unchanged(paths.root_config, raw_root)
         published: dict[Path, FileSnapshot] = {}
         try:
             _check_deadline(deadline)
-            updated_bytes = updated.encode("utf-8")
             root_result = _write_config_path(
                 paths.root_config,
                 updated_bytes,
                 expected=snapshots[paths.root_config],
             )
-            _capture_published(published, paths.root_config, 4 * 1024 * 1024)
-            state = dict(state)
-            state["active"] = True
-            state["activation"] = _snapshot_activation(
-                snapshots[paths.root_config],
-                active_content=updated_bytes,
-                active_mode=snapshots[paths.root_config].mode if snapshots[paths.root_config].existed else 0o600,
-                managed=managed,
-                provider_block=profile_block,
-                original_values=_original_values(parsed_root),
-                original_provider_block=existing_block,
-            )
+            _track_created_backup(created_backups, root_result, MAX_CONFIG_BYTES)
+            _capture_published(published, paths.root_config, MAX_CONFIG_BYTES)
+            state = provisional_state
             _record_owned_backup(state, root_result)
-            state["active_profile_sha256"] = hashlib.sha256(profile_raw).hexdigest()
+            desired[paths.state] = FileSnapshot(existed=True, content=_encode_state(state), mode=0o600)
             _write_state(paths, state, expected=snapshots[paths.state])
             _capture_published(published, paths.state, MAX_STATE_BYTES)
             _check_deadline(deadline)
@@ -2456,8 +2563,9 @@ def activate(*, codex_home: str | Path | None = None, deadline: float | None = N
             try:
                 _restore_snapshots(
                     snapshots,
-                    preserve_backups=backups,
+                    created_backups=created_backups,
                     published=published,
+                    desired=desired,
                 )
             except ControllerError as rollback_error:
                 raise rollback_error from original_error
@@ -2568,6 +2676,8 @@ def _deactivate_locked(
 
     profile_raw, _profile_without, profile_parsed, _profile_block = _profile_state_valid(paths, state)
     if state.get("active") is not True:
+        if state.get("schema_version") == SCHEMA_VERSION:
+            _assert_root_has_no_managed_provider(paths)
         return {
             "ok": True,
             "action": "deactivate",
@@ -2598,10 +2708,24 @@ def _deactivate_locked(
         unchanged=root_unchanged,
     )
     snapshots = {
-        paths.root_config: _snapshot_file(paths.root_config, 4 * 1024 * 1024),
+        paths.root_config: _snapshot_file(paths.root_config, MAX_CONFIG_BYTES),
         paths.state: _snapshot_file(paths.state, MAX_STATE_BYTES),
     }
-    backups = _backup_snapshot(paths.root_config)
+    if restored_content is not None and len(restored_content) > MAX_CONFIG_BYTES:
+        raise _error("config_error", "restored Codex root config exceeds its size bound")
+    provisional_state = dict(state)
+    provisional_state["active"] = False
+    provisional_state["activation"] = None
+    provisional_state.pop("active_profile_sha256", None)
+    _encode_state(provisional_state, extra_margin=512)
+    desired: dict[Path, FileSnapshot] = {
+        paths.root_config: FileSnapshot(
+            existed=restored_content is not None,
+            content=restored_content or b"",
+            mode=restored_mode,
+        ),
+    }
+    created_backups: dict[Path, FileSnapshot] = {}
     _require_path_unchanged(paths.config, profile_raw)
     _require_path_unchanged(paths.root_config, raw_root)
     published: dict[Path, FileSnapshot] = {}
@@ -2614,17 +2738,16 @@ def _deactivate_locked(
                 expected=snapshots[paths.root_config],
                 mode=restored_mode,
             )
-            _capture_published(published, paths.root_config, 4 * 1024 * 1024)
+            _track_created_backup(created_backups, root_result, MAX_CONFIG_BYTES)
+            _capture_published(published, paths.root_config, MAX_CONFIG_BYTES)
         else:
             _remove_regular_file(paths.root_config, expected=snapshots[paths.root_config])
-            _capture_published(published, paths.root_config, 4 * 1024 * 1024)
+            _capture_published(published, paths.root_config, MAX_CONFIG_BYTES)
             root_result = "removed: root"
-        state = dict(state)
-        state["active"] = False
-        state["activation"] = None
-        state.pop("active_profile_sha256", None)
+        state = provisional_state
         if restored_content is not None:
             _record_owned_backup(state, root_result)
+        desired[paths.state] = FileSnapshot(existed=True, content=_encode_state(state), mode=0o600)
         _write_state(paths, state, expected=snapshots[paths.state])
         _capture_published(published, paths.state, MAX_STATE_BYTES)
         _check_deadline(deadline)
@@ -2632,15 +2755,9 @@ def _deactivate_locked(
         try:
             _restore_snapshots(
                 snapshots,
-                preserve_backups=backups,
+                created_backups=created_backups,
                 published=published,
-                desired={
-                    paths.root_config: FileSnapshot(
-                        existed=restored_content is not None,
-                        content=restored_content or b"",
-                        mode=restored_mode,
-                    )
-                },
+                desired=desired,
             )
         except ControllerError as rollback_error:
             raise rollback_error from original_error
@@ -2695,6 +2812,8 @@ def uninstall(*, codex_home: str | Path | None = None, deadline: float | None = 
                     assert state is not None
                 if state.get("active") is True:
                     raise _error("config_conflict", "ModelWarden remained active during uninstall; retry the request")
+                if state.get("schema_version") == SCHEMA_VERSION:
+                    _assert_root_has_no_managed_provider(paths)
                 raw_config, _text, _parsed, _block = _profile_state_valid(paths, state)
                 owned_backups = _owned_backup_paths(paths, state)
                 snapshots = {
@@ -3305,6 +3424,18 @@ def _read_hooks_state(paths: Paths) -> dict[str, Any] | None:
         raise _error("state_error", "ModelWarden hooks-mode state is not valid JSON") from exc
     if not isinstance(value, dict) or value.get("schema_version") != HOOKS_SCHEMA_VERSION:
         raise _error("state_error", "ModelWarden hooks-mode state has an unsupported schema")
+    if value.get("mode") not in HOOKS_MODES:
+        raise _error("state_error", "ModelWarden hooks-mode state has an invalid mode")
+    if not isinstance(value.get("fail_open"), bool):
+        raise _error("state_error", "ModelWarden hooks-mode state has an invalid fail_open flag")
+    if _hook_base_url(value.get("base_url")) is None:
+        raise _error("state_error", "ModelWarden hooks-mode state has an invalid base_url")
+    timeout_seconds = value.get("timeout_seconds")
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or timeout_seconds <= 0:
+        raise _error("state_error", "ModelWarden hooks-mode state has an invalid timeout_seconds value")
+    trusted_hooks = value.get("trusted_hooks")
+    if not isinstance(trusted_hooks, list) or not all(isinstance(item, str) for item in trusted_hooks):
+        raise _error("state_error", "ModelWarden hooks-mode state has an invalid trusted_hooks list")
     return value
 
 
@@ -3332,11 +3463,11 @@ def _hooks_disable_locked(paths: Paths) -> dict[str, Any]:
 def hooks_disable(*, codex_home: str | Path | None = None, deadline: float | None = None) -> dict[str, Any]:
     paths = _paths(codex_home)
     _check_deadline(deadline)
-    if not paths.managed.exists():
-        # Nothing of ours exists but the root config may still carry the trust block.
-        _raw, text, _parsed = _read_config(paths, paths.root_config)
-        if _split_hooks_block(text)[1] is None:
-            return {"removed": False, "trust_block_removed": False, "config_backup": None}
+    if not paths.codex_home.exists() or (
+        not paths.managed.exists() and _regular_file(paths.root_config, missing_ok=True) is None
+    ):
+        return {"removed": False, "trust_block_removed": False, "config_backup": None}
+    # R11-41: always acquire the controller lock before deciding whether anything exists to remove.
     _ensure_directory(paths.codex_home)
     _ensure_directory(paths.managed)
     with _locked(paths, deadline=deadline):
@@ -3392,27 +3523,80 @@ def hooks_mode(
         raw, text, _parsed = _read_config(paths, paths.root_config)
         rendered = _render_hooks_config(text, entries)
         _verify_installed_plugin(root, served)
-        backup: str | None = None
-        if rendered != text:
-            snapshot = _snapshot_file(paths.root_config, 4 * 1024 * 1024)
-            _require_path_unchanged(paths.root_config, raw)
-            backup = _backup_from_result(
-                _write_config_path(paths.root_config, rendered.encode("utf-8"), expected=snapshot, mode=snapshot.mode if snapshot.existed else 0o600)
-            )
-        key_written = _store_hooks_key(paths)
-        _atomic_private_write(
-            _hooks_state_path(paths),
-            _hooks_state_document(
-                mode,
-                base,
-                bool(fail_open),
-                [key for key, _ in entries],
-                HOOKS_DEFAULT_TIMEOUT_SECONDS,
-                plugin_version=served["plugin_version"],
-                hooks_digest=_plugin_files_digest(verified),
-            ),
-            0o600,
+        key_value = (os.environ.get("MODELWARDEN_CLIENT_API_KEY") or "").strip()
+        if key_value:
+            _validate_http_bearer(key_value, "MODELWARDEN_CLIENT_API_KEY")
+        key_bytes = (key_value + "\n").encode("ascii") if key_value else b""
+        if key_value and len(key_bytes) > MAX_CREDENTIAL_BYTES:
+            raise _error("credential_error", "MODELWARDEN_CLIENT_API_KEY exceeds its size bound")
+        rendered_bytes = rendered.encode("utf-8")
+        if len(rendered_bytes) > MAX_CONFIG_BYTES:
+            raise _error("config_error", "rendered Codex root config exceeds its size bound")
+        state_bytes = _hooks_state_document(
+            mode,
+            base,
+            bool(fail_open),
+            [key for key, _ in entries],
+            HOOKS_DEFAULT_TIMEOUT_SECONDS,
+            plugin_version=served["plugin_version"],
+            hooks_digest=_plugin_files_digest(verified),
         )
+        if len(state_bytes) > HOOK_MAX_STATE_BYTES:
+            raise _error("state_error", "ModelWarden hooks-mode state exceeds its size bound")
+        key_path = _hooks_key_path(paths)
+        state_path = _hooks_state_path(paths)
+        snapshots = {
+            paths.root_config: _snapshot_file(paths.root_config, MAX_CONFIG_BYTES),
+            key_path: _snapshot_file(key_path, MAX_CREDENTIAL_BYTES),
+            state_path: _snapshot_file(state_path, HOOK_MAX_STATE_BYTES),
+        }
+        desired: dict[Path, FileSnapshot] = {
+            state_path: FileSnapshot(existed=True, content=state_bytes, mode=0o600),
+        }
+        if rendered != text:
+            desired[paths.root_config] = FileSnapshot(
+                existed=True,
+                content=rendered_bytes,
+                mode=snapshots[paths.root_config].mode if snapshots[paths.root_config].existed else 0o600,
+            )
+        if key_value:
+            desired[key_path] = FileSnapshot(existed=True, content=key_bytes, mode=0o600)
+        created_backups: dict[Path, FileSnapshot] = {}
+        published: dict[Path, FileSnapshot] = {}
+        backup: str | None = None
+        try:
+            if rendered != text:
+                _require_path_unchanged(paths.root_config, raw)
+                root_result = _write_config_path(
+                    paths.root_config,
+                    rendered_bytes,
+                    expected=snapshots[paths.root_config],
+                    mode=snapshots[paths.root_config].mode if snapshots[paths.root_config].existed else 0o600,
+                )
+                _track_created_backup(created_backups, root_result, MAX_CONFIG_BYTES)
+                _capture_published(published, paths.root_config, MAX_CONFIG_BYTES)
+                backup = _backup_from_result(root_result)
+            if key_value:
+                _atomic_private_write(key_path, key_bytes, 0o600, expected=snapshots[key_path])
+                _capture_published(published, key_path, MAX_CREDENTIAL_BYTES)
+                key_written = True
+            else:
+                key_written = snapshots[key_path].existed
+            _atomic_private_write(state_path, state_bytes, 0o600, expected=snapshots[state_path])
+            _capture_published(published, state_path, HOOK_MAX_STATE_BYTES)
+        except (ControllerError, OSError) as original_error:
+            try:
+                _restore_snapshots(
+                    snapshots,
+                    created_backups=created_backups,
+                    published=published,
+                    desired=desired,
+                )
+            except ControllerError as rollback_error:
+                raise rollback_error from original_error
+            if isinstance(original_error, ControllerError):
+                raise
+            raise _error("filesystem_error", "ModelWarden hooks-mode enable failed") from original_error
     return {
         "ok": True,
         "action": "hooks_mode",
@@ -3572,10 +3756,13 @@ def _plugin_files(root: Path) -> dict[str, str]:
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         for name in list(dirnames):
-            if name == "__pycache__":
+            candidate = here / name
+            # R11-43: lstat before any exclusion so a symlink named __pycache__ is rejected.
+            info = os.lstat(candidate)
+            if stat.S_ISLNK(info.st_mode):
+                raise _error("hooks_unverified", f"the installed plugin has a link: {candidate.relative_to(root).as_posix()}")
+            if name == "__pycache__" and stat.S_ISDIR(info.st_mode):
                 dirnames.remove(name)
-            elif os.path.islink(here / name):
-                raise _error("hooks_unverified", f"the installed plugin has a link: {(here / name).relative_to(root).as_posix()}")
         dirnames.sort()
         for name in sorted(filenames):
             path = here / name
@@ -3810,18 +3997,37 @@ def _hook_base_url(value: Any) -> str | None:
 
 
 def _hook_trust_kind(home: Path) -> str | None:
-    """How Codex trusts the plugin hooks, from the managed block enable wrote: "content" (Codex >= 0.166,
-    a changed file untrusts the hooks), "legacy" (one hash: changed files stay trusted), or None."""
+    """How Codex trusts the plugin hooks, from the managed block enable wrote or hand-granted entries:
+    "content" (Codex >= 0.166, a changed file untrusts the hooks), "legacy" (one hash: changed files
+    stay trusted), or None."""
     try:
-        raw = _read_bounded(home / "config.toml", 4 * 1024 * 1024, missing_ok=True)
-        _rest, block = _split_hooks_block(raw.decode("utf-8")) if raw is not None else ("", None)
+        raw = _read_bounded(home / "config.toml", MAX_CONFIG_BYTES, missing_ok=True)
+        raw_text = raw.decode("utf-8") if raw is not None else ""
+        _rest, block = _split_hooks_block(raw_text) if raw is not None else ("", None)
     except (ControllerError, OSError, UnicodeDecodeError):
         return None
-    if block is None:
+    if block is not None:
+        if "trusted_content_hash" in block:
+            return "content"
+        return "legacy" if "trusted_hash" in block else None
+    if not raw_text:
         return None
-    if "trusted_content_hash" in block:
+    try:
+        trusted = _trusted_hooks(_parse_config(raw_text))
+    except ControllerError:
+        return None
+    mw_entries = [
+        entry
+        for key, entry in trusted.items()
+        if isinstance(entry, dict) and key.startswith(f"{HOOKS_PLUGIN_ID}:")
+    ]
+    if not mw_entries:
+        return None
+    if any(isinstance(entry.get("trusted_content_hash"), str) and entry.get("trusted_content_hash") for entry in mw_entries):
         return "content"
-    return "legacy" if "trusted_hash" in block else None
+    if any(isinstance(entry.get("trusted_hash"), str) and entry.get("trusted_hash") for entry in mw_entries):
+        return "legacy"
+    return None
 
 
 def hook_watch_facts(plugin_root: Path, home: Path | None) -> dict[str, Any]:
@@ -3836,6 +4042,8 @@ def hook_watch_facts(plugin_root: Path, home: Path | None) -> dict[str, Any]:
         "base_url": None,
         "recorded_digest": None,
         "recorded_version": None,
+        "timeout_seconds": None,
+        "trusted_hooks": None,
         "trust_kind": None,
     }
     try:
@@ -3860,6 +4068,18 @@ def hook_watch_facts(plugin_root: Path, home: Path | None) -> dict[str, Any]:
         facts["state"] = "invalid"
         return facts
     digest = value.get("hooks_digest")
+    raw_timeout = value.get("timeout_seconds")
+    timeout_seconds = (
+        raw_timeout
+        if not isinstance(raw_timeout, bool) and isinstance(raw_timeout, int) and raw_timeout > 0
+        else None
+    )
+    raw_trusted = value.get("trusted_hooks")
+    trusted_hooks = (
+        sorted(raw_trusted)
+        if isinstance(raw_trusted, list) and all(isinstance(item, str) for item in raw_trusted)
+        else None
+    )
     facts.update(
         state="ok",
         mode=value["mode"],
@@ -3867,6 +4087,8 @@ def hook_watch_facts(plugin_root: Path, home: Path | None) -> dict[str, Any]:
         base_url=_hook_base_url(value.get("base_url")),
         recorded_digest=digest if isinstance(digest, str) and SHA256_HEX_RE.match(digest) else None,
         recorded_version=_shown_version(value.get("plugin_version")),
+        timeout_seconds=timeout_seconds,
+        trusted_hooks=trusted_hooks,
         trust_kind=_hook_trust_kind(home),
     )
     return facts
@@ -3914,6 +4136,11 @@ def hook_watch_start(facts: Mapping[str, Any], served: Mapping[str, Any] | None)
                 f"the proxy serves plugin {served.get('plugin_version')} but {facts.get('version') or 'another version'} is installed",
             )
         return amber("package_differs", "the installed plugin differs from the package the proxy serves now")
+    if facts.get("trust_kind") not in ("content", "legacy"):
+        return amber(
+            "trust_unknown",
+            "Codex's hook trust entry in config.toml could not be confirmed",
+        )
     return "current", None
 
 
@@ -3942,6 +4169,17 @@ def hook_watch_change(start: Mapping[str, Any], now: Mapping[str, Any]) -> tuple
         return "inactive", None
     if now.get("fail_open") and not start.get("fail_open"):
         return "fail_open", HookLine(HOOK_LINE_FAIL_OPEN, "fail_open_on")
+    for field, reason in (
+        ("base_url", "the hooks-mode proxy address changed during this session"),
+        ("mode", "the hooks-mode setting changed during this session"),
+        ("recorded_digest", "the recorded hooks digest changed during this session"),
+        ("recorded_version", "the recorded plugin version changed during this session"),
+        ("trust_kind", "the Codex hook trust format changed during this session"),
+        ("timeout_seconds", "the hooks-mode timeout changed during this session"),
+        ("trusted_hooks", "the trusted hook list changed during this session"),
+    ):
+        if now.get(field) != start.get(field):
+            return "off", HookLine(HOOK_LINE_OFF.format(reason=reason), "state_changed")
     return None
 
 
@@ -4082,7 +4320,7 @@ def _hooks_status(paths: Paths, *, codex_bin: str | None, timeout: float) -> dic
     # grants all trust fields those current hashes require. Managed block
     # presence alone is not evidence of enforcement; hand-granted trust counts
     # as config trust when it is current.
-    if not stale:
+    if not stale and state.get("mode") in ("hooks", "both"):
         result["hooks_enabled"] = True
         if block is None:
             result["trust_source"] = "config"

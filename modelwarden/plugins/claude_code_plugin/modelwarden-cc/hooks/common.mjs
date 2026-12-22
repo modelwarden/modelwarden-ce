@@ -123,6 +123,86 @@ const ENDPOINT_HEALTH_MAX_BYTES = 16 * 1024;
 const CA_CERT_MAX_BYTES = 256 * 1024;
 const MAX_SMALL_FILE_BYTES = 64 * 1024;
 const MAX_HELPER_OUTPUT_BYTES = 16 * 1024;
+export const MAX_STDIN_BYTES = 16 * 1024 * 1024;
+const STDIN_CHUNK_BYTES = 64 * 1024;
+
+function readVerifiedRegularFile(fd, before, maxBytes) {
+  if (!before.isFile() || before.size > BigInt(maxBytes)) {
+    throw new Error("invalid or oversized file");
+  }
+  const expectedSize = Number(before.size);
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const remaining = maxBytes + 1 - total;
+    const chunk = Buffer.alloc(Math.min(STDIN_CHUNK_BYTES, Math.max(remaining, 1)));
+    let n = 0;
+    try {
+      n = readSync(fd, chunk, 0, chunk.length, total);
+    } catch (error) {
+      if (error?.code === "EINTR") continue;
+      throw error;
+    }
+    if (n === 0) break;
+    chunks.push(n === chunk.length ? chunk : chunk.subarray(0, n));
+    total += n;
+    if (total > maxBytes) {
+      throw new Error("file exceeded byte limit");
+    }
+  }
+  const after = fstatSync(fd, { bigint: true });
+  if (
+    total !== expectedSize
+    || !after.isFile()
+    || after.dev !== before.dev
+    || after.ino !== before.ino
+    || after.size !== before.size
+    || after.mtimeNs !== before.mtimeNs
+    || after.ctimeNs !== before.ctimeNs
+    || after.uid !== before.uid
+    || after.mode !== before.mode
+  ) {
+    throw new Error("file changed during read");
+  }
+  return total === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
+}
+
+/**
+ * Read UTF-8 hook input from `fd` (stdin) with a strict byte ceiling before
+ * JSON parsing. Throws an Error with code `STDIN_TOO_LARGE` on overflow.
+ */
+export function readBoundedStdin(maxBytes = MAX_STDIN_BYTES, fd = 0) {
+  const chunks = [];
+  let total = 0;
+  let retries = 0;
+  const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+  while (true) {
+    const remaining = maxBytes + 1 - total;
+    const chunk = Buffer.alloc(Math.min(STDIN_CHUNK_BYTES, Math.max(remaining, 1)));
+    let n;
+    try {
+      n = readSync(fd, chunk, 0, chunk.length, null);
+      retries = 0;
+    } catch (error) {
+      if (error?.code === "EINTR") continue;
+      if (error?.code === "EAGAIN" && retries < 200) {
+        retries += 1;
+        Atomics.wait(waitBuf, 0, 0, 5);
+        continue;
+      }
+      throw error;
+    }
+    if (n === 0) break;
+    total += n;
+    if (total > maxBytes) {
+      const overflow = new Error(`hook input exceeds ${maxBytes} bytes`);
+      overflow.code = "STDIN_TOO_LARGE";
+      throw overflow;
+    }
+    chunks.push(n === chunk.length ? chunk : chunk.subarray(0, n));
+  }
+  return total === 0 ? "" : Buffer.concat(chunks, total).toString("utf8");
+}
 
 const TRUE_VALUES = new Set(["1", "true", "yes", "on"]);
 const FALSE_VALUES = new Set(["0", "false", "no", "off"]);
@@ -1313,12 +1393,37 @@ export function readDiscovery(env, { platform = process.platform, isAlive = proc
 }
 
 /** The listener address packaged in defaults.json, if any. */
-export function packagedDefaultBaseUrl(hooksDir = HOOKS_DIR) {
+export function packagedDefaultBaseUrl(hooksDir = HOOKS_DIR, { platform = process.platform, onError } = {}) {
+  let fd;
   try {
-    const value = JSON.parse(readFileSync(path.join(hooksDir, "defaults.json"), "utf8"))?.proxy_url;
+    const openFlags = fsConstants.O_RDONLY
+      | (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0);
+    fd = openSync(path.join(hooksDir, "defaults.json"), openFlags);
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile() || before.size > BigInt(MAX_SMALL_FILE_BYTES)) {
+      throw new Error("packaged defaults.json is not a bounded regular file");
+    }
+    if (platform !== "win32" && typeof process.getuid === "function") {
+      const uid = BigInt(process.getuid());
+      if (before.uid !== uid && before.uid !== 0n) {
+        throw new Error("packaged defaults.json is owned by another user");
+      }
+      if ((before.mode & 0o022n) !== 0n) {
+        throw new Error("packaged defaults.json is writable by other users");
+      }
+    }
+    const raw = readVerifiedRegularFile(fd, before, MAX_SMALL_FILE_BYTES);
+    const parsed = JSON.parse(raw.toString("utf8"));
+    if (!isPlainObject(parsed)) return "";
+    const value = parsed.proxy_url;
     return typeof value === "string" && isHttpUrl(value) ? value : "";
-  } catch {
+  } catch (error) {
+    if (typeof onError === "function") onError(error);
     return "";
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
   }
 }
 
@@ -3756,14 +3861,13 @@ export function readOutputRedactionState(sessionId, env = process.env, platform 
     return { state: "error", policy: undefined };
   }
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > OUTPUT_REDACTION_FILE_MAX_BYTES) return { state: "error", policy: undefined };
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile() || before.size > BigInt(OUTPUT_REDACTION_FILE_MAX_BYTES)) return { state: "error", policy: undefined };
     if (platform !== "win32" && typeof process.getuid === "function") {
-      if (stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o600) return { state: "error", policy: undefined };
+      if (before.uid !== BigInt(process.getuid()) || (before.mode & 0o777n) !== 0o600n) return { state: "error", policy: undefined };
     }
-    const buffer = Buffer.alloc(Math.max(stat.size, 1));
-    const length = readSync(fd, buffer, 0, buffer.length, 0);
-    const parsed = normalizeOutputRedaction(JSON.parse(buffer.subarray(0, length).toString("utf8")));
+    const raw = readVerifiedRegularFile(fd, before, OUTPUT_REDACTION_FILE_MAX_BYTES);
+    const parsed = normalizeOutputRedaction(JSON.parse(raw.toString("utf8")));
     if (!parsed) return { state: "error", policy: undefined };
     return { state: "present", policy: parsed };
   } catch {
@@ -3780,19 +3884,18 @@ export function readOutputRedaction(sessionId, env = process.env, platform = pro
 function readOutputRedactionAt(file, platform) {
   let fd;
   try {
-    fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+    fd = openSync(file, fsConstants.O_RDONLY | (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0));
   } catch {
     return undefined;
   }
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > OUTPUT_REDACTION_FILE_MAX_BYTES) return undefined;
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile() || before.size > BigInt(OUTPUT_REDACTION_FILE_MAX_BYTES)) return undefined;
     if (platform !== "win32" && typeof process.getuid === "function") {
-      if (stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o600) return undefined;
+      if (before.uid !== BigInt(process.getuid()) || (before.mode & 0o777n) !== 0o600n) return undefined;
     }
-    const buffer = Buffer.alloc(Math.max(stat.size, 1));
-    const length = readSync(fd, buffer, 0, buffer.length, 0);
-    return normalizeOutputRedaction(JSON.parse(buffer.subarray(0, length).toString("utf8")));
+    const raw = readVerifiedRegularFile(fd, before, OUTPUT_REDACTION_FILE_MAX_BYTES);
+    return normalizeOutputRedaction(JSON.parse(raw.toString("utf8")));
   } catch {
     return undefined;
   } finally {

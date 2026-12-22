@@ -7,6 +7,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
@@ -83,6 +84,39 @@ struct Manifest {
     kind: LogDrainKind,
     active: bool,
     valid: bool,
+    destination_digest: Option<[u8; 32]>,
+}
+
+fn canonical_destination_digest(drain: &LogDrainConfig) -> Option<[u8; 32]> {
+    if drain.credential_refs.endpoint.is_some() || drain.endpoint.is_empty() {
+        return None;
+    }
+    let trimmed = drain.endpoint.trim();
+    let mut hasher = Sha256::new();
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
+        hasher.update(b"url\0");
+        hasher.update(url.scheme().to_ascii_lowercase().as_bytes());
+        hasher.update([0]);
+        if !url.username().is_empty() || url.password().is_some() {
+            hasher.update(url.username().as_bytes());
+            hasher.update([b':']);
+            hasher.update(url.password().unwrap_or("").as_bytes());
+        }
+        hasher.update([0]);
+        hasher.update(url.host_str().unwrap_or("").to_ascii_lowercase().as_bytes());
+        hasher.update([0]);
+        if let Some(port) = url.port_or_known_default() {
+            hasher.update(port.to_be_bytes());
+        }
+        hasher.update([0]);
+        hasher.update(url.path().as_bytes());
+        hasher.update([0]);
+        hasher.update(url.query().unwrap_or("").as_bytes());
+    } else {
+        hasher.update(b"raw\0");
+        hasher.update(trimmed.as_bytes());
+    }
+    Some(hasher.finalize().into())
 }
 
 struct PreparedDrain {
@@ -131,6 +165,7 @@ impl PreparedLogDrainCredentials {
             kind: drain.kind.clone(),
             active: drain.enabled && drain.kind == LogDrainKind::Http,
             valid: drain.validate_credential_references().is_ok(),
+            destination_digest: canonical_destination_digest(drain),
         }
     }
 
@@ -256,7 +291,10 @@ impl PreparedLogDrainCredentials {
                     old.clone()
                 } else {
                     let old = previous.drains.get(&drain.name).filter(|old| {
-                        old.manifest.kind == manifest.kind && old.manifest.active && manifest.active
+                        old.manifest.kind == manifest.kind
+                            && old.manifest.active
+                            && manifest.active
+                            && old.manifest.destination_digest == manifest.destination_digest
                     });
                     let retained =
                         old.and_then(|old| old.values.as_ref().ok().and_then(Option::as_ref));
@@ -425,4 +463,83 @@ fn prepare_drain(
         Ok(Some(values))
     })();
     PreparedDrain { manifest, values }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sensitive_file::{private_test_tempdir, write_sensitive_file_sync};
+
+    fn http_drain(name: &str, endpoint: &str, header_ref: SecretReference) -> LogDrainConfig {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "kind": "http",
+            "endpoint": endpoint,
+            "credential_refs": {
+                "headers": {
+                    "Authorization": header_ref
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn literal_destination_change_invalidates_manifest_and_forces_readmission() {
+        let dir = private_test_tempdir().unwrap();
+        let secret_path = dir.path().join("auth-token");
+        write_sensitive_file_sync(&secret_path, b"Bearer token-a").unwrap();
+        let header_ref = SecretReference::File {
+            path: secret_path.clone(),
+        };
+
+        let mut cfg_a = ModelWardenConfig::default_valid();
+        cfg_a.logging.drains = vec![http_drain(
+            "d",
+            "https://logs-a.invalid/ingest",
+            header_ref.clone(),
+        )];
+        let prepared_a = Arc::new(PreparedLogDrainCredentials::prepare_sync(&cfg_a));
+        assert!(prepared_a.drain_ready(&cfg_a.logging.drains[0]).is_ok());
+
+        // Case/default-port normalization preserves the manifest.
+        let mut cfg_norm = cfg_a.clone();
+        cfg_norm.logging.drains[0].endpoint = "https://LOGS-A.INVALID:443/ingest".into();
+        let retained_norm = PreparedLogDrainCredentials::retain_for(&cfg_norm, prepared_a.clone());
+        assert!(Arc::ptr_eq(&prepared_a, &retained_norm));
+
+        // Changing literal destination A -> B drops admission in retain_for,
+        // resolve_http, source_for_drain, and refuses stale reuse in prepare_update.
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.logging.drains[0].endpoint = "https://logs-b.invalid/ingest".into();
+        let retained_b = PreparedLogDrainCredentials::retain_for(&cfg_b, prepared_a.clone());
+        assert!(!Arc::ptr_eq(&prepared_a, &retained_b));
+        assert!(prepared_a.resolve_http(&cfg_b.logging.drains[0]).is_err());
+        assert!(
+            prepared_a
+                .source_for_drain(&cfg_b.logging.drains[0], &header_ref)
+                .is_err()
+        );
+
+        // Removing the external source proves prepare_update does not reuse A's cached value.
+        std::fs::remove_file(&secret_path).unwrap();
+        assert!(
+            PreparedLogDrainCredentials::prepare_update(&cfg_b, prepared_a.clone())
+                .await
+                .is_err()
+        );
+
+        // Supplying a fresh secret for B succeeds with re-admitted bytes.
+        write_sensitive_file_sync(&secret_path, b"Bearer token-b").unwrap();
+        let prepared_b = PreparedLogDrainCredentials::prepare_update(&cfg_b, prepared_a)
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared_b
+                .source_for_drain(&cfg_b.logging.drains[0], &header_ref)
+                .unwrap()
+                .expose(),
+            "Bearer token-b"
+        );
+    }
 }

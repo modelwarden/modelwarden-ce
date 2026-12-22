@@ -880,7 +880,10 @@ def _write_atomic_locked(
     expected: DestinationSnapshot | None = None,
     expected_exists: bool | None = None,
     mode: int | None = None,
+    max_bytes: int | None = None,
 ) -> str:
+    if max_bytes is not None and len(rendered) > max_bytes:
+        raise _fail("catalog output exceeds its size bound")
     snapshot = _destination_snapshot(path)
     _assert_expected_destination(path, snapshot, expected, expected_exists)
     existing = None if snapshot is None else snapshot[5]
@@ -894,6 +897,7 @@ def _write_atomic_locked(
 
     temporary: Path | None = None
     backup: Path | None = None
+    replaced = False
     try:
         temporary = _write_temporary(path, rendered, output_mode)
         _assert_destination_unchanged(path, snapshot)
@@ -908,10 +912,12 @@ def _write_atomic_locked(
                 os.link(temporary, path, follow_symlinks=False)
             except FileExistsError:
                 raise _fail("catalog output changed during refresh") from None
+            replaced = True
             temporary.unlink()
             temporary = None
         else:
             os.replace(temporary, path)
+            replaced = True
             temporary = None
     except CatalogError:
         raise
@@ -921,6 +927,11 @@ def _write_atomic_locked(
         if temporary is not None:
             try:
                 temporary.unlink()
+            except OSError:
+                pass
+        if backup is not None and not replaced:
+            try:
+                backup.unlink()
             except OSError:
                 pass
 
@@ -937,7 +948,10 @@ def _write_atomic(
     expected_exists: bool | None = None,
     mode: int | None = None,
     directory_lock: bool = True,
+    max_bytes: int | None = None,
 ) -> str:
+    if max_bytes is not None and len(rendered) > max_bytes:
+        raise _fail("catalog output exceeds its size bound")
     if not path.is_absolute():
         path = path.absolute()
     if path.is_symlink():
@@ -953,6 +967,7 @@ def _write_atomic(
             expected=expected,
             expected_exists=expected_exists,
             mode=mode,
+            max_bytes=max_bytes,
         )
     lock = _acquire_directory_lock(path.parent)
     try:
@@ -962,6 +977,7 @@ def _write_atomic(
             expected=expected,
             expected_exists=expected_exists,
             mode=mode,
+            max_bytes=max_bytes,
         )
     finally:
         try:

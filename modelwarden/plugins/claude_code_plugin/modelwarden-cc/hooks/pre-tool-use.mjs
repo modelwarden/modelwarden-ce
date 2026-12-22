@@ -62,7 +62,6 @@
 //    timeout or reset after connecting never consults it, and fail_open is
 //    applied first.
 
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import {
   CONTEXT_LATEST_REQUESTS_MARK,
@@ -70,6 +69,7 @@ import {
   PLUGIN_VERSION,
   allowOfflineNote,
   askHoldNotice,
+  readBoundedStdin,
   askMarkerName,
   boundedReason,
   correlationHeaders,
@@ -228,9 +228,14 @@ async function main() {
   armBelt(preToolUseWaitMs(undefined, undefined) + BELT_GRACE_MS);
   let input;
   try {
-    input = JSON.parse(readFileSync(0, "utf8"));
-  } catch {
-    fail(safeResolveSettings(process.env), "the hook input was not valid JSON");
+    input = JSON.parse(readBoundedStdin());
+  } catch (error) {
+    fail(
+      safeResolveSettings(process.env),
+      error?.code === "STDIN_TOO_LARGE"
+        ? "the hook input exceeded the byte limit"
+        : "the hook input was not valid JSON",
+    );
     return;
   }
   if (

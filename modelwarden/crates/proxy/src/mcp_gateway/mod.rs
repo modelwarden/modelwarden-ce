@@ -641,6 +641,7 @@ pub struct McpSession {
     scanned_tools_list_generation: u64,
     client_pagination: Option<ClientPaginationState>,
     active_child_ids: Arc<std::sync::Mutex<HashMap<Value, Value>>>,
+    cancelled_requests: Arc<std::sync::Mutex<CancelledRequestState>>,
     kill_switch: Arc<mw_core::kill_switch::KillSwitchState>,
     session_id: String,
     call_counter: usize,
@@ -839,6 +840,7 @@ impl McpSession {
             scanned_tools_list_generation: 0,
             client_pagination: None,
             active_child_ids: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cancelled_requests: Arc::new(std::sync::Mutex::new(CancelledRequestState::default())),
             kill_switch,
             session_id: uuid::Uuid::new_v4().to_string(),
             call_counter: 0,
@@ -2410,6 +2412,19 @@ impl McpSession {
         method: &str,
         params: Value,
     ) -> Result<Value, ChildRequestError> {
+        // R18-L-1: re-check cancellation tombstone right before forwarding to
+        // catch cancellations arriving while safety evaluation was running.
+        if let Some(cid) = client_id
+            && self
+                .cancelled_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(cid)
+        {
+            return Err(ChildRequestError::Transport(
+                "MCP request cancelled by client before child dispatch".into(),
+            ));
+        }
         let child_id = self.next_child_id();
         let _guard = client_id.map(|cid| {
             self.active_child_ids
@@ -3384,6 +3399,8 @@ impl McpSession {
                         &self.kill_switch,
                         &self.child,
                         &self.active_child_ids,
+                        &self.cancelled_requests,
+                        None,
                         &method,
                         params,
                     )
@@ -3393,6 +3410,15 @@ impl McpSession {
                     }
                 }
                 FramedLine::Request { id, method, params } => {
+                    if self
+                        .cancelled_requests
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take(&id)
+                    {
+                        tracing::debug!(?id, %method, "skipping queued MCP request cancelled by client");
+                        continue;
+                    }
                     let response = self.handle_request(id, &method, &params).await;
                     responses.push(response);
                 }
@@ -3426,6 +3452,7 @@ impl McpSession {
         let kill_switch = self.kill_switch.clone();
         let child = self.child.clone();
         let active_child_ids = self.active_child_ids.clone();
+        let cancelled_requests = self.cancelled_requests.clone();
         let mut child_notifs_rx = self.child.take_notifications_rx();
 
         let mut buf_reader = BufReader::new(reader);
@@ -3485,6 +3512,7 @@ impl McpSession {
                                 &kill_switch,
                                 &child,
                                 &active_child_ids,
+                                &cancelled_requests,
                                 writer,
                                 &mut pending_queue,
                                 &mut pending_failures,
@@ -3567,6 +3595,7 @@ impl McpSession {
                         &kill_switch,
                         &child,
                         &active_child_ids,
+                        &cancelled_requests,
                         writer,
                         &mut pending_queue,
                         &mut pending_failures,
@@ -3678,6 +3707,60 @@ fn format_batch_response(is_batch: bool, responses: Vec<Value>) -> Option<Value>
     }
 }
 
+/// Bounded FIFO set of cancelled client request IDs (`R18-L-1`) so a
+/// `notifications/cancelled` arriving for a queued or pre-dispatch request
+/// prevents execution when the preceding request finishes.
+const MAX_CANCELLED_REQUEST_TOMBSTONES: usize = 256;
+
+#[derive(Debug, Default)]
+struct CancelledRequestState {
+    ids: std::collections::HashSet<Value>,
+    order: VecDeque<Value>,
+}
+
+impl CancelledRequestState {
+    fn insert(&mut self, id: Value) {
+        if self.ids.insert(id.clone()) {
+            self.order.push_back(id);
+            while self.order.len() > MAX_CANCELLED_REQUEST_TOMBSTONES {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.ids.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, id: &Value) -> bool {
+        if self.ids.remove(id) {
+            self.order.retain(|existing| existing != id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn remove_queued_request_by_id(
+    pending_queue: &mut VecDeque<(FramedBatch, usize)>,
+    req_id: &Value,
+) -> usize {
+    let mut removed = 0usize;
+    let mut retained = VecDeque::with_capacity(pending_queue.len());
+    while let Some((mut batch, bytes)) = pending_queue.pop_front() {
+        let before = batch.entries.len();
+        batch.entries.retain(|entry| match entry {
+            FramedLine::Request { id, .. } => id != req_id,
+            _ => true,
+        });
+        removed += before.saturating_sub(batch.entries.len());
+        if !batch.entries.is_empty() {
+            retained.push_back((batch, bytes));
+        }
+    }
+    *pending_queue = retained;
+    removed
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_client_notification(
     gating: bool,
@@ -3685,6 +3768,8 @@ async fn forward_client_notification(
     kill_switch: &mw_core::kill_switch::KillSwitchState,
     child: &McpUpstream,
     active_child_ids: &std::sync::Mutex<HashMap<Value, Value>>,
+    cancelled_requests: &std::sync::Mutex<CancelledRequestState>,
+    pending_queue: Option<&mut VecDeque<(FramedBatch, usize)>>,
     method: &str,
     mut params: Value,
 ) -> Option<FailureKind> {
@@ -3719,11 +3804,21 @@ async fn forward_client_notification(
             .get(&req_id)
             .cloned();
         let Some(mapped_child_id) = mapped_child_id else {
-            // M-4: never forward unmapped cancellation ids verbatim, which
-            // would let a client guess-cancel gateway-internal requests.
+            // R18-L-1: remove any matching queued request and record a bounded
+            // cancellation tombstone so it never executes after a preceding
+            // slow request finishes. Still never forward unmapped ids verbatim
+            // (M-4).
+            let removed = pending_queue
+                .map(|queue| remove_queued_request_by_id(queue, &req_id))
+                .unwrap_or(0);
+            cancelled_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(req_id.clone());
             tracing::debug!(
                 ?req_id,
-                "MCP notifications/cancelled dropped: requestId does not match an active client request"
+                removed_from_queue = removed,
+                "MCP notifications/cancelled recorded tombstone for inactive client request"
             );
             return None;
         };
@@ -3747,6 +3842,7 @@ async fn handle_client_read_result(
     kill_switch: &mw_core::kill_switch::KillSwitchState,
     child: &McpUpstream,
     active_child_ids: &std::sync::Mutex<HashMap<Value, Value>>,
+    cancelled_requests: &std::sync::Mutex<CancelledRequestState>,
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     pending_queue: &mut VecDeque<(FramedBatch, usize)>,
     pending_failures: &mut Vec<FailureKind>,
@@ -3838,6 +3934,8 @@ async fn handle_client_read_result(
                         kill_switch,
                         child,
                         active_child_ids,
+                        cancelled_requests,
+                        Some(pending_queue),
                         &method,
                         params,
                     )
@@ -4432,5 +4530,36 @@ mod tests {
         assert!(denied_tool("srv", "dangerous\u{200B}_exec", &deny).is_some());
         assert!(denied_tool("srv", " secret_read ", &deny).is_some());
         assert!(denied_tool("srv", "safe_read", &deny).is_none());
+    }
+
+    #[test]
+    fn r18_l1_queued_request_cancellation_removes_entry_and_records_bounded_tombstone() {
+        let mut queue = VecDeque::new();
+        queue.push_back((
+            FramedBatch {
+                is_batch: false,
+                entries: vec![FramedLine::Request {
+                    id: json!(42),
+                    method: "tools/call".into(),
+                    params: json!({}),
+                }],
+            },
+            16,
+        ));
+        let mut cancelled = CancelledRequestState::default();
+        assert_eq!(remove_queued_request_by_id(&mut queue, &json!(42)), 1);
+        assert!(queue.is_empty());
+
+        cancelled.insert(json!(42));
+        assert!(cancelled.take(&json!(42)));
+        assert!(!cancelled.take(&json!(42)));
+
+        // Bound enforced: oldest tombstones evict past MAX_CANCELLED_REQUEST_TOMBSTONES.
+        for i in 0..(MAX_CANCELLED_REQUEST_TOMBSTONES + 10) {
+            cancelled.insert(json!(i));
+        }
+        assert_eq!(cancelled.ids.len(), MAX_CANCELLED_REQUEST_TOMBSTONES);
+        assert!(!cancelled.take(&json!(0)));
+        assert!(cancelled.take(&json!(MAX_CANCELLED_REQUEST_TOMBSTONES + 9)));
     }
 }

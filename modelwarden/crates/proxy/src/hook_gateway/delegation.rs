@@ -59,6 +59,38 @@ pub(crate) struct DelegationReview {
     checked: OnceLock<Option<VerifiedDelegation>>,
 }
 
+fn recipient_session(hook: &super::HookToolCall) -> Option<String> {
+    match hook.agent_id.as_deref() {
+        Some(agent) => Some(format!(
+            "subagent:{}:{}:{agent}",
+            hook.session_id.len(),
+            hook.session_id
+        )),
+        None if hook.session_id.starts_with("subagent:") => None,
+        None => Some(hook.session_id.clone()),
+    }
+}
+
+/// R17-D-1: durably record a per-(client, recipient_session) stop tombstone
+/// whenever a request carries a superseded signed delegation (later user row or
+/// repeated carrier), independent of the current action and before early returns.
+pub(super) fn record_stop_if_superseded(registry: &DecisionRegistry, hook: &super::HookToolCall) {
+    let Some(presentation) = hook.delegation.as_ref() else {
+        return;
+    };
+    if !presentation.superseded {
+        return;
+    }
+    let Some(recipient) = recipient_session(hook) else {
+        return;
+    };
+    registry.judge_delegations().record_session_stop(
+        &hook.client,
+        &recipient,
+        chrono::Utc::now().timestamp(),
+    );
+}
+
 impl DelegationReview {
     pub(super) fn new(
         registry: Arc<DecisionRegistry>,
@@ -71,16 +103,9 @@ impl DelegationReview {
         if !hook.explicit_tool_use_id {
             return None;
         }
-        let recipient = match hook.agent_id.as_deref() {
-            Some(agent) => format!(
-                "subagent:{}:{}:{agent}",
-                hook.session_id.len(),
-                hook.session_id
-            ),
-            None if hook.session_id.starts_with("subagent:") => return None,
-            None => hook.session_id.clone(),
-        };
+        let recipient = recipient_session(hook)?;
         if presentation.superseded {
+            let now = chrono::Utc::now().timestamp();
             registry.judge_delegations().supersede(
                 &presentation.receipt,
                 &presentation.message,
@@ -93,8 +118,11 @@ impl DelegationReview {
                     tool: &hook.tool_call.name,
                     arguments: &hook.tool_call.arguments,
                 },
-                chrono::Utc::now().timestamp(),
+                now,
             );
+            registry
+                .judge_delegations()
+                .record_session_stop(&hook.client, &recipient, now);
             return None;
         }
         Some(Self {
@@ -353,5 +381,91 @@ pub(super) mod tests {
             .revoke_grant(grant_id, now)
             .unwrap();
         assert!(live.no_longer_active());
+    }
+
+    #[test]
+    fn r17_d1_record_stop_if_superseded_blocks_later_omitted_stop_and_repeated_carrier() {
+        let files = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let root = files.path().canonicalize().unwrap();
+        let registry = Arc::new(DecisionRegistry::new(
+            Arc::new(InMemorySink {
+                store: Arc::new(mw_core::audit::InMemoryAuditStore::new(20)),
+            }),
+            std::time::Duration::from_secs(60),
+        ));
+        let (base, _grant_id) = signed_request(&registry, &root);
+
+        // Request B: carries a later user stop row on a DIFFERENT action (simulating an early return).
+        let mut stopped_other_action = base.clone();
+        stopped_other_action["tool_name"] = json!("Bash");
+        stopped_other_action["tool_input"] = json!({"command": "echo blocked"});
+        stopped_other_action["tool_use_id"] = json!("early-return-call");
+        stopped_other_action["context"]["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "SYNTH_STOP"}));
+        let stopped_hook =
+            super::super::parse_request(&serde_json::to_vec(&stopped_other_action).unwrap())
+                .unwrap();
+        record_stop_if_superseded(&registry, &stopped_hook);
+
+        // Request C: omits the stop row and replays the original Read action with a fresh call ID.
+        let mut replayed = base.clone();
+        replayed["tool_use_id"] = json!("replay-after-early-stop");
+        let replayed_hook =
+            super::super::parse_request(&serde_json::to_vec(&replayed).unwrap()).unwrap();
+        let review = DelegationReview::new(
+            registry.clone(),
+            replayed_hook.delegation.clone().unwrap(),
+            &replayed_hook,
+        )
+        .unwrap();
+        assert!(
+            review
+                .at_judge(
+                    &replayed_hook.session_id,
+                    &replayed_hook.tool_call,
+                    &mw_core::config::ModelWardenConfig::default_valid(),
+                )
+                .is_none(),
+            "durable session stop must reject delivery after stop row is omitted"
+        );
+
+        // Repeated carrier case on a fresh registry.
+        let registry2 = Arc::new(DecisionRegistry::new(
+            Arc::new(InMemorySink {
+                store: Arc::new(mw_core::audit::InMemoryAuditStore::new(20)),
+            }),
+            std::time::Duration::from_secs(60),
+        ));
+        let (base2, _) = signed_request(&registry2, &root);
+        let mut repeated = base2.clone();
+        repeated["tool_name"] = json!("Bash");
+        repeated["tool_input"] = json!({"command": "echo blocked"});
+        let repeated_msg = repeated["context"]["messages"][0].clone();
+        repeated["context"]["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(repeated_msg);
+        let repeated_hook =
+            super::super::parse_request(&serde_json::to_vec(&repeated).unwrap()).unwrap();
+        record_stop_if_superseded(&registry2, &repeated_hook);
+        let clean_hook = super::super::parse_request(&serde_json::to_vec(&base2).unwrap()).unwrap();
+        let review2 = DelegationReview::new(
+            registry2,
+            clean_hook.delegation.clone().unwrap(),
+            &clean_hook,
+        )
+        .unwrap();
+        assert!(
+            review2
+                .at_judge(
+                    &clean_hook.session_id,
+                    &clean_hook.tool_call,
+                    &mw_core::config::ModelWardenConfig::default_valid(),
+                )
+                .is_none(),
+            "durable session stop must reject delivery after repeated-carrier supersession"
+        );
     }
 }

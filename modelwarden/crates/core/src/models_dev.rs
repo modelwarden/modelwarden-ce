@@ -665,8 +665,11 @@ pub fn usable_cost(catalog: &Catalog, provider_id: &str, model: &str) -> Option<
         .models
         .get(&catalog_model_key(model))?
         .cost?;
-    let usable =
-        |value: f64| value.is_finite() && (0.0..=MAX_CATALOG_PRICE_PER_MILLION).contains(&value);
+    let usable = |value: f64| {
+        value.is_finite()
+            && (0.0..=MAX_CATALOG_PRICE_PER_MILLION).contains(&value)
+            && (value == 0.0 || (value / 1000.0).is_finite() && value / 1000.0 > 0.0)
+    };
     (usable(cost.input) && usable(cost.output)).then_some(CostEntry {
         cache_read: cost.cache_read.filter(|value| usable(*value)),
         cache_write: cost.cache_write.filter(|value| usable(*value)),

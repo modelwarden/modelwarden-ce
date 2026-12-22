@@ -83,6 +83,16 @@ impl Serialize for PricingConfig {
     }
 }
 
+/// Upper bound on any configured per-1k-token rate ($10,000 / 1k = $10M / 1M)
+/// so finite operator inputs cannot overflow multiplication or nano conversion.
+pub const MAX_PRICE_PER_1K_TOKENS: f64 = 10_000.0;
+
+fn is_valid_rate(value: f64) -> bool {
+    value.is_finite()
+        && (0.0..=MAX_PRICE_PER_1K_TOKENS).contains(&value)
+        && (value == 0.0 || (value / 1000.0).is_finite() && value / 1000.0 > 0.0)
+}
+
 fn validate_cache_rates(prefix: &str, price: &ModelPrice, errors: &mut Vec<String>) {
     let Some(cache) = price.cache else {
         return;
@@ -93,10 +103,10 @@ fn validate_cache_rates(prefix: &str, price: &ModelPrice, errors: &mut Vec<Strin
         ("write_1h_per_1k_tokens", cache.write_1h_per_1k_tokens),
     ] {
         if let Some(value) = rate
-            && (!value.is_finite() || value < 0.0)
+            && !is_valid_rate(value)
         {
             errors.push(format!(
-                "{prefix}.cache.{field} is negative or non-finite: {value}"
+                "{prefix}.cache.{field} is negative, non-finite, or out of range: {value}"
             ));
         }
     }
@@ -110,18 +120,15 @@ impl PricingConfig {
         };
 
         for entry in &table.models {
-            if !entry.price.input_per_1k_tokens.is_finite() || entry.price.input_per_1k_tokens < 0.0
-            {
+            if !is_valid_rate(entry.price.input_per_1k_tokens) {
                 errors.push(format!(
-                    "pricing.models[{}].input_per_1k_tokens is negative or non-finite: {}",
+                    "pricing.models[{}].input_per_1k_tokens is negative, non-finite, or out of range: {}",
                     entry.provider, entry.price.input_per_1k_tokens
                 ));
             }
-            if !entry.price.output_per_1k_tokens.is_finite()
-                || entry.price.output_per_1k_tokens < 0.0
-            {
+            if !is_valid_rate(entry.price.output_per_1k_tokens) {
                 errors.push(format!(
-                    "pricing.models[{}].output_per_1k_tokens is negative or non-finite: {}",
+                    "pricing.models[{}].output_per_1k_tokens is negative, non-finite, or out of range: {}",
                     entry.provider, entry.price.output_per_1k_tokens
                 ));
             }
@@ -151,14 +158,16 @@ impl PricingConfig {
         }
 
         if let Some(ref default) = table.default_unknown_model_price {
-            if !default.input_per_1k_tokens.is_finite() || default.input_per_1k_tokens < 0.0 {
+            if !is_valid_rate(default.input_per_1k_tokens) {
                 errors.push(
-                    "pricing.default_unknown_model_price.input_per_1k_tokens is negative".into(),
+                    "pricing.default_unknown_model_price.input_per_1k_tokens is negative, non-finite, or out of range"
+                        .into(),
                 );
             }
-            if !default.output_per_1k_tokens.is_finite() || default.output_per_1k_tokens < 0.0 {
+            if !is_valid_rate(default.output_per_1k_tokens) {
                 errors.push(
-                    "pricing.default_unknown_model_price.output_per_1k_tokens is negative".into(),
+                    "pricing.default_unknown_model_price.output_per_1k_tokens is negative, non-finite, or out of range"
+                        .into(),
                 );
             }
             validate_cache_rates("pricing.default_unknown_model_price", default, &mut errors);
@@ -501,8 +510,35 @@ mod tests {
         assert!(
             nan_errors
                 .iter()
-                .any(|e| e.contains("negative or non-finite")),
+                .any(|e| e.contains("negative, non-finite, or out of range")),
             "{nan_errors:?}"
         );
+    }
+
+    #[test]
+    fn r17_o1_rejects_huge_finite_rates_while_preserving_zero_and_normal_rates() {
+        let huge = parse(json!({
+            "models": [{
+                "provider": "p",
+                "model": "m",
+                "input_per_1k_tokens": 1e305,
+                "output_per_1k_tokens": 0.002,
+                "currency": "USD"
+            }]
+        }))
+        .unwrap();
+        assert!(huge.validate().is_err());
+
+        let free = parse(json!({
+            "models": [{
+                "provider": "p",
+                "model": "m",
+                "input_per_1k_tokens": 0.0,
+                "output_per_1k_tokens": 0.0,
+                "currency": "USD"
+            }]
+        }))
+        .unwrap();
+        assert!(free.validate().is_ok());
     }
 }

@@ -25,7 +25,6 @@
 //    sessions produce these by design).
 // 4. The client key is sent as a Bearer header only when set; never printed.
 
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import {
   MAX_OUTCOME_RESPONSE_BYTES,
@@ -40,6 +39,7 @@ import {
   isPlainObject,
   markerRoot,
   outputRedactionFile,
+  readBoundedStdin,
   readOutputRedaction,
   readOutputRedactionState,
   reportOffline,
@@ -111,7 +111,12 @@ hardTimer = setTimeout(() => {
 
 async function main() {
   if (isCodexHook(process.env)) return;
-  const input = JSON.parse(readFileSync(0, "utf8"));
+  let input;
+  try {
+    input = JSON.parse(readBoundedStdin());
+  } catch {
+    return;
+  }
   if (!isPlainObject(input)) return;
   const sessionId = typeof input.session_id === "string" && input.session_id !== "" ? input.session_id : undefined;
   if (!sessionId) return;

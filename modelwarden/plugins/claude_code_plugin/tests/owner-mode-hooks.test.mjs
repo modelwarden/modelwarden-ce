@@ -134,7 +134,7 @@ test("rendered/packaged fallback is never a control target at any host or port",
     const rendered = path.join(f.root, "rendered");
     cpSync(PACKAGE, rendered, { recursive: true });
     const hooks = path.join(rendered, "modelwarden-cc/hooks");
-    writeFileSync(path.join(hooks, "defaults.json"), JSON.stringify({ proxy_url: address }));
+    writeFileSync(path.join(hooks, "defaults.json"), JSON.stringify({ proxy_url: address }), { mode: 0o644 });
     await run(f, "prompt-expansion.mjs", typed(), { MW_K72_NO_NETWORK: "1" }, hooks);
     assert.equal(counts(f).request + counts(f).connect + counts(f).dns + counts(f).fetch, 0);
   }

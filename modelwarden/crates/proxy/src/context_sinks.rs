@@ -48,6 +48,8 @@ pub trait ContextSinkCollector: Send + Sync {
 pub struct ContextSinks<C> {
     config: ContextSinkConfig,
     collector: C,
+    redact_keys: Vec<String>,
+    dlp: Option<(std::sync::Arc<mw_core::dlp::DlpEngine>, bool)>,
 }
 
 impl<C> ContextSinks<C>
@@ -55,17 +57,46 @@ where
     C: ContextSinkCollector,
 {
     pub fn new(config: ContextSinkConfig, collector: C) -> Self {
-        Self { config, collector }
+        Self {
+            config,
+            collector,
+            redact_keys: Vec::new(),
+            dlp: None,
+        }
+    }
+
+    /// Attach configured secret-redaction keys and optional request DLP engine
+    /// so workspace listings, git status, environment values, and collector
+    /// errors are scrubbed before reaching the third-party judge prompt (`R24-B1`).
+    pub fn with_redaction(
+        mut self,
+        redact_keys: &[String],
+        dlp_config: &mw_core::config::DlpConfig,
+    ) -> Self {
+        self.redact_keys = redact_keys.to_vec();
+        self.dlp = dlp_config.enabled.then(|| {
+            (
+                mw_core::dlp::DlpEngine::shared_from_config(dlp_config),
+                dlp_config.actions.pii != mw_core::config::DlpAction::Off,
+            )
+        });
+        self
     }
 
     pub async fn collect(&self) -> Vec<ContextSinkSummary> {
         let mut summaries = Vec::new();
+        let dlp = self
+            .dlp
+            .as_ref()
+            .map(|(engine, include_pii)| (engine.as_ref(), *include_pii));
 
         if self.config.workspace_listing {
             summaries.push(text_sink(
                 "workspace",
                 "workspace listing",
                 self.collector.workspace_listing().await,
+                &self.redact_keys,
+                dlp,
             ));
         }
 
@@ -74,6 +105,8 @@ where
                 "git",
                 "git status",
                 self.collector.git_status().await,
+                &self.redact_keys,
+                dlp,
             ));
         }
 
@@ -81,6 +114,8 @@ where
             summaries.push(env_sink(
                 self.collector.env_vars().await,
                 &self.config.env_var_redact_keys,
+                &self.redact_keys,
+                dlp,
             ));
         }
 
@@ -239,17 +274,42 @@ impl ContextSinkCollector for MockContextSinkCollector {
 }
 
 pub fn redact_env_vars(vars: &[(String, String)], redact_keys: &[String]) -> String {
+    redact_env_vars_with_dlp(vars, redact_keys, &[], None)
+}
+
+fn redact_env_vars_with_dlp(
+    vars: &[(String, String)],
+    env_redact_keys: &[String],
+    value_redact_keys: &[String],
+    dlp: Option<(&mw_core::dlp::DlpEngine, bool)>,
+) -> String {
     vars.iter()
         .map(|(key, value)| {
-            let value = if should_redact_key(key, redact_keys) {
-                "[REDACTED]"
+            if should_redact_key(key, env_redact_keys) {
+                format!("{key}=[REDACTED]")
             } else {
-                value.as_str()
-            };
-            format!("{key}={value}")
+                let scrubbed = scrub_sink_text(value, value_redact_keys, dlp);
+                format!("{key}={scrubbed}")
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn scrub_sink_text(
+    text: &str,
+    redact_keys: &[String],
+    dlp: Option<(&mw_core::dlp::DlpEngine, bool)>,
+) -> String {
+    match dlp {
+        Some((engine, include_pii)) => mw_core::redaction::redact_text_with_keys_and_dlp(
+            text,
+            redact_keys,
+            engine,
+            include_pii,
+        ),
+        None => mw_core::redaction::redact_text_with_keys(text, redact_keys),
+    }
 }
 
 fn merged_redact_keys(configured_keys: &[String]) -> Vec<String> {
@@ -270,10 +330,28 @@ pub fn default_env_var_redact_keys() -> Vec<String> {
         "TOKEN",
         "SECRET",
         "PASSWORD",
+        "PASSWD",
+        "PASS",
+        "PWD",
         "KEY",
         "AUTH",
         "CRED",
+        "CREDS",
         "CREDENTIAL",
+        "BEARER",
+        "SIGNATURE",
+        "JWT",
+        "HMAC",
+        "OAUTH",
+        "WEBHOOK",
+        "SMTP",
+        "LICENSE",
+        "SSH",
+        "PEM",
+        "PFX",
+        "PKCS",
+        "SALT",
+        "PEPPER",
         "URL",
         "URI",
         "DSN",
@@ -297,7 +375,13 @@ fn required_env_var_redact_keys() -> Vec<String> {
         .collect()
 }
 
-fn text_sink(name: &str, label: &str, result: Result<String, String>) -> ContextSinkSummary {
+fn text_sink(
+    name: &str,
+    label: &str,
+    result: Result<String, String>,
+    value_redact_keys: &[String],
+    dlp: Option<(&mw_core::dlp::DlpEngine, bool)>,
+) -> ContextSinkSummary {
     match result {
         Ok(text) => ContextSinkSummary {
             name: name.into(),
@@ -305,20 +389,25 @@ fn text_sink(name: &str, label: &str, result: Result<String, String>) -> Context
             redacted_text: Some(if text.trim().is_empty() {
                 format!("{label} is empty")
             } else {
-                text
+                scrub_sink_text(&text, value_redact_keys, dlp)
             }),
         },
         Err(error) => ContextSinkSummary {
             name: name.into(),
             summary_placeholder: format!("{label} unavailable"),
-            redacted_text: Some(format!("WARNING: {label} unavailable: {error}")),
+            redacted_text: Some(format!(
+                "WARNING: {label} unavailable: {}",
+                scrub_sink_text(&error, value_redact_keys, dlp)
+            )),
         },
     }
 }
 
 fn env_sink(
     result: Result<Vec<(String, String)>, String>,
-    redact_keys: &[String],
+    env_redact_keys: &[String],
+    value_redact_keys: &[String],
+    dlp: Option<(&mw_core::dlp::DlpEngine, bool)>,
 ) -> ContextSinkSummary {
     match result {
         Ok(vars) => ContextSinkSummary {
@@ -327,14 +416,15 @@ fn env_sink(
             redacted_text: Some(if vars.is_empty() {
                 "environment variables are empty".into()
             } else {
-                redact_env_vars(&vars, redact_keys)
+                redact_env_vars_with_dlp(&vars, env_redact_keys, value_redact_keys, dlp)
             }),
         },
         Err(error) => ContextSinkSummary {
             name: "environment".into(),
             summary_placeholder: "environment variables unavailable".into(),
             redacted_text: Some(format!(
-                "WARNING: environment variables unavailable: {error}"
+                "WARNING: environment variables unavailable: {}",
+                scrub_sink_text(&error, value_redact_keys, dlp)
             )),
         },
     }
@@ -691,5 +781,48 @@ mod tests {
             .collect()
             .await;
         assert_eq!(git_inspection_timeouts(&summaries), 0);
+    }
+
+    #[tokio::test]
+    async fn r24_b1_all_sinks_scrub_secrets_via_redaction_and_dlp_and_expanded_stems() {
+        let dlp = mw_core::config::DlpConfig {
+            enabled: true,
+            secret_patterns_extras: vec!["custom_canary_[0-9]+".into()],
+            ..mw_core::config::DlpConfig::default()
+        };
+        let custom_keys = vec!["X_TENANT_MARKER".to_string()];
+
+        let sinks = ContextSinks::new(
+            ContextSinkConfig {
+                workspace_listing: true,
+                git_status: true,
+                env_vars: true,
+                env_var_redact_keys: default_env_var_redact_keys(),
+            },
+            MockContextSinkCollector::default()
+                .with_workspace_listing("src/\nfile_custom_canary_12345.txt")
+                .with_git_status("M config.json X_TENANT_MARKER=tenant-val-99")
+                .with_env_vars(vec![
+                    ("DB_PWD".into(), "short-pwd-value".into()),
+                    ("SVC_PASS".into(), "short-pass-value".into()),
+                    ("APP_NOTE".into(), "leak custom_canary_67890 here".into()),
+                    ("SAFE_LABEL".into(), "keep-me".into()),
+                ]),
+        )
+        .with_redaction(&custom_keys, &dlp);
+
+        let summaries = sinks.collect().await;
+        let ws = summaries[0].redacted_text.as_deref().unwrap();
+        let git = summaries[1].redacted_text.as_deref().unwrap();
+        let env = summaries[2].redacted_text.as_deref().unwrap();
+
+        assert!(!ws.contains("custom_canary_12345"), "{ws}");
+        assert!(!git.contains("tenant-val-99"), "{git}");
+        assert!(env.contains("DB_PWD=[REDACTED]"), "{env}");
+        assert!(env.contains("SVC_PASS=[REDACTED]"), "{env}");
+        assert!(!env.contains("short-pwd-value"), "{env}");
+        assert!(!env.contains("short-pass-value"), "{env}");
+        assert!(!env.contains("custom_canary_67890"), "{env}");
+        assert!(env.contains("SAFE_LABEL=keep-me"), "{env}");
     }
 }

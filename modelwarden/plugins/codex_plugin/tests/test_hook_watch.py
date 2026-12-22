@@ -233,6 +233,7 @@ class StartVerdict(unittest.TestCase):
     def test_on_needs_the_recorded_digest_and_the_served_table(self):
         lab = Lab(self)
         lab.state()
+        lab.trust("content")
         self.assertEqual(self.verdict(lab, lab.served()), ("current", None))
         lab.state("both")
         self.assertEqual(self.verdict(lab, lab.served()), ("current", None))
@@ -448,6 +449,7 @@ class LauncherUnproven(unittest.TestCase):
     def test_matching_files_and_proxy_are_amber_and_current_only_elsewhere(self):
         lab = Lab(self)
         lab.state()
+        lab.trust("content")
         self.assert_unproven(self.verdict(lab, lab.served()))
         self.assertEqual(self.verdict(lab, lab.served(), windows=False), ("current", None))
 
@@ -480,6 +482,7 @@ class FileRules(unittest.TestCase):
         self.lab = Lab(self)
         self.capture = Capture(self, self.lab.served())
         self.lab.state(base_url=self.capture.url)
+        self.lab.trust("content")
         self.state = self.lab.home / "modelwarden" / "hooks.json"
         self.key = self.lab.home / "modelwarden" / "hooks-client-key"
         self.key.write_text("mw-test-key\n")
@@ -599,6 +602,7 @@ class McpWiring(unittest.TestCase):
 
     def test_a_verified_session_is_quiet(self):
         self.lab.state()
+        self.lab.trust("content")
         self.serve(self.lab.served())
         result = self.initialize()
         self.assertEqual(result["capabilities"]["logging"], {})
@@ -696,6 +700,7 @@ class ReportReasons(unittest.TestCase):
     def test_each_start_verdict_has_its_reason(self):
         lab = Lab(self)
         lab.state()
+        lab.trust("content")
         facts = lab.facts()
         cases = [
             ("proxy_unchecked", facts, None),
@@ -705,6 +710,7 @@ class ReportReasons(unittest.TestCase):
             ("older_enable", dict(facts, recorded_digest=None), lab.served()),
             ("files_changed_since_enable", dict(facts, recorded_digest="0" * 64), lab.served()),
             ("state_refused", dict(facts, state="refused"), lab.served()),
+            ("trust_unknown", dict(facts, trust_kind=None), lab.served()),
         ]
         for code, given, served in cases:
             state, line = controller.hook_watch_start(given, served)
@@ -964,6 +970,7 @@ class ReportWatch(unittest.TestCase):
 
     def test_a_reporter_fault_never_changes_the_sessions_line(self):
         self.lab.state()
+        self.lab.trust("content")
         watch = self.watch(self.lab.served())
         with mock.patch.object(controller, "hook_report_body", side_effect=RuntimeError("boom")):
             watch.check_start()

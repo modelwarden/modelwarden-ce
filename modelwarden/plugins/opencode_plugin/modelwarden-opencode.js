@@ -1973,7 +1973,7 @@ function failOpen() {
 
 // A single line of bounded text for a message the model reads.
 function boundedReason(text) {
-    const clean = String(text ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+    const clean = String(text ?? "").replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
     return clean.length > REASON_MAX ? clean.slice(0, REASON_MAX - 1) + "…" : clean;
 }
 
@@ -3415,8 +3415,10 @@ async function checkToolCall(context, input, output) {
         }
     }
     if (verdict?.decision === "deny" && LICENSE_REFUSAL_CODES.includes(verdict.code)) {
-        throw new Error(typeof verdict.reason === "string" && verdict.reason.trim() !== ""
-            ? verdict.reason : "ModelWarden needs a valid licence before it can check tool calls.");
+        const refusalReason = typeof verdict.reason === "string"
+            ? boundedReason(verdict.reason) : "";
+        throw new Error(refusalReason !== ""
+            ? refusalReason : "ModelWarden needs a valid licence before it can check tool calls.");
     }
     // Some reasons already start with "ModelWarden:" (held approvals); the
     // message names ModelWarden once.
@@ -3428,7 +3430,8 @@ async function checkToolCall(context, input, output) {
     switch (verdict?.decision) {
         case "none":
             if (typeof verdict.notice === "string" && verdict.notice !== "") {
-                notify(context.client, verdict.notice, "info").catch(() => {});
+                const noticeText = boundedReason(verdict.notice);
+                if (noticeText !== "") notify(context.client, noticeText, "info").catch(() => {});
             }
             return;
         case "deny":

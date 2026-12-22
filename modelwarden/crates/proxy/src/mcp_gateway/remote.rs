@@ -44,6 +44,14 @@ const REMOTE_NOTIFICATION_CHANNEL_CAPACITY: usize = 128;
 const MAX_MCP_SESSION_ID_BYTES: usize = 256;
 /// Maximum byte length of a server-issued `MCP-Protocol-Version` header value.
 const MAX_MCP_PROTOCOL_VERSION_BYTES: usize = 64;
+/// Maximum number of JSON-RPC items accepted in a single remote response array (`R18-L-2`).
+const MAX_REMOTE_JSON_BATCH_ITEMS: usize = 256;
+/// Maximum number of SSE events accepted from a single transport chunk (`R18-L-2`).
+const MAX_REMOTE_SSE_EVENTS_PER_CHUNK: usize = 256;
+/// Maximum aggregate decoded event-data bytes accepted from a single transport chunk (`R18-L-2`).
+const MAX_REMOTE_SSE_EVENT_BYTES_PER_CHUNK: usize = MAX_MCP_LINE_BYTES;
+/// Maximum deadline covering Legacy SSE initial GET headers and `event: endpoint` acquisition (`R18-L-3`).
+const LEGACY_SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded timeout for best-effort `DELETE` session termination on shutdown.
 const SESSION_DELETE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -210,6 +218,7 @@ impl SseFrameParser {
 
     fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, ChildRequestError> {
         let mut events = Vec::new();
+        let mut chunk_event_bytes: usize = 0;
         for &byte in chunk {
             if byte == b'\n' {
                 if self.line_buf.last() == Some(&b'\r') {
@@ -223,6 +232,20 @@ impl SseFrameParser {
                 let line_owned = line.to_string();
                 self.line_buf.clear();
                 if let Some(event) = self.process_line(&line_owned)? {
+                    if events.len() >= MAX_REMOTE_SSE_EVENTS_PER_CHUNK {
+                        return Err(ChildRequestError::Transport(
+                            "remote MCP SSE chunk exceeded maximum event count".into(),
+                        ));
+                    }
+                    chunk_event_bytes = chunk_event_bytes
+                        .checked_add(event.data.len())
+                        .filter(|&total| total <= MAX_REMOTE_SSE_EVENT_BYTES_PER_CHUNK)
+                        .ok_or_else(|| {
+                            ChildRequestError::Transport(
+                                "remote MCP SSE chunk exceeded maximum aggregate event bytes"
+                                    .into(),
+                            )
+                        })?;
                     events.push(event);
                 }
             } else {
@@ -318,6 +341,7 @@ pub struct RemoteMcpClient {
     inflight: Arc<Semaphore>,
     // Legacy SSE state (unused for StreamableHttp)
     sse_endpoint_rx: Option<watch::Receiver<SseEndpointState>>,
+    sse_cancel_tx: Option<watch::Sender<bool>>,
     sse_pending: Arc<std::sync::Mutex<HashMap<Value, oneshot::Sender<Value>>>>,
     sse_task: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
@@ -340,6 +364,9 @@ impl std::fmt::Debug for RemoteMcpClient {
 
 impl Drop for RemoteMcpClient {
     fn drop(&mut self) {
+        if let Some(cancel) = self.sse_cancel_tx.as_ref() {
+            let _ = cancel.send(true);
+        }
         if let Some(handle) = self
             .sse_task
             .lock()
@@ -398,8 +425,9 @@ impl RemoteMcpClient {
         let sse_pending: Arc<std::sync::Mutex<HashMap<Value, oneshot::Sender<Value>>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
 
-        let (sse_endpoint_rx, sse_task) = if transport == McpServerTransport::Sse {
+        let (sse_endpoint_rx, sse_cancel_tx, sse_task) = if transport == McpServerTransport::Sse {
             let (ep_tx, ep_rx) = watch::channel(SseEndpointState::Pending);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
             let task = spawn_legacy_sse_task(
                 base_url.clone(),
                 allow_loopback,
@@ -409,10 +437,11 @@ impl RemoteMcpClient {
                 sse_pending.clone(),
                 tools_list_generation.clone(),
                 notif_tx.clone(),
+                cancel_rx,
             );
-            (Some(ep_rx), Some(task))
+            (Some(ep_rx), Some(cancel_tx), Some(task))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         Ok(Self {
@@ -427,6 +456,7 @@ impl RemoteMcpClient {
             notifications_rx: std::sync::Mutex::new(Some(notif_rx)),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_REMOTE_REQUESTS)),
             sse_endpoint_rx,
+            sse_cancel_tx,
             sse_pending,
             sse_task: std::sync::Mutex::new(sse_task),
         })
@@ -510,6 +540,9 @@ impl RemoteMcpClient {
     }
 
     pub async fn kill(&self) -> io::Result<()> {
+        if let Some(cancel) = self.sse_cancel_tx.as_ref() {
+            let _ = cancel.send(true);
+        }
         if let Some(handle) = self
             .sse_task
             .lock()
@@ -659,10 +692,9 @@ impl RemoteMcpClient {
             match chunk {
                 Some(bytes) => {
                     for event in parser.push_bytes(&bytes)? {
-                        if let Some(found) = self.handle_streamable_sse_event(event, expected_id)
-                            && matched.is_none()
-                        {
+                        if let Some(found) = self.handle_streamable_sse_event(event, expected_id)? {
                             matched = Some(found);
+                            break;
                         }
                     }
                     if let Some(found) = matched {
@@ -673,20 +705,24 @@ impl RemoteMcpClient {
             }
         }
         if let Some(event) = parser.finish()?
-            && let Some(found) = self.handle_streamable_sse_event(event, expected_id)
+            && let Some(found) = self.handle_streamable_sse_event(event, expected_id)?
         {
             return Ok(found);
         }
         matched.ok_or(ChildRequestError::ChildClosed)
     }
 
-    fn handle_streamable_sse_event(&self, event: SseEvent, expected_id: &Value) -> Option<Value> {
+    fn handle_streamable_sse_event(
+        &self,
+        event: SseEvent,
+        expected_id: &Value,
+    ) -> Result<Option<Value>, ChildRequestError> {
         if !event.event.is_empty() && event.event != "message" {
-            return None;
+            return Ok(None);
         }
         let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
             tracing::warn!("remote MCP SSE stream emitted non-JSON message frame; skipped");
-            return None;
+            return Ok(None);
         };
         self.dispatch_json_frame(value, expected_id)
     }
@@ -696,26 +732,33 @@ impl RemoteMcpClient {
         value: Value,
         expected_id: &Value,
     ) -> Result<Value, ChildRequestError> {
-        self.dispatch_json_frame(value, expected_id).ok_or_else(|| {
-            ChildRequestError::Transport(
-                "remote MCP response did not contain a matching JSON-RPC response id".into(),
-            )
-        })
+        self.dispatch_json_frame(value, expected_id)?
+            .ok_or_else(|| {
+                ChildRequestError::Transport(
+                    "remote MCP response did not contain a matching JSON-RPC response id".into(),
+                )
+            })
     }
 
-    fn dispatch_json_frame(&self, value: Value, expected_id: &Value) -> Option<Value> {
+    fn dispatch_json_frame(
+        &self,
+        value: Value,
+        expected_id: &Value,
+    ) -> Result<Option<Value>, ChildRequestError> {
         if let Value::Array(items) = value {
-            let mut matched = None;
+            if items.len() > MAX_REMOTE_JSON_BATCH_ITEMS {
+                return Err(ChildRequestError::Transport(
+                    "remote MCP JSON array exceeded maximum item count".into(),
+                ));
+            }
             for item in items {
-                if let Some(found) = self.dispatch_single_frame(item, expected_id)
-                    && matched.is_none()
-                {
-                    matched = Some(found);
+                if let Some(found) = self.dispatch_single_frame(item, expected_id) {
+                    return Ok(Some(found));
                 }
             }
-            return matched;
+            return Ok(None);
         }
-        self.dispatch_single_frame(value, expected_id)
+        Ok(self.dispatch_single_frame(value, expected_id))
     }
 
     fn dispatch_single_frame(&self, value: Value, expected_id: &Value) -> Option<Value> {
@@ -850,7 +893,16 @@ impl RemoteMcpClient {
             };
             if !bytes.is_empty()
                 && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-                && let Some(found) = self.dispatch_json_frame(val, &id)
+                && let Some(found) = match self.dispatch_json_frame(val, &id) {
+                    Ok(found) => found,
+                    Err(err) => {
+                        self.sse_pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&id);
+                        return Err(err);
+                    }
+                }
             {
                 self.sse_pending
                     .lock()
@@ -909,14 +961,82 @@ fn spawn_legacy_sse_task(
     pending: Arc<std::sync::Mutex<HashMap<Value, oneshot::Sender<Value>>>>,
     tools_list_generation: Arc<AtomicU64>,
     notif_tx: mpsc::Sender<ChildNotification>,
+    cancel_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    spawn_legacy_sse_task_with_timeout(
+        base_url,
+        allow_loopback,
+        client,
+        auth_headers,
+        endpoint_tx,
+        pending,
+        tools_list_generation,
+        notif_tx,
+        LEGACY_SSE_CONNECT_TIMEOUT,
+        cancel_rx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_legacy_sse_task_with_timeout(
+    base_url: Url,
+    allow_loopback: bool,
+    client: reqwest::Client,
+    auth_headers: HeaderMap,
+    endpoint_tx: watch::Sender<SseEndpointState>,
+    pending: Arc<std::sync::Mutex<HashMap<Value, oneshot::Sender<Value>>>>,
+    tools_list_generation: Arc<AtomicU64>,
+    notif_tx: mpsc::Sender<ChildNotification>,
+    acquire_timeout: Duration,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let resp_res = client
+        let acquire_deadline = tokio::time::Instant::now() + acquire_timeout;
+        if *cancel_rx.borrow() || endpoint_tx.is_closed() {
+            let _ = endpoint_tx.send(SseEndpointState::Closed);
+            pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            return;
+        }
+        let get_fut = client
             .get(base_url.clone())
             .headers(auth_headers)
             .header(ACCEPT, "text/event-stream")
-            .send()
-            .await;
+            .send();
+        let resp_res = tokio::select! {
+            _ = cancel_rx.changed() => {
+                let _ = endpoint_tx.send(SseEndpointState::Closed);
+                pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                return;
+            }
+            _ = endpoint_tx.closed() => {
+                pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                return;
+            }
+            res = tokio::time::timeout_at(acquire_deadline, get_fut) => {
+                match res {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let _ = endpoint_tx.send(SseEndpointState::Failed(
+                            "remote MCP SSE initial GET timed out".into(),
+                        ));
+                        pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clear();
+                        return;
+                    }
+                }
+            }
+        };
         let mut resp = match resp_res {
             Ok(resp) if resp.status().is_success() => {
                 let is_sse = resp
@@ -965,7 +1085,31 @@ fn spawn_legacy_sse_task(
         let mut parser = SseFrameParser::new(MAX_MCP_LINE_BYTES);
         let mut fatal_error: Option<String> = None;
         loop {
-            match resp.chunk().await {
+            let awaiting_endpoint = matches!(*endpoint_tx.borrow(), SseEndpointState::Pending);
+            let next_chunk = if awaiting_endpoint {
+                tokio::select! {
+                    _ = cancel_rx.changed() => break,
+                    _ = endpoint_tx.closed() => break,
+                    res = tokio::time::timeout_at(acquire_deadline, resp.chunk()) => {
+                        match res {
+                            Ok(chunk) => chunk,
+                            Err(_) => {
+                                fatal_error = Some(
+                                    "remote MCP SSE endpoint acquisition timed out".into(),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = cancel_rx.changed() => break,
+                    _ = endpoint_tx.closed() => break,
+                    chunk = resp.chunk() => chunk,
+                }
+            };
+            match next_chunk {
                 Ok(Some(chunk)) => match parser.push_bytes(&chunk) {
                     Ok(events) => {
                         for event in events {
@@ -1053,7 +1197,12 @@ fn handle_legacy_sse_event(
         return Ok(());
     };
     let items = match value {
-        Value::Array(items) => items,
+        Value::Array(items) => {
+            if items.len() > MAX_REMOTE_JSON_BATCH_ITEMS {
+                return Err("remote MCP SSE JSON array exceeded maximum item count".into());
+            }
+            items
+        }
         single => vec![single],
     };
     for item in items {
@@ -1201,5 +1350,107 @@ mod tests {
                 .is_none()
         );
         assert!(extract_http_auth_challenge(reqwest::StatusCode::OK, &headers).is_none());
+    }
+
+    #[test]
+    fn r18_l2_rejects_excessive_sse_chunk_events_and_json_arrays() {
+        let mut parser = SseFrameParser::new(1024);
+        let mut chunk = Vec::new();
+        for i in 0..=MAX_REMOTE_SSE_EVENTS_PER_CHUNK {
+            chunk.extend_from_slice(format!("data: {i}\n\n").as_bytes());
+        }
+        let err = parser.push_bytes(&chunk).unwrap_err();
+        assert!(
+            matches!(err, ChildRequestError::Transport(ref msg) if msg.contains("event count")),
+            "{err:?}"
+        );
+
+        let oversized_array = Value::Array(
+            (0..=MAX_REMOTE_JSON_BATCH_ITEMS)
+                .map(|i| json!({"jsonrpc": "2.0", "id": i, "result": {}}))
+                .collect(),
+        );
+        let (ep_tx, _ep_rx) = watch::channel(SseEndpointState::Pending);
+        let pending = std::sync::Mutex::new(HashMap::new());
+        let tools_gen = AtomicU64::new(0);
+        let (notif_tx, _notif_rx) = mpsc::channel(4);
+        let base = Url::parse("https://mcp.example.test/sse").unwrap();
+        let err = handle_legacy_sse_event(
+            &base,
+            false,
+            SseEvent {
+                event: "message".into(),
+                data: serde_json::to_string(&oversized_array).unwrap(),
+            },
+            &ep_tx,
+            &pending,
+            &tools_gen,
+            &notif_tx,
+        )
+        .unwrap_err();
+        assert!(err.contains("item count"), "{err}");
+
+        let server = McpServerConfig {
+            name: "fanout-test".into(),
+            transport: McpServerTransport::StreamableHttp,
+            url: Some("https://mcp.example.test/mcp".into()),
+            ..Default::default()
+        };
+        let creds = PreparedMcpRemoteCredentials::prepare_sync(&server).unwrap();
+        let client = RemoteMcpClient::connect(&server, &creds).unwrap();
+        let err = client
+            .dispatch_json_frame(oversized_array, &json!(1))
+            .unwrap_err();
+        assert!(
+            matches!(err, ChildRequestError::Transport(ref msg) if msg.contains("item count")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r18_l3_legacy_sse_acquisition_times_out_and_cancels() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: wait\n\n")
+                .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let base = Url::parse(&format!("http://{addr}/sse")).unwrap();
+        let (ep_tx, ep_rx) = watch::channel(SseEndpointState::Pending);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let tools_gen = Arc::new(AtomicU64::new(0));
+        let (notif_tx, _notif_rx) = mpsc::channel(4);
+        let task = spawn_legacy_sse_task_with_timeout(
+            base,
+            true,
+            reqwest::Client::new(),
+            HeaderMap::new(),
+            ep_tx,
+            pending,
+            tools_gen,
+            notif_tx,
+            Duration::from_millis(100),
+            cancel_rx,
+        );
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("legacy SSE task must terminate on acquisition timeout")
+            .unwrap();
+        assert!(
+            matches!(&*ep_rx.borrow(), SseEndpointState::Failed(msg) if msg.contains("timed out")),
+            "{:?}",
+            *ep_rx.borrow()
+        );
+        server.abort();
     }
 }

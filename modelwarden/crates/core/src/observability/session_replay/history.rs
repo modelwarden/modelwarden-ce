@@ -560,6 +560,8 @@ impl Source {
 
 /// One bounded buffer read, stopping at a newline. Cancellation is checked even
 /// within a legacy multi-megabyte record, rather than only between records.
+/// Enforces [`disk::MAX_REPLAY_LINE_BYTES`] so callers cannot accumulate
+/// unbounded bytes in `bytes`.
 pub(super) fn read_chunk(
     reader: &mut impl BufRead,
     bytes: &mut Vec<u8>,
@@ -574,9 +576,59 @@ pub(super) fn read_chunk(
         .iter()
         .position(|byte| *byte == b'\n')
         .map_or(buffer.len(), |position| position + 1);
+    if bytes.len().saturating_add(count) > disk::MAX_REPLAY_LINE_BYTES {
+        reader.consume(count);
+        return Err(ReplayHistoryError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "replay line exceeds maximum byte limit",
+        )));
+    }
     bytes.extend_from_slice(&buffer[..count]);
     reader.consume(count);
     Ok(true)
+}
+
+/// Read one line into `line`, enforcing [`disk::MAX_REPLAY_LINE_BYTES`].
+/// If a line exceeds the cap, drains through its terminating newline (or EOF)
+/// in constant memory and returns `Ok(Some((raw_bytes, true)))` with `line`
+/// cleared. Returns `Ok(None)` at EOF.
+pub(super) fn read_bounded_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    cancellation: &ReplayQueryCancellation,
+) -> Result<Option<(u64, bool)>> {
+    line.clear();
+    let mut raw_bytes = 0u64;
+    let mut oversized = false;
+    loop {
+        cancellation.check()?;
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let (take, hit_newline) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (available.len(), false),
+        };
+        raw_bytes = raw_bytes.saturating_add(take as u64);
+        if !oversized {
+            if line.len().saturating_add(take) > disk::MAX_REPLAY_LINE_BYTES {
+                oversized = true;
+                line.clear();
+                line.shrink_to_fit();
+            } else {
+                line.extend_from_slice(&available[..take]);
+            }
+        }
+        reader.consume(take);
+        if hit_newline {
+            break;
+        }
+    }
+    if raw_bytes == 0 {
+        return Ok(None);
+    }
+    Ok(Some((raw_bytes, oversized)))
 }
 
 fn source_error(error: io::Error) -> ReplayHistoryError {

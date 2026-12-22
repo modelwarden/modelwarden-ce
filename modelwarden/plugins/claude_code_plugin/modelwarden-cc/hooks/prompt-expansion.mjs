@@ -14,7 +14,6 @@
 // expansion, so the command never reaches Claude; the block reason tells the
 // user what happened.
 
-import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -25,6 +24,7 @@ import {
   effectiveOfflineMode,
   isCodexHook,
   isDestinationError,
+  readBoundedStdin,
   recordOwnerGrant,
   requestWithFailover,
   resolveSettings,
@@ -259,7 +259,7 @@ async function main() {
   if (isCodexHook(process.env)) return;
   let input;
   try {
-    input = JSON.parse(readFileSync(0, "utf8"));
+    input = JSON.parse(readBoundedStdin());
   } catch {
     return;
   }

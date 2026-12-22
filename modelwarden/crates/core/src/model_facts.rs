@@ -76,6 +76,10 @@ pub struct BindingIdentity {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path_digest: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub query_digest: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub userinfo_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models_dev_provider: Option<String>,
 }
@@ -96,32 +100,50 @@ impl BindingIdentity {
             endpoint_host: scope.host,
             port: scope.port,
             path_digest: scope.path_digest,
+            query_digest: scope.query_digest,
+            userinfo_digest: scope.userinfo_digest,
             models_dev_provider: models_dev_provider.map(str::to_string),
         })
     }
 
     pub fn fingerprint(&self) -> String {
-        binding_fingerprint(
+        binding_fingerprint_with_scope(
             &self.provider_ref,
             &self.scheme,
             &self.endpoint_host,
             self.port,
             &self.path_digest,
+            &self.query_digest,
+            &self.userinfo_digest,
             self.models_dev_provider.as_deref(),
         )
     }
 }
 
 /// The endpoint scope an identity is keyed by: lowercase scheme, normalized
-/// host, effective port (default folded per scheme) and the digest of the
-/// normalized base path. Userinfo, query and fragment are dropped before any
-/// normalization, and the path itself never leaves this function.
+/// host, effective port (default folded per scheme), and SHA-256 hex digests of
+/// the normalized base path, canonical query string, and userinfo. Raw path,
+/// query, and userinfo never leave this function; fragments are excluded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointScope {
     pub scheme: String,
     pub host: String,
     pub port: Option<u16>,
     pub path_digest: String,
+    pub query_digest: String,
+    pub userinfo_digest: String,
+}
+
+fn canonical_userinfo_bytes(url: &reqwest::Url) -> Vec<u8> {
+    if url.username().is_empty() && url.password().is_none() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(2 + url.username().len() + url.password().map_or(0, str::len));
+    out.push(1);
+    out.extend_from_slice(url.username().as_bytes());
+    out.push(0);
+    out.extend_from_slice(url.password().unwrap_or("").as_bytes());
+    out
 }
 
 pub fn endpoint_scope(endpoint: &str) -> Option<EndpointScope> {
@@ -138,11 +160,15 @@ pub fn endpoint_scope(endpoint: &str) -> Option<EndpointScope> {
         return None;
     }
     let port = effective_port(&scheme, url.port());
+    let query_digest = sha256_hex(url.query().unwrap_or("").as_bytes());
+    let userinfo_digest = sha256_hex(&canonical_userinfo_bytes(&url));
     Some(EndpointScope {
         scheme,
         host,
         port,
         path_digest: sha256_hex(normalised_base_path(url.path()).as_bytes()),
+        query_digest,
+        userinfo_digest,
     })
 }
 
@@ -193,6 +219,29 @@ pub fn binding_fingerprint(
     path_digest: &str,
     models_dev_provider: Option<&str>,
 ) -> String {
+    binding_fingerprint_with_scope(
+        provider_ref,
+        scheme,
+        endpoint_host,
+        port,
+        path_digest,
+        "",
+        "",
+        models_dev_provider,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn binding_fingerprint_with_scope(
+    provider_ref: &str,
+    scheme: &str,
+    endpoint_host: &str,
+    port: Option<u16>,
+    path_digest: &str,
+    query_digest: &str,
+    userinfo_digest: &str,
+    models_dev_provider: Option<&str>,
+) -> String {
     let mut hash = Sha256::new();
     hash.update(provider_ref.as_bytes());
     hash.update([0]);
@@ -207,6 +256,10 @@ pub fn binding_fingerprint(
     );
     hash.update([0]);
     hash.update(path_digest.as_bytes());
+    hash.update([0]);
+    hash.update(query_digest.as_bytes());
+    hash.update([0]);
+    hash.update(userinfo_digest.as_bytes());
     hash.update([0]);
     hash.update(models_dev_provider.unwrap_or("").as_bytes());
     hash.finalize()
@@ -254,6 +307,12 @@ pub struct BindingFacts {
     /// SHA-256 hex of the normalized base path; never the path in clear.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path_digest: String,
+    /// SHA-256 hex of the canonical query string; never the query in clear.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub query_digest: String,
+    /// SHA-256 hex of the canonical userinfo; never credentials in clear.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub userinfo_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models_dev_provider: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -379,6 +438,13 @@ fn bounded_text(value: &str) -> bool {
         && !value.chars().any(|c| c.is_control())
 }
 
+fn is_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn validate_identity(identity: &BindingIdentity) -> Result<(), String> {
     if !bounded_text(&identity.provider_ref) {
         return Err("invalid provider_ref".into());
@@ -392,13 +458,14 @@ fn validate_identity(identity: &BindingIdentity) -> Result<(), String> {
     {
         return Err("invalid endpoint_host".into());
     }
-    if identity.path_digest.len() != 64
-        || !identity
-            .path_digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !is_sha256_hex(&identity.path_digest) {
         return Err("invalid path digest".into());
+    }
+    if !is_sha256_hex(&identity.query_digest) {
+        return Err("invalid query digest".into());
+    }
+    if !is_sha256_hex(&identity.userinfo_digest) {
+        return Err("invalid userinfo digest".into());
     }
     if identity
         .models_dev_provider
@@ -410,12 +477,13 @@ fn validate_identity(identity: &BindingIdentity) -> Result<(), String> {
     Ok(())
 }
 
-/// A pre-scope entry: it predates the scheme/port/path fields, so it carries
-/// no port and no base path. It can never describe a current binding (which
-/// always has a path digest), so it is ignored at load and absent from the
-/// next save rather than guessed onto a new identity.
+/// A pre-scope entry: it predates either the scheme/port/path fields or the
+/// query/userinfo digest fields. It cannot match a current binding, so it is
+/// ignored at load and absent from the next save rather than guessed onto a
+/// new identity.
 fn is_legacy_identity(facts: &BindingFacts) -> bool {
-    facts.scheme.is_empty() && facts.port.is_none() && facts.path_digest.is_empty()
+    (facts.scheme.is_empty() && facts.port.is_none() && facts.path_digest.is_empty())
+        || (facts.query_digest.is_empty() && facts.userinfo_digest.is_empty())
 }
 
 fn validate_limit(value: Option<u64>, name: &str) -> Result<(), String> {
@@ -515,6 +583,8 @@ fn parse_file(content: &str) -> Result<BTreeMap<String, BindingFacts>, String> {
             endpoint_host: facts.endpoint_host.clone(),
             port: facts.port,
             path_digest: facts.path_digest.clone(),
+            query_digest: facts.query_digest.clone(),
+            userinfo_digest: facts.userinfo_digest.clone(),
             models_dev_provider: facts.models_dev_provider.clone(),
         };
         validate_identity(&identity)?;
@@ -595,6 +665,8 @@ impl ModelFactsStore {
                     endpoint_host: loaded.identity.endpoint_host.clone(),
                     port: loaded.identity.port,
                     path_digest: loaded.identity.path_digest.clone(),
+                    query_digest: loaded.identity.query_digest.clone(),
+                    userinfo_digest: loaded.identity.userinfo_digest.clone(),
                     models_dev_provider: loaded.identity.models_dev_provider.clone(),
                     models: BTreeMap::new(),
                 });
@@ -689,6 +761,8 @@ impl ModelFactsStore {
                 endpoint_host: binding.endpoint_host.clone(),
                 port: binding.port,
                 path_digest: binding.path_digest.clone(),
+                query_digest: binding.query_digest.clone(),
+                userinfo_digest: binding.userinfo_digest.clone(),
                 models_dev_provider: binding.models_dev_provider.clone(),
             };
             if identity.fingerprint() != *fingerprint {
@@ -959,6 +1033,8 @@ mod tests {
             endpoint_host: good.endpoint_host.clone(),
             port: good.port,
             path_digest: good.path_digest.clone(),
+            query_digest: good.query_digest.clone(),
+            userinfo_digest: good.userinfo_digest.clone(),
             models_dev_provider: None,
             models: BTreeMap::from([("m".into(), fact("low", "low", 100_000))]),
         };
@@ -1201,6 +1277,8 @@ mod tests {
                     "endpoint_host": "one.example",
                     "port": serde_json::Value::Null,
                     "path_digest": current.path_digest,
+                    "query_digest": current.query_digest,
+                    "userinfo_digest": current.userinfo_digest,
                     "models": { "m": fact("high", "high", 90_000) }
                 }
             }
@@ -1327,6 +1405,8 @@ mod tests {
                 "endpoint_host": "one.example",
                 "port": serde_json::Value::Null,
                 "path_digest": good.path_digest,
+                "query_digest": good.query_digest,
+                "userinfo_digest": good.userinfo_digest,
                 "models": { "m": fact("low", "low", 100_000) }
             }}
         });
@@ -1384,5 +1464,83 @@ mod tests {
         let store = store_at(&path);
         store.load_from_path(&path.file);
         assert_eq!(store.len(), 0, "an extra binding field rejects the file");
+    }
+
+    #[test]
+    fn query_and_userinfo_variants_have_distinct_fingerprints_and_hide_raw_values() {
+        let a = BindingIdentity::for_endpoint("primary", "https://api.example/v1?tenant=A", None)
+            .unwrap();
+        let b = BindingIdentity::for_endpoint("primary", "https://api.example/v1?tenant=B", None)
+            .unwrap();
+        let u1 = BindingIdentity::for_endpoint(
+            "primary",
+            "https://user1:pw@api.example/v1?tenant=A",
+            None,
+        )
+        .unwrap();
+        let u2 = BindingIdentity::for_endpoint(
+            "primary",
+            "https://user2:pw@api.example/v1?tenant=A",
+            None,
+        )
+        .unwrap();
+        let frag_a =
+            BindingIdentity::for_endpoint("primary", "https://api.example/v1?tenant=A#frag1", None)
+                .unwrap();
+
+        assert_ne!(a.query_digest, b.query_digest);
+        assert_ne!(a.fingerprint(), b.fingerprint());
+        assert_ne!(a.userinfo_digest, u1.userinfo_digest);
+        assert_ne!(u1.fingerprint(), u2.fingerprint());
+        assert_eq!(a.fingerprint(), frag_a.fingerprint());
+
+        let path = temp_path("query-userinfo");
+        let store = store_at(&path);
+        assert_eq!(
+            store.record_many(&[loaded(&a, "m", fact("low", "low", 1000))]),
+            1
+        );
+        let reloaded = store_at(&path);
+        reloaded.load_from_path(&path.file);
+        assert!(reloaded.fact_for(&a, "m", 0, 0).is_some());
+        assert!(reloaded.fact_for(&b, "m", 0, 0).is_none());
+        assert!(reloaded.fact_for(&u1, "m", 0, 0).is_none());
+
+        // Pre-R17-M-1 path-only entry (missing query_digest/userinfo_digest) is ignored.
+        let legacy_fp = binding_fingerprint(
+            "primary",
+            "https",
+            "api.example",
+            None,
+            &a.path_digest,
+            None,
+        );
+        let mixed = serde_json::json!({
+            "schema_version": 1,
+            "facts": {
+                legacy_fp: {
+                    "provider_ref": "primary",
+                    "scheme": "https",
+                    "endpoint_host": "api.example",
+                    "path_digest": a.path_digest,
+                    "models": { "legacy-m": fact("low", "low", 2000) }
+                },
+                a.fingerprint(): {
+                    "provider_ref": "primary",
+                    "scheme": "https",
+                    "endpoint_host": "api.example",
+                    "path_digest": a.path_digest,
+                    "query_digest": a.query_digest,
+                    "userinfo_digest": a.userinfo_digest,
+                    "models": { "m": fact("low", "low", 1000) }
+                }
+            }
+        });
+        let _ = std::fs::remove_file(&path.file);
+        plant_private_file(&path.file, &serde_json::to_string(&mixed).unwrap());
+        let after = store_at(&path);
+        after.load_from_path(&path.file);
+        assert_eq!(after.len(), 1);
+        assert!(after.fact_for(&a, "legacy-m", 0, 0).is_none());
     }
 }

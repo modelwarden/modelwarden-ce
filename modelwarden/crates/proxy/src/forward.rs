@@ -3853,12 +3853,43 @@ pub fn decode_buffered_content_encoding(
     decode_buffered_content_encoding_with_limit(headers, body, MAX_FORWARD_BODY_BYTES)
 }
 
+/// Stream a buffered response body while enforcing `max_bytes` via checked
+/// aggregate addition before copying each chunk into the buffer.
+async fn read_bounded_response_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    let read_fut =
+        async {
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|error| {
+                format!("response body read failed: {}", reqwest_error_chain(error))
+            })? {
+                let next_len = body.len().checked_add(chunk.len()).ok_or_else(|| {
+                    format!("response body size overflow exceeds {max_bytes} limit")
+                })?;
+                if next_len > max_bytes {
+                    return Err(format!(
+                        "response body size {next_len} exceeds {max_bytes} limit"
+                    ));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(body)
+        };
+    tokio::time::timeout(Duration::from_secs(timeout_secs), read_fut)
+        .await
+        .map_err(|_| format!("buffered response body timeout after {timeout_secs}s"))?
+}
+
 /// Read the response body, enforcing a 50 MB size limit and decoding/validating
 /// `Content-Encoding` before inspection.
 ///
 /// If the upstream `Content-Length` header exceeds the limit the body is
-/// never read.  Otherwise the body is buffered and checked after the read so
-/// a lying Content-Length cannot bypass the limit.
+/// never read.  Otherwise the body is streamed chunk-by-chunk with checked
+/// aggregate bounds so a lying or missing Content-Length cannot buffer past
+/// the ceiling.
 async fn checked_response_body(
     response: reqwest::Response,
     headers: &mut HeaderMap,
@@ -3880,28 +3911,7 @@ async fn checked_response_body(
         ));
     }
 
-    let body = match tokio::time::timeout(Duration::from_secs(timeout_secs), response.bytes()).await
-    {
-        Ok(Ok(body)) => body.to_vec(),
-        Ok(Err(error)) => {
-            return Err(format!(
-                "response body read failed: {}",
-                reqwest_error_chain(error)
-            ));
-        }
-        Err(_) => {
-            return Err(format!(
-                "buffered response body timeout after {timeout_secs}s"
-            ));
-        }
-    };
-
-    if body.len() > MAX_FORWARD_BODY_BYTES {
-        return Err(format!(
-            "response body size {} exceeds {MAX_FORWARD_BODY_BYTES} limit",
-            body.len()
-        ));
-    }
+    let body = read_bounded_response_body(response, MAX_FORWARD_BODY_BYTES, timeout_secs).await?;
 
     decode_buffered_content_encoding(headers, body)
 }
@@ -9820,5 +9830,45 @@ mod tests {
             true_count > 0 && false_count > 0,
             "seed {SEED:#x}: true={true_count} false={false_count}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_response_body_rejects_oversized_chunked_stream_before_buffering_all() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await;
+            // Send 8 chunks of 64 bytes (512 bytes total) with no Content-Length.
+            let chunk = vec![b'x'; 64];
+            for _ in 0..8 {
+                if sock.write_all(b"40\r\n").await.is_err()
+                    || sock.write_all(&chunk).await.is_err()
+                    || sock.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/chunked"))
+            .send()
+            .await
+            .unwrap();
+        let err = super::read_bounded_response_body(resp, 128, 5)
+            .await
+            .unwrap_err();
+        assert!(err.contains("exceeds 128 limit"), "{err}");
+        let _ = server.await;
     }
 }

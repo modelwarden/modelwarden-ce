@@ -326,14 +326,14 @@ fn responses_latest_user_segment_range(input: &[Value]) -> Option<std::ops::Rang
         return None;
     }
     fn is_boundary(item: &Value) -> bool {
-        item.get("role").is_some()
+        item.get("role").and_then(Value::as_str).is_some()
             || matches!(
                 item.get("type").and_then(Value::as_str),
                 Some("function_call") | Some("function_call_output")
             )
     }
     fn is_direct(item: &Value) -> bool {
-        item.get("role").is_none()
+        item.get("role").and_then(Value::as_str).is_none()
             && !matches!(
                 item.get("type").and_then(Value::as_str),
                 Some("function_call") | Some("function_call_output")
@@ -453,7 +453,7 @@ pub(crate) fn strip_historical_images(protocol: WireProtocol, body: &Value) -> V
     let Some(preserve_range) = preserve_range else {
         for index in (0..items.len()).rev() {
             if protocol == WireProtocol::Responses
-                && items[index].get("role").is_none()
+                && items[index].get("role").and_then(Value::as_str).is_none()
                 && items[index].get("type").and_then(Value::as_str) == Some(image_type)
             {
                 items.remove(index);
@@ -475,7 +475,7 @@ pub(crate) fn strip_historical_images(protocol: WireProtocol, body: &Value) -> V
             continue;
         }
         if protocol == WireProtocol::Responses
-            && items[index].get("role").is_none()
+            && items[index].get("role").and_then(Value::as_str).is_none()
             && items[index].get("type").and_then(Value::as_str) == Some(image_type)
         {
             items.remove(index);
@@ -3262,5 +3262,39 @@ mod tests {
         assert_eq!(outcome.providers.len(), 1);
         assert_eq!(outcome.providers[0].name, "openai");
         assert_eq!(outcome.excluded[0].0.name, "unknown");
+    }
+
+    #[test]
+    fn strip_historical_images_treats_null_role_as_absent_direct_image() {
+        let with_later_user = json!({
+            "input": [
+                {"role": null, "type": "input_image", "image_url": "https://example.test/old.png"},
+                {"role": "user", "content": [{"type": "input_text", "text": "latest"}]}
+            ]
+        });
+        assert!(request_has_images(
+            WireProtocol::Responses,
+            &with_later_user
+        ));
+        let stripped = strip_historical_images(WireProtocol::Responses, &with_later_user);
+        let items = stripped["input"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["role"], "user");
+        assert!(!request_has_images(WireProtocol::Responses, &stripped));
+
+        let no_user = json!({
+            "input": [
+                {"role": null, "type": "input_image", "image_url": "https://example.test/only.png"},
+                {"role": "assistant", "content": [{"type": "output_text", "text": "done"}]}
+            ]
+        });
+        let stripped_no_user = strip_historical_images(WireProtocol::Responses, &no_user);
+        let items_no_user = stripped_no_user["input"].as_array().unwrap();
+        assert_eq!(items_no_user.len(), 1);
+        assert_eq!(items_no_user[0]["role"], "assistant");
+        assert!(!request_has_images(
+            WireProtocol::Responses,
+            &stripped_no_user
+        ));
     }
 }

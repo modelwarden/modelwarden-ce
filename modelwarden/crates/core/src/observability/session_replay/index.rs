@@ -10,7 +10,7 @@ use super::{
     ReplayEntry, disk,
     history::{
         ReplayHistoryError, ReplayHistoryFilter, ReplayHistoryPage, ReplayHistoryPageRequest,
-        ReplayQueryCancellation, Source, read_chunk,
+        ReplayQueryCancellation, Source, read_bounded_line, read_chunk,
     },
 };
 use crate::sensitive_file::{create_protected_file_for_append, protect_library_created_file};
@@ -445,6 +445,14 @@ fn push_search_piece(search: &mut String, complete: &mut bool, piece: &str) {
     }
 }
 
+fn value_is_empty_for_search(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(text) => text.is_empty(),
+        _ => false,
+    }
+}
+
 fn build_summaries(entry: &ReplayEntry) -> (String, String, String, bool) {
     let mut tool_names = String::new();
     let mut verdicts = String::new();
@@ -486,10 +494,16 @@ fn build_summaries(entry: &ReplayEntry) -> (String, String, String, bool) {
     }
 
     // Free-text queries can match request/response bodies, tool arguments, or
-    // tool reasons (including JSON-escaped or stream-joined text after live
-    // redaction), none of which are stored in SQLite. Mark `search_text_complete`
-    // false so free-text search always evaluates `extra_match` on verified rows.
-    let complete = false;
+    // tool reasons (none of which are stored in SQLite). Mark
+    // `search_text_complete` true only when every searchable metadata piece
+    // fit in `search_text` and no unindexed body/argument/reason text exists.
+    let has_unindexed_content = !value_is_empty_for_search(&entry.request_body_redacted)
+        || !value_is_empty_for_search(&entry.response_body_redacted)
+        || entry.tool_calls.iter().any(|call| {
+            !value_is_empty_for_search(&call.arguments_redacted)
+                || call.reason.as_deref().is_some_and(|r| !r.is_empty())
+        });
+    let complete = metadata_complete && !has_unindexed_content;
 
     (tool_names, verdicts, search, complete)
 }
@@ -557,17 +571,13 @@ fn index_file_range(
     let mut offset = start_offset;
     let mut malformed = prior_malformed;
 
-    loop {
-        line.clear();
-        while read_chunk(&mut reader, &mut line, cancellation)? {
-            if line.last() == Some(&b'\n') {
-                break;
-            }
+    while let Some((byte_len, oversized)) = read_bounded_line(&mut reader, &mut line, cancellation)?
+    {
+        if oversized {
+            malformed = malformed.saturating_add(1);
+            offset = offset.saturating_add(byte_len);
+            continue;
         }
-        if line.is_empty() {
-            break;
-        }
-        let byte_len = line.len() as u64;
         if !line.iter().all(u8::is_ascii_whitespace) {
             match serde_json::from_slice::<ReplayEntry>(&line) {
                 Ok(entry) => {
@@ -887,6 +897,9 @@ fn load_and_verify_row(
     cancellation: &ReplayQueryCancellation,
 ) -> Result<ReplayEntry, ReplayHistoryError> {
     cancellation.check()?;
+    if row.byte_len > disk::MAX_REPLAY_LINE_BYTES as u64 {
+        return Err(ReplayHistoryError::Changed);
+    }
     let source = source_by_name
         .get(row.file_name.as_str())
         .ok_or(ReplayHistoryError::Changed)?;
@@ -1395,4 +1408,81 @@ pub(super) fn find_indexed(
     }
     cancellation.check()?;
     Ok((found, malformed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry() -> ReplayEntry {
+        ReplayEntry {
+            id: Uuid::new_v4(),
+            session_id: "sess-1".into(),
+            trace_id: None,
+            timestamp_ms: 1_700_000_000_000,
+            endpoint: "/v1/messages".into(),
+            provider: "anthropic".into(),
+            model: "claude".into(),
+            request_body_redacted: serde_json::Value::Null,
+            response_body_redacted: serde_json::Value::Null,
+            tool_calls: Vec::new(),
+            status: "allow".into(),
+            latency_ms: 12,
+            wire_format: String::new(),
+            client_capture: None,
+            upstream_provider_name: String::new(),
+            upstream_model: String::new(),
+            route_model: String::new(),
+            reasoning_effort: None,
+        }
+    }
+
+    #[test]
+    fn r17_o6_build_summaries_computes_accurate_search_text_complete() {
+        let metadata_only = sample_entry();
+        let (_, _, _, complete) = build_summaries(&metadata_only);
+        assert!(complete);
+
+        let mut with_body = sample_entry();
+        with_body.response_body_redacted = serde_json::json!({"text": "hello"});
+        let (_, _, _, complete_body) = build_summaries(&with_body);
+        assert!(!complete_body);
+
+        let mut truncated_meta = sample_entry();
+        truncated_meta.session_id = "s".repeat(MAX_SEARCH_TEXT_BYTES + 100);
+        let (_, _, _, complete_trunc) = build_summaries(&truncated_meta);
+        assert!(!complete_trunc);
+    }
+
+    #[test]
+    fn r17_o3_read_chunk_and_bounded_line_enforce_max_replay_line_bytes() {
+        let cancel = ReplayQueryCancellation::default();
+        let mut oversized = vec![b'a'; disk::MAX_REPLAY_LINE_BYTES + 128];
+        oversized.push(b'\n');
+        oversized.extend_from_slice(b"{\"ok\":true}\n");
+
+        let mut reader = BufReader::new(oversized.as_slice());
+        let mut line = Vec::new();
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut line, &cancel).unwrap(),
+            Some(((disk::MAX_REPLAY_LINE_BYTES + 129) as u64, true))
+        );
+        assert!(line.is_empty());
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut line, &cancel).unwrap(),
+            Some((12, false))
+        );
+        assert_eq!(line, b"{\"ok\":true}\n");
+
+        let mut chunk_reader = BufReader::new(oversized.as_slice());
+        let mut chunk_buf = Vec::new();
+        let err = loop {
+            match read_chunk(&mut chunk_reader, &mut chunk_buf, &cancel) {
+                Ok(true) => continue,
+                Ok(false) => panic!("expected oversized error"),
+                Err(err) => break err,
+            }
+        };
+        assert!(matches!(err, ReplayHistoryError::Io(_)));
+    }
 }

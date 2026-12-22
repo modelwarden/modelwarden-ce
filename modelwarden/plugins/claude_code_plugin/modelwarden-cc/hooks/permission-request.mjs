@@ -28,7 +28,6 @@
 //    all below the 600 s hook timeout in hooks.json.
 // 6. Only identifiers and the tool input go to the proxy; never the transcript.
 
-import { readFileSync } from "node:fs";
 import {
   HOLD_DEADLINE_MARGIN_SECS,
   HOLD_HARD_TIMER_GRACE_MS,
@@ -40,6 +39,7 @@ import {
   correlationHeaders,
   holdDuration,
   holdSeconds,
+  readBoundedStdin,
   isCodexHook,
   log,
   markerRoot,
@@ -104,7 +104,17 @@ function denyAt(deadlineMs, message) {
 
 async function main() {
   if (isCodexHook(process.env)) return;
-  const input = JSON.parse(readFileSync(0, "utf8"));
+  let rawInput;
+  try {
+    rawInput = readBoundedStdin();
+  } catch (error) {
+    if (error?.code === "STDIN_TOO_LARGE") {
+      log("permission hook input exceeded the byte limit");
+      return;
+    }
+    throw error;
+  }
+  const input = JSON.parse(rawInput);
   if (
     !input ||
     typeof input !== "object" ||

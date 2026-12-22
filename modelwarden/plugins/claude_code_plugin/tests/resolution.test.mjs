@@ -269,7 +269,7 @@ describe("discovery file validation", () => {
 
 describe("address resolution order", () => {
   const packaged = scratch("packaged");
-  writeFileSync(path.join(packaged, "defaults.json"), JSON.stringify({ proxy_url: "http://10.1.2.3:4000" }));
+  writeFileSync(path.join(packaged, "defaults.json"), JSON.stringify({ proxy_url: "http://10.1.2.3:4000" }), { mode: 0o644 });
   const discovery = writeDiscovery(scratch("disc"), discoveryDoc({ base_url: "http://127.0.0.1:4666" }));
   const full = {
     MODELWARDEN_BASE_URL: "http://127.0.0.1:4001",
