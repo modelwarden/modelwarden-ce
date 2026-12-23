@@ -1481,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "mw-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1518,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "mw-ext-completion-guard"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "mw-core",
  "serde",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "mw-proxy"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "mw-wrapper"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "async-trait",
  "clap",

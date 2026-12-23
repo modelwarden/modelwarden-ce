@@ -42,6 +42,9 @@ mod tool_access;
 pub mod upstream;
 pub mod uptime;
 
+pub use self::defaults::{
+    LEGACY_DEFAULT_KILL_SWITCH_SENTINEL_PATH, migrate_legacy_kill_switch_sentinel_path,
+};
 pub use self::model_aliases::deny_duplicate_keys;
 
 pub use self::alerting::{
@@ -506,8 +509,9 @@ impl ConfigManager {
         .map_err(|e| ConfigError::Io(e.to_string()))?;
         let content = std::str::from_utf8(snapshot.bytes.as_slice())
             .map_err(|e| ConfigError::Parse(e.to_string()))?;
-        let config: ModelWardenConfig =
+        let mut config: ModelWardenConfig =
             serde_json::from_str(content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        migrate_legacy_kill_switch_sentinel_path(&mut config.kill_switch);
         validate_config(&config)?;
         Ok((
             Self {
@@ -527,8 +531,9 @@ impl ConfigManager {
         .map_err(|e| ConfigError::Io(e.to_string()))?;
         let content = std::str::from_utf8(content.as_slice())
             .map_err(|e| ConfigError::Parse(e.to_string()))?;
-        let new_config: ModelWardenConfig =
+        let mut new_config: ModelWardenConfig =
             serde_json::from_str(content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        migrate_legacy_kill_switch_sentinel_path(&mut new_config.kill_switch);
         validate_config(&new_config)?;
         let mut guard = self.config.write().await;
         *guard = new_config;
@@ -3053,6 +3058,38 @@ mod tests {
             "proxy.tls.post_quantum_key_exchange default"
         );
         assert!(!config.proxy.insecure_allow_remote_http);
+    }
+
+    #[test]
+    fn legacy_default_kill_switch_sentinel_migrates_exact_match_only() {
+        let mut legacy = KillSwitchConfig {
+            sentinel_path: LEGACY_DEFAULT_KILL_SWITCH_SENTINEL_PATH.to_string(),
+            ..Default::default()
+        };
+        let expected = default_kill_switch_sentinel_path();
+        assert!(migrate_legacy_kill_switch_sentinel_path(&mut legacy));
+        assert_eq!(legacy.sentinel_path, expected);
+        assert_ne!(
+            legacy.sentinel_path,
+            LEGACY_DEFAULT_KILL_SWITCH_SENTINEL_PATH
+        );
+
+        for untrusted in [
+            "/tmp/other.kill",
+            "/tmp/modelwarden.kill.extra",
+            "/tmp/../etc/passwd",
+            "/custom/kill",
+        ] {
+            let mut cfg = KillSwitchConfig {
+                sentinel_path: untrusted.to_string(),
+                ..Default::default()
+            };
+            assert!(
+                !migrate_legacy_kill_switch_sentinel_path(&mut cfg),
+                "must not auto-migrate non-legacy sentinel path {untrusted}"
+            );
+            assert_eq!(cfg.sentinel_path, untrusted);
+        }
     }
 
     #[test]

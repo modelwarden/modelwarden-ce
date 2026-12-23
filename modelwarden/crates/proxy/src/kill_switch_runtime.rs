@@ -252,4 +252,53 @@ mod tests {
         assert!(!sanitized.contains('\0'));
         assert!(sanitized.contains("\\r\\n"));
     }
+
+    #[test]
+    fn legacy_default_migrates_clean_while_other_unsafe_paths_fail_closed() {
+        let mut legacy = KillSwitchConfig {
+            enabled: true,
+            sentinel_path: mw_core::config::LEGACY_DEFAULT_KILL_SWITCH_SENTINEL_PATH.to_string(),
+            ..Default::default()
+        };
+        assert!(mw_core::config::migrate_legacy_kill_switch_sentinel_path(
+            &mut legacy
+        ));
+        assert!(
+            !legacy.sentinel_path.starts_with("/tmp/modelwarden.kill"),
+            "legacy path must be replaced with owner-only runtime path"
+        );
+        if !Path::new(&legacy.sentinel_path).exists() {
+            assert!(
+                !sentinel_active(&legacy),
+                "migrated absent owner-only sentinel must stay inactive"
+            );
+        }
+
+        // Non-legacy /tmp sentinel path must still fail closed.
+        let other_tmp = KillSwitchConfig {
+            enabled: true,
+            sentinel_path: "/tmp/mw-untrusted-canary.kill".to_string(),
+            ..Default::default()
+        };
+        assert!(!mw_core::config::migrate_legacy_kill_switch_sentinel_path(
+            &mut other_tmp.clone()
+        ));
+        assert!(
+            sentinel_active(&other_tmp),
+            "untrusted non-legacy /tmp path must fail closed"
+        );
+
+        #[cfg(unix)]
+        {
+            let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
+            let real = temp.path().join("real.kill");
+            let link = temp.path().join("link.kill");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let symlink_cfg = config(&link);
+            assert!(
+                sentinel_active(&symlink_cfg),
+                "symlink sentinel path must fail closed"
+            );
+        }
+    }
 }

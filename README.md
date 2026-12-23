@@ -44,7 +44,7 @@ Initialize a starter config and test policy locally without running any command:
 If you want multi-arch Docker (`linux/amd64` + `linux/arm64`) or native Linux/macOS/Windows binaries with the embedded Web Dashboard, grab a free `mwf_` key at [modelwarden.ai](https://modelwarden.ai):
 
 ```sh
-docker pull docker.io/modelwarden/modelwarden:0.5.0
+docker pull docker.io/modelwarden/modelwarden:0.5.1
 ```
 
 Compose, Unraid, TrueNAS, Portainer, and Kubernetes templates live at [modelwarden/modelwarden-docker](https://github.com/modelwarden/modelwarden-docker) and [modelwarden.ai/docs/docker](https://modelwarden.ai/docs/docker).

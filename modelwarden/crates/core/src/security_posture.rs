@@ -222,7 +222,6 @@ fn is_plaintext_remote_http_url(raw: &str) -> bool {
     }
 }
 
-#[cfg(unix)]
 fn safe_path_label(path: &Path) -> String {
     redact_text(&path.display().to_string())
 }

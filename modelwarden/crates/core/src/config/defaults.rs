@@ -1,6 +1,38 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::types::ProviderFormat;
 
-use super::security::ThresholdConfig;
+use super::security::{KillSwitchConfig, ThresholdConfig};
+
+/// Former default sentinel path shipped before v0.5.0.
+/// Exact matches are migrated on load/reload to the platform owner-only
+/// runtime sentinel path so upgrades from v0.4.2 do not fail closed.
+pub const LEGACY_DEFAULT_KILL_SWITCH_SENTINEL_PATH: &str = "/tmp/modelwarden.kill";
+
+static LOGGED_LEGACY_KILL_SWITCH_MIGRATION: AtomicBool = AtomicBool::new(false);
+
+/// Migrate the exact legacy default `/tmp/modelwarden.kill` sentinel path to
+/// [`default_kill_switch_sentinel_path`]. All other untrusted paths (including
+/// `/tmp/<anything-else>`, traversal, symlinks, and world-writable directories)
+/// are intentionally left untouched so runtime verification fails closed.
+pub fn migrate_legacy_kill_switch_sentinel_path(kill_switch: &mut KillSwitchConfig) -> bool {
+    if kill_switch.sentinel_path != LEGACY_DEFAULT_KILL_SWITCH_SENTINEL_PATH {
+        return false;
+    }
+    let replacement = default_kill_switch_sentinel_path();
+    if replacement.is_empty() || replacement == LEGACY_DEFAULT_KILL_SWITCH_SENTINEL_PATH {
+        return false;
+    }
+    kill_switch.sentinel_path = replacement;
+    if !LOGGED_LEGACY_KILL_SWITCH_MIGRATION.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            legacy_path = LEGACY_DEFAULT_KILL_SWITCH_SENTINEL_PATH,
+            migrated_path = %kill_switch.sentinel_path,
+            "migrated legacy default kill_switch.sentinel_path to owner-only runtime path; update config.json to silence this warning"
+        );
+    }
+    true
+}
 
 pub(crate) fn default_enabled() -> bool {
     true
