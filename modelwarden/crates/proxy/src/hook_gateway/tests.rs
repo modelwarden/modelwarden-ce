@@ -7993,6 +7993,26 @@ async fn output_redaction_capability_and_tool_outcome_enforcement() {
         .unwrap();
     assert!(!scrubbed.contains(&secret), "{scrubbed}");
 
+    // 2b. Clean tool_result (and empty string) with no pending ask under fail_closed
+    // emits extension_action: "none" so strict plugins do not fail closed on clean calls.
+    for clean_result in [json!("hello world"), json!("")] {
+        let (status, body) = post_outcome(
+            &fx,
+            json!({
+                "client": "vibe",
+                "session_id": session,
+                "tool_use_id": "c_clean_fc",
+                "tool_name": "Read",
+                "outcome": "ran",
+                "tool_result": clean_result
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["recorded"], false, "{body}");
+        assert_eq!(body["extension_action"], "none", "{body}");
+    }
+
     // 3. Codex with codex_block_on_secret_leak escalates to block.
     let (status, body) = post_outcome(
         &fx,
@@ -8172,7 +8192,8 @@ async fn output_redaction_wave1_regressions() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.get("extension_action").is_none(), "{body}");
+    assert_eq!(body["recorded"], false, "{body}");
+    assert_eq!(body["extension_action"], "none", "{body}");
 
     // W1-7: 512 KiB + 1 raw UTF-8 bytes triggers oversize block under FailClosed.
     let (status, body) = post_outcome(

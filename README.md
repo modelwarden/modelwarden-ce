@@ -44,7 +44,7 @@ Initialize a starter config and test policy locally without running any command:
 If you want multi-arch Docker (`linux/amd64` + `linux/arm64`) or native Linux/macOS/Windows binaries with the embedded Web Dashboard, grab a free `mwf_` key at [modelwarden.ai](https://modelwarden.ai):
 
 ```sh
-docker pull docker.io/modelwarden/modelwarden:0.5.1
+docker pull docker.io/modelwarden/modelwarden:latest
 ```
 
 Compose, Unraid, TrueNAS, Portainer, and Kubernetes templates live at [modelwarden/modelwarden-docker](https://github.com/modelwarden/modelwarden-docker) and [modelwarden.ai/docs/docker](https://modelwarden.ai/docs/docker).
@@ -113,7 +113,7 @@ Browse the [ModelWarden MCP Gateway listing on Glama](https://glama.ai/mcp/serve
                                             Upstream LLM / Local Tools & Local/Remote MCP Servers
 ```
 
-Reproduce our v0.4.0 latency, adversarial, Completion Guard, and 10-agent concurrency benchmarks locally with `python3 benchmarks/reproduce_v040_studies.py` ([`benchmarks/README.md`](benchmarks/README.md)):
+Reproduce our latency, adversarial, Completion Guard, and 10-agent concurrency benchmarks locally with `python3 benchmarks/reproduce_v040_studies.py` ([`benchmarks/README.md`](benchmarks/README.md)):
 - **247 µs p50** deterministic fast path (`192 µs` Tier-1 hard block, `260 µs` MCP rug-pull block, `0` judge calls across 1,000 warmed calls; `96%` fast-path clearance in a 100-step coding session).
 - **6,995 calls/sec** across 10 simultaneous agent processes (`0/3,000` errors or drops).
 

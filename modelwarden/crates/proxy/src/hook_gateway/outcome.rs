@@ -597,6 +597,7 @@ pub(crate) async fn handle_hook_tool_outcome(
             parsed.exit_code,
         );
     }
+    let mut builtin_redaction_scanned = false;
     let builtin_redaction = if config.enabled
         && matches!(parsed.outcome, Outcome::Ran | Outcome::Failed)
         && config.hooks.output_redaction != mw_core::config::HookOutputRedactionMode::Off
@@ -649,6 +650,7 @@ pub(crate) async fn handle_hook_tool_outcome(
                     })
                 }
             } else {
+                builtin_redaction_scanned = true;
                 None
             }
         }
@@ -701,6 +703,7 @@ pub(crate) async fn handle_hook_tool_outcome(
                     reason: HOOK_OUTPUT_BLOCKED_REASON.to_string(),
                 })
             } else {
+                builtin_redaction_scanned = true;
                 builtin_redaction
             }
         }
@@ -779,7 +782,7 @@ pub(crate) async fn handle_hook_tool_outcome(
             )
                 .into_response();
         }
-        return recorded(false);
+        return recorded_inspected(false, builtin_redaction_scanned);
     };
     // A report matched by tool name only is evidence, never the user's answer to
     // that call (GW-7): it leaves one plain row, releases no stop-ask, and
@@ -838,7 +841,7 @@ pub(crate) async fn handle_hook_tool_outcome(
         }
     }
     if events.is_empty() && combined_post_tool.is_none() {
-        return recorded(false);
+        return recorded_inspected(false, builtin_redaction_scanned);
     }
     let was_recorded = !events.is_empty();
     if was_recorded {
@@ -1026,6 +1029,18 @@ fn superseded_event(
 
 fn recorded(value: bool) -> Response {
     (StatusCode::OK, Json(json!({"recorded": value}))).into_response()
+}
+
+fn recorded_inspected(value: bool, inspected: bool) -> Response {
+    if inspected {
+        (
+            StatusCode::OK,
+            Json(json!({"recorded": value, "extension_action": "none"})),
+        )
+            .into_response()
+    } else {
+        recorded(value)
+    }
 }
 
 enum BuiltinRedactionOutcome {
