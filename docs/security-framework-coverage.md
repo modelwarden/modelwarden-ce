@@ -16,7 +16,7 @@ System prompts only constrain cooperative models. ModelWarden is built for auton
 
 ModelWarden Community Edition is a **local policy proxy and inspection gateway**, not an OS kernel sandbox, container runtime, or enterprise IAM product:
 
-- **Not a kernel sandbox:** Enforces pre-execution policy on model API traffic, hook payloads (`/v1/hooks/tool-call`, `/v1/hooks/stop`), and MCP stdio streams; does not replace seccomp/AppArmor/SELinux namespaces, OS user separation, or filesystem ACLs if an agent bypasses the proxy.
+- **Process isolation.** HTTP and hook policies inspect traffic. Ordinary MCP stdio servers inherit the OS user’s access. The optional [Linux offline transport](configuration.md#run-an-offline-mcp-server-in-isolation-on-linux) isolates selected local MCP children with Bubblewrap and seccomp. The calling agent, remote services, and programs outside that launcher still need their own OS protections.
 - **No FIPS 140-3 CMVP validation:** Hybrid post-quantum TLS uses pure `rustls` with hybrid `FIPS 203 ML-KEM-768` (`X25519MLKEM768`) key exchange and classical ECDHE fallback (`zero RSA`, zero OpenSSL runtime dependency); this names the algorithm parameter, not a FIPS CMVP-validated module.
 - **No model weight governance:** Evaluates inference-time prompts, tool calls, schemas, and tool results; does not audit upstream model training provenance.
 - **No bypass without proxy routing:** Coverage for a given tool call requires the host harness/plugin, MCP stdio wrapper (`mw-proxy mcp --`), HTTP proxy route, or hook gateway to route calls through `mw-proxy`.

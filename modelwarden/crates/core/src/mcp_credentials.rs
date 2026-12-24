@@ -108,8 +108,40 @@ impl McpServerConfig {
     /// information.
     pub fn validate_launch(&self) -> Vec<&'static str> {
         let mut errors = Vec::new();
+        if self.transport == McpServerTransport::IsolatedStdio {
+            if !cfg!(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )) {
+                errors.push("isolated_stdio requires Linux x86_64 or aarch64");
+            }
+            if self
+                .env
+                .keys()
+                .chain(self.env_refs.keys())
+                .any(|name| matches!(name.as_str(), "HOME" | "PATH" | "TMPDIR"))
+            {
+                errors.push("isolated_stdio manages HOME, PATH and TMPDIR");
+            }
+            if self.read_only_files.iter().any(|(target, source)| {
+                // Validate both as POSIX paths, independent of the config editor's OS.
+                let clean = |p: &str| {
+                    !p.chars().any(|ch| ch.is_control() || ch == '\\')
+                        && p.split('/').all(|c| !matches!(c, "" | "." | ".."))
+                };
+                !clean(target)
+                    || !source.strip_prefix('/').is_some_and(clean)
+                    || target
+                        .match_indices('/')
+                        .any(|(end, _)| self.read_only_files.contains_key(&target[..end]))
+            }) {
+                errors.push("read_only_files requires distinct relative file names and absolute host paths without empty, dot or parent components");
+            }
+        } else if !self.read_only_files.is_empty() {
+            errors.push("read_only_files requires transport isolated_stdio");
+        }
         match self.transport {
-            McpServerTransport::Stdio => {
+            McpServerTransport::Stdio | McpServerTransport::IsolatedStdio => {
                 if self.command.is_empty() {
                     errors.push("command must list at least one argv entry");
                 } else if !self.command_refs.contains_key(&0) && self.command[0].is_empty() {
@@ -262,7 +294,7 @@ impl Drop for PreparedMcpChildCredentials {
 
 impl PreparedMcpChildCredentials {
     pub fn prepare_sync(server: &McpServerConfig) -> Result<Self, CredentialError> {
-        if server.transport != McpServerTransport::Stdio || !server.validate_launch().is_empty() {
+        if !server.transport.is_stdio() || !server.validate_launch().is_empty() {
             return Err(CredentialError::InvalidReference);
         }
         let mut prepared = Self {

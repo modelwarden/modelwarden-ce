@@ -74,6 +74,10 @@ Run one CLI or mix several coding agents behind the same `127.0.0.1:3758` rule s
 
 ## What It Catches
 
+For a local MCP server that needs no network, [opt into Linux isolation](docs/configuration.md#run-an-offline-mcp-server-in-isolation-on-linux)
+to give it a private home and selected read-only files. Ordinary stdio inspects
+the MCP conversation while the server retains the OS user's access.
+
 - **Shell & Python AST checks (`mw-core`):** Parses POSIX/Bash pipelines, wrappers (`env`, `sudo`, `timeout`, `xargs`), heredocs, and inline Python without executing them—catching obfuscated commands (`r\m -r\f /`), destructive git/database ops (`git clean -fdx`, `git push --force`, `DROP TABLE`), credential deletions (`rm -rf ~/.ssh`), and covert `AGENTS.md` / `CLAUDE.md` edits.
 - **Read-only script inspection & pre-`Allow` SHA-256 re-check (`mw-wrapper`):** Opens referenced local scripts read-only inside the workspace before execution for your BYO judge (Ollama or API, with customizable global `judge.system_prompt` and `judge.custom_instructions`, plus configurable local loopback auth via `judge.session_instructions_require_api_key` and `judge.session_instructions_require_api_key_by_client`), and re-hashes judged files right before releasing an `Allow` in case another agent edited them mid-review.
 - **MCP Gateway & schema pinning (`mw-proxy mcp`):** Blocks sensitive path traversal (`../.aws/credentials`), cloud metadata SSRF (`169.254.169.254`), tool-schema drift (`mw-proxy mcp pins`), and poisoned tool descriptions on `tools/list` and `tools/call`.

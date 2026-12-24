@@ -231,6 +231,76 @@ mw-proxy deny <token>
 
 ---
 
+### Run an offline MCP server in isolation on Linux
+
+Ordinary `stdio` starts the configured command with the gateway user's access.
+Choose `isolated_stdio` for a local server that can run offline. The gateway
+starts it in a fresh Bubblewrap sandbox before it receives any tool calls.
+This choice is per server. Existing entries keep their original behavior.
+
+For a server distributed as a self-contained JavaScript bundle, install Node
+and the reviewed bundle first. Add the following section to your JSON
+configuration, using absolute source paths on the machine that starts the
+gateway. Keep any other server entries you already have.
+
+```json
+{
+  "mcp_gateway": {
+    "enabled": true,
+    "servers": [
+      {
+        "name": "local-notes",
+        "transport": "isolated_stdio",
+        "command": ["node", "/work/server.cjs"],
+        "read_only_files": {
+          "server.cjs": "/srv/notes/server.cjs",
+          "docs/guide.txt": "/srv/notes/public/guide.txt"
+        }
+      }
+    ]
+  }
+}
+```
+
+Set your MCP client's command to `mw-proxy` and its arguments to
+`["mcp", "--config", "/path/to/config.json", "--server", "local-notes"]`.
+Restart that client connection to apply changes or replace a file by rename.
+A command override after `--` keeps the selected server's isolation. Without
+`--server`, an explicit command uses the entry named `default`, if present.
+Use the named form above to make the choice unambiguous.
+
+- **Files.** Each key is a relative path under `/work`, the child's working
+  directory. Each value selects one regular file for a read-only mount.
+  Directories, symlinks in any path component, multiply linked files and
+  parent traversal are rejected. The default map is empty. The child can
+  read every byte of a granted file, including later in-place updates.
+  Grant only the files needed. Keep secrets out of the bundle.
+- **Runtime.** The child can read system executables and libraries and has a
+  private process view, minimal devices and a fresh home under a 64 MiB
+  temporary filesystem. Only explicitly configured `env` and `env_refs`
+  entries cross into the sandbox. It sets `HOME`, `PATH` and `TMPDIR` itself.
+  Its stderr is suppressed. Applications must use stdio for MCP. Dependency
+  downloads, network APIs, host services and writes to shared files will fail.
+- **Requirements.** The host needs Linux x86-64 or arm64, unprivileged user
+  namespaces, seccomp, `openat2`, `close_range` with `CLOSE_RANGE_CLOEXEC`,
+  and a trusted, root-owned, non-setuid Bubblewrap at `/usr/bin/bwrap` with
+  `--ro-bind-fd`, `--disable-userns` and `--assert-userns-disabled` support.
+  The Linux x86-64 check used Bubblewrap 0.11.1. A missing launcher or
+  invalid file grant stops the launch. If the OS denies namespace or mount
+  setup, or the server cannot start inside the sandbox, the client can see
+  a transport error during initialization. The gateway never retries outside
+  isolation. Check local OS policy if initialization fails, especially
+  inside a container.
+- **Scope.** The child uses separate user, PID, network, IPC, cgroup and
+  hostname namespaces. A syscall filter blocks new network sockets and
+  connections. The child still shares the kernel, and its stdio responses
+  can contain sensitive or misleading content. This mode imposes no general
+  CPU, memory or process quota and creates no separate host account.
+  Keep gateway inspection enabled for tool policy and schema pinning.
+  Disabling inspection leaves the selected child isolation in place.
+  This mode covers local stdio children only. Remote servers and the calling
+  agent are outside this boundary.
+
 ## DLP Escalation, Per-Binding Controls & Completion Guard
 
 - `dlp.escalate_flag_to_judge` (default `false`): opt-in escalation of request-side `DlpAction::Flag` detections to the configured BYO Judge chain via a redacted synthetic review call before forwarding upstream.

@@ -3,8 +3,8 @@
 //! Spawns the configured MCP stdio server with a minimal platform-specific
 //! environment plus explicitly resolved configuration values. It does not
 //! inherit the gateway's full environment. Explicit mappings may pass authorized
-//! secrets. Stdout is the JSON-RPC channel; stderr is inherited so server
-//! diagnostics reach the operator's terminal.
+//! secrets. Stdout is the JSON-RPC channel. Only ordinary stdio inherits
+//! stderr. The offline child has no direct diagnostic channel to the host.
 //!
 //! Request/response demux: each outbound request registers a oneshot sender
 //! keyed by the JSON-RPC id in a pending map; a background reader task
@@ -59,6 +59,12 @@ impl Drop for ReaderCancellation {
 }
 #[cfg(windows)]
 mod windows;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod isolated;
 
 /// Default bounded write timeout for fire-and-forget client notifications.
 pub const DEFAULT_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -260,25 +266,64 @@ impl McpChild {
         command: &[String],
         env_allowlist: &BTreeMap<String, String>,
     ) -> std::io::Result<Self> {
+        Self::spawn_configured(command, env_allowlist, None)
+    }
+
+    /// An empty file map still requests isolation. Neither passthrough mode
+    /// nor a startup error may downgrade an isolated server to plain stdio.
+    pub(super) fn spawn_configured(
+        command: &[String],
+        env_allowlist: &BTreeMap<String, String>,
+        isolated_files: Option<&BTreeMap<String, String>>,
+    ) -> std::io::Result<Self> {
         let Some(program) = command.first() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "MCP server command is empty",
             ));
         };
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )))]
+        if isolated_files.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "isolated_stdio requires Linux x86_64 or aarch64",
+            ));
+        }
         #[cfg(windows)]
         let (mut child, job, binding) = windows::spawn(command, env_allowlist)?;
         #[cfg(target_os = "macos")]
         let mut child = macos::GroupChild::spawn(command, &build_child_env(env_allowlist))?;
         #[cfg(not(any(windows, target_os = "macos")))]
         let mut child = {
-            let mut cmd = tokio::process::Command::new(program);
-            cmd.args(&command[1..]);
-            cmd.env_clear();
-            cmd.envs(build_child_env(env_allowlist));
+            let mut cmd = if let Some(files) = isolated_files {
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ))]
+                {
+                    isolated::command(command, env_allowlist, files)?
+                }
+                #[cfg(not(all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                )))]
+                {
+                    let _ = files;
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+            } else {
+                let mut cmd = tokio::process::Command::new(program);
+                cmd.args(&command[1..]);
+                cmd.env_clear();
+                cmd.envs(build_child_env(env_allowlist));
+                cmd.stderr(std::process::Stdio::inherit());
+                cmd
+            };
             cmd.stdin(std::process::Stdio::piped());
             cmd.stdout(std::process::Stdio::piped());
-            cmd.stderr(std::process::Stdio::inherit());
             cmd.kill_on_drop(true);
             #[cfg(unix)]
             cmd.process_group(0);

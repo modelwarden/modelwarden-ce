@@ -106,7 +106,10 @@ Point `judge.provider_chain` in `config.json` at Ollama's OpenAI-compatible chat
 
 ## 7. Do I still need a container/VM sandbox if I use ModelWarden?
 
-**Yes — treat them as complementary layers, not substitutes.**
+Use a sandbox for the agent itself. For an offline Linux MCP server, you can
+also select [isolated stdio](configuration.md#run-an-offline-mcp-server-in-isolation-on-linux)
+to limit which files the server sees and block direct network access.
+Ordinary stdio keeps the current OS user's access.
 
 - **ModelWarden is a Layer-7 semantic policy proxy:** It understands tool calls, shell/Python ASTs, MCP tool schemas, secret patterns, conversation intent (via the LLM judge), and human approvals *before* a command runs — including actions that a container cannot distinguish, such as `git push --force`, deleting files inside a mounted project repo, exfiltrating mounted credentials over allowed HTTPS, or running a rug-pulled MCP tool.
 - **An OS container, VM, or microVM is a Layer-3/kernel isolation boundary:** It enforces hard filesystem, network, PID, and privilege limits *after* a process starts — protecting the host if an allowed build script, compiler, or third-party dependency turns out to be malicious.

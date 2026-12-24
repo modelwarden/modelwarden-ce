@@ -6014,6 +6014,7 @@ mod tests {
             .push(mw_core::config::McpServerConfig {
                 name: "srv".into(),
                 transport: mw_core::config::McpServerTransport::StreamableHttp,
+                read_only_files: Default::default(),
                 command: Vec::new(),
                 command_refs: std::collections::BTreeMap::new(),
                 env: std::collections::BTreeMap::new(),

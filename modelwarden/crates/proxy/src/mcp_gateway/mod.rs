@@ -743,20 +743,30 @@ impl McpSession {
         // Launch credentials are needed even in transparent mode. Resolve the
         // entire selected server before creating any child/remote side effects.
         let child = match server.transport {
-            McpServerTransport::Stdio => {
+            McpServerTransport::Stdio | McpServerTransport::IsolatedStdio => {
                 let launch =
                     mw_core::mcp_credentials::PreparedMcpChildCredentials::prepare_sync(&server)
                         .map_err(|error| StartFailure {
                             kind: crate::mcp_diagnostics::FailureKind::LaunchCredentials,
                             message: format!("MCP launch credentials are unavailable: {error}"),
                         })?;
-                let spawned =
-                    McpChild::spawn(launch.command(), launch.environment()).map_err(|error| {
-                        StartFailure {
-                            kind: crate::mcp_diagnostics::FailureKind::ChildSpawn,
-                            message: format!("Failed to start MCP server ({:?}).", error.kind()),
-                        }
-                    })?;
+                let isolated = server.transport == McpServerTransport::IsolatedStdio;
+                let spawned = McpChild::spawn_configured(
+                    launch.command(),
+                    launch.environment(),
+                    isolated.then_some(&server.read_only_files),
+                )
+                .map_err(|error| StartFailure {
+                    kind: crate::mcp_diagnostics::FailureKind::ChildSpawn,
+                    message: if isolated {
+                        format!(
+                            "Cannot start isolated_stdio ({:?}). Check /usr/bin/bwrap, Linux namespace support and read_only_files. No unconfined retry.",
+                            error.kind()
+                        )
+                    } else {
+                        format!("Failed to start MCP server ({:?}).", error.kind())
+                    },
+                })?;
                 drop(launch);
                 Arc::new(McpUpstream::Stdio(Box::new(spawned)))
             }

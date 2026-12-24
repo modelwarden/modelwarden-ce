@@ -9,6 +9,9 @@ pub enum McpServerTransport {
     /// Local child process communicating over newline-delimited JSON-RPC stdio.
     #[default]
     Stdio,
+    /// Opt-in, offline Linux sandbox. A distinct transport also lets an
+    /// older binary reject the request instead of running ordinary stdio.
+    IsolatedStdio,
     /// Remote MCP server speaking Streamable HTTP (`POST` JSON or `text/event-stream`,
     /// tracking `Mcp-Session-Id` and sending `DELETE` on session close).
     StreamableHttp,
@@ -19,7 +22,11 @@ pub enum McpServerTransport {
 
 impl McpServerTransport {
     pub fn is_stdio(&self) -> bool {
-        matches!(self, Self::Stdio)
+        matches!(self, Self::Stdio | Self::IsolatedStdio)
+    }
+
+    fn is_default_stdio(&self) -> bool {
+        *self == Self::Stdio
     }
 
     pub fn is_remote(&self) -> bool {
@@ -57,9 +64,14 @@ pub struct McpServerConfig {
     /// and in the qualified tool name `{name}:{tool}`.
     pub name: String,
 
-    /// Transport mode (`stdio` default, `streamable_http`, or `sse`).
-    #[serde(default, skip_serializing_if = "McpServerTransport::is_stdio")]
+    /// Local stdio (default), isolated stdio, Streamable HTTP, or SSE.
+    #[serde(default, skip_serializing_if = "McpServerTransport::is_default_stdio")]
     pub transport: McpServerTransport,
+
+    /// Isolated stdio only. Keys are relative to /work inside the child.
+    /// Values are explicit absolute paths to ordinary host files.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub read_only_files: BTreeMap<String, String>,
 
     /// Child argv (`stdio` transport only). `command[0]` is the executable;
     /// the rest are arguments.
@@ -70,9 +82,8 @@ pub struct McpServerConfig {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub command_refs: BTreeMap<usize, SecretReference>,
 
-    /// Explicit environment allowlist passed to the child (`stdio` transport
-    /// only) on top of a minimal PATH/HOME base. The child NEVER inherits the
-    /// gateway's full environment (no `MW_*` or license state leakage).
+    /// Explicit additions to a local child's environment. Isolated stdio
+    /// uses private HOME and TMPDIR values and a fixed PATH.
     pub env: BTreeMap<String, String>,
 
     /// External environment values (`stdio` transport only). A key must not
@@ -125,6 +136,7 @@ impl std::fmt::Debug for McpServerConfig {
         f.debug_struct("McpServerConfig")
             .field("name", &self.name)
             .field("transport", &self.transport)
+            .field("read_only_files", &self.read_only_files.len())
             .field("command", &"[REDACTED]")
             .field("command_refs", &"[REFERENCES]")
             .field("env", &"[REDACTED]")
@@ -145,6 +157,7 @@ impl Default for McpServerConfig {
         Self {
             name: String::new(),
             transport: McpServerTransport::Stdio,
+            read_only_files: BTreeMap::new(),
             command: Vec::new(),
             command_refs: BTreeMap::new(),
             env: BTreeMap::new(),
@@ -289,15 +302,17 @@ fn default_scan_tool_descriptions() -> bool {
 /// # Reload semantics
 ///
 /// Child processes are NOT hot-reloaded. A running `mw-proxy mcp` session
-/// keeps the server entry (command, env, tools_deny) it was started with;
-/// config edits are picked up by the NEXT gateway connection (the stdio
+/// keeps its original transport, read-only file grants, command, environment
+/// and tool policy for the lifetime of the process. Changes to the
+/// configuration take effect on the next gateway connection (the stdio
 /// subcommand is one client per process, so restarting `mw-proxy mcp`
 /// applies the new configuration). This mirrors the MVP decision that the
 /// gateway supervises exactly one child per process.
 ///
 /// # `enabled: false`
 ///
-/// Fully inert: the gateway runs as a transparent passthrough (framing and
+/// Inspection is inert. The selected transport still applies, including any
+/// isolation. The gateway runs as a transparent passthrough (framing and
 /// forwarding only — no tools_deny projection, no pipeline evaluation, no
 /// audit). Per the workspace decision that a disabled feature never
 /// changes default behavior.
@@ -403,6 +418,105 @@ impl McpGatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_stdio_is_explicit_and_survives_roundtrip() {
+        let value = serde_json::json!({
+            "name":"notes", "transport":"isolated_stdio",
+            "command":["python3", "/work/server.py"],
+            "read_only_files":{"server.py":"/srv/notes/server.py"}
+        });
+        let server: McpServerConfig = serde_json::from_value(value.clone()).unwrap();
+        let saved = serde_json::to_value(&server).unwrap();
+        assert_eq!(saved["transport"], value["transport"]);
+        assert_eq!(saved["read_only_files"], value["read_only_files"]);
+        assert!(!server.transport.is_remote());
+        assert!(!format!("{server:?}").contains("/srv/notes"));
+        let legacy = serde_json::to_value(McpServerConfig::default()).unwrap();
+        assert!(legacy.get("transport").is_none());
+        assert!(legacy.get("read_only_files").is_none());
+    }
+
+    #[test]
+    fn a_file_grant_without_isolation_never_falls_back_to_stdio() {
+        let server: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "name":"notes", "command":["python3","server.py"],
+            "read_only_files":{"server.py":"/srv/notes/server.py"}
+        }))
+        .unwrap();
+        assert!(!server.validate_launch().is_empty());
+    }
+
+    #[test]
+    fn seeded_isolation_grants_are_tied_to_safe_names_and_transport() {
+        let mut seed = 0x5c71_0d5a_u32;
+        for _ in 0..128 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let leaf = format!("note-{seed:x}.txt");
+            let target = format!("docs/{leaf}");
+            let source = format!("/srv/public/{leaf}");
+            let mut s = McpServerConfig {
+                name: "docs".into(),
+                transport: McpServerTransport::IsolatedStdio,
+                command: vec!["python3".into(), "server.py".into()],
+                read_only_files: BTreeMap::from([(target.clone(), source.clone())]),
+                ..Default::default()
+            };
+            let supported = cfg!(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ));
+            assert_eq!(s.validate_launch().is_empty(), supported, "seed={seed:x}");
+            for bad in ["../", "./", "/", "docs//", "dir/../", "docs\\", "a\0", "\n"] {
+                let mut candidate = s.clone();
+                candidate.read_only_files =
+                    BTreeMap::from([(format!("{bad}{leaf}"), source.clone())]);
+                assert!(
+                    !candidate.validate_launch().is_empty(),
+                    "seed={seed:x} target={bad:?}"
+                );
+            }
+            for bad in [&leaf, &format!("/tmp/../{leaf}"), &format!("/tmp//{leaf}")] {
+                let mut candidate = s.clone();
+                candidate
+                    .read_only_files
+                    .insert(target.clone(), bad.clone());
+                assert!(
+                    !candidate.validate_launch().is_empty(),
+                    "seed={seed:x} invalid source"
+                );
+            }
+            for name in ["HOME", "PATH", "TMPDIR"] {
+                let mut candidate = s.clone();
+                candidate.env.insert(name.into(), "/work".into());
+                assert!(
+                    !candidate.validate_launch().is_empty(),
+                    "seed={seed:x} name={name}"
+                );
+            }
+            for transport in [
+                McpServerTransport::Stdio,
+                McpServerTransport::Sse,
+                McpServerTransport::StreamableHttp,
+            ] {
+                let mut candidate = s.clone();
+                candidate.transport = transport;
+                if transport.is_remote() {
+                    candidate.command.clear();
+                    candidate.url = Some("https://example.test/mcp".into());
+                }
+                assert!(
+                    !candidate.validate_launch().is_empty(),
+                    "seed={seed:x} transport={transport:?}"
+                );
+            }
+            s.read_only_files.insert("docs".into(), source);
+            assert!(
+                !s.validate_launch().is_empty(),
+                "seed={seed:x} overlapping targets"
+            );
+        }
+    }
 
     #[test]
     fn default_is_disabled_with_deny_and_empty_servers() {

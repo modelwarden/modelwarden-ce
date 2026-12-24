@@ -492,9 +492,9 @@ impl RemoteMcpClient {
                     .await
             }
             McpServerTransport::Sse => self.request_legacy_sse(id, method, params, deadline).await,
-            McpServerTransport::Stdio => Err(ChildRequestError::Transport(
-                "invalid transport for remote MCP client".into(),
-            )),
+            McpServerTransport::Stdio | McpServerTransport::IsolatedStdio => Err(
+                ChildRequestError::Transport("invalid transport for remote MCP client".into()),
+            ),
         }
     }
 
@@ -514,7 +514,7 @@ impl RemoteMcpClient {
         let target_url = match self.transport {
             McpServerTransport::StreamableHttp => self.base_url.clone(),
             McpServerTransport::Sse => self.wait_sse_endpoint(deadline).await?,
-            McpServerTransport::Stdio => {
+            McpServerTransport::Stdio | McpServerTransport::IsolatedStdio => {
                 return Err(ChildRequestError::Transport(
                     "invalid transport for remote MCP client".into(),
                 ));

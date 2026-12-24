@@ -19,6 +19,13 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const FAKE_TEST_NAME: &str = "_fake_mcp_server";
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[path = "support/isolated_stdio.rs"]
+mod isolated_stdio;
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
