@@ -86,7 +86,14 @@ fn ordinary_source_mutations_require_dedicated_operations_but_names_bind_reorder
     assert!(dashboard_authentication_change_requires_dedicated_operation(&old, &candidate));
     candidate = old.clone();
     candidate.mcp_gateway.servers.remove(0);
-    assert!(!dashboard_authentication_change_requires_dedicated_operation(&old, &candidate));
+    assert!(dashboard_authentication_change_requires_dedicated_operation(&old, &candidate));
+    // Removing an ordinary server must remain possible without a credential operation.
+    let mut with_plain = old.clone();
+    with_plain
+        .mcp_gateway
+        .servers
+        .push(server(json!({"name":"plain","command":["program"]})));
+    assert!(!dashboard_authentication_change_requires_dedicated_operation(&with_plain, &old));
     assert!(
         dashboard_authentication_change_requires_dedicated_operation(
             &ModelWardenConfig::default_valid(),
