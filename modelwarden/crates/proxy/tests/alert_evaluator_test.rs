@@ -56,14 +56,16 @@ fn make_event(provider: &str, action: &str) -> AuditEvent {
     }
 }
 
-fn setup_kill_switch(active: bool) -> Arc<KillSwitchState> {
+fn setup_kill_switch(active: bool) -> (Arc<KillSwitchState>, tempfile::TempDir) {
+    let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let sentinel_path = directory.path().join("modelwarden.kill");
     let ks = KillSwitchState::new(&KillSwitchConfig {
         enabled: true,
         active,
-        sentinel_path: "/tmp/nonexistent".to_string(),
+        sentinel_path: sentinel_path.to_string_lossy().into_owned(),
         poll_interval_ms: 60000,
     });
-    Arc::new(ks)
+    (Arc::new(ks), directory)
 }
 
 fn build_evaluator(
@@ -123,7 +125,7 @@ async fn test_alert_evaluator_fires_on_high_block_rate() {
         store.ingest_audit_event(&make_event("openai", "deny"));
     }
 
-    let ks = setup_kill_switch(false);
+    let (ks, _sentinel_dir) = setup_kill_switch(false);
     let evaluator = build_evaluator(obs_store.clone(), alert_store.clone(), ks);
     evaluator.run_cycle().await;
 
@@ -150,7 +152,7 @@ async fn test_alert_evaluator_resolves_after_rate_drops() {
         store.ingest_audit_event(&make_event("openai", "deny"));
     }
 
-    let ks = setup_kill_switch(false);
+    let (ks, _sentinel_dir) = setup_kill_switch(false);
     let evaluator = build_evaluator(obs_store.clone(), alert_store.clone(), ks.clone());
 
     evaluator.run_cycle().await;
@@ -180,7 +182,7 @@ async fn test_alert_evaluator_kill_switch_transition() {
     let obs_store = Arc::new(tokio::sync::RwLock::new(ObservabilityStore::new()));
     let alert_store = Arc::new(std::sync::RwLock::new(AlertStore::new()));
 
-    let ks = setup_kill_switch(false);
+    let (ks, _sentinel_dir) = setup_kill_switch(false);
     let evaluator = build_evaluator(obs_store.clone(), alert_store.clone(), ks.clone());
 
     evaluator.run_cycle().await;
@@ -234,7 +236,7 @@ async fn test_alert_evaluator_empty_store_no_false_positives() {
     let obs_store = Arc::new(tokio::sync::RwLock::new(ObservabilityStore::new()));
     let alert_store = Arc::new(std::sync::RwLock::new(AlertStore::new()));
 
-    let ks = setup_kill_switch(false);
+    let (ks, _sentinel_dir) = setup_kill_switch(false);
     let evaluator = build_evaluator(obs_store.clone(), alert_store.clone(), ks);
     evaluator.run_cycle().await;
 
@@ -255,7 +257,7 @@ async fn test_alert_evaluator_cooldown_suppresses_repeated_firing() {
         store.ingest_audit_event(&make_event("openai", "deny"));
     }
 
-    let ks = setup_kill_switch(false);
+    let (ks, _sentinel_dir) = setup_kill_switch(false);
     let evaluator = build_evaluator(obs_store.clone(), alert_store.clone(), ks);
 
     evaluator.run_cycle().await;
@@ -317,7 +319,7 @@ async fn evaluator_dispatches_only_selected_builtin_channels() {
     obs.write()
         .await
         .ingest_audit_event(&make_event("fixture", "deny"));
-    let ks = setup_kill_switch(false);
+    let (ks, _sentinel_dir) = setup_kill_switch(false);
     let evaluator = AlertEvaluator::new(
         store.clone(),
         obs,

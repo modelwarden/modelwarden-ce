@@ -4706,9 +4706,20 @@ async fn provider_buffered_body_with_file_lease(
                     context.client_context = client_context.clone();
                     let held_plan =
                         crate::approvals::HeldCallPlan::new(&config.approvals, &approval_scope);
-                    // W7-17: honor `held_plan.retry_takes_grant` before
-                    // consuming any approval grant, matching streaming retry.
-                    if held_plan.retry_takes_grant
+                    let want_buffered_hold =
+                        config.approvals.buffered_hold_enabled && held_plan.parks_stream;
+                    // W7-17: honor `held_plan.retry_takes_grant`, and also allow bound
+                    // sessions to consume the queued grant minted when buffered Hold
+                    // falls back to Queue (`!want_buffered_hold`). Never consume grants
+                    // for `ApprovalScope::Unbound` or when synchronous buffered holds
+                    // are active.
+                    let buffered_retry_takes_grant = held_plan.retry_takes_grant
+                        || (!want_buffered_hold
+                            && !matches!(
+                                approval_scope,
+                                mw_core::approvals::ApprovalScope::Unbound
+                            ));
+                    if buffered_retry_takes_grant
                         && approvals_runtime.approval_admitted()
                         && approvals_runtime.registry.take_pre_approval_for(
                             session_id,
@@ -4739,8 +4750,6 @@ async fn provider_buffered_body_with_file_lease(
                             &config.redact_keys,
                             "Flagged; requires operator confirmation",
                         );
-                    let want_buffered_hold =
-                        config.approvals.buffered_hold_enabled && held_plan.parks_stream;
                     let effective_ttl = if want_buffered_hold {
                         config
                             .approvals

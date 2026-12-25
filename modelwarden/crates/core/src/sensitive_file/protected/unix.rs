@@ -1,7 +1,8 @@
 use super::{
     BackendCreateOutcome, BackendRemoveOutcome, LegacyStorageKind, LegacyStorageStatus,
     ProtectedFile, ProtectedFileAccess, ProtectedFileIdentity, SecurityMetadataFingerprint,
-    SecurityPolicyFingerprint, is_recognized_legacy_storage_ancestor,
+    SecurityPolicyFingerprint, SentinelEvaluation, SentinelIoFailure, SentinelOperation,
+    SentinelRejectionReason, SentinelUntrustedScope, is_recognized_legacy_storage_ancestor,
 };
 use sha2::{Digest, Sha256};
 use std::ffi::CString;
@@ -117,28 +118,333 @@ pub(super) fn open(path: &Path, access: ProtectedFileAccess) -> io::Result<Prote
     validate_opened_file(file, access)
 }
 
-/// Verify a kill-switch sentinel without following symlinks or honoring
-/// files planted in world- or group-writable directories (e.g. `/tmp`).
-pub(super) fn verify_sentinel_file(path: &Path) -> io::Result<bool> {
-    let parent = match open_directory(parent_path(path), false) {
-        Ok(dir) => dir,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let parent_meta = parent.metadata()?;
-    // SAFETY: geteuid reads the current process credentials.
-    let effective_uid = unsafe { libc::geteuid() };
-    if !parent_meta.is_dir()
-        || (parent_meta.uid() != effective_uid && parent_meta.uid() != 0)
-        || parent_meta.mode() & 0o022 != 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "kill-switch sentinel parent ownership or permissions are unsafe",
+fn sentinel_unknown(operation: SentinelOperation, error: io::Error) -> SentinelEvaluation {
+    SentinelEvaluation::UnknownOrUnreadable(SentinelIoFailure { operation, error })
+}
+
+fn sentinel_untrusted(
+    scope: SentinelUntrustedScope,
+    reason: SentinelRejectionReason,
+    error: io::Error,
+) -> SentinelEvaluation {
+    SentinelEvaluation::UntrustedExisting {
+        scope,
+        reason,
+        error,
+    }
+}
+
+fn sentinel_invalid(message: &'static str) -> SentinelEvaluation {
+    SentinelEvaluation::InvalidConfiguration(io::Error::new(io::ErrorKind::InvalidInput, message))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SentinelMetadataSnapshot {
+    device: u64,
+    inode: u64,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    links: u64,
+    is_directory: bool,
+    is_file: bool,
+}
+
+fn sentinel_snapshot(metadata: &fs::Metadata) -> SentinelMetadataSnapshot {
+    SentinelMetadataSnapshot {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        uid: metadata.uid(),
+        gid: metadata.gid(),
+        mode: metadata.mode(),
+        links: metadata.nlink(),
+        is_directory: metadata.is_dir(),
+        is_file: metadata.is_file(),
+    }
+}
+
+fn validate_sentinel_directory_metadata(
+    metadata: &fs::Metadata,
+    allow_private_group: bool,
+) -> Result<(), SentinelEvaluation> {
+    if !metadata.is_dir() {
+        return Err(sentinel_untrusted(
+            SentinelUntrustedScope::Parent,
+            SentinelRejectionReason::NotRegularFile,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "kill-switch sentinel parent is not a directory",
+            ),
         ));
     }
-    validate_no_extended_acl(extended_acl(&parent), "kill-switch sentinel parent")?;
+    // SAFETY: geteuid reads the current process credentials.
+    let effective_uid = unsafe { libc::geteuid() };
+    if metadata.uid() != effective_uid && metadata.uid() != 0 {
+        return Err(sentinel_untrusted(
+            SentinelUntrustedScope::Parent,
+            SentinelRejectionReason::UnsafeOwner,
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kill-switch sentinel parent ownership or permissions are unsafe",
+            ),
+        ));
+    }
 
+    let mode = metadata.mode();
+    #[cfg(target_os = "linux")]
+    let private_group = allow_private_group
+        && private_group::is_private_group_ancestor(
+            metadata.uid(),
+            metadata.gid(),
+            mode,
+            effective_uid,
+        );
+    #[cfg(not(target_os = "linux"))]
+    let private_group = {
+        let _ = allow_private_group;
+        false
+    };
+    if mode & 0o022 != 0 && !private_group {
+        return Err(sentinel_untrusted(
+            SentinelUntrustedScope::Parent,
+            SentinelRejectionReason::UnsafePermissions,
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kill-switch sentinel parent ownership or permissions are unsafe",
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Revalidate a containing directory before trusting either an open parent or
+/// a not-found result. The private-group exception is only for a true ancestor
+/// during the walk; the final sentinel parent always uses the strict mode check.
+fn validate_sentinel_directory(
+    directory: &File,
+    allow_private_group: bool,
+    operation: SentinelOperation,
+    expected_path: &Path,
+) -> Result<fs::Metadata, SentinelEvaluation> {
+    let before = directory
+        .metadata()
+        .map_err(|error| sentinel_unknown(operation, error))?;
+    validate_sentinel_directory_metadata(&before, allow_private_group)?;
+    let acl_before = extended_acl(directory).map_err(|error| sentinel_unknown(operation, error))?;
+    validate_no_extended_acl(Ok(acl_before.clone()), "kill-switch sentinel parent").map_err(
+        |error| {
+            sentinel_untrusted(
+                SentinelUntrustedScope::Parent,
+                SentinelRejectionReason::ExtendedAcl,
+                error,
+            )
+        },
+    )?;
+    let after = directory
+        .metadata()
+        .map_err(|error| sentinel_unknown(operation, error))?;
+    if sentinel_snapshot(&before) != sentinel_snapshot(&after) {
+        return Err(sentinel_unknown(
+            SentinelOperation::IdentityValidation,
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kill-switch sentinel parent changed during validation",
+            ),
+        ));
+    }
+    let acl_after = extended_acl(directory).map_err(|error| sentinel_unknown(operation, error))?;
+    if acl_before != acl_after {
+        return Err(sentinel_unknown(
+            SentinelOperation::IdentityValidation,
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kill-switch sentinel parent ACL changed during validation",
+            ),
+        ));
+    }
+    let opened_path = final_path(directory)
+        .map_err(|error| sentinel_unknown(SentinelOperation::IdentityValidation, error))?;
+    let expected_path = std::fs::canonicalize(expected_path)
+        .map_err(|error| sentinel_unknown(SentinelOperation::IdentityValidation, error))?;
+    if opened_path != expected_path {
+        return Err(sentinel_unknown(
+            SentinelOperation::IdentityValidation,
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kill-switch sentinel parent resolved to a different path",
+            ),
+        ));
+    }
+    Ok(after)
+}
+
+fn validate_sentinel_walk_acl(
+    file: &File,
+    subject: &'static str,
+) -> Result<(), SentinelEvaluation> {
+    #[cfg(target_os = "linux")]
+    {
+        let acl = extended_acl(file)
+            .map_err(|error| sentinel_unknown(SentinelOperation::AncestorWalk, error))?;
+        validate_no_extended_acl(Ok(acl), subject).map_err(|error| {
+            sentinel_untrusted(
+                SentinelUntrustedScope::Parent,
+                SentinelRejectionReason::ExtendedAcl,
+                error,
+            )
+        })?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // The Darwin helper combines OS queries with policy and drift checks.
+        // Keep an ambiguous failure in UnknownOrUnreadable rather than guessing
+        // its origin from PermissionDenied or display text.
+        validate_ancestor_acl(file, subject)
+            .map(|_| ())
+            .map_err(|error| sentinel_unknown(SentinelOperation::AncestorWalk, error))
+    }
+}
+
+/// Open a sentinel parent without following links and retain enough typed
+/// context to distinguish a proven absence from an untrusted/unknown walk.
+fn open_sentinel_parent(path: &Path) -> Result<(File, PathBuf), SentinelEvaluation> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| sentinel_unknown(SentinelOperation::PathResolution, error))?
+            .join(path)
+    };
+    let absolute = absolute.components().collect::<PathBuf>();
+    let root = CString::new("/").expect("literal contains no NUL");
+    // SAFETY: a valid root path and fixed flags are passed to open.
+    let root_fd = unsafe {
+        libc::open(
+            root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd == -1 {
+        return Err(sentinel_unknown(
+            SentinelOperation::AncestorWalk,
+            io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: successful open returns an owned descriptor.
+    let mut current = unsafe { File::from_raw_fd(root_fd) };
+    let mut current_expected = PathBuf::from("/");
+    #[cfg(target_os = "macos")]
+    {
+        let metadata = current
+            .metadata()
+            .map_err(|error| sentinel_unknown(SentinelOperation::AncestorWalk, error))?;
+        validate_ancestor_directory(&metadata).map_err(|error| {
+            sentinel_untrusted(
+                SentinelUntrustedScope::Parent,
+                SentinelRejectionReason::UnsafeAncestor,
+                error,
+            )
+        })?;
+        validate_sentinel_walk_acl(&current, "protected root ancestor")?;
+    }
+    let components = absolute.components().collect::<Vec<_>>();
+    let Some(last_normal) = components
+        .iter()
+        .rposition(|component| matches!(component, Component::Normal(_)))
+    else {
+        return Err(sentinel_invalid("directory path has no leaf"));
+    };
+
+    for (index, component) in components.iter().enumerate() {
+        let Component::Normal(name) = component else {
+            if matches!(component, Component::CurDir | Component::RootDir) {
+                continue;
+            }
+            return Err(sentinel_invalid(
+                "protected directory path contains parent traversal",
+            ));
+        };
+        let name = CString::new(name.as_bytes())
+            .map_err(|_| sentinel_invalid("directory path contains NUL"))?;
+        let next_expected = current_expected.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        // SAFETY: `current` is an open directory and `name` is NUL-free.
+        let fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::NotFound {
+                return match validate_sentinel_directory(
+                    &current,
+                    true,
+                    SentinelOperation::AncestorWalk,
+                    &current_expected,
+                ) {
+                    Ok(_) => Err(SentinelEvaluation::Absent),
+                    Err(evaluation) => Err(evaluation),
+                };
+            }
+            return Err(sentinel_unknown(SentinelOperation::AncestorWalk, error));
+        }
+        // SAFETY: successful openat returns a new owned descriptor.
+        let next = unsafe { File::from_raw_fd(fd) };
+        let metadata = next
+            .metadata()
+            .map_err(|error| sentinel_unknown(SentinelOperation::AncestorWalk, error))?;
+        if index == last_normal {
+            validate_ancestor_directory(&metadata).map_err(|error| {
+                sentinel_untrusted(
+                    SentinelUntrustedScope::Parent,
+                    SentinelRejectionReason::UnsafeAncestor,
+                    error,
+                )
+            })?;
+            validate_sentinel_walk_acl(&next, "protected directory")?;
+        } else {
+            validate_true_ancestor_directory(&metadata).map_err(|error| {
+                sentinel_untrusted(
+                    SentinelUntrustedScope::Parent,
+                    SentinelRejectionReason::UnsafeAncestor,
+                    error,
+                )
+            })?;
+            validate_sentinel_walk_acl(&next, "protected directory ancestor")?;
+        }
+        current = next;
+        current_expected = next_expected;
+    }
+    Ok((current, current_expected))
+}
+
+/// Evaluate a kill-switch sentinel without following symlinks or honoring
+/// files planted in world- or group-writable directories (e.g. `/tmp`).
+pub(super) fn evaluate_sentinel_file(path: &Path) -> SentinelEvaluation {
+    let (parent, parent_expected) = match open_sentinel_parent(parent_path(path)) {
+        Ok(parent) => parent,
+        Err(evaluation) => return evaluation,
+    };
+    let parent_meta = match validate_sentinel_directory(
+        &parent,
+        false,
+        SentinelOperation::ParentValidation,
+        &parent_expected,
+    ) {
+        Ok(metadata) => metadata,
+        Err(evaluation) => return evaluation,
+    };
+    // SAFETY: geteuid reads the current process credentials.
+    let effective_uid = unsafe { libc::geteuid() };
+    let strict_private_parent =
+        parent_meta.uid() == effective_uid && parent_meta.mode() & 0o077 == 0;
+    let Some(leaf_name) = path.file_name() else {
+        return sentinel_invalid("protected file path has no file component");
+    };
+    let expected_leaf = parent_expected.join(leaf_name);
     let file = match open_leaf(
         &parent,
         path,
@@ -146,39 +452,138 @@ pub(super) fn verify_sentinel_file(path: &Path) -> io::Result<bool> {
         0,
     ) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match validate_sentinel_directory(
+                &parent,
+                false,
+                SentinelOperation::ParentValidation,
+                &parent_expected,
+            ) {
+                Ok(_) => SentinelEvaluation::Absent,
+                Err(evaluation) => evaluation,
+            };
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return sentinel_untrusted(
+                SentinelUntrustedScope::Leaf,
+                SentinelRejectionReason::SymlinkOrReparsePoint,
+                error,
+            );
+        }
+        Err(error) => return sentinel_unknown(SentinelOperation::LeafOpen, error),
     };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "kill-switch sentinel is not a regular file",
+    if let Err(evaluation) = validate_sentinel_leaf(&file, strict_private_parent, &expected_leaf) {
+        return evaluation;
+    }
+    if let Err(evaluation) = validate_sentinel_directory(
+        &parent,
+        false,
+        SentinelOperation::ParentValidation,
+        &parent_expected,
+    ) {
+        return evaluation;
+    }
+    SentinelEvaluation::VerifiedActive
+}
+
+fn validate_sentinel_leaf(
+    file: &File,
+    strict_private_parent: bool,
+    expected_path: &Path,
+) -> Result<(), SentinelEvaluation> {
+    let before = file
+        .metadata()
+        .map_err(|error| sentinel_unknown(SentinelOperation::LeafValidation, error))?;
+    if !before.is_file() {
+        return Err(sentinel_untrusted(
+            SentinelUntrustedScope::Leaf,
+            SentinelRejectionReason::NotRegularFile,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "kill-switch sentinel is not a regular file",
+            ),
         ));
     }
-    if metadata.uid() != effective_uid && metadata.uid() != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "kill-switch sentinel is not owned by the proxy user or root",
+    // SAFETY: geteuid reads the current process credentials.
+    let effective_uid = unsafe { libc::geteuid() };
+    if before.uid() != effective_uid && before.uid() != 0 {
+        return Err(sentinel_untrusted(
+            SentinelUntrustedScope::Leaf,
+            SentinelRejectionReason::UnsafeOwner,
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kill-switch sentinel is not owned by the proxy user or root",
+            ),
         ));
     }
-    if metadata.nlink() != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "kill-switch sentinel has multiple hard links",
+    if before.nlink() != 1 {
+        return Err(sentinel_untrusted(
+            SentinelUntrustedScope::Leaf,
+            SentinelRejectionReason::MultipleHardLinks,
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kill-switch sentinel has multiple hard links",
+            ),
         ));
     }
-    let mode = metadata.mode();
-    let strict_private_parent =
-        parent_meta.uid() == effective_uid && parent_meta.mode() & 0o077 == 0;
+    let mode = before.mode();
     if mode & 0o7000 != 0 || mode & 0o002 != 0 || (mode & 0o020 != 0 && !strict_private_parent) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "kill-switch sentinel permissions are unsafe",
+        return Err(sentinel_untrusted(
+            SentinelUntrustedScope::Leaf,
+            SentinelRejectionReason::UnsafePermissions,
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kill-switch sentinel permissions are unsafe",
+            ),
         ));
     }
-    validate_no_extended_acl(extended_acl(&file), "kill-switch sentinel")?;
-    Ok(true)
+
+    let acl_before = extended_acl(file)
+        .map_err(|error| sentinel_unknown(SentinelOperation::LeafValidation, error))?;
+    validate_no_extended_acl(Ok(acl_before.clone()), "kill-switch sentinel").map_err(|error| {
+        sentinel_untrusted(
+            SentinelUntrustedScope::Leaf,
+            SentinelRejectionReason::ExtendedAcl,
+            error,
+        )
+    })?;
+    let after = file
+        .metadata()
+        .map_err(|error| sentinel_unknown(SentinelOperation::LeafValidation, error))?;
+    if sentinel_snapshot(&before) != sentinel_snapshot(&after) {
+        return Err(sentinel_unknown(
+            SentinelOperation::IdentityValidation,
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kill-switch sentinel changed during validation",
+            ),
+        ));
+    }
+    let acl_after = extended_acl(file)
+        .map_err(|error| sentinel_unknown(SentinelOperation::LeafValidation, error))?;
+    if acl_before != acl_after {
+        return Err(sentinel_unknown(
+            SentinelOperation::IdentityValidation,
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kill-switch sentinel ACL changed during validation",
+            ),
+        ));
+    }
+    let opened_path = final_path(file)
+        .map_err(|error| sentinel_unknown(SentinelOperation::IdentityValidation, error))?;
+    let expected_path = std::fs::canonicalize(expected_path)
+        .map_err(|error| sentinel_unknown(SentinelOperation::IdentityValidation, error))?;
+    if opened_path != expected_path {
+        return Err(sentinel_unknown(
+            SentinelOperation::IdentityValidation,
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kill-switch sentinel resolved to a different path",
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn open_append(path: &Path, create_new: bool) -> io::Result<ProtectedFile> {
@@ -2757,6 +3162,66 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
             fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sentinel_absence_private_group_ancestor_requires_successful_lookup() {
+        use private_group::test_accounts::inject;
+        use private_group::tests::FakeAccounts;
+
+        let root = crate::sensitive_file::private_test_tempdir().expect("private root");
+        let shared = root.path().join("share");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
+        let missing = shared
+            .join("modelwarden")
+            .join("nested")
+            .join("modelwarden.kill");
+        // SAFETY: geteuid reads the current process credentials.
+        let uid = unsafe { libc::geteuid() };
+        if uid == 0 {
+            eprintln!("skipping private-group fixture: root-owned group write is never excused");
+            return;
+        }
+        let gid = fs::metadata(&shared).unwrap().gid();
+
+        {
+            let _injected = inject(FakeAccounts::private(uid, gid));
+            assert!(
+                matches!(evaluate_sentinel_file(&missing), SentinelEvaluation::Absent),
+                "a verified private-group true ancestor may prove absence"
+            );
+        }
+        {
+            let _injected = inject(FakeAccounts {
+                fail: Some("group"),
+                ..FakeAccounts::private(uid, gid)
+            });
+            assert!(
+                matches!(
+                    evaluate_sentinel_file(&missing),
+                    SentinelEvaluation::UntrustedExisting {
+                        scope: SentinelUntrustedScope::Parent,
+                        ..
+                    } | SentinelEvaluation::UnknownOrUnreadable(_)
+                ),
+                "a failed private-group lookup must not prove absence"
+            );
+        }
+        {
+            let _injected = inject(FakeAccounts::private(uid, gid));
+            assert!(
+                matches!(
+                    evaluate_sentinel_file(&shared.join("direct.kill")),
+                    SentinelEvaluation::UntrustedExisting {
+                        scope: SentinelUntrustedScope::Parent,
+                        ..
+                    } | SentinelEvaluation::UnknownOrUnreadable(_)
+                ),
+                "the private-group exception must not apply to the final parent"
+            );
         }
     }
 

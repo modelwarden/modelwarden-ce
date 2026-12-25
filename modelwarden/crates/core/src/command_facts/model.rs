@@ -497,6 +497,11 @@ pub struct DerivedFacts {
     #[serde(skip)]
     pub unplaced_runs: Vec<UnplacedRun>,
     pub files_read: Vec<String>,
+    /// Files read as spelled in the command (excluding synthetic `cd`-joined
+    /// absolute duplicates appended for heuristics), used by `JudgeContext` so
+    /// `JudgeFileGuard` resolves relative reads once via `CdBase`. Not serialized.
+    #[serde(skip)]
+    pub files_read_spelled: Vec<String>,
     pub redirect_targets: Vec<RedirectTarget>,
     /// judge-glob-redirect-state (review #24645, probes P1/P4): a write
     /// redirection whose target [`literal_target_path`](super::derived) refuses

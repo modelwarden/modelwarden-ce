@@ -310,3 +310,95 @@ async fn a_kill_switch_set_after_startup_stops_the_next_call() {
     assert!(session.local_refusal("shell").await.is_none());
     session.child.kill().await.expect("MCP child cleanup");
 }
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn mcp_request_rechecks_current_kill_switch_config_after_reload_in_both_directions() {
+    let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let sentinel = temp.path().join("reload.kill");
+    let mut disabled_initial = ModelWardenConfig::default_valid();
+    disabled_initial.enabled = true;
+    disabled_initial.heuristics_only = true;
+    disabled_initial.audit.persist_enabled = false;
+    disabled_initial.kill_switch.enabled = false;
+    disabled_initial.kill_switch.sentinel_path = sentinel.display().to_string();
+
+    let disabled_state = Arc::new(mw_core::kill_switch::KillSwitchState::new(
+        &disabled_initial.kill_switch,
+    ));
+    let disabled_runtime =
+        crate::kill_switch_runtime::KillSwitchRuntime::new(disabled_state.clone());
+    let disabled_session = McpSession::new(
+        disabled_initial.clone(),
+        McpGatewayConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        McpServerConfig {
+            name: "reload-disabled".into(),
+            command: vec!["cat".into()],
+            ..Default::default()
+        },
+        disabled_state,
+    )
+    .unwrap();
+
+    // The session retains its startup config, as a daemon-owned MCP session
+    // does. Enable the shared watcher, then create the sentinel before the
+    // next request; the request must not use the stale enabled=false snapshot.
+    let mut enabled = disabled_initial.kill_switch.clone();
+    enabled.enabled = true;
+    disabled_runtime.apply(enabled).await;
+    std::fs::write(&sentinel, "kill").unwrap();
+    let enabled_result = disabled_session.local_refusal("shell").await;
+    disabled_session
+        .child
+        .kill()
+        .await
+        .expect("MCP child cleanup");
+
+    let mut enabled_initial = disabled_initial.clone();
+    enabled_initial.kill_switch.enabled = true;
+    let enabled_state = Arc::new(mw_core::kill_switch::KillSwitchState::new(
+        &enabled_initial.kill_switch,
+    ));
+    let enabled_runtime = crate::kill_switch_runtime::KillSwitchRuntime::new(enabled_state.clone());
+    let enabled_session = McpSession::new(
+        enabled_initial.clone(),
+        McpGatewayConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        McpServerConfig {
+            name: "reload-enabled".into(),
+            command: vec!["cat".into()],
+            ..Default::default()
+        },
+        enabled_state,
+    )
+    .unwrap();
+
+    // The sentinel remains present while the current config disables the
+    // watcher. A request must not recheck the startup path with enabled=true.
+    let mut disabled = enabled_initial.kill_switch.clone();
+    disabled.enabled = false;
+    enabled_runtime.apply(disabled).await;
+    let disabled_result = enabled_session.local_refusal("shell").await;
+    enabled_session
+        .child
+        .kill()
+        .await
+        .expect("MCP child cleanup");
+
+    let mut failures = Vec::new();
+    if enabled_result.is_none() {
+        failures.push(
+            "disabled -> enabled: request was allowed despite the current sentinel".to_string(),
+        );
+    }
+    if disabled_result.is_some() {
+        failures
+            .push("enabled -> disabled: request was denied by the stale startup watch".to_string());
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

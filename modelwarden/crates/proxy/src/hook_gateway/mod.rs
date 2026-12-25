@@ -1688,6 +1688,11 @@ fn unmapped_or_unclassified_reason(hook: &HookToolCall) -> Option<String> {
     {
         return None;
     }
+    if hook.client == VIBE_CLIENT
+        && vibe_skill_tool_is_classified(&lower, &hook.tool_call.arguments)
+    {
+        return None;
+    }
     let classified = matches!(
         lower.as_str(),
         // File writers / editors covered by write_system_path, plugin_switch_off, transcript_write
@@ -1768,6 +1773,22 @@ fn is_non_empty_json_string_array(value: &Value) -> bool {
     value
         .as_array()
         .is_some_and(|arr| !arr.is_empty() && arr.iter().all(is_non_empty_json_string))
+}
+
+/// Vibe's plugin maps the qualified `skill.read` builtin to model-facing
+/// `skill`. Vibe resolves one pre-registered skill name and returns its body;
+/// the call accepts neither a path nor a command. Keep this classification
+/// client- and shape-scoped so another client's `skill` or drifted arguments
+/// still reach the Judge. This pre-tool classification does not inspect the
+/// returned skill body; result inspection is a separate policy boundary.
+fn vibe_skill_tool_is_classified(lower: &str, args: &Value) -> bool {
+    if lower != "skill" {
+        return false;
+    }
+    let Some(obj) = args.as_object() else {
+        return false;
+    };
+    obj.len() == 1 && obj.get("name").is_some_and(is_non_empty_json_string)
 }
 
 /// Closed allowlist + strict argument schema validation for Codex's built-in

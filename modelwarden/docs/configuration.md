@@ -167,6 +167,30 @@ Replace `https://api.example.test/v1` and `https://judge.example.test/v1` with y
 
 ---
 
+## Judge Prompt Customization & Session Hook Auth (`judge`)
+
+- `judge.system_prompt` (default `""`, max `65_536` characters, no NUL or disallowed control characters): optional full Judge system prompt replacing the built-in safety constitution and few-shot examples when non-empty. ModelWarden always attaches `### OUTPUT CONTRACT` automatically if your custom prompt omits it, and still appends `judge.custom_instructions`, `judge.always_ask_credential_egress` (when enabled and not already present), and wrapper blocked-prefix notices. Leave empty to use the built-in default constitution. Available in Community Edition and all tiers.
+- `judge.custom_instructions` (default `""`): global operator rules appended under `### CUSTOM INSTRUCTIONS` without replacing the constitution. Available in Community Edition and all tiers (per-slot `judge.provider_chain[].custom_instructions` overrides remain commercial Pro/Enterprise and are stripped in CE).
+- `judge.session_instructions_require_api_key` (default `true`, secure by default): controls whether local loopback callers to `/v1/hooks/session-judge-instructions` and `/v1/hooks/session-goal` must authenticate with a configured client API key (`api_key` or `api_key_ref`).
+  - When `true` (default): mutations return `403 hook_auth_required` if no API key is configured, and `401` if a key is configured but missing or invalid.
+  - When `false`: local loopback callers may update or clear session instructions and goals without presenting an API key (whether or not a client API key is configured). If a caller explicitly presents an `Authorization` or `x-api-key` header with the wrong key, ModelWarden still rejects it with `401`. Subagent, prompt-origin, and header-match guards always remain enforced.
+  - Non-loopback callers **always** require a configured, valid API key (`401` otherwise) and remain forbidden from setting session instructions or goals (`403`) regardless of this setting.
+- `judge.session_instructions_require_api_key_by_client` (default `{}`): optional per-harness boolean override map keyed by client label (`claude-code`, `codex`, `pi`, `opencode`, `zcode`, `antigravity`, `vibe`, or custom `[a-z0-9_-]` labels up to 64 bytes; aliases `cc` / `claude_code` normalize to `claude-code` and `agy` normalizes to `antigravity`). Example:
+
+```json
+"judge": {
+  "system_prompt": "",
+  "custom_instructions": "Prefer ask before running database migrations.",
+  "session_instructions_require_api_key": true,
+  "session_instructions_require_api_key_by_client": {
+    "claude-code": true,
+    "codex": false
+  }
+}
+```
+
+---
+
 ## Local Approvals (`approvals`)
 
 - `approvals.mode`:
@@ -249,7 +273,7 @@ ModelWarden builds exclusively on pure-Rust `rustls` (`ring` + `fips203`), with 
 
 - **Loopback only:** `proxy.host` (and `--host`) must be `127.0.0.1`, `::1`, or `localhost`.
 - **Single upstream per route:** Community Edition retains the single highest-priority enabled upstream binding per route key (or a single disabled binding if all are disabled).
-- **Single-slot BYO judge:** Uses the built-in default constitution, fixed default thresholds (`/thresholds` cannot be overridden), and 1 concurrent judge call.
+- **Single-slot BYO judge:** Supports customizable global `judge.system_prompt` and `judge.custom_instructions` (per-slot overrides are commercial Pro/Enterprise), fixed default thresholds (`/thresholds` cannot be overridden), and 1 concurrent judge call.
 - **Local interactive approvals & opt-in buffered holds:** Pending `Ask` decisions are inspected and resolved locally via CLI (`mw-proxy approvals list`, `mw-proxy approve <token>`, `mw-proxy deny <token>`), including opt-in synchronous buffered holds (`approvals.buffered_hold_enabled`), and fail closed to `Deny` on TTL expiry or when `approvals.mode` is `"off"`. Out-of-band remote approval push channels (`approvals.push_channels`, Slack interactive callbacks), `approval_notifier` extension hooks + signed HMAC-SHA256 decision callbacks, and Owner Standing Grants live in Commercial Pro/Enterprise at [modelwarden.ai](https://modelwarden.ai) and are stripped in Community Edition.
 - **Basic DLP, evidence chain & built-in alerts:** Request-side secret/prompt-injection DLP (including opt-in `dlp.escalate_flag_to_judge`), bounded baseline hash-chained evidence (`audit_chain_evidence.jsonl`) + in-memory live audit events, and built-in alert rules (`Email` / `Webhook` delivery channels may be toggled); outbound response blocking (`dlp.block_outbound_responses`), egress tool-result scanning, persistent daily JSONL audit history (`audit.persist_enabled`), Session Replay/Traces, and external log drains require Commercial Pro/Enterprise.
 - **Single-node proxy (multi-proxy HA & peer sync are Pro/Enterprise):** Multi-proxy HA failover, load balancing (`mw-proxy ha`), and cert-pinned peer cluster sync (`proxy.peer_cluster`) are commercial Professional & Enterprise capabilities requiring **one unique paid license per clustered proxy node (`N` proxies = `N` unique paid licenses)** ([pricing](https://modelwarden.ai/pricing)). Community Edition parses portable `config.json` files containing `proxy.peer_cluster` blocks without schema errors, strips runtime peer clustering (`enabled: false`, empty `peers`, `sync_topology: "off"`, `auto_publish_client_discovery: false`), fails closed with `403 license_required_for_peer_cluster` on `/v1/peers/*`, emits `"cluster_eligible": false` on `GET /health`, and refuses `mw-proxy ha`.
@@ -258,7 +282,7 @@ ModelWarden builds exclusively on pure-Rust `rustls` (`ring` + `fips203`), with 
 
 ## Stopping traffic & repairing permissions
 
-- **Kill switch:** Create the `kill_switch.sentinel_path` file, set `"kill_switch": { "active": true }`, or on Linux/macOS send `kill -USR1 <pid>` (`kill -USR2 <pid>` clears).
+- **Kill switch:** Create the `kill_switch.sentinel_path` file (must name a file path; directory paths are rejected before saving or reloading), set `"kill_switch": { "active": true }`, or on Linux/macOS send `kill -USR1 <pid>` (`kill -USR2 <pid>` clears).
 - **Repair historical permissions:** Stop `mw-proxy`, then run:
 
 ```sh

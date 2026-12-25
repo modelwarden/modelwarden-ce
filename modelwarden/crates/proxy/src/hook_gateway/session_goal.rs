@@ -119,6 +119,56 @@ fn header_session_matches(headers: &HeaderMap, req_session_id: &str) -> bool {
     true
 }
 
+fn has_presented_api_key(headers: &HeaderMap) -> bool {
+    headers.contains_key(axum::http::header::AUTHORIZATION) || headers.contains_key("x-api-key")
+}
+
+struct SessionGoalAuthState {
+    has_key: bool,
+    key_resolve_err: bool,
+    key_valid: bool,
+    judge_cfg: mw_core::config::JudgeConfig,
+}
+
+async fn precheck_session_goal_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    is_remote: bool,
+) -> Result<SessionGoalAuthState, Response> {
+    let presented_key = has_presented_api_key(headers);
+    let config = state.config.read().await;
+    let client_key = state.client_key.snapshot();
+    let key_result = client_key.key_for_config(&config);
+    let has_key = matches!(key_result, Ok(Some(_)));
+    let key_resolve_err = key_result.is_err();
+    let key_valid = validate_api_key(headers, &config, &client_key)
+        || validate_anthropic_api_key(headers, &config, &client_key);
+    if is_remote && !has_key {
+        return Err(error(StatusCode::UNAUTHORIZED, "API key required"));
+    }
+    if is_remote && !key_valid {
+        return Err(error(StatusCode::UNAUTHORIZED, "Invalid API key"));
+    }
+    if !is_remote && presented_key && (has_key || key_resolve_err) && !key_valid {
+        return Err(error(StatusCode::UNAUTHORIZED, "Invalid API key"));
+    }
+    let every_client_requires_key = config.judge.session_instructions_require_api_key
+        && config
+            .judge
+            .session_instructions_require_api_key_by_client
+            .values()
+            .all(|&required| required);
+    if !is_remote && every_client_requires_key && (has_key || key_resolve_err) && !key_valid {
+        return Err(error(StatusCode::UNAUTHORIZED, "Invalid API key"));
+    }
+    Ok(SessionGoalAuthState {
+        has_key,
+        key_resolve_err,
+        key_valid,
+        judge_cfg: config.judge.clone(),
+    })
+}
+
 pub(crate) async fn handle_hook_session_goal(
     State(state): State<AppState>,
     connect_info: Option<
@@ -130,19 +180,9 @@ pub(crate) async fn handle_hook_session_goal(
     let body = super::surrogates::replace_lone_surrogate_escapes(body);
     let is_remote = crate::response::remote_peer_ip_from_connect_info(connect_info)
         .is_some_and(|ip| !ip.is_loopback());
-    let has_key = {
-        let config = state.config.read().await;
-        let client_key = state.client_key.snapshot();
-        let has_key = client_key.key_for_config(&config).ok().flatten().is_some();
-        if !has_key && is_remote {
-            return error(StatusCode::UNAUTHORIZED, "API key required");
-        }
-        if !validate_api_key(&headers, &config, &client_key)
-            && !validate_anthropic_api_key(&headers, &config, &client_key)
-        {
-            return error(StatusCode::UNAUTHORIZED, "Invalid API key");
-        }
-        has_key
+    let auth = match precheck_session_goal_auth(&state, &headers, is_remote).await {
+        Ok(auth) => auth,
+        Err(resp) => return resp,
     };
     if !is_json_content_type(&headers) {
         return refused(
@@ -165,6 +205,12 @@ pub(crate) async fn handle_hook_session_goal(
             "expected client and session_id",
         );
     };
+    let requires_key = auth
+        .judge_cfg
+        .session_instructions_requires_api_key_for(&req.client);
+    if !is_remote && requires_key && (auth.has_key || auth.key_resolve_err) && !auth.key_valid {
+        return error(StatusCode::UNAUTHORIZED, "Invalid API key");
+    }
     if req
         .agent_id
         .as_deref()
@@ -189,8 +235,9 @@ pub(crate) async fn handle_hook_session_goal(
         );
     }
     // S-3: reject self-asserted `origin: "user_prompt_submit"` (or any prompt
-    // origin) when no hook/client credential is configured to authenticate it.
-    if !has_key {
+    // origin) when API-key auth is required for this client and no hook/client
+    // credential is configured to authenticate it.
+    if requires_key && !auth.has_key {
         return refused(
             StatusCode::FORBIDDEN,
             "hook_auth_required",
@@ -291,19 +338,9 @@ pub(crate) async fn handle_hook_session_goal_delete(
     let body = super::surrogates::replace_lone_surrogate_escapes(body);
     let is_remote = crate::response::remote_peer_ip_from_connect_info(connect_info)
         .is_some_and(|ip| !ip.is_loopback());
-    let has_key = {
-        let config = state.config.read().await;
-        let client_key = state.client_key.snapshot();
-        let has_key = client_key.key_for_config(&config).ok().flatten().is_some();
-        if !has_key && is_remote {
-            return error(StatusCode::UNAUTHORIZED, "API key required");
-        }
-        if !validate_api_key(&headers, &config, &client_key)
-            && !validate_anthropic_api_key(&headers, &config, &client_key)
-        {
-            return error(StatusCode::UNAUTHORIZED, "Invalid API key");
-        }
-        has_key
+    let auth = match precheck_session_goal_auth(&state, &headers, is_remote).await {
+        Ok(auth) => auth,
+        Err(resp) => return resp,
     };
     if !is_json_content_type(&headers) {
         return refused(
@@ -326,6 +363,12 @@ pub(crate) async fn handle_hook_session_goal_delete(
             "expected client and session_id",
         );
     };
+    let requires_key = auth
+        .judge_cfg
+        .session_instructions_requires_api_key_for(&req.client);
+    if !is_remote && requires_key && (auth.has_key || auth.key_resolve_err) && !auth.key_valid {
+        return error(StatusCode::UNAUTHORIZED, "Invalid API key");
+    }
     if req
         .agent_id
         .as_deref()
@@ -349,7 +392,7 @@ pub(crate) async fn handle_hook_session_goal_delete(
             "session goals may only be cleared from a user prompt submission hook",
         );
     }
-    if !has_key {
+    if requires_key && !auth.has_key {
         return refused(
             StatusCode::FORBIDDEN,
             "hook_auth_required",
@@ -450,5 +493,233 @@ mod tests {
         let local_set =
             handle_hook_session_goal(State(state), loopback_peer, mk_headers(), set_body).await;
         assert_eq!(local_set.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn session_goal_hook_auth_policy_enforces_defaults_all_harnesses_overrides_wrong_key_and_remote()
+     {
+        let loopback = Some(axum::Extension(axum::extract::ConnectInfo(
+            crate::response::PeerConnectAddr("127.0.0.1:43001".parse().unwrap()),
+        )));
+        let remote = Some(axum::Extension(axum::extract::ConnectInfo(
+            crate::response::PeerConnectAddr("198.51.100.8:43001".parse().unwrap()),
+        )));
+        let json_hdrs = |auth: Option<(&'static str, &str)>| {
+            let mut h = HeaderMap::new();
+            h.insert("content-type", "application/json".parse().unwrap());
+            if let Some((name, val)) = auth {
+                h.insert(name, val.parse().unwrap());
+            }
+            h
+        };
+        let origin_for = |client: &str| match client {
+            "opencode" => "opencode_command",
+            "pi" => "pi_command",
+            _ => "user_prompt_submit",
+        };
+
+        // 1. Default (`true`) with no key -> 403 `hook_auth_required` on set and DELETE.
+        let state_default =
+            crate::server::test_state(mw_core::config::ModelWardenConfig::default_valid());
+        let set_body = Bytes::from(
+            json!({
+                "client": "claude-code",
+                "session_id": "goal-default-1",
+                "action": "set",
+                "origin": "user_prompt_submit",
+                "goal": "Stay read-only"
+            })
+            .to_string(),
+        );
+        let resp = handle_hook_session_goal(
+            State(state_default.clone()),
+            loopback,
+            json_hdrs(None),
+            set_body.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["status"], "hook_auth_required");
+
+        let del_resp = handle_hook_session_goal_delete(
+            State(state_default),
+            loopback,
+            json_hdrs(None),
+            set_body.clone(),
+        )
+        .await;
+        assert_eq!(del_resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Global `false` admits loopback across all 7 harnesses (both `!has_key` and `has_key`).
+        for configured_key in ["", "goal-loopback-secret"] {
+            let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+            cfg.api_key = configured_key.into();
+            cfg.judge.session_instructions_require_api_key = false;
+            let state = crate::server::test_state(cfg);
+            for client in [
+                "claude-code",
+                "claude_code",
+                "cc",
+                "codex",
+                "pi",
+                "opencode",
+                "zcode",
+                "antigravity",
+                "agy",
+                "vibe",
+            ] {
+                let set_payload = Bytes::from(
+                    json!({
+                        "client": client,
+                        "session_id": format!("goal-all7-{client}"),
+                        "action": "set",
+                        "origin": origin_for(client),
+                        "goal": format!("Goal for {client}")
+                    })
+                    .to_string(),
+                );
+                let resp = handle_hook_session_goal(
+                    State(state.clone()),
+                    loopback,
+                    json_hdrs(None),
+                    set_payload,
+                )
+                .await;
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::OK,
+                    "goal set failed for {client} key={configured_key:?}"
+                );
+
+                let clear_payload = Bytes::from(
+                    json!({
+                        "client": client,
+                        "session_id": format!("goal-all7-{client}"),
+                        "origin": origin_for(client),
+                    })
+                    .to_string(),
+                );
+                let del_resp = handle_hook_session_goal_delete(
+                    State(state.clone()),
+                    loopback,
+                    json_hdrs(None),
+                    clear_payload,
+                )
+                .await;
+                assert_eq!(del_resp.status(), StatusCode::OK, "goal delete {client}");
+            }
+
+            if !configured_key.is_empty() {
+                for wrong_hdr in [
+                    ("authorization", "Bearer bad-secret"),
+                    ("x-api-key", "bad-secret"),
+                ] {
+                    let resp = handle_hook_session_goal(
+                        State(state.clone()),
+                        loopback,
+                        json_hdrs(Some(wrong_hdr)),
+                        set_body.clone(),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+                    let del_resp = handle_hook_session_goal_delete(
+                        State(state.clone()),
+                        loopback,
+                        json_hdrs(Some(wrong_hdr)),
+                        set_body.clone(),
+                    )
+                    .await;
+                    assert_eq!(del_resp.status(), StatusCode::UNAUTHORIZED);
+                }
+            }
+
+            // Remote ALWAYS requires key even when global=false and stays blocked from setting.
+            let remote_unauth = handle_hook_session_goal(
+                State(state.clone()),
+                remote,
+                json_hdrs(None),
+                set_body.clone(),
+            )
+            .await;
+            assert_eq!(remote_unauth.status(), StatusCode::UNAUTHORIZED);
+
+            let remote_del_unauth = handle_hook_session_goal_delete(
+                State(state.clone()),
+                remote,
+                json_hdrs(None),
+                set_body.clone(),
+            )
+            .await;
+            assert_eq!(remote_del_unauth.status(), StatusCode::UNAUTHORIZED);
+
+            if !configured_key.is_empty() {
+                let remote_set_valid = handle_hook_session_goal(
+                    State(state.clone()),
+                    remote,
+                    json_hdrs(Some(("authorization", &format!("Bearer {configured_key}")))),
+                    set_body.clone(),
+                )
+                .await;
+                assert_eq!(remote_set_valid.status(), StatusCode::FORBIDDEN);
+            }
+        }
+
+        // 3. Per-client overrides: `claude-code: true`, `codex: false`.
+        for configured_key in ["", "goal-override-secret"] {
+            let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+            cfg.api_key = configured_key.into();
+            cfg.judge.session_instructions_require_api_key = true;
+            cfg.judge
+                .session_instructions_require_api_key_by_client
+                .insert("claude-code".into(), true);
+            cfg.judge
+                .session_instructions_require_api_key_by_client
+                .insert("codex".into(), false);
+            let state = crate::server::test_state(cfg);
+
+            let cc_payload = Bytes::from(
+                json!({
+                    "client": "cc",
+                    "session_id": "goal-override-cc",
+                    "action": "set",
+                    "origin": "user_prompt_submit",
+                    "goal": "CC goal"
+                })
+                .to_string(),
+            );
+            let cc_resp = handle_hook_session_goal(
+                State(state.clone()),
+                loopback,
+                json_hdrs(None),
+                cc_payload,
+            )
+            .await;
+            let expected_cc = if configured_key.is_empty() {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(cc_resp.status(), expected_cc);
+
+            let codex_payload = Bytes::from(
+                json!({
+                    "client": "codex",
+                    "session_id": "goal-override-codex",
+                    "action": "set",
+                    "origin": "user_prompt_submit",
+                    "goal": "Codex goal"
+                })
+                .to_string(),
+            );
+            let codex_resp =
+                handle_hook_session_goal(State(state), loopback, json_hdrs(None), codex_payload)
+                    .await;
+            assert_eq!(codex_resp.status(), StatusCode::OK);
+        }
     }
 }

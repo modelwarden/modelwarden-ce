@@ -648,7 +648,8 @@ fn base_in_copy(base: &Base) -> bool {
 /// bodies of command substitutions, since what they print can't be known
 /// (`/tmp/sums-$(basename <copy>).txt` is the judge's at most, review #23755).
 fn hard_in_copy(path: &str) -> bool {
-    is_install_copy(&editor_path_form(&without_substitutions(path)))
+    let form = editor_path_form(&without_substitutions(path));
+    is_install_copy(&form) && collapsed_in_copy(&form)
 }
 
 /// `word` with each `$(…)` and `` `…` `` replaced by `_`.

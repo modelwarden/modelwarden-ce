@@ -907,9 +907,10 @@ impl McpSession {
     ///
     /// Kill switch (mini-cascade HIGH fix): all execution surfaces deny when
     /// the switch is active; MCP tools/call executes on the host. The stdio
-    /// gateway runs no polling task, so the sentinel is read fresh on every
-    /// call: a switch set after this process started must stop the next call.
-    /// A disabled kill switch ignores the sentinel, as KillSwitchState::new does.
+    /// gateway runs no polling task, so the shared state reads the sentinel
+    /// fresh on every call using its current config: a switch set after this
+    /// process started must stop the next call. A currently disabled kill
+    /// switch ignores the sentinel, as KillSwitchState::new does.
     ///
     /// tools_deny (defense in depth): a tool hidden by the projection must not
     /// become callable by skipping it. Call-time denies are logged with full
@@ -922,9 +923,7 @@ impl McpSession {
     }
 
     async fn local_refusal_with_origin(&self, tool: &str) -> Option<(&'static str, String)> {
-        if self.config.kill_switch.enabled {
-            self.kill_switch.check_sentinel().await;
-        }
+        self.kill_switch.check_sentinel().await;
         if self.kill_switch.is_active().await {
             return Some((
                 "kill_switch",
@@ -3395,7 +3394,6 @@ impl McpSession {
                 FramedLine::Notification { method, params } => {
                     if let Some(kind) = forward_client_notification(
                         gating,
-                        self.config.kill_switch.enabled,
                         &self.kill_switch,
                         &self.child,
                         &self.active_child_ids,
@@ -3448,7 +3446,6 @@ impl McpSession {
         }
 
         let gating = self.config.enabled && self.gateway.enabled;
-        let kill_switch_enabled = self.config.kill_switch.enabled;
         let kill_switch = self.kill_switch.clone();
         let child = self.child.clone();
         let active_child_ids = self.active_child_ids.clone();
@@ -3508,7 +3505,6 @@ impl McpSession {
                                 read_res,
                                 true,
                                 gating,
-                                kill_switch_enabled,
                                 &kill_switch,
                                 &child,
                                 &active_child_ids,
@@ -3591,7 +3587,6 @@ impl McpSession {
                         read_res,
                         false,
                         gating,
-                        kill_switch_enabled,
                         &kill_switch,
                         &child,
                         &active_child_ids,
@@ -3764,7 +3759,6 @@ fn remove_queued_request_by_id(
 #[allow(clippy::too_many_arguments)]
 async fn forward_client_notification(
     gating: bool,
-    kill_switch_enabled: bool,
     kill_switch: &mw_core::kill_switch::KillSwitchState,
     child: &McpUpstream,
     active_child_ids: &std::sync::Mutex<HashMap<Value, Value>>,
@@ -3773,9 +3767,7 @@ async fn forward_client_notification(
     method: &str,
     mut params: Value,
 ) -> Option<FailureKind> {
-    if kill_switch_enabled {
-        kill_switch.check_sentinel().await;
-    }
+    kill_switch.check_sentinel().await;
     if kill_switch.is_active().await {
         tracing::warn!(%method, "MCP notification dropped: kill switch is active");
         return None;
@@ -3838,7 +3830,6 @@ async fn handle_client_read_result(
     read_res: std::io::Result<BoundedLine>,
     request_in_flight: bool,
     gating: bool,
-    kill_switch_enabled: bool,
     kill_switch: &mw_core::kill_switch::KillSwitchState,
     child: &McpUpstream,
     active_child_ids: &std::sync::Mutex<HashMap<Value, Value>>,
@@ -3930,7 +3921,6 @@ async fn handle_client_read_result(
                 FramedLine::Notification { method, params } => {
                     if let Some(kind) = forward_client_notification(
                         gating,
-                        kill_switch_enabled,
                         kill_switch,
                         child,
                         active_child_ids,

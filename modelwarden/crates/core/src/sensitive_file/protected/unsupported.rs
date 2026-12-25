@@ -6,6 +6,9 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
+#[cfg(unix)]
+use super::SentinelEvaluation;
+
 pub(super) struct WriteContext;
 
 pub(super) struct LegacyStorageHandle;
@@ -125,4 +128,9 @@ pub(super) fn discard_temp(_: &WriteContext, _: &Path, _: &File) -> io::Result<(
 
 pub(super) fn verify_sentinel_file(_: &Path) -> io::Result<bool> {
     Err(unsupported())
+}
+
+#[cfg(unix)]
+pub(super) fn evaluate_sentinel_file(_: &Path) -> SentinelEvaluation {
+    SentinelEvaluation::UnsupportedPlatform
 }

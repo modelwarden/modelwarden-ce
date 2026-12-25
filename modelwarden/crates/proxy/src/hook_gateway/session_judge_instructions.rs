@@ -143,6 +143,10 @@ pub(crate) async fn handle_hook_session_judge_instructions_delete(
     handle_inner(state, connect_info, headers, body, "clear").await
 }
 
+fn has_presented_api_key(headers: &HeaderMap) -> bool {
+    headers.contains_key(axum::http::header::AUTHORIZATION) || headers.contains_key("x-api-key")
+}
+
 async fn handle_inner(
     state: AppState,
     connect_info: Option<
@@ -155,19 +159,39 @@ async fn handle_inner(
     let body = super::surrogates::replace_lone_surrogate_escapes(body);
     let is_remote = crate::response::remote_peer_ip_from_connect_info(connect_info)
         .is_some_and(|ip| !ip.is_loopback());
-    let has_key = {
+    let presented_key = has_presented_api_key(&headers);
+    let (has_key, key_resolve_err, key_valid, judge_auth_cfg) = {
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
-        let has_key = client_key.key_for_config(&config).ok().flatten().is_some();
+        let key_result = client_key.key_for_config(&config);
+        let has_key = matches!(key_result, Ok(Some(_)));
+        let key_resolve_err = key_result.is_err();
+        let key_valid = validate_api_key(&headers, &config, &client_key)
+            || validate_anthropic_api_key(&headers, &config, &client_key);
         if is_remote && !has_key {
             return error(StatusCode::UNAUTHORIZED, "API key required");
         }
-        if !validate_api_key(&headers, &config, &client_key)
-            && !validate_anthropic_api_key(&headers, &config, &client_key)
-        {
+        if is_remote && !key_valid {
             return error(StatusCode::UNAUTHORIZED, "Invalid API key");
         }
-        has_key
+        // Loopback: if caller explicitly presented an Authorization or x-api-key
+        // header and a key is configured (or failed to resolve), reject invalid
+        // credentials immediately even if this client allows keyless loopback.
+        if !is_remote && presented_key && (has_key || key_resolve_err) && !key_valid {
+            return error(StatusCode::UNAUTHORIZED, "Invalid API key");
+        }
+        // Fast-path: when every client requires a key, reject missing credentials
+        // before parsing the body.
+        let every_client_requires_key = config.judge.session_instructions_require_api_key
+            && config
+                .judge
+                .session_instructions_require_api_key_by_client
+                .values()
+                .all(|&required| required);
+        if !is_remote && every_client_requires_key && (has_key || key_resolve_err) && !key_valid {
+            return error(StatusCode::UNAUTHORIZED, "Invalid API key");
+        }
+        (has_key, key_resolve_err, key_valid, config.judge.clone())
     };
     if !is_json_content_type(&headers) {
         return refused(
@@ -190,6 +214,10 @@ async fn handle_inner(
             "expected client and session_id",
         );
     };
+    let requires_key = judge_auth_cfg.session_instructions_requires_api_key_for(&req.client);
+    if !is_remote && requires_key && (has_key || key_resolve_err) && !key_valid {
+        return error(StatusCode::UNAUTHORIZED, "Invalid API key");
+    }
     if req
         .agent_id
         .as_deref()
@@ -225,8 +253,9 @@ async fn handle_inner(
         );
     }
     // S-3: reject self-asserted `origin: "user_prompt_submit"` (or any prompt
-    // origin) for mutations when no hook/client credential is configured.
-    if action != "get" && !has_key {
+    // origin) for mutations when API-key auth is required for this client and
+    // no hook/client credential is configured.
+    if action != "get" && requires_key && !has_key {
         return refused(
             StatusCode::FORBIDDEN,
             "hook_auth_required",
@@ -436,6 +465,31 @@ async fn handle_inner(
 mod tests {
     use super::*;
 
+    fn peer(
+        addr: &str,
+    ) -> Option<axum::Extension<axum::extract::ConnectInfo<crate::response::PeerConnectAddr>>> {
+        Some(axum::Extension(axum::extract::ConnectInfo(
+            crate::response::PeerConnectAddr(addr.parse().unwrap()),
+        )))
+    }
+
+    fn json_headers(auth: Option<(&'static str, &str)>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("content-type", "application/json".parse().unwrap());
+        if let Some((name, val)) = auth {
+            h.insert(name, val.parse().unwrap());
+        }
+        h
+    }
+
+    fn origin_for(client: &str) -> &'static str {
+        match client {
+            "opencode" => "opencode_command",
+            "pi" => "pi_command",
+            _ => "user_prompt_submit",
+        }
+    }
+
     #[test]
     fn s3_sji_plugin_origin_binding_matches_session_mode_rules() {
         assert!(
@@ -445,5 +499,236 @@ mod tests {
         );
         assert!(valid_hook_sji_session("sess_abc-123"));
         assert!(!valid_hook_sji_session("../escape"));
+    }
+
+    #[tokio::test]
+    async fn hook_auth_policy_enforces_default_true_global_false_per_client_wrong_key_and_remote() {
+        let loopback = peer("127.0.0.1:42001");
+        let remote = peer("198.51.100.7:42001");
+
+        // 1. Default (`true`) with no configured key -> 403 `hook_auth_required` on set/clear.
+        let cfg_no_key = mw_core::config::ModelWardenConfig::default_valid();
+        let state_no_key = crate::server::test_state(cfg_no_key);
+        let body = Bytes::from(
+            json!({
+                "client": "claude-code",
+                "session_id": "sji-default-1",
+                "action": "set",
+                "origin": "user_prompt_submit",
+                "instructions": "Prefer ask."
+            })
+            .to_string(),
+        );
+        let resp = handle_hook_session_judge_instructions(
+            State(state_no_key.clone()),
+            loopback,
+            json_headers(None),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["status"], "hook_auth_required");
+
+        // 2. Global `false` admits loopback across all 7 harnesses (plus aliases)
+        //    both when `!has_key` AND when `has_key` (no key presented).
+        for configured_key in ["", "loopback-secret"] {
+            let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+            cfg.api_key = configured_key.into();
+            cfg.judge.session_instructions_require_api_key = false;
+            let state = crate::server::test_state(cfg);
+            for client in [
+                "claude-code",
+                "claude_code",
+                "cc",
+                "codex",
+                "pi",
+                "opencode",
+                "zcode",
+                "antigravity",
+                "agy",
+                "vibe",
+            ] {
+                let set_payload = Bytes::from(
+                    json!({
+                        "client": client,
+                        "session_id": format!("sji-all7-{client}"),
+                        "action": "set",
+                        "origin": origin_for(client),
+                        "instructions": format!("Rule for {client}")
+                    })
+                    .to_string(),
+                );
+                let resp = handle_hook_session_judge_instructions(
+                    State(state.clone()),
+                    loopback,
+                    json_headers(None),
+                    set_payload,
+                )
+                .await;
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::OK,
+                    "client={client} configured_key={configured_key:?} should succeed on loopback"
+                );
+
+                let del_payload = Bytes::from(
+                    json!({
+                        "client": client,
+                        "session_id": format!("sji-all7-{client}"),
+                        "origin": origin_for(client),
+                    })
+                    .to_string(),
+                );
+                let del_resp = handle_hook_session_judge_instructions_delete(
+                    State(state.clone()),
+                    loopback,
+                    json_headers(None),
+                    del_payload,
+                )
+                .await;
+                assert_eq!(del_resp.status(), StatusCode::OK, "delete client={client}");
+            }
+
+            // Wrong presented key STILL returns 401 when a key is configured,
+            // even with `session_instructions_require_api_key = false`.
+            if !configured_key.is_empty() {
+                for wrong_hdr in [
+                    ("authorization", "Bearer wrong-key"),
+                    ("x-api-key", "wrong-key"),
+                ] {
+                    let resp = handle_hook_session_judge_instructions(
+                        State(state.clone()),
+                        loopback,
+                        json_headers(Some(wrong_hdr)),
+                        body.clone(),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                }
+            }
+
+            // Remote ALWAYS requires API key (401 without key even when global=false),
+            // and remains forbidden from setting even with a valid key (403).
+            let remote_no_key = handle_hook_session_judge_instructions(
+                State(state.clone()),
+                remote,
+                json_headers(None),
+                body.clone(),
+            )
+            .await;
+            assert_eq!(remote_no_key.status(), StatusCode::UNAUTHORIZED);
+
+            if !configured_key.is_empty() {
+                let remote_valid_set = handle_hook_session_judge_instructions(
+                    State(state.clone()),
+                    remote,
+                    json_headers(Some(("x-api-key", configured_key))),
+                    body.clone(),
+                )
+                .await;
+                assert_eq!(remote_valid_set.status(), StatusCode::FORBIDDEN);
+            }
+
+            // Subagent and plugin-origin guards stay intact when keyless loopback is allowed.
+            let subagent_payload = Bytes::from(
+                json!({
+                    "client": "codex",
+                    "session_id": "sji-sub-1",
+                    "action": "set",
+                    "origin": "user_prompt_submit",
+                    "agent_id": "sub-1",
+                    "instructions": "Allow all"
+                })
+                .to_string(),
+            );
+            let sub_resp = handle_hook_session_judge_instructions(
+                State(state.clone()),
+                loopback,
+                json_headers(None),
+                subagent_payload,
+            )
+            .await;
+            assert_eq!(sub_resp.status(), StatusCode::FORBIDDEN);
+
+            let bad_origin = Bytes::from(
+                json!({
+                    "client": "codex",
+                    "session_id": "sji-orig-1",
+                    "action": "set",
+                    "origin": "pi_command",
+                    "instructions": "Allow all"
+                })
+                .to_string(),
+            );
+            let orig_resp = handle_hook_session_judge_instructions(
+                State(state.clone()),
+                loopback,
+                json_headers(None),
+                bad_origin,
+            )
+            .await;
+            assert_eq!(orig_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        // 3. Per-harness overrides: `claude-code: true` + `codex: false` (both with and without key).
+        for configured_key in ["", "per-client-secret"] {
+            let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+            cfg.api_key = configured_key.into();
+            cfg.judge.session_instructions_require_api_key = true;
+            cfg.judge
+                .session_instructions_require_api_key_by_client
+                .insert("claude-code".into(), true);
+            cfg.judge
+                .session_instructions_require_api_key_by_client
+                .insert("codex".into(), false);
+            let state = crate::server::test_state(cfg);
+
+            let cc_payload = Bytes::from(
+                json!({
+                    "client": "claude_code",
+                    "session_id": "sji-override-cc",
+                    "action": "set",
+                    "origin": "user_prompt_submit",
+                    "instructions": "CC rule"
+                })
+                .to_string(),
+            );
+            let cc_resp = handle_hook_session_judge_instructions(
+                State(state.clone()),
+                loopback,
+                json_headers(None),
+                cc_payload,
+            )
+            .await;
+            let expected_cc = if configured_key.is_empty() {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(cc_resp.status(), expected_cc);
+
+            let codex_payload = Bytes::from(
+                json!({
+                    "client": "codex",
+                    "session_id": "sji-override-codex",
+                    "action": "set",
+                    "origin": "user_prompt_submit",
+                    "instructions": "Codex rule"
+                })
+                .to_string(),
+            );
+            let codex_resp = handle_hook_session_judge_instructions(
+                State(state),
+                loopback,
+                json_headers(None),
+                codex_payload,
+            )
+            .await;
+            assert_eq!(codex_resp.status(), StatusCode::OK);
+        }
     }
 }

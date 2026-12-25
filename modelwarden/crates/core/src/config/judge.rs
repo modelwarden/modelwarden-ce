@@ -43,8 +43,63 @@ pub const DEFAULT_SESSION_INSTRUCTIONS_IDLE_TTL_SECS: u64 = 86_400;
 pub const MIN_SESSION_INSTRUCTIONS_IDLE_TTL_SECS: u64 = 60;
 pub const MAX_SESSION_INSTRUCTIONS_IDLE_TTL_SECS: u64 = 31_536_000;
 
+/// Maximum length in Unicode scalar values for a custom `judge.system_prompt`.
+pub const MAX_JUDGE_SYSTEM_PROMPT_CHARS: usize = 65_536;
+
+/// Maximum byte length of a hook client label key in
+/// `judge.session_instructions_require_api_key_by_client`.
+const MAX_HOOK_CLIENT_LABEL_BYTES: usize = 64;
+
 fn default_session_instructions_idle_ttl_secs() -> u64 {
     DEFAULT_SESSION_INSTRUCTIONS_IDLE_TTL_SECS
+}
+
+/// Normalize a hook client label for per-harness policy lookup: trim and
+/// lowercase, folding common aliases (`cc`, `claude_code` -> `claude-code`;
+/// `agy` -> `antigravity`). Supports all 7 built-in harnesses (`claude-code`,
+/// `codex`, `pi`, `opencode`, `zcode`, `antigravity`, `vibe`) and any custom
+/// `[a-z0-9_-]` label up to 64 bytes.
+pub fn normalize_hook_client_label(client: &str) -> String {
+    let normalized = client.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "cc" | "claude_code" => "claude-code".to_string(),
+        "agy" => "antigravity".to_string(),
+        _ => normalized,
+    }
+}
+
+fn is_valid_hook_client_label_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed != key {
+        return false;
+    }
+    let normalized = normalize_hook_client_label(trimmed);
+    !normalized.is_empty()
+        && normalized.len() <= MAX_HOOK_CLIENT_LABEL_BYTES
+        && normalized
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Validate a custom `judge.system_prompt`: bounded length and no NUL or
+/// disallowed control characters (newlines, carriage returns, and tabs are
+/// permitted).
+pub fn validate_judge_system_prompt(value: &str, path: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    if value.chars().count() > MAX_JUDGE_SYSTEM_PROMPT_CHARS {
+        errors.push(format!(
+            "{path} must be at most {MAX_JUDGE_SYSTEM_PROMPT_CHARS} characters"
+        ));
+    }
+    if value
+        .chars()
+        .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    {
+        errors.push(format!(
+            "{path} must not contain NUL or disallowed control characters"
+        ));
+    }
+    errors
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +237,13 @@ pub struct JudgeConfig {
     #[serde(default = "default_confidence_rethreshold")]
     pub confidence_rethreshold: f64,
 
+    /// Optional custom Judge system prompt replacing the built-in default
+    /// constitution and few-shot examples when non-empty. `### OUTPUT CONTRACT`
+    /// is always attached automatically if absent. Empty means use the built-in
+    /// default constitution. Available on all tiers including Community Edition.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub system_prompt: String,
+
     #[serde(default)]
     pub custom_instructions: String,
 
@@ -256,6 +318,20 @@ pub struct JudgeConfig {
     #[serde(default = "default_session_instructions_idle_ttl_secs")]
     pub session_instructions_idle_ttl_secs: u64,
 
+    /// Whether local loopback callers to `/v1/hooks/session-judge-instructions`
+    /// and `/v1/hooks/session-goal` must authenticate with a configured API key
+    /// (default `true`, secure by default). Non-loopback callers always require
+    /// a valid API key regardless of this setting.
+    #[serde(default = "default_true")]
+    pub session_instructions_require_api_key: bool,
+
+    /// Per-harness override map for `session_instructions_require_api_key`,
+    /// keyed by client label (normalized via [`normalize_hook_client_label`]:
+    /// `claude-code`, `codex`, `pi`, `opencode`, `zcode`, `antigravity`,
+    /// `vibe`, or custom `[a-z0-9_-]` labels up to 64 bytes).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub session_instructions_require_api_key_by_client: std::collections::BTreeMap<String, bool>,
+
     /// Programs the owner pinned by path and SHA-256 ([`TrustedProgram`]).
     /// Empty by default: the product trusts no program by name.
     #[serde(default)]
@@ -298,6 +374,56 @@ fn trusted_path_is_absolute(path: &str) -> bool {
 }
 
 impl JudgeConfig {
+    /// Whether loopback session-instruction / session-goal hook requests for
+    /// `client` require a configured API key. Checks per-client overrides
+    /// (after [`normalize_hook_client_label`]) before falling back to
+    /// `session_instructions_require_api_key`. If an unvalidated map contains
+    /// conflicting aliases for the same normalized client, fails closed (`true`).
+    pub fn session_instructions_requires_api_key_for(&self, client: &str) -> bool {
+        let normalized = normalize_hook_client_label(client);
+        if normalized.is_empty() {
+            return self.session_instructions_require_api_key;
+        }
+        let mut matched: Option<bool> = None;
+        for (key, &requires) in &self.session_instructions_require_api_key_by_client {
+            if normalize_hook_client_label(key) == normalized {
+                matched = Some(match matched {
+                    Some(prev) => prev || requires,
+                    None => requires,
+                });
+            }
+        }
+        matched.unwrap_or(self.session_instructions_require_api_key)
+    }
+
+    /// Validate `judge.session_instructions_require_api_key_by_client` keys:
+    /// each key must be a valid `[a-z0-9_-]` client label (1..=64 bytes after
+    /// normalization, with no surrounding whitespace) and must not collide with
+    /// another key after alias normalization.
+    pub fn session_instructions_api_key_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut seen = std::collections::BTreeMap::new();
+        for key in self.session_instructions_require_api_key_by_client.keys() {
+            if !is_valid_hook_client_label_key(key) {
+                errors.push(format!(
+                    "judge.session_instructions_require_api_key_by_client key '{}' must be 1..={MAX_HOOK_CLIENT_LABEL_BYTES} ASCII [a-z0-9_-] characters",
+                    key.escape_default()
+                ));
+                continue;
+            }
+            let normalized = normalize_hook_client_label(key);
+            if let Some(prev) = seen.insert(normalized.clone(), key.as_str()) {
+                errors.push(format!(
+                    "judge.session_instructions_require_api_key_by_client keys '{}' and '{}' both normalize to '{}'",
+                    prev.escape_default(),
+                    key.escape_default(),
+                    normalized
+                ));
+            }
+        }
+        errors
+    }
+
     /// Validation of `judge.trusted_programs`: at most
     /// [`MAX_TRUSTED_PROGRAMS`] entries; each path absolute, without control
     /// characters and listed once; each SHA-256 exactly 64 hex characters;
@@ -695,6 +821,7 @@ impl Default for JudgeConfig {
             self_consistency: false,
             self_consistency_retries: default_retries(),
             confidence_rethreshold: default_confidence_rethreshold(),
+            system_prompt: String::new(),
             custom_instructions: String::new(),
             legacy_blocked_prefixes: Vec::new(),
             legacy_allowed_prefixes: Vec::new(),
@@ -704,6 +831,8 @@ impl Default for JudgeConfig {
             changed_file_rejudges: default_changed_file_rejudges(),
             always_ask_credential_egress: false,
             session_instructions_idle_ttl_secs: DEFAULT_SESSION_INSTRUCTIONS_IDLE_TTL_SECS,
+            session_instructions_require_api_key: true,
+            session_instructions_require_api_key_by_client: std::collections::BTreeMap::new(),
             trusted_programs: Vec::new(),
             managed: None,
         }
@@ -886,8 +1015,9 @@ mod context_budget_tests {
 }
 
 /// How a per-slot `custom_instructions` string combines with global
-/// `judge.custom_instructions`. Neither mode ever replaces the core
-/// ModelWarden safety constitution or output contract.
+/// `judge.custom_instructions`. Per-slot instructions never replace
+/// `judge.system_prompt` or the output contract — only the operator
+/// custom-instructions section.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JudgeInstructionMode {
@@ -971,8 +1101,9 @@ pub struct JudgeProvider {
     /// on all tiers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<super::ModelParameters>,
-    /// Optional per-slot custom Judge instructions (Pro+ `custom_prompts`).
-    /// Stripped on Free/unentitled licenses.
+    /// Optional per-slot custom Judge instructions (commercial Pro/Enterprise;
+    /// stripped in Community Edition, while global `judge.system_prompt` and
+    /// `judge.custom_instructions` remain active).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_instructions: Option<String>,
     /// How per-slot `custom_instructions` combines with global
@@ -1752,5 +1883,138 @@ mod trusted_program_tests {
         value.as_object_mut().unwrap().remove("trusted_programs");
         let loaded: JudgeConfig = serde_json::from_value(value).unwrap();
         assert!(loaded.trusted_programs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod system_prompt_and_hook_auth_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalize_hook_client_label_handles_aliases_and_all_seven_harnesses() {
+        assert_eq!(normalize_hook_client_label("cc"), "claude-code");
+        assert_eq!(normalize_hook_client_label(" CC "), "claude-code");
+        assert_eq!(normalize_hook_client_label("claude_code"), "claude-code");
+        assert_eq!(normalize_hook_client_label("Claude-Code"), "claude-code");
+        assert_eq!(normalize_hook_client_label("agy"), "antigravity");
+        assert_eq!(normalize_hook_client_label("AGY"), "antigravity");
+        for harness in [
+            "claude-code",
+            "codex",
+            "pi",
+            "opencode",
+            "zcode",
+            "antigravity",
+            "vibe",
+        ] {
+            assert_eq!(normalize_hook_client_label(harness), harness);
+        }
+    }
+
+    #[test]
+    fn session_instructions_api_key_defaults_true_and_honors_per_client_overrides() {
+        let default_cfg = JudgeConfig::default();
+        assert!(default_cfg.session_instructions_require_api_key);
+        assert!(
+            default_cfg
+                .session_instructions_require_api_key_by_client
+                .is_empty()
+        );
+        assert!(default_cfg.session_instructions_requires_api_key_for("claude-code"));
+
+        let deserialized: JudgeConfig = serde_json::from_value(json!({})).unwrap();
+        assert!(deserialized.session_instructions_require_api_key);
+        let serialized = serde_json::to_value(&deserialized).unwrap();
+        assert_eq!(serialized["session_instructions_require_api_key"], true);
+        assert!(
+            serialized
+                .get("session_instructions_require_api_key_by_client")
+                .is_none()
+        );
+        assert!(serialized.get("system_prompt").is_none());
+
+        let mut cfg = JudgeConfig {
+            session_instructions_require_api_key: true,
+            ..JudgeConfig::default()
+        };
+        cfg.session_instructions_require_api_key_by_client
+            .insert("claude-code".into(), false);
+        cfg.session_instructions_require_api_key_by_client
+            .insert("antigravity".into(), false);
+        assert!(!cfg.session_instructions_requires_api_key_for("claude-code"));
+        assert!(!cfg.session_instructions_requires_api_key_for("claude_code"));
+        assert!(!cfg.session_instructions_requires_api_key_for("cc"));
+        assert!(!cfg.session_instructions_requires_api_key_for("agy"));
+        assert!(!cfg.session_instructions_requires_api_key_for("antigravity"));
+        assert!(cfg.session_instructions_requires_api_key_for("codex"));
+        assert!(cfg.session_instructions_api_key_errors().is_empty());
+
+        cfg.session_instructions_require_api_key = false;
+        cfg.session_instructions_require_api_key_by_client.clear();
+        cfg.session_instructions_require_api_key_by_client
+            .insert("claude-code".into(), true);
+        assert!(cfg.session_instructions_requires_api_key_for("cc"));
+        assert!(!cfg.session_instructions_requires_api_key_for("codex"));
+    }
+
+    #[test]
+    fn session_instructions_api_key_map_validation_rejects_bad_and_colliding_keys() {
+        for bad in ["", " ", " claude-code", "../bad", "bad client", "bad.dot"] {
+            let mut cfg = JudgeConfig::default();
+            cfg.session_instructions_require_api_key_by_client
+                .insert(bad.into(), false);
+            assert!(
+                !cfg.session_instructions_api_key_errors().is_empty(),
+                "expected error for key {bad:?}"
+            );
+        }
+
+        let mut too_long = JudgeConfig::default();
+        too_long
+            .session_instructions_require_api_key_by_client
+            .insert("a".repeat(65), false);
+        assert_eq!(too_long.session_instructions_api_key_errors().len(), 1);
+
+        let mut colliding = JudgeConfig::default();
+        colliding
+            .session_instructions_require_api_key_by_client
+            .insert("cc".into(), false);
+        colliding
+            .session_instructions_require_api_key_by_client
+            .insert("claude-code".into(), true);
+        assert_eq!(colliding.session_instructions_api_key_errors().len(), 1);
+        // Unvalidated conflicting aliases fail closed (true).
+        assert!(colliding.session_instructions_requires_api_key_for("claude-code"));
+    }
+
+    #[test]
+    fn validate_judge_system_prompt_enforces_length_and_control_chars() {
+        assert!(validate_judge_system_prompt("", "judge.system_prompt").is_empty());
+        assert!(
+            validate_judge_system_prompt("Line 1\n\tLine 2\r\n", "judge.system_prompt").is_empty()
+        );
+        assert!(
+            validate_judge_system_prompt(
+                &"x".repeat(MAX_JUDGE_SYSTEM_PROMPT_CHARS),
+                "judge.system_prompt"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            validate_judge_system_prompt(
+                &"x".repeat(MAX_JUDGE_SYSTEM_PROMPT_CHARS + 1),
+                "judge.system_prompt"
+            )
+            .len(),
+            1
+        );
+        for bad in ["abc\0def", "abc\x07def", "abc\x1bdef"] {
+            assert_eq!(
+                validate_judge_system_prompt(bad, "judge.system_prompt").len(),
+                1,
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

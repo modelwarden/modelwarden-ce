@@ -36,10 +36,10 @@ pub fn effective_config(source: &ModelWardenConfig) -> ModelWardenConfig {
     if !config.heuristics_only && config.judge.provider_chain.is_empty() {
         config.heuristics_only = true;
     }
-    // CE single-slot BYO judge uses the default constitution without
-    // self-consistency, smart mode, or managed judge credentials.
+    // CE single-slot BYO judge supports customizable global `judge.system_prompt`
+    // and `judge.custom_instructions`; per-slot overrides, self-consistency,
+    // smart mode, and managed judge credentials remain commercial Pro/Enterprise.
     config.judge.smart_mode = false;
-    config.judge.custom_instructions.clear();
     for slot in &mut config.judge.provider_chain {
         slot.custom_instructions = None;
         slot.instruction_mode = mw_core::config::JudgeInstructionMode::Append;
@@ -384,6 +384,41 @@ mod tests {
         assert_eq!(
             projected.judge.provider_chain.len(),
             with_judge.judge.provider_chain.len()
+        );
+    }
+
+    #[test]
+    fn effective_config_preserves_global_system_prompt_and_custom_instructions_while_stripping_per_slot()
+     {
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.judge.system_prompt = "Custom CE judge constitution.".into();
+        cfg.judge.custom_instructions = "Ask before production deploys.".into();
+        cfg.judge.provider_chain = vec![mw_core::config::JudgeProvider {
+            model: "fixture-judge".into(),
+            endpoint: "https://example.test/v1".into(),
+            api_key: "fixture-not-read".into(),
+            custom_instructions: Some("Per-slot Pro override".into()),
+            instruction_mode: mw_core::config::JudgeInstructionMode::ReplaceGlobal,
+            ..Default::default()
+        }];
+
+        let projected = effective_config(&cfg);
+        assert_eq!(
+            projected.judge.system_prompt,
+            "Custom CE judge constitution."
+        );
+        assert_eq!(
+            projected.judge.custom_instructions,
+            "Ask before production deploys."
+        );
+        assert!(
+            projected.judge.provider_chain[0]
+                .custom_instructions
+                .is_none()
+        );
+        assert_eq!(
+            projected.judge.provider_chain[0].instruction_mode,
+            mw_core::config::JudgeInstructionMode::Append
         );
     }
 

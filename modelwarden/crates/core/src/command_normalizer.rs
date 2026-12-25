@@ -108,14 +108,23 @@ impl CommandNormalizer {
 
         if reached_depth {
             let mut extra_flags = Vec::new();
-            let next = normalize_base64_contexts(&current, &mut decoded_variants, &mut extra_flags);
-            if next != current || !extra_flags.is_empty() {
+            let mut probe = strip_zero_width(&current, &mut extra_flags);
+            if !probe.is_ascii() {
+                probe = probe.nfkc().collect::<String>();
+            }
+            probe = decode_escape_sequences(&probe, &mut extra_flags);
+            probe = normalize_base64_contexts(&probe, &mut decoded_variants, &mut extra_flags);
+            probe = expand_brace(&probe, &mut extra_flags);
+            probe = expand_variables(&probe, &mut extra_flags);
+            probe = expand_ifs(&probe, &mut extra_flags);
+            probe = normalize_homoglyphs(&probe, &mut extra_flags);
+            probe = normalize_leetspeak_tokens(&probe, &mut extra_flags);
+            probe = cleanup_spacing(&probe);
+            if probe != current || !extra_flags.is_empty() {
                 push_flag(&mut flags, NormalizationFlag::MaxDepthReached);
             }
             for flag in extra_flags {
-                if !flags.contains(&flag) {
-                    flags.push(flag);
-                }
+                push_flag(&mut flags, flag);
             }
         }
 

@@ -700,7 +700,8 @@ pub struct ProviderConfig {
     #[serde(skip)]
     pub judge_parameters: Option<ModelParameters>,
     /// RESOLUTION OUTPUT, not a document field (serde-skipped): resolved
-    /// per-slot custom Judge instructions (Pro+ `custom_prompts` entitlement).
+    /// per-slot custom Judge instructions (commercial Pro/Enterprise; stripped
+    /// in Community Edition).
     #[serde(skip)]
     pub judge_custom_instructions: Option<String>,
     /// RESOLUTION OUTPUT, not a document field (serde-skipped): how

@@ -1,29 +1,26 @@
-//! Reloadable sentinel-file watcher for the process kill switch.
+//! Wake the process kill-switch poller when its configuration changes.
 //!
-//! The core state owns the independent safety latches. This manager owns only
-//! the reloadable config-file and sentinel sources, and serializes polling
-//! with config application so a check of an old path cannot overwrite a newly
-//! applied path's state.
+//! Core owns the independent safety latches and the single current-config
+//! watch. This manager only applies reloads and wakes polling; core serializes
+//! those operations with request-boundary checks.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use mw_core::{config::KillSwitchConfig, kill_switch::KillSwitchState};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub struct KillSwitchRuntime {
     state: Arc<KillSwitchState>,
-    config: Mutex<KillSwitchConfig>,
     wake: Notify,
 }
 
 impl KillSwitchRuntime {
-    pub fn new(state: Arc<KillSwitchState>, config: KillSwitchConfig) -> Self {
+    pub fn new(state: Arc<KillSwitchState>) -> Self {
         Self {
             state,
-            config: Mutex::new(config),
             wake: Notify::new(),
         }
     }
@@ -32,30 +29,17 @@ impl KillSwitchRuntime {
     /// controls only sentinel-file watching; the explicit `active` latch is
     /// always authoritative. Dashboard and signal latches are left intact.
     pub async fn apply(&self, config: KillSwitchConfig) {
-        let mut current = self.config.lock().await;
-        let sentinel_active = sentinel_active(&config);
-        self.state
-            .set_config_sources(config.active, sentinel_active)
-            .await;
-        *current = config;
-        drop(current);
+        self.state.apply_sentinel_config(config).await;
         self.wake.notify_one();
     }
 
     /// Poll forever, waking immediately when a config apply changes the path,
-    /// enabled state, or interval. The manager lock remains held through the
-    /// core-state update so no stale-path check can land after a newer apply.
+    /// enabled state, or interval. Core holds the shared watch through each
+    /// check and publication so no stale-path check can land after an apply.
     pub async fn run(self: Arc<Self>) {
         loop {
-            let interval = {
-                let config = self.config.lock().await;
-                let sentinel_active = sentinel_active(&config);
-                self.state
-                    .set_config_sources(config.active, sentinel_active)
-                    .await;
-                Duration::from_millis(config.poll_interval_ms).max(MIN_POLL_INTERVAL)
-            };
-
+            let (_, interval) = self.state.poll_sentinel().await;
+            let interval = interval.max(MIN_POLL_INTERVAL);
             tokio::select! {
                 () = tokio::time::sleep(interval) => {}
                 () = self.wake.notified() => {}
@@ -64,42 +48,11 @@ impl KillSwitchRuntime {
     }
 }
 
-fn sanitize_path_for_log(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(512));
-    for ch in raw.chars().take(512) {
-        if ch.is_control() {
-            for escaped in ch.escape_debug() {
-                out.push(escaped);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn sentinel_active(config: &KillSwitchConfig) -> bool {
-    if !config.enabled || config.sentinel_path.trim().is_empty() {
-        return false;
-    }
-    match mw_core::sensitive_file::is_verified_sentinel_file(Path::new(&config.sentinel_path)) {
-        Ok(active) => active,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            tracing::warn!(
-                path = %sanitize_path_for_log(&config.sentinel_path),
-                error = %error,
-                "failing closed on untrusted or unreadable kill-switch sentinel path"
-            );
-            true
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mw_core::kill_switch::KillSwitchSource;
+    use mw_core::kill_switch::{KillSwitchSource, sanitize_path_for_log, sentinel_active};
+    use std::path::Path;
 
     fn config(path: &Path) -> KillSwitchConfig {
         KillSwitchConfig {
@@ -120,7 +73,7 @@ mod tests {
         state.set_source(KillSwitchSource::Dashboard, true).await;
         #[cfg(unix)]
         state.set_source(KillSwitchSource::Signal, true).await;
-        let runtime = KillSwitchRuntime::new(state.clone(), initial);
+        let runtime = KillSwitchRuntime::new(state.clone());
 
         runtime.apply(config(&first)).await;
         let sources = state.source_status().await;
@@ -142,6 +95,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_checks_after_reload_use_current_path_in_both_directions() {
+        let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let missing = temp.path().join("missing.kill");
+        let present = temp.path().join("present.kill");
+        std::fs::write(&present, "kill").unwrap();
+        let mut failures = Vec::new();
+
+        for (old, new, expected) in [(&missing, &present, true), (&present, &missing, false)] {
+            let initial = config(old);
+            let state = Arc::new(KillSwitchState::new(&initial));
+            let runtime = KillSwitchRuntime::new(state.clone());
+            runtime.apply(config(new)).await;
+            assert_eq!(
+                state.is_active().await,
+                expected,
+                "apply must use the new path {} -> {}",
+                old.display(),
+                new.display()
+            );
+
+            // MCP request boundaries recheck through the shared state. A stale
+            // startup-path read must not undo the newly applied configuration.
+            let request_active = state.check_sentinel().await;
+            let effective_active = state.is_active().await;
+            if request_active != expected || effective_active != expected {
+                failures.push(format!(
+                    "{} -> {}: expected {}, request check {}, effective {}",
+                    old.display(),
+                    new.display(),
+                    expected,
+                    request_active,
+                    effective_active
+                ));
+            }
+        }
+
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
     async fn disabled_watcher_clears_only_sentinel_while_active_stays_authoritative() {
         let temp = mw_core::sensitive_file::private_test_tempdir().unwrap();
         let path = temp.path().join("disabled.kill");
@@ -149,7 +142,7 @@ mod tests {
 
         let initial = config(&path);
         let state = Arc::new(KillSwitchState::new(&initial));
-        let runtime = KillSwitchRuntime::new(state.clone(), initial.clone());
+        let runtime = KillSwitchRuntime::new(state.clone());
         runtime.apply(initial).await;
         assert_eq!(
             state.source_status().await.get(&KillSwitchSource::Sentinel),
@@ -182,7 +175,7 @@ mod tests {
         let mut initial = config(&old_path);
         initial.poll_interval_ms = 60_000;
         let state = Arc::new(KillSwitchState::new(&initial));
-        let runtime = Arc::new(KillSwitchRuntime::new(state.clone(), initial));
+        let runtime = Arc::new(KillSwitchRuntime::new(state.clone()));
         let task = tokio::spawn(runtime.clone().run());
         tokio::task::yield_now().await;
 
@@ -226,7 +219,7 @@ mod tests {
         );
 
         let state = Arc::new(KillSwitchState::new(&KillSwitchConfig::default()));
-        let runtime = KillSwitchRuntime::new(state.clone(), traversal.clone());
+        let runtime = KillSwitchRuntime::new(state.clone());
         runtime.apply(traversal).await;
         assert!(state.is_active().await);
         assert_eq!(

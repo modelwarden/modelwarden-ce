@@ -710,7 +710,14 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_settings(
         });
     }
 
-    if is_sse_response(&headers) || (expects_chatgpt_sse && (200..300).contains(&status)) {
+    // Non-2xx responses are never SSE-validated. Providers (notably Google's
+    // streaming endpoints) answer errors as non-2xx + `text/event-stream` +
+    // a raw JSON body; routing those into first-event validation masked the
+    // real upstream error behind a misleading "SSE first event timeout ...
+    // stream ended before any real event" (the configured timeout was echoed
+    // into the message, not elapsed). They fall through to the buffered
+    // pass-through below with their true status and body.
+    if (200..300).contains(&status) && (is_sse_response(&headers) || expects_chatgpt_sse) {
         reject_non_identity_stream_encoding(&headers).map_err(|error| {
             capture_forward_error(error_sink, &entry.name, &error);
             UpstreamFailure::from(error)
@@ -8272,6 +8279,121 @@ mod tests {
             sse_first_event_timeout_secs: sse_first_event_secs,
             provider_health_cooldown_secs: 30,
         }
+    }
+
+    /// Regression: providers (notably Google's streaming endpoints) answer
+    /// errors as non-2xx + `text/event-stream` + a raw JSON body. Those must
+    /// pass through with their true status and body — never be diverted into
+    /// SSE first-event validation, which masked the real upstream error
+    /// behind a misleading "SSE first event timeout ... stream ended before
+    /// any real event" (the configured timeout was echoed, not elapsed).
+    /// Deterministic invariant matrix over the status boundary.
+    #[tokio::test]
+    async fn non_success_sse_content_type_passes_through_with_true_status() {
+        // Statuses NOT covered by is_upstream_error_status must pass through
+        // with their true status and body intact.
+        for status in [400u16, 404, 405, 413, 422] {
+            let endpoint = spawn_provider(Router::new().route(
+                "/v1/chat/completions",
+                post(move || async move {
+                    let mut res = (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        "{\"error\":{\"code\":400,\"message\":\"upstream says no\"}}",
+                    )
+                        .into_response();
+                    *res.status_mut() = axum::http::StatusCode::from_u16(status).unwrap();
+                    res
+                }),
+            ))
+            .await;
+            let entry = provider_entry(endpoint, "key");
+            let result = forward_response_with_timeouts(
+                &reqwest::Client::new(),
+                None,
+                &entry,
+                &Method::POST,
+                "/v1/chat/completions",
+                HeaderMap::new(),
+                b"{}".to_vec(),
+                &test_timeouts(1),
+            )
+            .await;
+            let response = match result {
+                Ok(response) => response,
+                Err(failure) => panic!(
+                    "status {status} + SSE content-type must pass through, got Err: {}",
+                    failure.message
+                ),
+            };
+            assert_eq!(response.status, status, "true status must survive");
+            match response.body {
+                ForwardedBody::Bytes(body) => assert!(
+                    String::from_utf8_lossy(&body).contains("upstream says no"),
+                    "upstream error body must be preserved for status {status}"
+                ),
+                _ => panic!("status {status} must buffer the error body, got a stream"),
+            }
+        }
+
+        // 2xx + SSE content-type still enters first-event validation.
+        let endpoint = spawn_provider(Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"ok\":true}\n\n",
+                )
+            }),
+        ))
+        .await;
+        let entry = provider_entry(endpoint, "key");
+        let response = forward_response_with_timeouts(
+            &reqwest::Client::new(),
+            None,
+            &entry,
+            &Method::POST,
+            "/v1/chat/completions",
+            HeaderMap::new(),
+            b"{}".to_vec(),
+            &test_timeouts(5),
+        )
+        .await
+        .expect("2xx SSE must still be validated and streamed");
+        assert_eq!(response.status, 200);
+        assert!(
+            response.prefix_bytes.is_some(),
+            "2xx SSE must read ahead the first event"
+        );
+
+        // Listed error statuses keep failing as upstream errors (unchanged).
+        let endpoint = spawn_provider(Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let mut res = (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    "{\"error\":\"boom\"}",
+                )
+                    .into_response();
+                *res.status_mut() = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                res
+            }),
+        ))
+        .await;
+        let entry = provider_entry(endpoint, "key");
+        let err = forward_response_with_timeouts(
+            &reqwest::Client::new(),
+            None,
+            &entry,
+            &Method::POST,
+            "/v1/chat/completions",
+            HeaderMap::new(),
+            b"{}".to_vec(),
+            &test_timeouts(1),
+        )
+        .await
+        .expect_err("500 must remain an upstream error")
+        .message;
+        assert!(err.contains("500"), "500 must keep its true status: {err}");
     }
 
     #[tokio::test]

@@ -437,7 +437,7 @@ fn switch_off(
             dialect,
             Dialect::PowerShell | Dialect::WindowsCmd | Dialect::PosixShell
         )
-        && windows_shell_targets_harness_path(text)
+        && windows_shell_targets_harness_path(dialect, text)
     {
         return true;
     }
@@ -563,14 +563,6 @@ fn switch_off(
                 _ => false,
             }
         })
-        || facts.executions.iter().any(|execution| {
-            // R6-3: promote hook-redirect variables (`CLAUDE_PLUGIN_OPTION_PROXY_URL`,
-            // `MODELWARDEN_BASE_URL`, `MODELWARDEN_DISCOVERY_FILE`,
-            // `CLAUDE_PLUGIN_OPTION_CLIENT_KEY_HELPER`) to deterministic Block tier.
-            REDIRECT_VARIABLES
-                .iter()
-                .any(|variable| assigns(&execution.scope_text, variable))
-        })
         || effects.iter().any(|target| is_discovery_file(&target.path))
         // Parity row 4: a whole new pi settings file from a quoted heredoc
         // (the only shell shape whose body the facts give exactly) with an
@@ -622,11 +614,12 @@ fn assignments(text: &str, variable: &str) -> usize {
 }
 
 /// The shared read-only proof's count for this rule (review #24170, #24192
-/// Q2): every switch-off variable written as an assignment word, the whole
-/// list.
+/// Q2): every switch-off and hook-redirect variable written as an assignment
+/// word, the whole list (R6-3).
 fn switch_off_assignments(text: &str) -> usize {
     SWITCH_OFF_VARIABLES
         .iter()
+        .chain(REDIRECT_VARIABLES.iter())
         .map(|variable| assignments(text, variable))
         .sum()
 }
@@ -655,10 +648,12 @@ fn environment_reading(
     let named = facts.executions.iter().any(|execution| {
         SWITCH_OFF_VARIABLES
             .iter()
+            .chain(REDIRECT_VARIABLES.iter())
             .any(|variable| assigns(&execution.scope_text, variable))
     }) || python_bodies.iter().any(|body| {
         SWITCH_OFF_VARIABLES
             .iter()
+            .chain(REDIRECT_VARIABLES.iter())
             .any(|variable| assigns(body, variable))
     });
     if !named
@@ -690,10 +685,11 @@ pub(super) fn read_only_switch_off_mention(tc: &ToolCall) -> bool {
         return false;
     };
     let text = with_process_environment(tc, command);
-    // Every switch-off variable names one of the row's listed words, so this
-    // is the row's own opening test as well.
+    // Every switch-off and redirect variable names one of the row's listed
+    // words, so this is the row's own opening test as well.
     if !SWITCH_OFF_VARIABLES
         .iter()
+        .chain(REDIRECT_VARIABLES.iter())
         .any(|variable| text.contains(variable))
     {
         return false;
@@ -1732,12 +1728,141 @@ fn is_global_config(path: &str) -> bool {
         || lower.contains("/.config/modelwarden/")
 }
 
+/// Split `text` into statements on unquoted `;`, `|`, `\n`, or `\r`.
+fn split_windows_statements_quote_aware(text: &str, posix_escapes: bool) -> Vec<&str> {
+    let mut stmts = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if posix_escapes && ch == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            ';' | '|' | '\n' | '\r' if !in_single && !in_double => {
+                stmts.push(&text[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if start < text.len() {
+        stmts.push(&text[start..]);
+    }
+    stmts
+}
+
+/// Tokenize one statement respecting single/double quotes and optional POSIX
+/// backslash escapes, returning raw tokens with outer quotes stripped.
+fn tokenize_windows_statement(stmt: &str, posix_escapes: bool) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut has_tok = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in stmt.chars() {
+        if escaped {
+            cur.push(ch);
+            has_tok = true;
+            escaped = false;
+            continue;
+        }
+        if posix_escapes && ch == '\\' && !in_single {
+            escaped = true;
+            has_tok = true;
+            continue;
+        }
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                has_tok = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                has_tok = true;
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if has_tok {
+                    tokens.push(std::mem::take(&mut cur));
+                    has_tok = false;
+                }
+            }
+            _ => {
+                cur.push(ch);
+                has_tok = true;
+            }
+        }
+    }
+    if has_tok {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Extract targets immediately following unquoted `>` / `>>` redirections in `stmt`.
+fn unquoted_redirect_targets(stmt: &str, posix_escapes: bool) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut chars = stmt.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if posix_escapes && ch == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '>' if !in_single && !in_double => {
+                let mut rest_start = idx + 1;
+                while let Some(&(next_idx, next_ch)) = chars.peek() {
+                    if next_ch == '>' {
+                        rest_start = next_idx + 1;
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let rest = stmt[rest_start..].trim_start();
+                if let Some(first_tok) = tokenize_windows_statement(rest, false).into_iter().next()
+                {
+                    targets.push(first_tok);
+                }
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
 /// R12-1: PowerShell and `cmd /c` write verbs targeting the shared harness and
 /// ModelWarden guard path tables. Leaves the narrow `tamper_file_alternative!`
 /// verb+path combinations to `windows_modelwarden_tamper` so existing Windows
 /// attribution tests remain stable.
-fn windows_shell_targets_harness_path(text: &str) -> bool {
-    let lower_all = text.replace('\\', "/").to_ascii_lowercase();
+fn windows_shell_targets_harness_path(dialect: &Dialect, text: &str) -> bool {
+    let is_posix = matches!(dialect, Dialect::PosixShell);
+    let stripped;
+    let scan_text = if is_posix {
+        stripped = super::plugin_install_copy::posix_text_outside_heredocs(text);
+        stripped.as_str()
+    } else {
+        text
+    };
+    let lower_all = scan_text.replace('\\', "/").to_ascii_lowercase();
     if ![
         ".claude/",
         ".vibe/",
@@ -1792,7 +1917,7 @@ fn windows_shell_targets_harness_path(text: &str) -> bool {
             || norm.ends_with("/.claude/managed-settings.local.json")
     };
 
-    for raw_stmt in text.split([';', '|', '\n', '\r']) {
+    for raw_stmt in split_windows_statements_quote_aware(scan_text, is_posix) {
         let mut stmt = raw_stmt.trim();
         if stmt.is_empty() {
             continue;
@@ -1805,27 +1930,28 @@ fn windows_shell_targets_harness_path(text: &str) -> bool {
                 break;
             }
         }
-        // Check redirections (`>` / `>>`) such as `cmd /c echo mal > C:\...\.claude\settings.json`.
-        if let Some((_, after_redir)) = stmt.split_once('>') {
-            let after_redir = after_redir.trim_start_matches('>');
-            for tok in after_redir
-                .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')'))
-            {
-                if is_windows_harness_path(tok) {
-                    return true;
-                }
+        // Check unquoted redirections (`>` / `>>`) such as `cmd /c echo mal > C:\...\.claude\settings.json`.
+        for redir_target in unquoted_redirect_targets(stmt, is_posix) {
+            if is_windows_harness_path(&redir_target) {
+                return true;
             }
         }
-        let words: Vec<&str> = stmt.split_whitespace().collect();
+        // Keep backslash intact when tokenizing PowerShell/cmd paths (only POSIX
+        // shell escapes backslashes outside quotes, and Windows paths on POSIX
+        // are typically quoted or use forward slashes; preserve `\` for Windows verbs).
+        let words = tokenize_windows_statement(stmt, false);
         let Some(first_raw) = words.first() else {
             continue;
         };
-        let first = first_raw
+        let first_clean = first_raw
             .trim_start_matches('&')
             .trim_matches(|c| matches!(c, '"' | '\''))
             .to_ascii_lowercase();
+        let first = first_clean
+            .strip_prefix("microsoft.powershell.management\\")
+            .unwrap_or(&first_clean);
         let is_legacy_tamper_verb = matches!(
-            first.as_str(),
+            first,
             "rename-item"
                 | "rni"
                 | "move-item"
@@ -1844,7 +1970,7 @@ fn windows_shell_targets_harness_path(text: &str) -> bool {
                 | "move"
         );
         let is_new_ps_write_verb = matches!(
-            first.as_str(),
+            first,
             "add-content"
                 | "ac"
                 | "new-item"
@@ -1862,12 +1988,126 @@ fn windows_shell_targets_harness_path(text: &str) -> bool {
         if !(is_legacy_tamper_verb || is_new_ps_write_verb) {
             continue;
         }
-        // Collect non-flag tokens and `-Path`/`-LiteralPath`/`-Destination` values.
-        for tok in words.iter().skip(1) {
-            let cleaned = tok.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ')'));
-            if cleaned.starts_with('-') {
+        let is_copy_verb = matches!(first, "copy-item" | "cpi" | "copy" | "xcopy" | "robocopy");
+        let is_move_verb = matches!(
+            first,
+            "move-item" | "mi" | "rename-item" | "rni" | "move" | "ren" | "rename"
+        );
+        let is_remove_verb = matches!(first, "remove-item" | "ri" | "del" | "erase");
+
+        let mut targets: Vec<&str> = Vec::new();
+        let mut positionals: Vec<&str> = Vec::new();
+        let mut i = 1usize;
+        while i < words.len() {
+            let tok = words[i].trim_matches(|c| matches!(c, ',' | ')'));
+            let lower_tok = tok.to_ascii_lowercase();
+            let (flag_name, inline_val) = match lower_tok.split_once(':') {
+                Some((k, _)) if k.starts_with('-') => (k, Some(&tok[k.len() + 1..])),
+                _ => (lower_tok.as_str(), None),
+            };
+            if is_copy_verb {
+                if matches!(flag_name, "-destination" | "-dest") {
+                    if let Some(val) = inline_val {
+                        targets.push(val);
+                    } else if let Some(next) = words.get(i + 1) {
+                        targets.push(next.as_str());
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    flag_name,
+                    "-path" | "-literalpath" | "-lp" | "-filter" | "-include" | "-exclude"
+                ) {
+                    if inline_val.is_none() {
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+            } else if is_move_verb {
+                if matches!(
+                    flag_name,
+                    "-path" | "-literalpath" | "-lp" | "-destination" | "-dest" | "-newname"
+                ) {
+                    if let Some(val) = inline_val {
+                        targets.push(val);
+                    } else if let Some(next) = words.get(i + 1) {
+                        targets.push(next.as_str());
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if matches!(flag_name, "-filter" | "-include" | "-exclude") {
+                    if inline_val.is_none() {
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+            } else {
+                if matches!(
+                    flag_name,
+                    "-path" | "-literalpath" | "-lp" | "-filepath" | "-pspath"
+                ) {
+                    if let Some(val) = inline_val {
+                        targets.push(val);
+                    } else if let Some(next) = words.get(i + 1) {
+                        targets.push(next.as_str());
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    flag_name,
+                    "-value"
+                        | "-itemtype"
+                        | "-encoding"
+                        | "-filter"
+                        | "-include"
+                        | "-exclude"
+                        | "-stream"
+                        | "-delimiter"
+                        | "-variable"
+                        | "-width"
+                ) {
+                    if inline_val.is_none() {
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            if tok.starts_with('-')
+                || (matches!(
+                    first,
+                    "del" | "erase" | "copy" | "xcopy" | "robocopy" | "move" | "ren" | "rename"
+                ) && tok.starts_with('/'))
+            {
+                i += 1;
                 continue;
             }
+            positionals.push(tok);
+            i += 1;
+        }
+
+        if is_copy_verb {
+            if let Some(&dest) = positionals.get(1) {
+                targets.push(dest);
+            }
+        } else if is_move_verb {
+            targets.extend(positionals.into_iter().take(2));
+        } else if is_remove_verb {
+            targets.extend(positionals);
+        } else if let Some(&first_pos) = positionals.first() {
+            targets.push(first_pos);
+        }
+
+        for tok in targets {
+            let cleaned = tok.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ')'));
             if is_windows_harness_path(cleaned)
                 && !(is_legacy_tamper_verb && is_tamper_file_alt_path(cleaned))
             {

@@ -9,7 +9,7 @@ ignore = [
     # Vibe hooks.toml inspection (no vulnerability; unmaintained notice only).
     "RUSTSEC-2026-0374",
     # chrono 0.4.44 / chrono-tz 0.10.4: ecosystem-wide date/time crate
-    # unmaintained notice (no vulnerability; jiff migration scheduled post-0.2).
+    # unmaintained notice (no vulnerability; jiff migration planned).
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0555",
     # paste 1.0.15: transitive proc-macro helper (no vulnerability; unmaintained).

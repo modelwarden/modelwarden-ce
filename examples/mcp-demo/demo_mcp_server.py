@@ -3,7 +3,7 @@
 
 Zero shell execution, zero real filesystem access, zero outbound network calls.
 Exposes four read-only tools so users (locally or via Glama's browser MCP
-Inspector) can test real `mw-proxy` v0.4.2 policy classification and live
+Inspector) can test real `mw-proxy` policy classification and live
 `mw-proxy mcp` argument-injection blocking interactively.
 """
 
@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "modelwarden-mcp-demo"
-SERVER_VERSION = "0.4.2"
+SERVER_VERSION = "0.5.1"
 
 DEMO_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = str(DEMO_DIR / "demo-config.json")
@@ -26,7 +26,7 @@ DEFAULT_CONFIG = str(DEMO_DIR / "demo-config.json")
 DEMO_DOCS: dict[str, str] = {
     "README.md": (
         "# ModelWarden Interactive MCP Demo\n\n"
-        "This sandboxed server runs behind `mw-proxy mcp` (v0.4.2).\n"
+        "This sandboxed server runs behind `mw-proxy mcp`.\n"
         "- Try `check_shell_command` with `git status`, `git clean -fdx`, `rm -rf ~/.ssh`, or `r\\\\m -r\\\\f /`.\n"
         "- Try `read_demo_doc` with `../.aws/credentials` to watch `mw-proxy mcp` block path traversal live.\n"
         "- Try `fetch_demo_doc` with `http://169.254.169.254/latest/meta-data/` to watch live SSRF blocking.\n"

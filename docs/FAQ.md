@@ -98,6 +98,7 @@ Point `judge.provider_chain` in `config.json` at Ollama's OpenAI-compatible chat
 ```
 
 - Only calls that heuristics actually `Flag` are sent to the judge — clean `Allow` and hard `Block` calls complete locally in microseconds with zero judge latency.
+- You can inspect or replace the built-in judge constitution globally via `judge.system_prompt` (max 65,536 chars; `### OUTPUT CONTRACT` is always attached automatically) or append project rules via `judge.custom_instructions`. For local loopback `/v1/hooks/session-judge-instructions` and `/v1/hooks/session-goal` calls, API-key enforcement defaults to on (`judge.session_instructions_require_api_key: true`) and can be tuned globally or per harness via `judge.session_instructions_require_api_key_by_client` (see [`docs/configuration.md`](configuration.md)).
 - `mw-wrapper` reads referenced local scripts safely inside the workspace root and redacts literal secrets before sending context to the judge.
 - Note that smaller local models vary in structured-JSON reliability; test your chosen model with `mw-proxy --validate-config` and sample flagged commands to verify verdict quality and latency.
 

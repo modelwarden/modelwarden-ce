@@ -2594,7 +2594,7 @@ impl Walker {
             {
                 let resolved = derived::in_directory(Some(base), file);
                 if resolved != file {
-                    self.derived.file_read(&resolved);
+                    self.derived.file_read_resolved_only(&resolved);
                 }
             }
         }

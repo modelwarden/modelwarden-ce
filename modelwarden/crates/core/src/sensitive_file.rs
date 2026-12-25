@@ -15,13 +15,16 @@ use std::path::Path;
 
 pub mod macos_acl;
 mod protected;
+#[cfg(unix)]
+pub use protected::evaluate_sentinel_file;
 pub(crate) use protected::validate_existing_private_directory;
 pub use protected::{
     LegacyStorageHandle, LegacyStorageKind, LegacyStorageStatus, ProtectedCreateError,
     ProtectedCreateOutcome, ProtectedCreateState, ProtectedFile, ProtectedFileAccess,
     ProtectedFileIdentity, ProtectedRemoveError, ProtectedRemoveState, ProtectedReplaceError,
-    SecurityMetadataFingerprint, SecurityPolicyFingerprint, apply_legacy_storage_repair,
-    create_private_directory, create_protected_file_for_append,
+    SecurityMetadataFingerprint, SecurityPolicyFingerprint, SentinelEvaluation, SentinelIoFailure,
+    SentinelOperation, SentinelRejectionReason, SentinelUntrustedScope,
+    apply_legacy_storage_repair, create_private_directory, create_protected_file_for_append,
     create_protected_file_if_absent_async, create_protected_file_if_absent_sync,
     is_recognized_legacy_storage_ancestor, is_verified_sentinel_file,
     legacy_storage_directory_entries, open_legacy_storage_child, open_legacy_storage_path,
@@ -30,6 +33,7 @@ pub use protected::{
     security_metadata_fingerprint, sync_protected_parent_async, sync_protected_parent_sync,
     write_protected_file_async, write_protected_file_sync,
 };
+
 /// Descriptor-relative private-directory handle helpers. Unix-only, like the
 /// type they take: every caller is `cfg(any(target_os = "linux",
 /// target_os = "macos"))`, so other platforms must not re-export them.

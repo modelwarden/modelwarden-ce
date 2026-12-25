@@ -129,9 +129,11 @@ pub(crate) fn apply_judge_reasoning_effort(
                     };
                     (effective, wire)
                 }
-                // No known profile: do not guess an unclamped `desired` level
-                // onto an unknown upstream wire (R9-A2-03).
-                None => return None,
+                // R9-A2-03 applies to incompatible *known* profiles (`Some(profile)`
+                // failing `resolve_with` above). When no profile is known (`None`),
+                // pass the operator-configured canonical effort through so custom
+                // models and the 400 effort learner work as designed.
+                None => (desired, Some(desired.as_str().to_owned())),
             };
 
             match transport {
@@ -537,22 +539,70 @@ mod tests {
     }
 
     #[test]
-    fn r9_a2_03_unknown_model_skips_effort_instead_of_sending_unclamped_desired() {
+    fn r9_a2_03_known_scoped_profile_clamps_and_omits_wire_field_without_cross_endpoint_leak() {
+        // Wave 2 narrowed R9-A2-03 so unknown models pass canonical effort
+        // through for custom models / 400 learning while known scoped profiles
+        // clamp or drop effort per profile without leaking across endpoints
+        // (R8-A2-05). `learn_scoped_at` rejects empty profiles
+        // (`profile.is_empty()`), so seed a non-empty bounded profile
+        // (`low`/`high` + `off => RemoveField`).
+        let mut resolved = provider("known-clamped-model-xyz", Some(ThinkingLevel::Max));
+        resolved.endpoint = "https://r9-a2-03.example.test/v1".into();
+        let profile = mw_core::thinking::ThinkingProfile::from_pairs([
+            ("off", mw_core::thinking::WireLevel::RemoveField),
+            ("low", mw_core::thinking::WireLevel::Str("low".into())),
+            ("high", mw_core::thinking::WireLevel::Str("high".into())),
+        ]);
+        assert!(
+            mw_core::thinking_learned::global_learned_thinking_store().learn_scoped_at(
+                &resolved.endpoint,
+                &resolved.model,
+                profile,
+                chrono::Utc::now().timestamp(),
+            )
+        );
         let mut body = serde_json::json!({
-            "model": "completely-unknown-reasoning-model-xyz",
+            "model": "known-clamped-model-xyz",
             "messages": []
         });
         let applied = apply_judge_reasoning_effort(
             &config(),
-            &provider(
-                "completely-unknown-reasoning-model-xyz",
-                Some(ThinkingLevel::Max),
-            ),
+            &resolved,
             ProviderTransport::ChatCompletions,
             false,
             &mut body,
         );
-        assert_eq!(applied, None);
+        assert_eq!(applied, Some(ThinkingLevel::High));
+        assert_eq!(body["reasoning_effort"], "high");
+
+        // Requesting `Off` against a `RemoveField` slot strips `reasoning_effort`.
+        let mut off_resolved = resolved.clone();
+        off_resolved.judge_reasoning_effort = Some(ThinkingLevel::Off);
+        let applied_off = apply_judge_reasoning_effort(
+            &config(),
+            &off_resolved,
+            ProviderTransport::ChatCompletions,
+            false,
+            &mut body,
+        );
+        assert_eq!(applied_off, Some(ThinkingLevel::Off));
         assert!(body.get("reasoning_effort").is_none());
+
+        // Different endpoint does NOT inherit the scoped profile (R8-A2-05).
+        let mut other = resolved;
+        other.endpoint = "https://other-r9-a2-03.example.test/v1".into();
+        let mut other_body = serde_json::json!({
+            "model": "known-clamped-model-xyz",
+            "messages": []
+        });
+        let applied_other = apply_judge_reasoning_effort(
+            &config(),
+            &other,
+            ProviderTransport::ChatCompletions,
+            false,
+            &mut other_body,
+        );
+        assert_eq!(applied_other, Some(ThinkingLevel::Max));
+        assert_eq!(other_body["reasoning_effort"], "max");
     }
 }

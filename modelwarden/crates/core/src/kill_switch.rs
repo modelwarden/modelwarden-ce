@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// How many source changes the state keeps. A flapping switch cannot grow it.
 const MAX_RECORDED_CHANGES: usize = 64;
@@ -128,39 +128,153 @@ impl KillSwitchInner {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KillSwitchState {
     inner: Arc<RwLock<KillSwitchInner>>,
     /// Lock-free mirror of `sources.values().any(|&v| v)`, updated under the
     /// write lock with `Ordering::Release` so `is_active_blocking()` never
     /// fails open during writer contention.
     active: Arc<AtomicBool>,
-    /// Startup snapshot for callers using the legacy polling API.
+    /// Startup snapshot retained for callers using the legacy polling API.
+    /// Enforcement uses `watch`, never this field.
     pub sentinel_path: PathBuf,
-    /// Startup snapshot; the proxy's runtime manager owns reloadable polling.
+    /// Serialize config application, polling, and request-boundary checks so
+    /// an old startup path or enabled flag cannot overwrite newer state.
+    watch: Arc<Mutex<KillSwitchConfig>>,
+    /// Startup snapshot retained for compatibility; reloadable polling uses
+    /// the interval in `watch`.
     pub poll_interval: Duration,
 }
 
-fn is_verified_sentinel_active(enabled: bool, path: &std::path::Path) -> bool {
-    if !enabled || path.as_os_str().is_empty() {
+impl std::fmt::Debug for KillSwitchState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KillSwitchState")
+            .field("active", &self.is_active_blocking())
+            .field(
+                "sentinel_path",
+                &sanitize_path_for_log(self.sentinel_path.to_string_lossy().as_ref()),
+            )
+            .field("poll_interval", &self.poll_interval)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Escape control characters before including a configured path in a log.
+pub fn sanitize_path_for_log(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(512));
+    for ch in raw.chars().take(512) {
+        if ch.is_control() {
+            for escaped in ch.escape_debug() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Evaluate the currently configured sentinel. Proven absence is inactive;
+/// verification and I/O errors fail closed. A disabled watcher ignores the
+/// sentinel, while the independent `active` latch remains authoritative.
+/// Unix uses structured outcomes; other platforms retain the legacy evaluator
+/// until native handle-relative evidence is available.
+pub fn sentinel_active(config: &KillSwitchConfig) -> bool {
+    if !config.enabled {
         return false;
     }
-    match crate::sensitive_file::is_verified_sentinel_file(path) {
-        Ok(active) => active,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
+    if config.sentinel_path.trim().is_empty() {
+        #[cfg(unix)]
+        {
+            tracing::warn!(
+                path = %sanitize_path_for_log(&config.sentinel_path),
+                reason = "enabled_blank_sentinel_path",
+                "failing closed on invalid kill-switch sentinel configuration"
+            );
+            return true;
+        }
+        #[cfg(not(unix))]
+        {
+            return false;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use crate::sensitive_file::SentinelEvaluation;
+
+        match crate::sensitive_file::evaluate_sentinel_file(std::path::Path::new(
+            &config.sentinel_path,
+        )) {
+            SentinelEvaluation::Absent => false,
+            SentinelEvaluation::VerifiedActive => true,
+            SentinelEvaluation::UntrustedExisting {
+                scope,
+                reason,
+                error,
+            } => {
+                tracing::warn!(
+                    path = %sanitize_path_for_log(&config.sentinel_path),
+                    ?scope,
+                    ?reason,
+                    error = %error,
+                    "failing closed on untrusted kill-switch sentinel path"
+                );
+                true
+            }
+            SentinelEvaluation::UnknownOrUnreadable(failure) => {
+                tracing::warn!(
+                    path = %sanitize_path_for_log(&config.sentinel_path),
+                    operation = ?failure.operation,
+                    error = %failure.error,
+                    "failing closed on unreadable kill-switch sentinel path"
+                );
+                true
+            }
+            SentinelEvaluation::InvalidConfiguration(error) => {
+                tracing::warn!(
+                    path = %sanitize_path_for_log(&config.sentinel_path),
+                    error = %error,
+                    "failing closed on invalid kill-switch sentinel configuration"
+                );
+                true
+            }
+            SentinelEvaluation::UnsupportedPlatform => {
+                tracing::warn!(
+                    path = %sanitize_path_for_log(&config.sentinel_path),
+                    "failing closed on unsupported kill-switch sentinel platform"
+                );
+                true
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        match crate::sensitive_file::is_verified_sentinel_file(std::path::Path::new(
+            &config.sentinel_path,
+        )) {
+            Ok(active) => active,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                tracing::warn!(
+                    path = %sanitize_path_for_log(&config.sentinel_path),
+                    error = %error,
+                    "failing closed on untrusted or unreadable kill-switch sentinel path"
+                );
+                true
+            }
+        }
     }
 }
 
 impl KillSwitchState {
     pub fn new(config: &KillSwitchConfig) -> Self {
         let sentinel_path = PathBuf::from(&config.sentinel_path);
+        let sentinel = sentinel_active(config);
         let mut sources = HashMap::from([
             (KillSwitchSource::Config, config.active),
-            (
-                KillSwitchSource::Sentinel,
-                is_verified_sentinel_active(config.enabled, &sentinel_path),
-            ),
+            (KillSwitchSource::Sentinel, sentinel),
             (KillSwitchSource::Dashboard, false),
         ]);
         #[cfg(unix)]
@@ -193,6 +307,7 @@ impl KillSwitchState {
             inner: Arc::new(RwLock::new(inner)),
             active: Arc::new(AtomicBool::new(initial_active)),
             sentinel_path,
+            watch: Arc::new(Mutex::new(config.clone())),
             poll_interval: Duration::from_millis(config.poll_interval_ms),
         }
     }
@@ -236,6 +351,8 @@ impl KillSwitchState {
     /// Each source that actually changes is recorded. Sources turning on are
     /// applied and recorded before sources turning off, so a hand-over from
     /// Config to Sentinel is never recorded as an inactive switch either.
+    /// This is a low-level latch operation, not the reload API; configuration
+    /// reloads must use `apply_sentinel_config` to keep the shared watch current.
     pub async fn set_config_sources(&self, active: bool, sentinel: bool) {
         let at_unix = now_unix();
         let mut inner = self.inner.write().await;
@@ -255,16 +372,38 @@ impl KillSwitchState {
         }
     }
 
-    pub async fn check_sentinel(&self) -> bool {
-        let active = is_verified_sentinel_active(true, &self.sentinel_path);
+    /// Apply a reload through the same watch used by polling and requests.
+    /// The watch lock remains held through source publication and replacement
+    /// so no request can publish an older path or enabled flag afterwards.
+    pub async fn apply_sentinel_config(&self, config: KillSwitchConfig) {
+        let mut current = self.watch.lock().await;
+        let sentinel = sentinel_active(&config);
+        self.set_config_sources(config.active, sentinel).await;
+        *current = config;
+    }
+
+    /// Recheck the current watch and publish only its Sentinel source. The
+    /// explicit Config latch and operator-owned latches are not overwritten by
+    /// a request-boundary check; reloads publish Config through
+    /// `apply_sentinel_config`.
+    pub async fn poll_sentinel(&self) -> (bool, Duration) {
+        let current = self.watch.lock().await;
+        let active = sentinel_active(&current);
         self.set_source(KillSwitchSource::Sentinel, active).await;
-        active
+        let interval = Duration::from_millis(current.poll_interval_ms);
+        (active, interval)
+    }
+
+    /// Fresh request-boundary check using the current shared configuration.
+    /// Standalone stdio sessions use this same path when no poller is running.
+    pub async fn check_sentinel(&self) -> bool {
+        self.poll_sentinel().await.0
     }
 
     pub async fn start_sentinel_polling(self: Arc<Self>) {
         loop {
-            self.check_sentinel().await;
-            tokio::time::sleep(self.poll_interval).await;
+            let (_, interval) = self.poll_sentinel().await;
+            tokio::time::sleep(interval).await;
         }
     }
 

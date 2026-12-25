@@ -75,7 +75,7 @@ Run one CLI or mix several coding agents behind the same `127.0.0.1:3758` rule s
 ## What It Catches
 
 - **Shell & Python AST checks (`mw-core`):** Parses POSIX/Bash pipelines, wrappers (`env`, `sudo`, `timeout`, `xargs`), heredocs, and inline Python without executing them—catching obfuscated commands (`r\m -r\f /`), destructive git/database ops (`git clean -fdx`, `git push --force`, `DROP TABLE`), credential deletions (`rm -rf ~/.ssh`), and covert `AGENTS.md` / `CLAUDE.md` edits.
-- **Read-only script inspection & pre-`Allow` SHA-256 re-check (`mw-wrapper`):** Opens referenced local scripts read-only inside the workspace before execution for your BYO judge (Ollama or API), and re-hashes judged files right before releasing an `Allow` in case another agent edited them mid-review.
+- **Read-only script inspection & pre-`Allow` SHA-256 re-check (`mw-wrapper`):** Opens referenced local scripts read-only inside the workspace before execution for your BYO judge (Ollama or API, with customizable global `judge.system_prompt` and `judge.custom_instructions`, plus configurable local loopback auth via `judge.session_instructions_require_api_key` and `judge.session_instructions_require_api_key_by_client`), and re-hashes judged files right before releasing an `Allow` in case another agent edited them mid-review.
 - **MCP Gateway & schema pinning (`mw-proxy mcp`):** Blocks sensitive path traversal (`../.aws/credentials`), cloud metadata SSRF (`169.254.169.254`), tool-schema drift (`mw-proxy mcp pins`), and poisoned tool descriptions on `tools/list` and `tools/call`.
 - **Local approvals, loop protection & kill switch:** Resolve held `Ask` verdicts from a separate terminal (`mw-proxy approvals list`, `approve`, `deny`), break identical retry loops automatically, and halt every agent behind the proxy with one kill-switch file.
 - **Pure-Rust hybrid post-quantum TLS:** Runs on `rustls` (`ring` + `fips203`) with **FIPS 203 ML-KEM-768** (`X25519MLKEM768`) enabled by default, zero OpenSSL, and zero RSA key exchange.
@@ -100,6 +100,8 @@ Browse the [ModelWarden MCP Gateway listing on Glama](https://glama.ai/mcp/serve
         ├── Model API (HTTP / SSE / WebSocket) ──┐
         ├── Host Hook (/v1/hooks/tool-call,      │
         │              /v1/hooks/session-goal,   ├──▶  mw-proxy (127.0.0.1:3758)
+        │              /v1/hooks/session-judge-  │         │
+        │                instructions,           │         │
         │              /v1/hooks/stop)           │         │
         └── MCP Gateway (stdio / HTTP / SSE) ────┘         ├── 1. Auth, Kill Switch & DLP
                                                            ├── 2. Shell/Python AST & Heuristics (`mw-core`)

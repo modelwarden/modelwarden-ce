@@ -4046,7 +4046,7 @@ impl JsonBatchRedactor {
     }
 
     pub fn redact(&self, value: &Value) -> Value {
-        let nested_spans = collect_nested_leaf_splits(value, None);
+        let nested_spans = collect_nested_leaf_splits(value, &self.context, None);
         redact_node(
             value,
             &self.context,
@@ -4435,7 +4435,12 @@ fn is_plausible_cross_break_sk(name: &str, token: &str) -> bool {
     has_digit || (has_upper && has_lower)
 }
 
-fn collect_json_string_leaves<'a>(value: &'a Value, depth: usize, out: &mut Vec<(usize, &'a str)>) {
+fn collect_json_string_leaves<'a>(
+    value: &'a Value,
+    context: &RedactionContext,
+    depth: usize,
+    out: &mut Vec<(usize, &'a str)>,
+) {
     if depth > MAX_NESTED_SPLIT_DEPTH || out.len() >= MAX_NESTED_SPLIT_LEAVES {
         return;
     }
@@ -4450,15 +4455,28 @@ fn collect_json_string_leaves<'a>(value: &'a Value, depth: usize, out: &mut Vec<
                 if out.len() >= MAX_NESTED_SPLIT_LEAVES {
                     break;
                 }
-                collect_json_string_leaves(item, depth + 1, out);
+                collect_json_string_leaves(item, context, depth + 1, out);
             }
         }
         Value::Object(map) => {
-            for v in map.values() {
+            for (k, v) in map {
                 if out.len() >= MAX_NESTED_SPLIT_LEAVES {
                     break;
                 }
-                collect_json_string_leaves(v, depth + 1, out);
+                let kind = quoted_fields::ValueKind::of(v);
+                let folded = fold_confusables_str(k);
+                let already_masked = quoted_fields::masks_field(k, kind, context)
+                    || (folded.as_ref() != k.as_str()
+                        && quoted_fields::masks_field(folded.as_ref(), kind, context))
+                    || (crate::secret_corpus::normalized_key(k) == "tokens"
+                        && matches!(
+                            kind,
+                            quoted_fields::ValueKind::Text | quoted_fields::ValueKind::Container
+                        ));
+                if already_masked {
+                    continue;
+                }
+                collect_json_string_leaves(v, context, depth + 1, out);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -4530,12 +4548,13 @@ fn mark_nested_match(
 /// or masking short trailing lowercase words (`"safe"`, `"ok"`).
 fn collect_nested_leaf_splits(
     root: &Value,
+    context: &RedactionContext,
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
 ) -> std::collections::HashMap<usize, Vec<(usize, usize)>> {
     let mut result: std::collections::HashMap<usize, Vec<(usize, usize)>> =
         std::collections::HashMap::new();
     let mut leaves = Vec::new();
-    collect_json_string_leaves(root, 0, &mut leaves);
+    collect_json_string_leaves(root, context, 0, &mut leaves);
     if leaves.len() < 2 {
         return result;
     }
@@ -4646,7 +4665,7 @@ fn redact_value_with(
     overlay: bool,
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
 ) -> Value {
-    let nested_spans = collect_nested_leaf_splits(value, dlp);
+    let nested_spans = collect_nested_leaf_splits(value, context, dlp);
     redact_node(
         value,
         context,
@@ -4796,7 +4815,7 @@ fn redact_node(
             {
                 #[cfg(test)]
                 EMBEDDED_JSON_STEPS.with(|count| count.set(count.get() + 1));
-                let inner_nested = collect_nested_leaf_splits(&parsed, dlp);
+                let inner_nested = collect_nested_leaf_splits(&parsed, context, dlp);
                 let projected = redact_node(
                     &parsed,
                     context,

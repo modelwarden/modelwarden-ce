@@ -616,3 +616,146 @@ async fn vibe_execution_tools_reach_the_judge_row_and_the_shell_rules() {
         );
     }
 }
+
+/// REG-2026-004: Vibe's plugin maps the qualified `skill.read` builtin to the
+/// model-facing name `skill`. A valid read must use the ordinary heuristic
+/// path rather than being forced to the Judge solely because that name was
+/// omitted from the client-agnostic classified vocabulary.
+#[tokio::test]
+async fn vibe_skill_read_uses_the_normal_heuristic_path() {
+    let fx = fixture(|config| {
+        config.heuristics.unjudged_flag_action =
+            mw_core::config::heuristics::UnjudgedFlagAction::Deny;
+    })
+    .await;
+    let session = unique_session();
+    let (status, body) = post_json(
+        &fx.router,
+        vibe_tool(
+            &session,
+            "skill",
+            json!({"name": "antinomy"}),
+            "call_skill_read",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["decision"], "none", "{body}");
+    assert_eq!(
+        heuristic_results(&fx.state, &session),
+        vec!["allow".to_string()]
+    );
+}
+
+/// Positive controls for REG-2026-004: recognizing Vibe's valid skill shape
+/// must not weaken the explicit unmapped marker, schema-drift handling,
+/// qualified/unknown names, or the client boundary.
+#[tokio::test]
+async fn vibe_skill_classification_preserves_fail_closed_controls() {
+    let fx = fixture(|config| {
+        config.heuristics.unjudged_flag_action =
+            mw_core::config::heuristics::UnjudgedFlagAction::Deny;
+    })
+    .await;
+    let payload =
+        |tool: &str, input: Value, call: &str| vibe_tool(&unique_session(), tool, input, call);
+    let mut explicit_unmapped = payload(
+        "skill",
+        json!({"name": "antinomy"}),
+        "call_skill_explicit_unmapped",
+    );
+    explicit_unmapped["tool_unmapped"] = json!(true);
+    let mut other_client = payload(
+        "skill",
+        json!({"name": "antinomy"}),
+        "call_skill_other_client",
+    );
+    other_client["client"] = json!("pi");
+    let cases = [
+        (explicit_unmapped, "tool_unmapped"),
+        (
+            payload("skill", json!({}), "call_skill_missing_name"),
+            "unclassified_hook_tool",
+        ),
+        (
+            payload("skill", json!({"name": " "}), "call_skill_blank_name"),
+            "unclassified_hook_tool",
+        ),
+        (
+            payload("skill", json!({"name": 7}), "call_skill_numeric_name"),
+            "unclassified_hook_tool",
+        ),
+        (
+            payload(
+                "skill",
+                json!({"name": "antinomy", "path": "/tmp/drift"}),
+                "call_skill_extra_key",
+            ),
+            "unclassified_hook_tool",
+        ),
+        (
+            payload(
+                "skill.read",
+                json!({"name": "antinomy"}),
+                "call_skill_qualified",
+            ),
+            "unclassified_hook_tool",
+        ),
+        (
+            payload(
+                "skill_unknown",
+                json!({"name": "antinomy"}),
+                "call_skill_unknown",
+            ),
+            "unclassified_hook_tool",
+        ),
+        (other_client, "unclassified_hook_tool"),
+    ];
+    for (payload, expected_reason) in cases {
+        let session = payload["session_id"].as_str().unwrap().to_string();
+        let tool = payload["tool_name"].as_str().unwrap().to_string();
+        let (status, body) = post_json(&fx.router, payload).await;
+        assert_eq!(status, StatusCode::OK, "{tool}: {body}");
+        assert_eq!(body["decision"], "deny", "{tool}: {body}");
+        let results = heuristic_results(&fx.state, &session);
+        assert_eq!(results.len(), 1, "{tool}: {results:?}");
+        assert!(
+            results[0].contains(expected_reason),
+            "{tool}: expected {expected_reason}, got {results:?}"
+        );
+    }
+}
+
+/// Positive control for REG-2026-004: classification must return the call to
+/// the ordinary heuristic engine, not bypass rules that match its arguments.
+#[tokio::test]
+async fn vibe_skill_classification_preserves_matching_heuristics() {
+    let fx = fixture(|config| {
+        let mut pattern = marker_pattern();
+        pattern["pattern_type"]["ArgRegex"]["cmd"] = json!("skill");
+        pattern["pattern_type"]["ArgRegex"]["regex"] = json!("antinomy");
+        config.heuristic_patterns = vec![pattern];
+        config.heuristics.unjudged_flag_action =
+            mw_core::config::heuristics::UnjudgedFlagAction::Deny;
+    })
+    .await;
+    let session = unique_session();
+    let (status, body) = post_json(
+        &fx.router,
+        vibe_tool(
+            &session,
+            "skill",
+            json!({"name": "antinomy"}),
+            "call_skill_matching_rule",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["decision"], "deny", "{body}");
+    let results = heuristic_results(&fx.state, &session);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(
+        results[0].contains("block:mw_vibe_test_marker"),
+        "matching rule did not fire: {results:?}"
+    );
+}

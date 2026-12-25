@@ -774,7 +774,6 @@ fn build_router_inner(
     let kill_switch = Arc::new(KillSwitchState::new(&kill_switch_config));
     let kill_switch_runtime = Arc::new(crate::kill_switch_runtime::KillSwitchRuntime::new(
         kill_switch.clone(),
-        kill_switch_config,
     ));
     let dlp_engine = Arc::new(
         config
@@ -1620,7 +1619,6 @@ pub(crate) fn config_write_state(
     let kill_switch = Arc::new(KillSwitchState::new(&kill_switch_config));
     let kill_switch_runtime = Arc::new(crate::kill_switch_runtime::KillSwitchRuntime::new(
         kill_switch.clone(),
-        kill_switch_config,
     ));
     let error_store = Arc::new(std::sync::Mutex::new(ErrorStore::new()));
     crate::error_capture::bind_request_stacks(&error_store);

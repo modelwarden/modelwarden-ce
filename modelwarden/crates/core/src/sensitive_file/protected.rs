@@ -30,6 +30,60 @@ pub enum ProtectedFileAccess {
     ReadWrite,
 }
 
+/// The filesystem object whose policy rejection produced a sentinel outcome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SentinelUntrustedScope {
+    Parent,
+    Leaf,
+}
+
+/// Stable policy reason for an untrusted sentinel object. This is deliberately
+/// independent of `io::ErrorKind`, which cannot distinguish policy from OS errors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SentinelRejectionReason {
+    UnsafeAncestor,
+    UnsafeOwner,
+    UnsafePermissions,
+    ExtendedAcl,
+    SymlinkOrReparsePoint,
+    NotRegularFile,
+    MultipleHardLinks,
+}
+
+/// Operation that produced an indeterminate sentinel I/O result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SentinelOperation {
+    PathResolution,
+    AncestorWalk,
+    ParentValidation,
+    LeafOpen,
+    LeafValidation,
+    IdentityValidation,
+}
+
+/// An OS/backend failure with its operation retained for diagnostics.
+#[derive(Debug)]
+pub struct SentinelIoFailure {
+    pub operation: SentinelOperation,
+    pub error: io::Error,
+}
+
+/// Structured sentinel observation. `Absent` is constructible only after the
+/// containing directory proves that untrusted principals cannot alter it.
+#[derive(Debug)]
+pub enum SentinelEvaluation {
+    Absent,
+    VerifiedActive,
+    UntrustedExisting {
+        scope: SentinelUntrustedScope,
+        reason: SentinelRejectionReason,
+        error: io::Error,
+    },
+    UnknownOrUnreadable(SentinelIoFailure),
+    InvalidConfiguration(io::Error),
+    UnsupportedPlatform,
+}
+
 /// Stable identity obtained from the opened handle, not a later path lookup.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProtectedFileIdentity {
@@ -839,9 +893,7 @@ pub fn security_metadata_fingerprint(path: &Path) -> io::Result<SecurityMetadata
     Ok(open_protected_file(path, ProtectedFileAccess::ReadOnly)?.fingerprint())
 }
 
-/// Verify whether `path` is a genuine, regular single-link kill-switch
-/// sentinel file in an owner-protected directory without following symlinks.
-pub fn is_verified_sentinel_file(path: &Path) -> io::Result<bool> {
+fn validate_sentinel_path(path: &Path) -> io::Result<()> {
     if path.as_os_str().is_empty()
         || path
             .components()
@@ -852,7 +904,60 @@ pub fn is_verified_sentinel_file(path: &Path) -> io::Result<bool> {
             "sentinel path must not be empty or contain parent traversal",
         ));
     }
-    backend::verify_sentinel_file(path)
+    Ok(())
+}
+
+/// Evaluate a sentinel with its policy/OS origin and parent/leaf scope intact.
+/// Unix backends use the structured absence proof; Windows retains its legacy
+/// evaluator until native handle-relative evidence is available.
+#[cfg(unix)]
+pub fn evaluate_sentinel_file(path: &Path) -> SentinelEvaluation {
+    if let Err(error) = validate_sentinel_path(path) {
+        return SentinelEvaluation::InvalidConfiguration(error);
+    }
+    backend::evaluate_sentinel_file(path)
+}
+
+/// Preserve the compatibility API without letting an indeterminate result
+/// impersonate proven absence. Legacy callers may map `Err(NotFound)` to
+/// `Ok(false)`, so only the explicit `Absent` outcome may produce that result.
+#[cfg(unix)]
+fn sentinel_compat_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::NotFound {
+        io::Error::other(error)
+    } else {
+        error
+    }
+}
+
+/// Verify whether `path` is a genuine, regular single-link kill-switch
+/// sentinel file in an owner-protected directory without following symlinks.
+/// This compatibility adapter preserves the existing `io::Result<bool>` API.
+pub fn is_verified_sentinel_file(path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        match evaluate_sentinel_file(path) {
+            SentinelEvaluation::Absent => Ok(false),
+            SentinelEvaluation::VerifiedActive => Ok(true),
+            SentinelEvaluation::UntrustedExisting { error, .. } => {
+                Err(sentinel_compat_error(error))
+            }
+            SentinelEvaluation::UnknownOrUnreadable(failure) => {
+                Err(sentinel_compat_error(failure.error))
+            }
+            SentinelEvaluation::InvalidConfiguration(error) => Err(sentinel_compat_error(error)),
+            SentinelEvaluation::UnsupportedPlatform => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "protected files are unsupported on this target",
+            )),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        validate_sentinel_path(path)?;
+        backend::verify_sentinel_file(path)
+    }
 }
 
 /// Write a protected file with a unique same-directory temporary and atomically

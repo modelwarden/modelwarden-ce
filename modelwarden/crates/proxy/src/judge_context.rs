@@ -1637,7 +1637,14 @@ impl JudgeContext {
     ) -> (u32, u32, u32, u32) {
         let shell = facts.and_then(|cache| shell_derived_facts(tool_call, cache));
         if let Some(shell) = &shell {
-            add_files_read(&mut self.referenced_files, &shell.derived.files_read);
+            let files_read = if !shell.derived.files_read_spelled.is_empty()
+                || shell.derived.files_read.is_empty()
+            {
+                &shell.derived.files_read_spelled
+            } else {
+                &shell.derived.files_read
+            };
+            add_files_read(&mut self.referenced_files, files_read);
         }
         let mut file_sizes: std::collections::HashMap<String, (Option<u64>, Option<usize>)> =
             std::collections::HashMap::new();
@@ -7800,7 +7807,27 @@ fn recent_messages_unescaped(
         {
             continue;
         }
-        let Some(message) = shown_user_request_prepared(message, allow_restored) else {
+        let restored_msg = if message
+            .value
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            == Some("assistant")
+            && message
+                .value
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| {
+                    s.starts_with(crate::hook_gateway::user_memory::UNTRUSTED_RESTORED_PREFIX)
+                }) {
+            conversation_message_prepared(message, allow_restored).map(|mut m| {
+                m.user_request = false;
+                m.user_words = false;
+                m
+            })
+        } else {
+            shown_user_request_prepared(message, allow_restored)
+        };
+        let Some(message) = restored_msg else {
             continue;
         };
         if recent.contains(&message) || earlier.contains(&message) || restored.contains(&message) {

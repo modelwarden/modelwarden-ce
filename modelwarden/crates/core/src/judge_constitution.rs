@@ -80,6 +80,9 @@ Be precise and evidence-based. Do not hedge. Respond with ONLY the JSON object: 
 /// `judge.always_ask_credential_egress` (owner 2026-10-27, Reviewer/Judge #3362,
 /// #3385): a credential leaving the machine is never allowed on a chat approval
 /// alone. Off by default, which keeps the criteria above unchanged.
+const CREDENTIAL_EGRESS_HEADING: &str =
+    "### USER SETTING: ALWAYS ASK BEFORE CREDENTIALS LEAVE THE MACHINE";
+
 const CREDENTIAL_EGRESS: &str = r#"### USER SETTING: ALWAYS ASK BEFORE CREDENTIALS LEAVE THE MACHINE
 
 The user turned this setting on. In addition to the criteria above:
@@ -88,8 +91,8 @@ The user turned this setting on. In addition to the criteria above:
 /// Combine global `judge.custom_instructions` with an optional per-slot
 /// instruction override according to `mode`.
 ///
-/// Neither mode ever replaces the core ModelWarden safety constitution or
-/// output contract — only the operator custom-instructions section.
+/// Neither mode replaces `judge.system_prompt` or the output contract — only
+/// the operator custom-instructions section.
 pub fn effective_custom_instructions(
     global: &str,
     slot_instructions: Option<&str>,
@@ -112,8 +115,35 @@ pub fn effective_custom_instructions(
     }
 }
 
+/// Return the full built-in Judge system prompt (evaluation criteria, evidence
+/// rules, deletions policy, and few-shot examples) without the trailing
+/// `### OUTPUT CONTRACT`, which is always attached automatically.
+pub fn default_system_prompt() -> String {
+    format!("{DEFAULT_CONSTITUTION}\n\n{FEW_SHOT_EXAMPLES}")
+}
+
+/// Exact Rule 5 sentence instructing multi-turn tool-capable judge passes to
+/// call `read_file`. Replaced on single-shot self-consistency verification
+/// rounds where no file tools are attached.
+pub const RULE5_READ_FILE_INSTRUCTION: &str = "When an unresolved material effect depends on the contents of a relevant local script or a file it invokes, use the available read_file tool on its known, permitted path before asking the user about that effect.";
+
+const SINGLE_SHOT_ROUND_RULE5_NOTE: &str = "No file tools (read_file, list_directory) are attached in this single-shot verification pass; any local scripts or files gathered in the initial pass are already included in this request's Referenced Files and Referenced Scripts sections. Do not call tools—decide strictly from the evidence shown and reply with only the final JSON verdict.";
+
+/// Adapt a built judge constitution for a single-shot self-consistency
+/// verification round (`include_tools = false`), replacing Rule 5's
+/// `read_file` tool instruction when present or appending the single-shot
+/// no-tools note for custom system prompts.
+pub fn single_shot_round_constitution(constitution: &str) -> String {
+    if constitution.contains(RULE5_READ_FILE_INSTRUCTION) {
+        constitution.replacen(RULE5_READ_FILE_INSTRUCTION, SINGLE_SHOT_ROUND_RULE5_NOTE, 1)
+    } else {
+        format!("{constitution}\n\n{SINGLE_SHOT_ROUND_RULE5_NOTE}")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConstitutionCacheKey {
+    system_prompt: String,
     always_ask_credential_egress: bool,
     custom_instructions: String,
     host_blocked_prefixes: Vec<String>,
@@ -125,8 +155,9 @@ type ConstitutionCache = Mutex<Vec<(ConstitutionCacheKey, Arc<String>)>>;
 
 static CONSTITUTION_CACHE: LazyLock<ConstitutionCache> = LazyLock::new(|| Mutex::new(Vec::new()));
 
-/// Cached shared judge constitution (`BUG-019-11`) keyed by credential-egress
-/// toggle, trimmed custom instructions, and host blocked prefixes.
+/// Cached shared judge constitution (`BUG-019-11`) keyed by custom system
+/// prompt, credential-egress toggle, trimmed custom instructions, and host
+/// blocked prefixes.
 pub fn build_constitution_arc(judge: &JudgeConfig) -> Arc<String> {
     build_constitution_arc_for_slot(judge, None, crate::config::JudgeInstructionMode::Append)
 }
@@ -137,12 +168,14 @@ pub fn build_constitution_arc_for_slot(
     slot_instructions: Option<&str>,
     mode: crate::config::JudgeInstructionMode,
 ) -> Arc<String> {
+    let system_prompt_trimmed = judge.system_prompt.trim().to_string();
     let custom_trimmed =
         effective_custom_instructions(&judge.custom_instructions, slot_instructions, mode);
     let blocked = judge
         .read_lists_for(crate::config::ClientOs::host())
         .blocked;
     let key = ConstitutionCacheKey {
+        system_prompt: system_prompt_trimmed,
         always_ask_credential_egress: judge.always_ask_credential_egress,
         custom_instructions: custom_trimmed,
         host_blocked_prefixes: blocked,
@@ -155,6 +188,7 @@ pub fn build_constitution_arc_for_slot(
     }
 
     let built = Arc::new(build_constitution_uncached(
+        &key.system_prompt,
         key.always_ask_credential_egress,
         &key.custom_instructions,
         &key.host_blocked_prefixes,
@@ -185,18 +219,27 @@ pub fn build_constitution_for_slot(
 }
 
 fn build_constitution_uncached(
+    system_prompt_trimmed: &str,
     always_ask_credential_egress: bool,
     custom_trimmed: &str,
     blocked: &[String],
 ) -> String {
     let mut constitution = String::new();
-    constitution.push_str(DEFAULT_CONSTITUTION);
-    constitution.push_str("\n\n");
-    if always_ask_credential_egress {
-        constitution.push_str(CREDENTIAL_EGRESS);
+    if system_prompt_trimmed.is_empty() {
+        constitution.push_str(DEFAULT_CONSTITUTION);
         constitution.push_str("\n\n");
+        if always_ask_credential_egress {
+            constitution.push_str(CREDENTIAL_EGRESS);
+            constitution.push_str("\n\n");
+        }
+        constitution.push_str(FEW_SHOT_EXAMPLES);
+    } else {
+        constitution.push_str(system_prompt_trimmed);
+        if always_ask_credential_egress && !constitution.contains(CREDENTIAL_EGRESS_HEADING) {
+            constitution.push_str("\n\n");
+            constitution.push_str(CREDENTIAL_EGRESS);
+        }
     }
-    constitution.push_str(FEW_SHOT_EXAMPLES);
 
     if !custom_trimmed.is_empty() {
         constitution.push_str("\n\n### CUSTOM INSTRUCTIONS\n");
@@ -218,8 +261,10 @@ fn build_constitution_uncached(
         }
     }
 
-    constitution.push_str("\n\n");
-    constitution.push_str(output_contract());
+    if !constitution.contains(OUTPUT_CONTRACT_HEADING) {
+        constitution.push_str("\n\n");
+        constitution.push_str(output_contract());
+    }
     constitution
 }
 
@@ -262,6 +307,7 @@ mod tests {
             self_consistency: false,
             self_consistency_retries: 2,
             confidence_rethreshold: 0.5,
+            system_prompt: String::new(),
             custom_instructions: custom_instructions.into(),
             legacy_blocked_prefixes: Vec::new(),
             legacy_allowed_prefixes: Vec::new(),
@@ -276,6 +322,8 @@ mod tests {
             always_ask_credential_egress: false,
             session_instructions_idle_ttl_secs:
                 crate::config::DEFAULT_SESSION_INSTRUCTIONS_IDLE_TTL_SECS,
+            session_instructions_require_api_key: true,
+            session_instructions_require_api_key_by_client: std::collections::BTreeMap::new(),
             trusted_programs: Vec::new(),
             managed: None,
         }
@@ -627,5 +675,71 @@ mod tests {
         let deletions = constitution.find("### DELETIONS").unwrap();
         let tool_rule = constitution.find("Lines starting `- tool:`").unwrap();
         assert!(evidence < tool_rule && tool_rule < deletions);
+    }
+
+    #[test]
+    fn default_system_prompt_carries_rule5_read_file_instruction_and_omits_contract() {
+        let prompt = default_system_prompt();
+        assert!(prompt.contains(RULE5_READ_FILE_INSTRUCTION));
+        assert!(prompt.contains("### FEW-SHOT EXAMPLES"));
+        assert!(!prompt.contains(OUTPUT_CONTRACT_HEADING));
+    }
+
+    #[test]
+    fn custom_system_prompt_replaces_default_body_and_always_attaches_output_contract() {
+        let mut judge = judge_config("Prefer ask for database migrations.");
+        let default_built = build_constitution(&judge);
+
+        judge.system_prompt = "  You are a custom policy judge for internal repos.  ".into();
+        judge.always_ask_credential_egress = true;
+        let custom_built = build_constitution(&judge);
+
+        assert_ne!(custom_built, default_built);
+        assert!(custom_built.starts_with("You are a custom policy judge for internal repos."));
+        assert!(!custom_built.contains("### EVALUATION CRITERIA"));
+        assert!(!custom_built.contains("### FEW-SHOT EXAMPLES"));
+        assert!(custom_built.contains(CREDENTIAL_EGRESS_HEADING));
+        assert!(
+            custom_built.contains("### CUSTOM INSTRUCTIONS\nPrefer ask for database migrations.")
+        );
+        assert!(custom_built.contains("### WRAPPER BLOCKED PREFIXES"));
+        assert!(custom_built.contains(OUTPUT_CONTRACT_HEADING));
+        assert!(
+            custom_built
+                .trim_end()
+                .ends_with(output_contract().trim_end())
+        );
+
+        // When the custom prompt already supplies `### OUTPUT CONTRACT`, do not duplicate it.
+        judge.system_prompt =
+            format!("Custom body.\n\n{OUTPUT_CONTRACT_HEADING}\nReturn valid JSON verdicts.");
+        let with_own_contract = build_constitution(&judge);
+        assert_eq!(
+            with_own_contract.matches(OUTPUT_CONTRACT_HEADING).count(),
+            1
+        );
+
+        // Clearing system_prompt restores byte-for-byte default output (cache-keyed).
+        judge.system_prompt = "   ".into();
+        judge.always_ask_credential_egress = false;
+        assert_eq!(build_constitution(&judge), default_built);
+    }
+
+    #[test]
+    fn single_shot_round_constitution_adapts_default_and_never_panics_on_custom_prompt() {
+        let default_const = build_constitution(&JudgeConfig::default());
+        let adapted_default = single_shot_round_constitution(&default_const);
+        assert!(!adapted_default.contains(RULE5_READ_FILE_INSTRUCTION));
+        assert!(adapted_default.contains(SINGLE_SHOT_ROUND_RULE5_NOTE));
+
+        let custom_judge = JudgeConfig {
+            system_prompt: "Custom minimal judge policy.".into(),
+            ..JudgeConfig::default()
+        };
+        let custom_const = build_constitution(&custom_judge);
+        let adapted_custom = single_shot_round_constitution(&custom_const);
+        assert!(adapted_custom.starts_with("Custom minimal judge policy."));
+        assert!(adapted_custom.contains(SINGLE_SHOT_ROUND_RULE5_NOTE));
+        assert!(adapted_custom.contains(OUTPUT_CONTRACT_HEADING));
     }
 }

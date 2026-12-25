@@ -73,10 +73,11 @@ pub use self::judge::{
     ChangedFileAction, ContextSinksConfig, DEFAULT_CHANGED_FILE_REJUDGES,
     DEFAULT_SESSION_INSTRUCTIONS_IDLE_TTL_SECS, JudgeConfig, JudgeInstructionMode,
     JudgeLicenseProviderRef, JudgeProvider, JudgeReviewPolicy, MAX_CHANGED_FILE_REJUDGES,
-    MAX_JUDGE_CUSTOM_INSTRUCTIONS_CHARS, MAX_SESSION_INSTRUCTIONS_IDLE_TTL_SECS,
-    MAX_TRUSTED_PROGRAM_NOTE_CHARS, MAX_TRUSTED_PROGRAMS, MIN_SESSION_INSTRUCTIONS_IDLE_TTL_SECS,
-    ManagedJudgeConfig, RemoteWrapperPeer, SavedLimits, TrustedProgram, WrapperMode,
-    WrapperRuntimeConfig, validate_judge_custom_instructions,
+    MAX_JUDGE_CUSTOM_INSTRUCTIONS_CHARS, MAX_JUDGE_SYSTEM_PROMPT_CHARS,
+    MAX_SESSION_INSTRUCTIONS_IDLE_TTL_SECS, MAX_TRUSTED_PROGRAM_NOTE_CHARS, MAX_TRUSTED_PROGRAMS,
+    MIN_SESSION_INSTRUCTIONS_IDLE_TTL_SECS, ManagedJudgeConfig, RemoteWrapperPeer, SavedLimits,
+    TrustedProgram, WrapperMode, WrapperRuntimeConfig, normalize_hook_client_label,
+    validate_judge_custom_instructions, validate_judge_system_prompt,
 };
 pub use self::mcp_gateway::{
     McpDriftAction, McpGatewayConfig, McpPinMode, McpPoisonAction, McpSchemaPinningConfig,
@@ -883,6 +884,21 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     } else if has_path_traversal(&config.kill_switch.sentinel_path) {
         errors
             .push("kill_switch.sentinel_path must not contain '..' traversal or NUL bytes".into());
+    } else if (config.kill_switch.enabled || config.kill_switch.active)
+        && (config
+            .kill_switch
+            .sentinel_path
+            .ends_with(std::path::is_separator)
+            || std::fs::symlink_metadata(&config.kill_switch.sentinel_path)
+                .is_ok_and(|metadata| metadata.is_dir()))
+    {
+        // A missing file is a normal inactive sentinel. Reject a directory
+        // before publication. Keep the no-follow runtime checks for paths
+        // that change after validation.
+        errors.push(
+            "kill_switch.sentinel_path must name a file. Append a filename such as modelwarden.kill to the directory"
+                .into(),
+        );
     }
     if !(1..=10_080).contains(&config.anomaly_detection.window_minutes) {
         errors.push("anomaly_detection.window_minutes must be between 1 and 10080".into());
@@ -992,6 +1008,11 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
             "judge.session_instructions_idle_ttl_secs must be between {MIN_SESSION_INSTRUCTIONS_IDLE_TTL_SECS} and {MAX_SESSION_INSTRUCTIONS_IDLE_TTL_SECS}"
         ));
     }
+    errors.extend(validate_judge_system_prompt(
+        &config.judge.system_prompt,
+        "judge.system_prompt",
+    ));
+    errors.extend(config.judge.session_instructions_api_key_errors());
     errors.extend(tool_category_errors(&config.tool_categories));
     errors.extend(builtin_override_errors(&config.builtin_overrides));
     // pattern_tiers overrides (plan heuristic-tier-softening): unknown names

@@ -1266,6 +1266,93 @@ pub(super) fn credential_read(tc: &ToolCall) -> bool {
     }
 }
 
+fn is_ssh_literal_pub_find(argv: &[String], wd: Option<&str>) -> bool {
+    let Some(first_pred) = argv
+        .iter()
+        .position(|w| w.starts_with('-') || matches!(w.as_str(), "(" | "!" | ","))
+    else {
+        return false;
+    };
+    if first_pred == 0 {
+        return false;
+    }
+    let roots = &argv[..first_pred];
+    let preds = &argv[first_pred..];
+    let mut has_ssh_root = false;
+    for root in roots {
+        for cand in operand_forms(root) {
+            if candidate_matches_credential(&cand, wd) {
+                return false;
+            }
+            for seg in cand.split(['/', '\\']) {
+                match seg.to_ascii_lowercase().as_str() {
+                    ".ssh" => has_ssh_root = true,
+                    ".aws" | ".kube" | ".docker" | ".gnupg" => return false,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !has_ssh_root {
+        return false;
+    }
+    for word in preds {
+        if matches!(word.as_str(), "-o" | "-or" | "," | "!" | "-not") {
+            return false;
+        }
+        for cand in operand_forms(word) {
+            if candidate_matches_credential(&cand, wd)
+                || cand.split(['/', '\\']).any(|seg| {
+                    matches!(
+                        seg.to_ascii_lowercase().as_str(),
+                        ".aws" | ".ssh" | ".kube" | ".docker" | ".gnupg"
+                    )
+                })
+            {
+                return false;
+            }
+        }
+    }
+    let mut has_literal_pub_name = false;
+    let mut i = 0;
+    while i < preds.len() {
+        let word = preds[i].as_str();
+        if matches!(word, "-exec" | "-execdir") {
+            break;
+        }
+        if matches!(
+            word,
+            "-iname"
+                | "-path"
+                | "-ipath"
+                | "-wholename"
+                | "-iwholename"
+                | "-regex"
+                | "-iregex"
+                | "-lname"
+                | "-ilname"
+        ) {
+            return false;
+        }
+        if word == "-name" {
+            let Some(pat) = preds.get(i + 1) else {
+                return false;
+            };
+            let is_literal_pub = !pat.is_empty()
+                && !pat.contains(['*', '?', '[', '\\', '/'])
+                && pat.to_ascii_lowercase().ends_with(".pub");
+            if !is_literal_pub {
+                return false;
+            }
+            has_literal_pub_name = true;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    has_literal_pub_name
+}
+
 fn find_exec_reads_credential(argv: &[String], wd: Option<&str>) -> bool {
     let mut has_action = false;
     for (i, word) in argv.iter().enumerate() {
@@ -1302,7 +1389,7 @@ fn find_exec_reads_credential(argv: &[String], wd: Option<&str>) -> bool {
             }
         }
     }
-    if !has_action {
+    if !has_action || is_ssh_literal_pub_find(argv, wd) {
         return false;
     }
     argv.iter()

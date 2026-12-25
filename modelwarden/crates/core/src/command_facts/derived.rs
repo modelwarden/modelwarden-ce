@@ -3014,6 +3014,7 @@ pub(crate) struct Collector {
     local_files: std::collections::HashSet<String>,
     local_runs: std::collections::HashSet<(String, super::model::ScriptRun)>,
     files: std::collections::HashSet<String>,
+    files_spelled: std::collections::HashSet<String>,
     redirects: std::collections::HashSet<String>,
     networks: std::collections::HashSet<String>,
 }
@@ -3101,6 +3102,17 @@ impl Collector {
     }
 
     pub(crate) fn file_read(&mut self, path: &str) {
+        if self.files.insert(path.to_string()) {
+            self.facts.files_read.push(path.to_string());
+        }
+        if self.files_spelled.insert(path.to_string()) {
+            self.facts.files_read_spelled.push(path.to_string());
+        }
+    }
+
+    /// Record a `cd`-resolved absolute read path for heuristics without
+    /// duplicating the spelled relative operand into `files_read_spelled`.
+    pub(crate) fn file_read_resolved_only(&mut self, path: &str) {
         if self.files.insert(path.to_string()) {
             self.facts.files_read.push(path.to_string());
         }

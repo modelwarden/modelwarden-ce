@@ -33,6 +33,7 @@ const MIN_SECURITY_FLOORS: &[(&str, (u64, u64, u64), &str)] = &[
     ("tokio", (1, 53, 3), "RUSTSEC-2026-0386"),
     ("rustix", (1, 1, 6), "RUSTSEC-2026-0486"),
     ("pin-project-lite", (0, 2, 19), "yanked 0.2.17"),
+    ("git2", (0, 22, 0), "RUSTSEC-2026-0706"),
 ];
 
 fn parse_lockfile(raw: &str) -> Vec<(String, String)> {

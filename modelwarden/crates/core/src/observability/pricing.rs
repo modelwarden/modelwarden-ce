@@ -716,7 +716,14 @@ impl PricingTable {
         upstream_model: Option<&str>,
         at_unix: i64,
     ) -> Option<(&'a ModelPrice, PriceSource, bool)> {
-        if let Some(price) = self.lookup_at(provider, model, at_unix) {
+        if let Some(price) = self
+            .resolve_candidate_at(provider, model, at_unix)
+            .or_else(|| {
+                upstream_model.and_then(|up| self.resolve_candidate_at(provider, up, at_unix))
+            })
+            .or_else(|| self.resolve_candidate_at(provider, "*", at_unix))
+            .or(self.default_unknown_model_price.as_ref())
+        {
             return Some((price, PriceSource::Configured, false));
         }
         match upstream_model {
