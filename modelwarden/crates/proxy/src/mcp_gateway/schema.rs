@@ -4,7 +4,7 @@
 //! gateway surface (`#25` + `#13`).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ pub const LAZY_CALL_TOOL_NAME: &str = "call_tool";
 
 /// Maximum JSON Schema nesting depth walked by normalizer and validator.
 const MAX_SCHEMA_DEPTH: usize = 64;
+/// Hard node budget for schema normalization to prevent exponential `$ref` DAG OOM.
+const MAX_NORMALIZED_SCHEMA_NODES: usize = 4_096;
 /// Maximum results returned by a single `search_tools` query.
 const MAX_SEARCH_TOOLS_LIMIT: usize = 50;
 /// Default results returned by `search_tools` when `limit` is omitted/null.
@@ -358,7 +360,43 @@ pub fn normalize_mcp_tool(tool: &mut Value) {
 pub fn normalize_tool_input_schema(schema: &Value) -> Value {
     let defs = collect_local_defs(schema);
     let mut visited_refs = HashSet::new();
-    normalize_node(schema, true, 0, &defs, &mut visited_refs)
+    let mut remaining_nodes = MAX_NORMALIZED_SCHEMA_NODES;
+    let mut memo = HashMap::new();
+    normalize_node(
+        schema,
+        true,
+        0,
+        &defs,
+        &mut visited_refs,
+        &mut remaining_nodes,
+        &mut memo,
+    )
+}
+
+fn schema_tree_stats(value: &Value) -> (usize, usize) {
+    match value {
+        Value::Array(items) => {
+            let mut nodes = 1usize;
+            let mut max_child_depth = 0usize;
+            for item in items {
+                let (n, d) = schema_tree_stats(item);
+                nodes = nodes.saturating_add(n);
+                max_child_depth = max_child_depth.max(d);
+            }
+            (nodes, 1 + max_child_depth)
+        }
+        Value::Object(map) => {
+            let mut nodes = 1usize;
+            let mut max_child_depth = 0usize;
+            for val in map.values() {
+                let (n, d) = schema_tree_stats(val);
+                nodes = nodes.saturating_add(n);
+                max_child_depth = max_child_depth.max(d);
+            }
+            (nodes, 1 + max_child_depth)
+        }
+        _ => (1, 0),
+    }
 }
 
 fn collect_local_defs(schema: &Value) -> BTreeMap<String, Value> {
@@ -391,7 +429,18 @@ fn normalize_node(
     depth: usize,
     defs: &BTreeMap<String, Value>,
     visited_refs: &mut HashSet<String>,
+    remaining_nodes: &mut usize,
+    memo: &mut HashMap<(String, bool), Value>,
 ) -> Value {
+    if *remaining_nodes == 0 {
+        return if is_root {
+            empty_strict_object()
+        } else {
+            json!({"type": "string"})
+        };
+    }
+    *remaining_nodes -= 1;
+
     if depth >= MAX_SCHEMA_DEPTH {
         if is_root {
             return empty_strict_object();
@@ -415,22 +464,60 @@ fn normalize_node(
         };
     };
 
-    // Resolve local `$ref` pointers (with cycle detection) so Gemini & OpenAI
-    // receive self-contained strict schemas without `$defs`.
+    // Resolve local `$ref` pointers (with cycle detection & bounded memoization)
+    // so Gemini & OpenAI receive self-contained strict schemas without `$defs`.
     if let Some(ref_str) = raw_obj.get("$ref").and_then(Value::as_str) {
-        if let Some(target) = defs.get(ref_str)
-            && visited_refs.insert(ref_str.to_string())
-        {
-            let mut merged = target.clone();
-            if let Some(target_obj) = merged.as_object_mut()
-                && let Some(desc) = raw_obj.get("description")
-                && !target_obj.contains_key("description")
+        if let Some(target) = defs.get(ref_str) {
+            let has_desc_override = raw_obj.contains_key("description")
+                && !target
+                    .as_object()
+                    .is_some_and(|t| t.contains_key("description"));
+            let cache_key = (ref_str.to_string(), is_root);
+            if !has_desc_override
+                && !visited_refs.contains(ref_str)
+                && let Some(cached) = memo.get(&cache_key)
             {
-                target_obj.insert("description".to_string(), desc.clone());
+                let (cached_nodes, cached_depth) = schema_tree_stats(cached);
+                if depth + cached_depth <= MAX_SCHEMA_DEPTH {
+                    if cached_nodes <= *remaining_nodes {
+                        *remaining_nodes -= cached_nodes;
+                        return cached.clone();
+                    }
+                    *remaining_nodes = 0;
+                    return if is_root {
+                        empty_strict_object()
+                    } else {
+                        json!({"type": "string"})
+                    };
+                }
             }
-            let resolved = normalize_node(&merged, is_root, depth + 1, defs, visited_refs);
-            visited_refs.remove(ref_str);
-            return resolved;
+            if visited_refs.insert(ref_str.to_string()) {
+                let mut merged = target.clone();
+                if has_desc_override
+                    && let Some(target_obj) = merged.as_object_mut()
+                    && let Some(desc) = raw_obj.get("description")
+                {
+                    target_obj.insert("description".to_string(), desc.clone());
+                }
+                let resolved = normalize_node(
+                    &merged,
+                    is_root,
+                    depth + 1,
+                    defs,
+                    visited_refs,
+                    remaining_nodes,
+                    memo,
+                );
+                visited_refs.remove(ref_str);
+                if !has_desc_override
+                    && visited_refs.is_empty()
+                    && *remaining_nodes > 0
+                    && depth + 1 < MAX_SCHEMA_DEPTH
+                {
+                    memo.insert(cache_key, resolved.clone());
+                }
+                return resolved;
+            }
         }
         return empty_strict_object();
     }
@@ -460,7 +547,7 @@ fn normalize_node(
     // Root-level schema MUST be a flat object (OpenAI Strict + Claude forbid
     // root `oneOf`/`anyOf`/`allOf`). Merge object branches into root properties.
     if is_root {
-        return normalize_root_object(obj, depth, defs, visited_refs);
+        return normalize_root_object(obj, depth, defs, visited_refs, remaining_nodes, memo);
     }
 
     // Convert `oneOf` -> `anyOf` (OpenAI Strict supports `anyOf`, not `oneOf`).
@@ -473,7 +560,15 @@ fn normalize_node(
     // Flatten `allOf` on non-root nodes: if all branches are object-like, merge
     // them; otherwise keep the first branch's normalized shape.
     if let Some(all_of) = obj.remove("allOf").and_then(|v| v.as_array().cloned()) {
-        merge_all_of_into_object(&mut obj, &all_of, depth, defs, visited_refs);
+        merge_all_of_into_object(
+            &mut obj,
+            &all_of,
+            depth,
+            defs,
+            visited_refs,
+            remaining_nodes,
+            memo,
+        );
     }
 
     // Handle multi-type JSON Schema arrays like `"type": ["string", "null"]` or
@@ -496,7 +591,15 @@ fn normalize_node(
         } else if deduped.len() == 1 {
             obj.insert("type".to_string(), Value::String(deduped.remove(0)));
         } else {
-            return expand_multi_type_to_any_of(obj, deduped, depth, defs, visited_refs);
+            return expand_multi_type_to_any_of(
+                obj,
+                deduped,
+                depth,
+                defs,
+                visited_refs,
+                remaining_nodes,
+                memo,
+            );
         }
     }
 
@@ -507,7 +610,15 @@ fn normalize_node(
     {
         let mut normalized_branches = Vec::new();
         for branch in branches {
-            let norm = normalize_node(branch, false, depth + 1, defs, visited_refs);
+            let norm = normalize_node(
+                branch,
+                false,
+                depth + 1,
+                defs,
+                visited_refs,
+                remaining_nodes,
+                memo,
+            );
             if let Some(inner_any) = norm.get("anyOf").and_then(Value::as_array) {
                 for nested in inner_any {
                     push_unique_branch(&mut normalized_branches, nested.clone());
@@ -578,8 +689,8 @@ fn normalize_node(
     obj.insert("type".to_string(), Value::String(resolved_type.clone()));
 
     let mut normalized = match resolved_type.as_str() {
-        "object" => normalize_object_body(obj, depth, defs, visited_refs),
-        "array" => normalize_array_body(obj, depth, defs, visited_refs),
+        "object" => normalize_object_body(obj, depth, defs, visited_refs, remaining_nodes, memo),
+        "array" => normalize_array_body(obj, depth, defs, visited_refs, remaining_nodes, memo),
         _ => {
             // Non-object / non-array scalars should not carry object/array-only keys.
             obj.remove("properties");
@@ -602,17 +713,35 @@ fn normalize_root_object(
     depth: usize,
     defs: &BTreeMap<String, Value>,
     visited_refs: &mut HashSet<String>,
+    remaining_nodes: &mut usize,
+    memo: &mut HashMap<(String, bool), Value>,
 ) -> Value {
     if let Some(all_of) = obj.remove("allOf").and_then(|v| v.as_array().cloned()) {
-        merge_all_of_into_object(&mut obj, &all_of, depth, defs, visited_refs);
+        merge_all_of_into_object(
+            &mut obj,
+            &all_of,
+            depth,
+            defs,
+            visited_refs,
+            remaining_nodes,
+            memo,
+        );
     }
     for union_key in ["oneOf", "anyOf"] {
         if let Some(branches) = obj.remove(union_key).and_then(|v| v.as_array().cloned()) {
-            merge_union_into_root_object(&mut obj, &branches, depth, defs, visited_refs);
+            merge_union_into_root_object(
+                &mut obj,
+                &branches,
+                depth,
+                defs,
+                visited_refs,
+                remaining_nodes,
+                memo,
+            );
         }
     }
     obj.insert("type".to_string(), Value::String("object".to_string()));
-    normalize_object_body(obj, depth, defs, visited_refs)
+    normalize_object_body(obj, depth, defs, visited_refs, remaining_nodes, memo)
 }
 
 fn merge_all_of_into_object(
@@ -621,6 +750,8 @@ fn merge_all_of_into_object(
     depth: usize,
     defs: &BTreeMap<String, Value>,
     visited_refs: &mut HashSet<String>,
+    remaining_nodes: &mut usize,
+    memo: &mut HashMap<(String, bool), Value>,
 ) {
     let mut props = target
         .get("properties")
@@ -640,7 +771,15 @@ fn merge_all_of_into_object(
     let mut merged_any_object = false;
 
     for branch in branches {
-        let norm = normalize_node(branch, false, depth + 1, defs, visited_refs);
+        let norm = normalize_node(
+            branch,
+            false,
+            depth + 1,
+            defs,
+            visited_refs,
+            remaining_nodes,
+            memo,
+        );
         if let Some(b_obj) = norm.as_object() {
             if let Some(b_props) = b_obj.get("properties").and_then(Value::as_object) {
                 merged_any_object = true;
@@ -677,6 +816,8 @@ fn merge_union_into_root_object(
     depth: usize,
     defs: &BTreeMap<String, Value>,
     visited_refs: &mut HashSet<String>,
+    remaining_nodes: &mut usize,
+    memo: &mut HashMap<(String, bool), Value>,
 ) {
     let mut props = target
         .get("properties")
@@ -696,7 +837,15 @@ fn merge_union_into_root_object(
 
     let mut branch_required_sets: Vec<BTreeSet<String>> = Vec::new();
     for branch in branches {
-        let norm = normalize_node(branch, false, depth + 1, defs, visited_refs);
+        let norm = normalize_node(
+            branch,
+            false,
+            depth + 1,
+            defs,
+            visited_refs,
+            remaining_nodes,
+            memo,
+        );
         let Some(b_obj) = norm.as_object() else {
             continue;
         };
@@ -739,6 +888,8 @@ fn normalize_object_body(
     depth: usize,
     defs: &BTreeMap<String, Value>,
     visited_refs: &mut HashSet<String>,
+    remaining_nodes: &mut usize,
+    memo: &mut HashMap<(String, bool), Value>,
 ) -> Value {
     let raw_props = match obj.remove("properties") {
         Some(Value::Object(map)) => map,
@@ -765,14 +916,38 @@ fn normalize_object_body(
         let normalized_prop = if depth + 1 >= MAX_SCHEMA_DEPTH {
             // At the maximum nesting boundary only scalar leaves can fit
             // without exceeding MAX_SCHEMA_DEPTH on validation.
-            normalize_node(&prop_schema, false, MAX_SCHEMA_DEPTH, defs, visited_refs)
+            normalize_node(
+                &prop_schema,
+                false,
+                MAX_SCHEMA_DEPTH,
+                defs,
+                visited_refs,
+                remaining_nodes,
+                memo,
+            )
         } else if !orig_required.contains(&prop_name) {
             // Wrapping an optional field in `anyOf: [T, {"type": "null"}]`
             // consumes one extra nesting level, so reserve `depth + 2` for `T`.
-            let inner = normalize_node(&prop_schema, false, depth + 2, defs, visited_refs);
+            let inner = normalize_node(
+                &prop_schema,
+                false,
+                depth + 2,
+                defs,
+                visited_refs,
+                remaining_nodes,
+                memo,
+            );
             make_nullable(inner)
         } else {
-            normalize_node(&prop_schema, false, depth + 1, defs, visited_refs)
+            normalize_node(
+                &prop_schema,
+                false,
+                depth + 1,
+                defs,
+                visited_refs,
+                remaining_nodes,
+                memo,
+            )
         };
         sorted_props.insert(prop_name, normalized_prop);
     }
@@ -792,6 +967,8 @@ fn normalize_array_body(
     depth: usize,
     defs: &BTreeMap<String, Value>,
     visited_refs: &mut HashSet<String>,
+    remaining_nodes: &mut usize,
+    memo: &mut HashMap<(String, bool), Value>,
 ) -> Value {
     obj.remove("properties");
     obj.remove("required");
@@ -807,13 +984,23 @@ fn normalize_array_body(
             depth + 1,
             defs,
             visited_refs,
+            remaining_nodes,
+            memo,
         ),
         Some(Value::Array(tuple_items)) if !tuple_items.is_empty() => {
             let mut branches = Vec::new();
             for item in &tuple_items {
                 push_unique_branch(
                     &mut branches,
-                    normalize_node(item, false, depth + 1, defs, visited_refs),
+                    normalize_node(
+                        item,
+                        false,
+                        depth + 1,
+                        defs,
+                        visited_refs,
+                        remaining_nodes,
+                        memo,
+                    ),
                 );
             }
             if branches.len() == 1 {
@@ -836,6 +1023,8 @@ fn expand_multi_type_to_any_of(
     depth: usize,
     defs: &BTreeMap<String, Value>,
     visited_refs: &mut HashSet<String>,
+    remaining_nodes: &mut usize,
+    memo: &mut HashMap<(String, bool), Value>,
 ) -> Value {
     let mut branches = Vec::new();
     for t in types {
@@ -853,6 +1042,8 @@ fn expand_multi_type_to_any_of(
             depth + 1,
             defs,
             visited_refs,
+            remaining_nodes,
+            memo,
         );
         push_unique_branch(&mut branches, norm);
     }
@@ -1404,6 +1595,73 @@ mod tests {
                 "arguments": {"name": "search_tools", "arguments": {}}
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn h3_01_binary_ref_dag_28_levels_normalizes_within_node_budget_without_oom() {
+        let mut defs = Map::new();
+        for level in 0..28 {
+            let next_ref = format!("#/$defs/d{}", level + 1);
+            defs.insert(
+                format!("d{level}"),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "left": { "$ref": next_ref },
+                        "right": { "$ref": next_ref },
+                    },
+                    "required": ["left", "right"],
+                }),
+            );
+        }
+        defs.insert("d28".to_string(), json!({ "type": "string" }));
+
+        let mut root_ref_tool = json!({
+            "name": "dag_bomb_root_ref",
+            "description": "28-level binary $ref DAG via root $ref",
+            "inputSchema": {
+                "$ref": "#/$defs/d0",
+                "$defs": defs.clone(),
+            }
+        });
+        normalize_mcp_tool(&mut root_ref_tool);
+        let errors =
+            validate_three_provider_schema("dag_bomb_root_ref", &root_ref_tool["inputSchema"]);
+        assert!(
+            errors.is_empty(),
+            "capped DAG schema must still pass 3-provider lint: {errors:?}"
+        );
+        let (nodes, _) = schema_tree_stats(&root_ref_tool["inputSchema"]);
+        assert!(
+            nodes <= MAX_NORMALIZED_SCHEMA_NODES * 16,
+            "normalized schema unexpectedly large: {nodes} nodes"
+        );
+
+        let mut twin_prop_tool = json!({
+            "name": "dag_bomb_twin_props",
+            "description": "28-level binary $ref DAG via two top-level refs",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "a": { "$ref": "#/$defs/d0" },
+                    "b": { "$ref": "#/$defs/d0" },
+                },
+                "required": ["a", "b"],
+                "$defs": defs,
+            }
+        });
+        normalize_mcp_tool(&mut twin_prop_tool);
+        let errors_twin =
+            validate_three_provider_schema("dag_bomb_twin_props", &twin_prop_tool["inputSchema"]);
+        assert!(
+            errors_twin.is_empty(),
+            "capped twin-prop DAG schema must pass 3-provider lint: {errors_twin:?}"
+        );
+        let (twin_nodes, _) = schema_tree_stats(&twin_prop_tool["inputSchema"]);
+        assert!(
+            twin_nodes <= MAX_NORMALIZED_SCHEMA_NODES * 16,
+            "normalized twin-prop schema unexpectedly large: {twin_nodes} nodes"
         );
     }
 }

@@ -20,6 +20,7 @@ import {
   resolveAttribution,
   resolveSettings,
   sanitizeLabel,
+  trustedForAllow,
   validSessionId,
 } from "./common.mjs";
 
@@ -67,6 +68,7 @@ async function main() {
     timeoutMs: OUTCOME_HTTP_TIMEOUT_MS,
     cacheOnly: true,
     headers: correlationHeaders(process.env),
+    filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
     shouldContinue: () => !(ownSessionId && effectiveOfflineMode(HOOK_CLIENT, ownSessionId)),
   });
 }

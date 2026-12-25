@@ -15,9 +15,15 @@ impl ProviderHandler for BedrockHandler {
             if let Some(text) = block.get("text").and_then(Value::as_str) {
                 text_parts.push(text.to_owned());
             }
-            if let Some(tool_use) = block.get("toolUse").or_else(|| block.get("tool_use"))
-                && let Some(name) = tool_use.get("name").and_then(Value::as_str)
+            if let Some(tool_use) = block
+                .get("toolUse")
+                .or_else(|| block.get("tool_use"))
+                .filter(|v| !v.is_null())
             {
+                // Fail closed: preserve nameless/malformed-name tool calls so
+                // downstream safety checks inspect and block them instead of
+                // silently dropping the call.
+                let name = tool_use.get("name").and_then(Value::as_str).unwrap_or("");
                 let call_id = tool_use
                     .get("toolUseId")
                     .or_else(|| tool_use.get("tool_use_id"))

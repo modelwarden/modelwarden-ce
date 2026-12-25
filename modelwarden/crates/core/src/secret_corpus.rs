@@ -10,9 +10,10 @@ use regex::Regex;
 /// Default placeholder written by Zone 2/3 text redactors.
 pub const MASK: &str = "<redacted>";
 
-/// Zero-width, soft-hyphen, bidi, format, and Unicode tag invisibles stripped
-/// from scan views so obfuscated tokens like `sk\u{200B}-proj-...` or
-/// `sk\u{2060}-proj-...` cannot bypass secret or DLP matching.
+/// Zero-width, soft-hyphen, bidi, format, variation-selector, filler, and
+/// Unicode tag invisibles stripped from scan views so obfuscated tokens like
+/// `sk\u{200B}-proj-...`, `sk\u{3164}-proj-...`, or `sk\u{FE0F}-proj-...`
+/// cannot bypass secret or DLP matching.
 #[inline]
 pub fn is_zero_width(c: char) -> bool {
     matches!(
@@ -20,12 +21,21 @@ pub fn is_zero_width(c: char) -> bool {
         '\u{00AD}'
             | '\u{034F}'
             | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
             | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -92,10 +102,64 @@ pub fn ansi_csi_or_osc_len(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-/// A view over an input `&str` with zero-width characters, NUL bytes (`\0`),
-/// and ANSI CSI SGR escape sequences (`\x1b\[[0-9;]*m`) stripped, with O(1)
-/// mapping of any non-empty byte span in the cleaned text back to exact UTF-8
-/// character boundaries in the original text.
+/// If `input[start..]` begins with a C1 8-bit control character
+/// (`U+0080..=U+009F`), return the UTF-8 byte length of the C1 escape sequence
+/// (CSI `\u{009B}`, DCS `\u{0090}`, SOS `\u{0098}`, OSC `\u{009D}`,
+/// PM `\u{009E}`, APC `\u{009F}`) or of the standalone C1 control character
+/// (bounded so unterminated sequences stay O(1)).
+pub fn c1_escape_len(input: &str, start: usize) -> Option<usize> {
+    let ch = input.get(start..)?.chars().next()?;
+    if !matches!(ch, '\u{0080}'..='\u{009F}') {
+        return None;
+    }
+    let ch_len = ch.len_utf8();
+    let bytes = input.as_bytes();
+    let body_start = start + ch_len;
+    match ch {
+        // 8-bit CSI (`U+009B`): parameter bytes 0x30..=0x3F, intermediate 0x20..=0x2F, final 0x40..=0x7E.
+        '\u{009B}' => {
+            let limit = (body_start + 256).min(bytes.len());
+            let mut i = body_start;
+            while i < limit && (0x30..=0x3f).contains(&bytes[i]) {
+                i += 1;
+            }
+            while i < limit && (0x20..=0x2f).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < limit && (0x40..=0x7e).contains(&bytes[i]) {
+                Some(i + 1 - start)
+            } else {
+                Some(ch_len)
+            }
+        }
+        // 8-bit control strings (DCS, SOS, OSC, PM, APC): terminated by 8-bit ST (`U+009C` = 0xC2 0x9C),
+        // 7-bit ST (`ESC \`), or BEL (`0x07`) for OSC.
+        '\u{0090}' | '\u{0098}' | '\u{009D}' | '\u{009E}' | '\u{009F}' => {
+            let limit = (body_start + 1024).min(bytes.len());
+            let mut i = body_start;
+            while i < limit {
+                if ch == '\u{009D}' && bytes[i] == 0x07 {
+                    return Some(i + 1 - start);
+                }
+                if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                    return Some(i + 2 - start);
+                }
+                if bytes[i] == 0xC2 && bytes.get(i + 1) == Some(&0x9C) {
+                    return Some(i + 2 - start);
+                }
+                i += 1;
+            }
+            Some(ch_len)
+        }
+        _ => Some(ch_len),
+    }
+}
+
+/// A view over an input `&str` with zero-width/filler/variation-selector
+/// invisibles, `\0`/`\x08`/`\x0b`/`\x0c`/`\u{00A0}`, ANSI CSI/OSC and C1 8-bit
+/// escape sequences stripped, and fullwidth/confusable Cyrillic/Greek ASCII
+/// lookalikes folded, with O(1) mapping of any non-empty byte span in the
+/// cleaned text back to exact UTF-8 character boundaries in the original text.
 pub struct CleanScanView<'a> {
     pub text: Cow<'a, str>,
     byte_starts: Option<Vec<usize>>,
@@ -104,14 +168,21 @@ pub struct CleanScanView<'a> {
 
 impl<'a> CleanScanView<'a> {
     /// Build a scan view. Allocates only when `input` actually contains a
-    /// stripped zero-width character, NUL byte, or ANSI CSI SGR sequence (fast
-    /// path is zero-copy `Cow::Borrowed`).
+    /// stripped obfuscation/control sequence or folded lookalike character
+    /// (fast path is zero-copy `Cow::Borrowed`).
     pub fn new(input: &'a str) -> Self {
         let bytes = input.as_bytes();
-        let has_nul = bytes.contains(&0);
-        let has_esc = bytes.contains(&0x1b);
-        let has_zw = !input.is_ascii() && input.chars().any(is_zero_width);
-        if !has_nul && !has_esc && !has_zw {
+        let has_ctrl = bytes
+            .iter()
+            .any(|&b| matches!(b, 0x00 | 0x08 | 0x0b | 0x0c | 0x1b));
+        let has_non_ascii_obf = !input.is_ascii()
+            && input.chars().any(|c| {
+                is_zero_width(c)
+                    || matches!(c, '\u{0080}'..='\u{009F}' | '\u{00A0}')
+                    || matches!(c, '\u{FF01}'..='\u{FF5E}' | '\u{3000}')
+                    || fold_confusable_ascii(c) != c
+            });
+        if !has_ctrl && !has_non_ascii_obf {
             return Self {
                 text: Cow::Borrowed(input),
                 byte_starts: None,
@@ -125,28 +196,41 @@ impl<'a> CleanScanView<'a> {
         let mut idx = 0;
         while idx < bytes.len() {
             let b = bytes[idx];
-            if b == 0 {
+            if matches!(b, 0x00 | 0x08 | 0x0b | 0x0c) {
                 stripped_any = true;
                 idx += 1;
                 continue;
             }
             if b == 0x1b
-                && let Some(esc_len) = ansi_csi_sgr_len(bytes, idx)
+                && let Some(esc_len) = ansi_csi_or_osc_len(bytes, idx)
             {
                 stripped_any = true;
                 idx += esc_len;
                 continue;
             }
+            if let Some(c1_len) = c1_escape_len(input, idx) {
+                stripped_any = true;
+                idx += c1_len;
+                continue;
+            }
             let ch = input[idx..].chars().next().expect("idx < input.len()");
             let len = ch.len_utf8();
-            if is_zero_width(ch) {
+            if is_zero_width(ch) || ch == '\u{00A0}' {
                 stripped_any = true;
                 idx += len;
                 continue;
             }
             let end = idx + len;
-            cleaned.push(ch);
-            for _ in 0..len {
+            let out_ch = match ch {
+                '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+                '\u{3000}' => ' ',
+                _ => fold_confusable_ascii(ch),
+            };
+            if out_ch != ch {
+                stripped_any = true;
+            }
+            cleaned.push(out_ch);
+            for _ in 0..out_ch.len_utf8() {
                 byte_starts.push(idx);
                 byte_ends.push(end);
             }
@@ -522,6 +606,8 @@ pub fn contains_canonical_secret(text: &str) -> bool {
             .map(|&(name, pat)| (name, Regex::new(pat).expect("static canonical token regex")))
             .collect()
     });
+    let cleaned = CleanScanView::new(text);
+    let text = cleaned.as_str();
     if text.contains("PRIVATE KEY-----")
         || text.contains("PRIVATE KEY BLOCK-----")
         || text.contains("SSH2 ENCRYPTED ")
@@ -1305,11 +1391,15 @@ mod tests {
         let (os, oe) = nul_view.orig_span(ns, ne);
         assert_eq!(&nul[os..oe], "sk-proj-ABCD\0EFGHIJKLMNOPQRST");
 
-        // Non-SGR CSI and lone ESC stay untouched (zero-FP).
-        let non_sgr = "clear \x1b[2J screen \x1bZ end";
+        // Non-SGR CSI and OSC are stripped, while lone ESC stays untouched (zero-FP).
+        let non_sgr = "clear \x1b[2J screen \x1b]0;title\x07 end";
         let non_sgr_view = CleanScanView::new(non_sgr);
-        assert!(!non_sgr_view.is_modified());
-        assert_eq!(non_sgr_view.as_str(), non_sgr);
+        assert!(non_sgr_view.is_modified());
+        assert_eq!(non_sgr_view.as_str(), "clear  screen  end");
+        let lone_esc = "keep \x1bZ end";
+        let lone_esc_view = CleanScanView::new(lone_esc);
+        assert!(!lone_esc_view.is_modified());
+        assert_eq!(lone_esc_view.as_str(), lone_esc);
         assert!(CleanScanView::new("plain ascii text").text == "plain ascii text");
         assert!(!CleanScanView::new("plain ascii text").is_modified());
 
@@ -1510,5 +1600,57 @@ mod tests {
             assert!(!is_sensitive_pass_key(benign), "{benign}");
             assert!(!is_built_in_sensitive_key(benign), "{benign}");
         }
+    }
+
+    #[test]
+    fn clean_scan_view_strips_c1_controls_fillers_vs_and_folds_confusables() {
+        let hangul = "pre sk\u{3164}-proj-\u{115F}\u{1160}\u{FFA0}ABCDEFGHIJKLMNOPQRST post";
+        let hv = CleanScanView::new(hangul);
+        assert_eq!(hv.as_str(), "pre sk-proj-ABCDEFGHIJKLMNOPQRST post");
+        assert!(contains_canonical_secret(hangul));
+
+        let braille_khmer = "pre sk\u{2800}-proj\u{17B4}\u{17B5}-ABCDEFGHIJKLMNOPQRST post";
+        assert_eq!(
+            CleanScanView::new(braille_khmer).as_str(),
+            "pre sk-proj-ABCDEFGHIJKLMNOPQRST post"
+        );
+        assert!(contains_canonical_secret(braille_khmer));
+
+        let c1_csi = "pre sk-\u{009B}0Kproj-\u{0090}dcs\u{009C}\u{009F}apc\x1b\\\u{009E}pm\u{009C}\u{008F}\u{008D}\u{0084}ABCDEFGHIJKLMNOPQRST post";
+        let cv = CleanScanView::new(c1_csi);
+        assert_eq!(cv.as_str(), "pre sk-proj-ABCDEFGHIJKLMNOPQRST post");
+        let cs = cv.as_str().find("sk-proj-").unwrap();
+        let ce = cs + "sk-proj-ABCDEFGHIJKLMNOPQRST".len();
+        let (os, oe) = cv.orig_span(cs, ce);
+        assert_eq!(
+            &c1_csi[os..oe],
+            "sk-\u{009B}0Kproj-\u{0090}dcs\u{009C}\u{009F}apc\x1b\\\u{009E}pm\u{009C}\u{008F}\u{008D}\u{0084}ABCDEFGHIJKLMNOPQRST"
+        );
+        assert!(contains_canonical_secret(c1_csi));
+
+        let ctrl_vs_nbsp =
+            "pre sk\x08-\x0bpr\x0coj\u{00A0}-\u{FE0F}\u{E0100}ABCDEFGHIJKLMNOPQRST post";
+        assert_eq!(
+            CleanScanView::new(ctrl_vs_nbsp).as_str(),
+            "pre sk-proj-ABCDEFGHIJKLMNOPQRST post"
+        );
+        assert!(contains_canonical_secret(ctrl_vs_nbsp));
+
+        let cyrillic =
+            "pre \u{0455}k-\u{0440}r\u{043E}j-\u{0410}\u{0412}\u{0421}DEFGHIJKLMNOPQRST post";
+        let kv = CleanScanView::new(cyrillic);
+        assert_eq!(kv.as_str(), "pre sk-proj-ABCDEFGHIJKLMNOPQRST post");
+        let ks = kv.as_str().find("sk-proj-").unwrap();
+        let ke = ks + "sk-proj-ABCDEFGHIJKLMNOPQRST".len();
+        let (kos, koe) = kv.orig_span(ks, ke);
+        assert_eq!(
+            &cyrillic[kos..koe],
+            "\u{0455}k-\u{0440}r\u{043E}j-\u{0410}\u{0412}\u{0421}DEFGHIJKLMNOPQRST"
+        );
+        assert!(contains_canonical_secret(cyrillic));
+        assert_eq!(
+            crate::redaction::redact_text(cyrillic),
+            "pre <redacted> post"
+        );
     }
 }

@@ -60,7 +60,12 @@ pub fn effective_ask_hold_secs(
     }
 }
 
-pub const CLIENT_DEADLINES: [ClientDeadline; 7] = [
+#[allow(dead_code)]
+pub fn page_assumes_dialog(client: &str) -> bool {
+    matches!(client, "pi" | "pi-bolt")
+}
+
+pub const CLIENT_DEADLINES: [ClientDeadline; 9] = [
     ClientDeadline {
         client: "claude-code",
         name: "Claude Code",
@@ -100,6 +105,18 @@ pub const CLIENT_DEADLINES: [ClientDeadline; 7] = [
     ClientDeadline {
         client: "antigravity",
         name: "Antigravity",
+        max_wait_ms: 3_590_000,
+        ask_hold_secs: 300,
+    },
+    ClientDeadline {
+        client: "pi-bolt",
+        name: "Pi-Bolt",
+        max_wait_ms: 3_590_000,
+        ask_hold_secs: 300,
+    },
+    ClientDeadline {
+        client: "hermes",
+        name: "Hermes",
         max_wait_ms: 3_590_000,
         ask_hold_secs: 300,
     },
@@ -151,5 +168,28 @@ pub fn call_budget_ms(
                 .saturating_sub(ask_ms)
                 .saturating_sub(CLIENT_DEADLINE_MARGIN_MS),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hermes_and_pi_bolt_declared_deadline_preserves_full_judge_budget() {
+        let t = hook_budget_ms(30_000);
+        assert_eq!(t, 240_000);
+        let ask_ms = ask_time_ms(240);
+        assert_eq!(ask_ms, 245_000);
+        for client in ["hermes", "pi-bolt"] {
+            assert_eq!(
+                call_budget_ms(t, HOOK_BUDGET_FLOOR_MS, Some(600_000), client, ask_ms),
+                240_000,
+                "{client} must keep full 240 s judge budget with 600 s declared deadline"
+            );
+        }
+        assert!(page_assumes_dialog("pi"));
+        assert!(page_assumes_dialog("pi-bolt"));
+        assert!(!page_assumes_dialog("hermes"));
     }
 }

@@ -770,9 +770,19 @@ for raw in sys.stdin:
 
 #[test]
 fn cli_mcp_pins_list_approve_and_reset_roundtrip() {
+    use std::io::Write;
+    use std::process::Stdio;
+
     let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let config_path = dir.path().join("config.json");
-    std::fs::write(&config_path, b"{}").unwrap();
+    let test_password = "OwnerStrongPassword!2026";
+    let mut cfg = base_config(dir.path());
+    cfg.dashboard.password = test_password.into();
+    mw_core::sensitive_file::write_protected_file_sync(
+        &config_path,
+        &serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
     let pin_path = mw_core::mcp_pins::pin_store_path_for_config(&config_path);
 
     let v1 = json!({
@@ -793,6 +803,23 @@ fn cli_mcp_pins_list_approve_and_reset_roundtrip() {
         .unwrap();
 
     let bin = env!("CARGO_BIN_EXE_mw-proxy");
+    let run_with_stdin = |args: &[&str], stdin_secret: &str| {
+        let mut child = std::process::Command::new(bin)
+            .env_remove("MW_OPERATOR_AUTOMATION_TOKEN")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mw-proxy");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{stdin_secret}\n").as_bytes())
+            .unwrap();
+        child.wait_with_output().expect("wait mw-proxy")
+    };
 
     // 1. `mw-proxy mcp pins list --config <path> --server fs --json`
     let list_out = std::process::Command::new(bin)
@@ -825,8 +852,9 @@ fn cli_mcp_pins_list_approve_and_reset_roundtrip() {
             .contains("readOnlyHint: true -> false")
     );
 
-    // 2. `mw-proxy mcp pins approve fs read_file --config <path> --json`
-    let approve_out = std::process::Command::new(bin)
+    // 2a. Unauthenticated `mw-proxy mcp pins approve` must fail closed (H41-14).
+    let unauth_out = std::process::Command::new(bin)
+        .env_remove("MW_OPERATOR_AUTOMATION_TOKEN")
         .args([
             "mcp",
             "pins",
@@ -838,7 +866,50 @@ fn cli_mcp_pins_list_approve_and_reset_roundtrip() {
             "--json",
         ])
         .output()
-        .expect("run mcp pins approve");
+        .expect("run unauthenticated mcp pins approve");
+    assert!(
+        !unauth_out.status.success(),
+        "unauthenticated approve must fail closed"
+    );
+
+    // 2b. Offline self-supplied `MW_OPERATOR_AUTOMATION_TOKEN` must fail closed (H111-01).
+    let offline_env_out = std::process::Command::new(bin)
+        .env(
+            "MW_OPERATOR_AUTOMATION_TOKEN",
+            "mw-test-operator-automation-token-32bytes-plus",
+        )
+        .args([
+            "mcp",
+            "pins",
+            "approve",
+            "fs",
+            "read_file",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run offline env-token mcp pins approve");
+    assert!(
+        !offline_env_out.status.success(),
+        "H111-01: offline MW_OPERATOR_AUTOMATION_TOKEN must fail closed"
+    );
+
+    // 2. `mw-proxy mcp pins approve fs read_file --config <path> --operator-token-stdin --json`
+    let approve_out = run_with_stdin(
+        &[
+            "mcp",
+            "pins",
+            "approve",
+            "fs",
+            "read_file",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--operator-token-stdin",
+            "--json",
+        ],
+        test_password,
+    );
     assert!(
         approve_out.status.success(),
         "approve failed: {}",
@@ -854,10 +925,10 @@ fn cli_mcp_pins_list_approve_and_reset_roundtrip() {
     );
     assert!(lock.servers["fs"]["read_file"].pending_drift.is_none());
 
-    // 3. `mw-proxy mcp pins approve fs write_file --digest <64-hex> --config <path>`
+    // 3. `mw-proxy mcp pins approve fs write_file --digest <64-hex> --config <path> --operator-token-stdin`
     let explicit_digest = "b".repeat(64);
-    let digest_out = std::process::Command::new(bin)
-        .args([
+    let digest_out = run_with_stdin(
+        &[
             "mcp",
             "pins",
             "approve",
@@ -867,9 +938,10 @@ fn cli_mcp_pins_list_approve_and_reset_roundtrip() {
             &explicit_digest,
             "--config",
             config_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run mcp pins approve --digest");
+            "--operator-token-stdin",
+        ],
+        test_password,
+    );
     assert!(
         digest_out.status.success(),
         "approve --digest failed: {}",
@@ -881,9 +953,9 @@ fn cli_mcp_pins_list_approve_and_reset_roundtrip() {
         Some(explicit_digest.as_str())
     );
 
-    // 4. `mw-proxy mcp pins reset fs --all --config <path> --json`
-    let reset_out = std::process::Command::new(bin)
-        .args([
+    // 4. `mw-proxy mcp pins reset fs --all --config <path> --operator-token-stdin --json`
+    let reset_out = run_with_stdin(
+        &[
             "mcp",
             "pins",
             "reset",
@@ -891,10 +963,11 @@ fn cli_mcp_pins_list_approve_and_reset_roundtrip() {
             "--all",
             "--config",
             config_path.to_str().unwrap(),
+            "--operator-token-stdin",
             "--json",
-        ])
-        .output()
-        .expect("run mcp pins reset --all");
+        ],
+        test_password,
+    );
     assert!(
         reset_out.status.success(),
         "reset failed: {}",

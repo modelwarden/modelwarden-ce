@@ -18,6 +18,10 @@ pub use network::NetworkEvidence;
 const DEFAULT_SESSION_TTL_SECS: u64 = 300;
 const MAX_CLASSIFICATION_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_CHAIN_CALL_SUMMARY_CHARS: usize = 120;
+/// Hard cap on simultaneously tracked chain-detection sessions (`H63-01`).
+pub const MAX_TRACKED_CHAIN_SESSIONS: usize = 4096;
+/// Maximum recursive visits permitted per subsequence match evaluation (`H63-14`).
+const MAX_BACKTRACK_VISITS: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ToolCallCategory {
@@ -404,6 +408,7 @@ impl ChainDetector {
             return None;
         }
 
+        self.evict_session_if_full(session_id, now);
         let state = self.sessions.entry(session_id.to_string()).or_default();
         state.last_seen = Some(now);
 
@@ -513,6 +518,7 @@ impl ChainDetector {
         if !self.enabled {
             return;
         }
+        self.evict_session_if_full(session_id, now);
         let state = self.sessions.entry(session_id.to_string()).or_default();
         state.last_seen = Some(now);
         for (call, category) in calls {
@@ -560,6 +566,28 @@ impl ChainDetector {
         let idle = self.session_ttl;
         self.sessions
             .retain(|_, s| s.last_seen.is_none_or(|t| now.duration_since(t) < idle));
+    }
+
+    fn evict_session_if_full(&mut self, incoming_session_id: &str, now: Instant) {
+        if self.sessions.len() < MAX_TRACKED_CHAIN_SESSIONS
+            || self.sessions.contains_key(incoming_session_id)
+        {
+            return;
+        }
+        self.gc_idle_sessions(now);
+        while self.sessions.len() >= MAX_TRACKED_CHAIN_SESSIONS {
+            let Some(oldest_key) = self
+                .sessions
+                .iter()
+                .min_by(|(a_k, a_v), (b_k, b_v)| {
+                    a_v.last_seen.cmp(&b_v.last_seen).then_with(|| a_k.cmp(b_k))
+                })
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.sessions.remove(&oldest_key);
+        }
     }
 
     #[cfg(test)]
@@ -651,7 +679,11 @@ fn find_current_match<'a>(
     // consistently to the newest trigger.
     let first = pattern.categories[0];
     let first_is_terminal = pattern.categories.len() == 1;
+    let mut visits = 0usize;
     for start in (0..history.len()).rev() {
+        if visits >= MAX_BACKTRACK_VISITS {
+            break;
+        }
         let matches_first = if first_is_terminal {
             history[start].category == first
         } else {
@@ -670,6 +702,7 @@ fn find_current_match<'a>(
             start,
             terminal_position,
             &mut matched_positions,
+            &mut visits,
         ) {
             return Some(
                 matched_positions
@@ -683,6 +716,7 @@ fn find_current_match<'a>(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_remaining_steps(
     history: &VecDeque<CallRecord>,
     categories: &[ToolCallCategory],
@@ -691,7 +725,13 @@ fn find_remaining_steps(
     previous: usize,
     terminal_position: usize,
     matched_positions: &mut Vec<usize>,
+    visits: &mut usize,
 ) -> bool {
+    if *visits >= MAX_BACKTRACK_VISITS {
+        return false;
+    }
+    *visits = visits.saturating_add(1);
+
     if category_position == categories.len() {
         return previous == terminal_position;
     }
@@ -708,6 +748,9 @@ fn find_remaining_steps(
         .saturating_add(max_gap)
         .min(last_pos);
     for next in (previous.saturating_add(1)..=upper).rev() {
+        if *visits >= MAX_BACKTRACK_VISITS {
+            return false;
+        }
         let record = &history[next];
         let matches = if is_terminal_step {
             record.category == expected
@@ -727,6 +770,7 @@ fn find_remaining_steps(
             next,
             terminal_position,
             matched_positions,
+            visits,
         ) {
             return true;
         }
@@ -2659,5 +2703,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn h63_01_sessions_bounded_and_evicts_least_recently_updated() {
+        let mut det = ChainDetector::new(default_patterns(), &ToolChainConfig::default());
+        let call = ToolCall {
+            provider: "openai".into(),
+            call_id: "c1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "README.md"}),
+            index: None,
+        };
+        let now = Instant::now();
+        det.record_call("oldest", &call, ToolCallCategory::FileRead);
+        det.set_last_seen("oldest", now - Duration::from_secs(120));
+
+        det.record_call("expired", &call, ToolCallCategory::FileRead);
+        det.set_last_seen(
+            "expired",
+            now - Duration::from_secs(DEFAULT_SESSION_TTL_SECS + 10),
+        );
+
+        for i in 0..(MAX_TRACKED_CHAIN_SESSIONS + 16) {
+            det.record_call(&format!("s-{i}"), &call, ToolCallCategory::FileRead);
+        }
+        assert_eq!(det.session_ids().count(), MAX_TRACKED_CHAIN_SESSIONS);
+        assert!(!det.sessions.contains_key("expired"));
+        assert!(!det.sessions.contains_key("oldest"));
+
+        // `seed_calls` also enforces MAX_TRACKED_CHAIN_SESSIONS.
+        det.seed_calls("seeded-overflow", &[(call, ToolCallCategory::FileRead)]);
+        assert_eq!(det.session_ids().count(), MAX_TRACKED_CHAIN_SESSIONS);
+        assert!(det.sessions.contains_key("seeded-overflow"));
+    }
+
+    #[test]
+    fn h63_14_backtracking_is_bounded_by_visit_budget() {
+        let mut history = VecDeque::new();
+        for idx in 0..39 {
+            history.push_back(CallRecord {
+                evidence: network::Evidence::default(),
+                category: ToolCallCategory::FileRead,
+                call_id: format!("c-{idx}"),
+                index: idx,
+                summary: "read".into(),
+            });
+        }
+        history.push_back(CallRecord {
+            evidence: network::Evidence::default(),
+            category: ToolCallCategory::DataExfiltration,
+            call_id: "c-39".into(),
+            index: 39,
+            summary: "exfil".into(),
+        });
+
+        let mut categories = vec![ToolCallCategory::FileRead; 10];
+        categories.push(ToolCallCategory::CredentialAccess);
+        categories.push(ToolCallCategory::DataExfiltration);
+        let pattern = ToolChainPattern {
+            name: "pathological".into(),
+            categories: categories.clone(),
+            risk_level: "high".into(),
+            gap_tolerance: 39,
+            enabled: true,
+        };
+
+        assert!(find_current_match(&history, &pattern).is_none());
+
+        let mut matched = vec![0];
+        let mut visits = 0usize;
+        assert!(!find_remaining_steps(
+            &history,
+            &categories,
+            39,
+            1,
+            0,
+            39,
+            &mut matched,
+            &mut visits,
+        ));
+        assert_eq!(visits, MAX_BACKTRACK_VISITS);
     }
 }

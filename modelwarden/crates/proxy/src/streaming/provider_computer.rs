@@ -34,11 +34,16 @@ impl StreamPipeline {
         let explicit_session = self
             .allocation_session_explicit
             .then(|| self.session_id.clone());
+        let principal = self
+            .safety
+            .as_ref()
+            .and_then(|safety| safety.authenticated_principal())
+            .map(str::to_owned);
         let mut state = self.computer_state.take().unwrap_or_else(|| {
             computer_use::session_state_from_request(
                 &self.format,
                 request_body,
-                None,
+                principal.as_deref(),
                 explicit_session.as_deref(),
             )
         });
@@ -65,7 +70,7 @@ impl StreamPipeline {
             }
         };
         if let Some(session) = &explicit_session {
-            computer_use::remember_session_state_scoped(None, session, &state);
+            computer_use::remember_session_state_scoped(principal.as_deref(), session, &state);
         }
         self.computer_state = Some(state);
         self.computer_streamed

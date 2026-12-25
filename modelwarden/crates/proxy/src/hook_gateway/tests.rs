@@ -7282,7 +7282,7 @@ fn the_judge_page_figures_are_what_admission_gives() {
                         // As the shipped plugins send it: only pi (with a UI)
                         // sends `can_ask: 1`; OpenCode's hook never does
                         // (review #21124).
-                        if entry.client == "pi" {
+                        if matches!(entry.client, "pi" | "pi-bolt") {
                             request["can_ask"] = json!(1);
                         }
                         let hook = parse_request(request.to_string().as_bytes()).unwrap();
@@ -7292,7 +7292,11 @@ fn the_judge_page_figures_are_what_admission_gives() {
                             Some(Duration::from_millis(entry.max_wait_ms)),
                             ask_time(&hook, &config),
                         );
-                        let hold = effective_ask_hold_secs(entry, &config, entry.client == "pi");
+                        let hold = effective_ask_hold_secs(
+                            entry,
+                            &config,
+                            crate::hook_deadline::page_assumes_dialog(entry.client),
+                        );
                         let page = entry.effective_budget_ms(timeout_ms, ask_time_ms(hold));
                         assert_eq!(
                             u64::try_from(admitted.budget.as_millis()).unwrap(),
@@ -7342,7 +7346,7 @@ fn the_judge_page_table_names_the_proxys_hold_budgets() {
     // holds with `hold_budget_secs` (and pi's and OpenCode's dialog budget).
     for entry in crate::hook_deadline::CLIENT_DEADLINES {
         let hold = match entry.client {
-            PI_CLIENT | OPENCODE_CLIENT => {
+            PI_CLIENT | super::PI_BOLT_CLIENT | OPENCODE_CLIENT => {
                 let held = hold_budget_secs(entry.client).unwrap();
                 assert_eq!(permission_hold::dialog_hold_budget_secs(entry.client), held);
                 held
@@ -8066,7 +8070,9 @@ async fn output_redaction_wave1_regressions() {
     let session = unique_session();
     let secret = format!("sk-proj-{}", "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV");
 
-    // W1-5: Outcome::Failed runs output redaction; Outcome::Denied never does.
+    // W1-5 + H12-15b: Outcome::Failed runs output redaction; Outcome::Denied
+    // still redacts non-empty secret-bearing payloads (H12-15b) while clean
+    // denied outcomes emit no extension_action.
     let (status, body) = post_outcome(
         &fx,
         json!({
@@ -8095,6 +8101,25 @@ async fn output_redaction_wave1_regressions() {
             "tool_name": "Bash",
             "outcome": "denied",
             "tool_result": format!("OPENAI_API_KEY={secret}")
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["extension_action"], "redact", "{body}");
+    assert!(
+        !body["redacted_content"].as_str().unwrap().contains(&secret),
+        "{body}"
+    );
+
+    let (status, body) = post_outcome(
+        &fx,
+        json!({
+            "client": "vibe",
+            "session_id": session,
+            "tool_use_id": "c_denied_clean",
+            "tool_name": "Bash",
+            "outcome": "denied",
+            "tool_result": "denied output"
         }),
     )
     .await;

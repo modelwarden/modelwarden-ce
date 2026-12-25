@@ -48,6 +48,7 @@ spec:
         app: modelwarden
     spec:
       securityContext:
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       initContainers:
@@ -111,7 +112,7 @@ spec:
         - name: license
           secret:
             secretName: modelwarden-licence
-            defaultMode: 0400
+            defaultMode: 0440
             items:
               - key: license-token
                 path: license-token

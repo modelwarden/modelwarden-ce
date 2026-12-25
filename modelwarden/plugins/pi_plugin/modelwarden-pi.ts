@@ -670,14 +670,62 @@ function sameDirectoryPath(a: string, b: string): boolean {
 	}
 }
 
-// R8-1: accept explicit absolute MODELWARDEN_DISCOVERY_FILE without '..' traversal.
+// R8-1 / H7-01: accept explicit absolute MODELWARDEN_DISCOVERY_FILE without '..'
+// traversal only when its directory (or nearest existing ancestor) is an
+// owner-only non-symlink directory on POSIX.
 function sessionModeDir(env: NodeJS.ProcessEnv): string {
 	const canonical = canonicalDiscoveryDir(env);
 	const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
 	if (!explicit) return canonical;
 	const pathImpl = process.platform === "win32" ? win32 : posix;
 	if (!pathImpl.isAbsolute(explicit) || explicit.split(/[\\/]+/).includes("..")) return "";
-	return pathImpl.dirname(explicit);
+	const explicitDir = pathImpl.dirname(explicit);
+	if (process.platform !== "win32") {
+		let cur = pathImpl.resolve(explicitDir);
+		let existing = "";
+		while (true) {
+			let st;
+			try {
+				st = lstatSync(cur);
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+					const parent = pathImpl.dirname(cur);
+					if (parent === cur) return "";
+					cur = parent;
+					continue;
+				}
+				return "";
+			}
+			if (
+				st.isSymbolicLink()
+				|| !st.isDirectory()
+				|| (typeof process.getuid === "function" && st.uid !== process.getuid())
+				|| (st.mode & 0o022) !== 0
+			) {
+				return "";
+			}
+			existing = cur;
+			break;
+		}
+		let anc = pathImpl.dirname(existing);
+		while (anc && anc !== pathImpl.dirname(anc)) {
+			let st;
+			try {
+				st = lstatSync(anc);
+			} catch {
+				return "";
+			}
+			if (
+				(st.isSymbolicLink() && st.uid !== 0)
+				|| (!st.isSymbolicLink() && !st.isDirectory())
+				|| ((st.mode & 0o002) !== 0 && (st.mode & 0o1000) === 0)
+			) {
+				return "";
+			}
+			anc = pathImpl.dirname(anc);
+		}
+	}
+	return explicitDir;
 }
 
 // Offline mode for a session, when the owner set one (plan

@@ -345,4 +345,24 @@ describe("OpenCode Stop / session.idle hook", () => {
       await srv.close();
     }
   });
+
+  test("H7-02: non-loopback plaintext HTTP endpoint is refused for /hooks/stop", async () => {
+    contract.resetStopHookGuard();
+    const client = {
+      session: {
+        get: async () => ({ data: { parentID: null } }),
+        messages: async () => ({ data: [] }),
+        promptAsync: async () => {
+          throw new Error("must not bounce on untrusted remote HTTP");
+        },
+      },
+    };
+    await withEnv(
+      { MODELWARDEN_BASE_URL: "http://proxy.example.test:3758", MODELWARDEN_DISCOVERY_FILE: path.join(TMP, "none.json") },
+      async () => {
+        const res = await contract.handleSessionStop({ client }, "oc-remote-http", { finalResponse: "Done." });
+        assert.equal(res.action, "allow");
+      },
+    );
+  });
 });

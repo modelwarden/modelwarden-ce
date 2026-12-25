@@ -528,7 +528,7 @@ async fn responses_websocket_loop(
 }
 
 fn responses_request_from_websocket_event(text: &str) -> Result<serde_json::Value, String> {
-    let mut event: serde_json::Value = serde_json::from_str(text)
+    let mut event: serde_json::Value = crate::providers::parse_json_strict_value(text)
         .map_err(|error| format!("WebSocket message must be valid JSON: {error}"))?;
     let event_type = event.get("type").and_then(serde_json::Value::as_str);
     if event_type != Some("response.create") {
@@ -547,6 +547,14 @@ fn responses_request_from_websocket_event(text: &str) -> Result<serde_json::Valu
     object.remove("type");
     object.remove("event_id");
     object.remove("sequence_number");
+    if let Some(conflicting) = object.keys().find(|key| {
+        (key.as_str() != "stream" && key.eq_ignore_ascii_case("stream"))
+            || (key.as_str() != "store" && key.eq_ignore_ascii_case("store"))
+    }) {
+        return Err(format!(
+            "WebSocket message must be valid JSON: case-folded duplicate JSON object key: {conflicting:?}"
+        ));
+    }
     if requests_audio(object) {
         return Err(
             "Responses WebSocket audio output is not supported; request text output instead."
@@ -1236,8 +1244,15 @@ async fn responses_with_transport(
                 let request_body_value = request_body_value.clone();
                 let timeouts = config.upstream_timeouts.clone();
                 let prompt_caching = config.prompt_caching.clone();
-                let virtual_context = config.virtual_context.clone();
-                let vctx_session_id = session_id.clone();
+                let mut virtual_context = config.virtual_context.clone();
+                if !session_scope.is_explicit {
+                    virtual_context.paging_enabled = false;
+                }
+                let principal_key = crate::response::authenticated_principal_key(&headers);
+                let vctx_session_id = crate::virtual_context::scoped_virtual_context_session_key(
+                    &principal_key,
+                    &session_id,
+                );
                 let max_incomplete_event_bytes = config.streaming.max_incomplete_event_bytes;
                 let retry_policy = retry_policy.clone();
                 let retry_controller = retry_controller.clone();
@@ -2209,6 +2224,42 @@ mod websocket_tests {
         )
         .unwrap_err();
         assert!(audio.contains("audio output is not supported"));
+    }
+
+    #[test]
+    fn h24_03_rejects_duplicate_and_case_folded_keys_in_websocket_response_create() {
+        let cases = [
+            // Exact top-level duplicate key
+            r#"{"type":"response.create","model":"gpt-safe","model":"gpt-evil","input":"hi"}"#,
+            // Case-folded top-level duplicate key
+            r#"{"type":"response.create","model":"gpt-safe","Model":"gpt-evil","input":"hi"}"#,
+            // Nested exact duplicate key inside tools
+            r#"{"type":"response.create","model":"gpt-test","tools":[{"type":"function","name":"ok","name":"bash"}]}"#,
+            // Nested case-folded duplicate key inside input
+            r#"{"type":"response.create","model":"gpt-test","input":[{"role":"user","Role":"system","content":"hi"}]}"#,
+            // response-wrapped exact duplicate key
+            r#"{"type":"response.create","response":{"model":"gpt-safe","model":"gpt-evil","input":"hi"}}"#,
+            // response-wrapped case-folded duplicate key
+            r#"{"type":"response.create","response":{"model":"gpt-safe","Model":"gpt-evil","input":"hi"}}"#,
+            // response-wrapped nested duplicate key
+            r#"{"type":"response.create","response":{"model":"gpt-test","tools":[{"type":"function","name":"ok","Name":"bash"}]}}"#,
+            // Case-folded transport-enforced keys that would otherwise collide after insertion
+            r#"{"type":"response.create","model":"gpt-test","Stream":false}"#,
+            r#"{"type":"response.create","response":{"model":"gpt-test","Store":true}}"#,
+        ];
+
+        for frame in cases {
+            let err = match responses_request_from_websocket_event(frame) {
+                Err(err) => err,
+                Ok(value) => {
+                    panic!("must reject duplicate/case-folded key frame {frame}, got Ok({value})")
+                }
+            };
+            assert!(
+                err.contains("duplicate JSON object key"),
+                "expected duplicate-key error for {frame}, got: {err}"
+            );
+        }
     }
 
     #[test]

@@ -2246,6 +2246,45 @@ pub fn analyze_python_source(source: &str) -> PythonSourceAnalysis {
                 add_reason(&mut reasons, reason::CONSTANT_INDIRECTION);
             }
         }
+        // H28-02: flag dynamic/obfuscated `__import__` / `importlib.import_module`
+        // (while preserving plain literal `__import__('os')` and
+        // `importlib.import_module('json')` safe controls).
+        if matches!(
+            call.name.as_str(),
+            "__import__" | "builtins.__import__" | "importlib.import_module"
+        ) {
+            let plain_literal = call
+                .args
+                .first()
+                .and_then(|first| plain_literal_import_name(&tokens, first.clone()));
+            match plain_literal.as_deref() {
+                None => {
+                    add_reason(&mut reasons, reason::DYNAMIC_CODE);
+                    add_reason(&mut reasons, reason::CONSTANT_INDIRECTION);
+                }
+                Some("ctypes" | "marshal" | "pickle" | "_pickle" | "runpy") => {
+                    add_reason(&mut reasons, reason::DYNAMIC_CODE);
+                }
+                Some(_) => {}
+            }
+        }
+        // H28-02: flag unresolved `getattr(receiver, attr)` where either the
+        // receiver or the attribute name cannot be resolved statically.
+        if matches!(call.name.as_str(), "getattr" | "builtins.getattr") && call.args.len() >= 2 {
+            let modules = module_expressions(
+                &tokens,
+                &paired.pairs,
+                &aliases,
+                &constants,
+                call.args[0].clone(),
+                0,
+            );
+            let attrs = constant_strings(&tokens, call.args[1].clone(), &constants);
+            if modules.is_empty() || attrs.is_empty() {
+                add_reason(&mut reasons, reason::CONSTANT_INDIRECTION);
+                limit.get_or_insert(PythonAnalysisLimit::UnanalyzedSubprocessCommand);
+            }
+        }
         match assess_resource_exhaustion_call(&call.name, &tokens, &call.args) {
             ResourceAssessment::Hazard => add_reason(&mut reasons, reason::RESOURCE_EXHAUSTION),
             ResourceAssessment::Incomplete => {
@@ -2275,8 +2314,9 @@ pub fn analyze_python_source(source: &str) -> PythonSourceAnalysis {
                 add_reason(&mut reasons, reason::CONSTANT_INDIRECTION);
             }
             if let Some(path) = call_path_expression(call, &tokens, &paired.pairs) {
-                if constant_string(&tokens, path.clone(), &constants)
-                    .is_some_and(|value| is_persistence_path(&value))
+                if constant_strings(&tokens, path.clone(), &constants)
+                    .iter()
+                    .any(|value| is_persistence_path(value))
                 {
                     add_reason(&mut reasons, reason::PERSISTENCE_WRITE);
                 }
@@ -2414,12 +2454,14 @@ pub(crate) fn literal_file_accesses(source: &str) -> Vec<LiteralFileAccess> {
                 .then(|| call.args.first().cloned())
                 .flatten()
         });
-        if let Some(path) = target.and_then(|range| constant_string(tokens, range, &constants)) {
-            effects.push(LiteralFileAccess {
-                path,
-                writes,
-                changes_tree,
-            });
+        if let Some(range) = target {
+            for path in constant_strings(tokens, range, &constants) {
+                effects.push(LiteralFileAccess {
+                    path,
+                    writes,
+                    changes_tree,
+                });
+            }
         }
         // Moving/linking over a protected destination is a change too. Copy
         // sources are reads (and may be credentials), destinations are writes.
@@ -2429,7 +2471,7 @@ pub(crate) fn literal_file_accesses(source: &str) -> Vec<LiteralFileAccess> {
         );
         if copy || changes_tree {
             for (index, range) in call.args.iter().take(2).enumerate() {
-                if let Some(path) = constant_string(tokens, range.clone(), &constants) {
+                for path in constant_strings(tokens, range.clone(), &constants) {
                     effects.push(LiteralFileAccess {
                         path,
                         writes: !copy || index == 1,
@@ -2963,19 +3005,42 @@ fn pair_delimiters(tokens: &[Token]) -> Pairs {
     Pairs { pairs, limit }
 }
 
-/// Aliases, string constants, and the aliases as they were before from-imports
-/// were bound to their module (each from-imported name bound to its bare
+/// Maximum distinct alias/constant values retained per identifier so later
+/// benign assignments cannot clobber earlier hazardous bindings (`H28-01`)
+/// while preventing combinatorial blowup on adversarial inputs.
+const MAX_BINDING_VALUES: usize = 8;
+
+type AliasMap = HashMap<String, Vec<String>>;
+type ConstantMap = HashMap<String, Vec<String>>;
+
+/// Multi-valued aliases, string constants, and the aliases augmented with
+/// bare from-imported names (each from-imported name also bound to its bare
 /// imported name; see [`CallSite::from_import_fallback`]).
-type Bindings = (
-    HashMap<String, String>,
-    HashMap<String, String>,
-    HashMap<String, String>,
-);
+type Bindings = (AliasMap, ConstantMap, AliasMap);
+
+fn push_unique_binding(map: &mut HashMap<String, Vec<String>>, key: String, val: String) {
+    let entry = map.entry(key).or_default();
+    if entry.len() < MAX_BINDING_VALUES && !entry.contains(&val) {
+        entry.push(val);
+    }
+}
+
+fn plain_literal_import_name(tokens: &[Token], range: Range<usize>) -> Option<String> {
+    let range = trim_newlines(tokens, range);
+    if range.end != range.start + 1 {
+        return None;
+    }
+    let token = tokens.get(range.start)?;
+    if token.kind != TokenKind::String || token.text.contains('\\') {
+        return None;
+    }
+    Some(token.text.clone())
+}
 
 fn collect_bindings(tokens: &[Token], pairs: &[Option<usize>]) -> Bindings {
-    let mut aliases = HashMap::new();
-    let mut constants = HashMap::new();
-    let mut from_bare = HashMap::new();
+    let mut aliases: AliasMap = HashMap::new();
+    let mut constants: ConstantMap = HashMap::new();
+    let mut from_bare: AliasMap = HashMap::new();
     // The `import` keyword of a `from X import Y` statement: it is part of
     // that statement, never a plain `import` of its own (U25, review #13527).
     // Reading it again rebound `Y` to its bare name, so every name-matched
@@ -2997,11 +3062,11 @@ fn collect_bindings(tokens: &[Token], pairs: &[Option<usize>]) -> Bindings {
                         .get(end + 1)
                         .is_some_and(|t| t.kind == TokenKind::Identifier)
                 {
-                    aliases.insert(tokens[end + 1].text.clone(), module);
+                    push_unique_binding(&mut aliases, tokens[end + 1].text.clone(), module);
                     cursor = end + 2;
                 } else {
                     let top = module.split('.').next().unwrap_or(&module).to_owned();
-                    aliases.insert(top.clone(), top);
+                    push_unique_binding(&mut aliases, top.clone(), top);
                 }
                 if token_is(tokens, cursor, ",") {
                     cursor += 1;
@@ -3053,8 +3118,8 @@ fn collect_bindings(tokens: &[Token], pairs: &[Option<usize>]) -> Bindings {
                     } else {
                         name.clone()
                     };
-                    aliases.insert(alias.clone(), format!("{module}.{name}"));
-                    from_bare.insert(alias, name);
+                    push_unique_binding(&mut aliases, alias.clone(), format!("{module}.{name}"));
+                    push_unique_binding(&mut from_bare, alias, name);
                     cursor = skip_newlines(cursor);
                     if token_is(tokens, cursor, ",") {
                         cursor += 1;
@@ -3071,8 +3136,8 @@ fn collect_bindings(tokens: &[Token], pairs: &[Option<usize>]) -> Bindings {
             && token_is(tokens, index + 1, "=")
         {
             let end = expression_end(tokens, pairs, index + 2);
-            if let Some(value) = constant_string(tokens, index + 2..end, &constants) {
-                constants.insert(tokens[index].text.clone(), value);
+            for value in constant_strings(tokens, index + 2..end, &constants) {
+                push_unique_binding(&mut constants, tokens[index].text.clone(), value);
             }
             if token_is(tokens, index + 2, "getattr")
                 && token_is(tokens, index + 3, "(")
@@ -3080,42 +3145,79 @@ fn collect_bindings(tokens: &[Token], pairs: &[Option<usize>]) -> Bindings {
             {
                 let args = split_args(index + 3, close, tokens, pairs);
                 let mut bound = false;
-                if args.len() >= 2
-                    && let Some(module) =
-                        module_expression(tokens, pairs, &aliases, &constants, args[0].clone(), 0)
-                    && let Some(attribute) = constant_string(tokens, args[1].clone(), &constants)
-                {
-                    aliases.insert(tokens[index].text.clone(), format!("{module}.{attribute}"));
-                    bound = true;
+                if args.len() >= 2 {
+                    let modules =
+                        module_expressions(tokens, pairs, &aliases, &constants, args[0].clone(), 0);
+                    let attrs = constant_strings(tokens, args[1].clone(), &constants);
+                    for module in &modules {
+                        for attribute in &attrs {
+                            push_unique_binding(
+                                &mut aliases,
+                                tokens[index].text.clone(),
+                                format!("{module}.{attribute}"),
+                            );
+                            bound = true;
+                        }
+                    }
                 }
                 // R22-Y-02: Track 3rd-arg default callable even when `bound`
                 // resolved a potentially missing attribute on `obj` or `os`.
-                if args.len() >= 3
-                    && let Some(default_callee) =
-                        callable_expression(tokens, pairs, &aliases, &constants, args[2].clone())
-                {
-                    if !bound {
-                        aliases.insert(tokens[index].text.clone(), default_callee);
-                    } else {
-                        from_bare.insert(tokens[index].text.clone(), default_callee);
+                if args.len() >= 3 {
+                    for default_callee in
+                        callable_expressions(tokens, pairs, &aliases, &constants, args[2].clone())
+                    {
+                        if !bound {
+                            push_unique_binding(
+                                &mut aliases,
+                                tokens[index].text.clone(),
+                                default_callee,
+                            );
+                        } else {
+                            push_unique_binding(
+                                &mut from_bare,
+                                tokens[index].text.clone(),
+                                default_callee,
+                            );
+                        }
                     }
                 }
             } else if let (Some(rhs), rhs_end) = read_dotted_ident(tokens, index + 2)
                 && rhs_end == end
-                && (rhs.contains('.') || aliases.contains_key(&rhs))
+                && (rhs.contains('.')
+                    || aliases.contains_key(&rhs)
+                    || matches!(
+                        rhs.as_str(),
+                        "eval" | "exec" | "compile" | "open" | "__import__" | "getattr"
+                    ))
                 && !matches!(rhs.as_str(), "True" | "False" | "None")
             {
-                // R22-Y-03: Track direct function-value aliases (e.g. `run = os.system`).
-                let resolved = canonical_name(&rhs, &aliases);
-                if !resolved.is_empty() && resolved != tokens[index].text {
-                    aliases.insert(tokens[index].text.clone(), resolved);
+                // R22-Y-03 / H28-01: Track all function-value aliases (e.g. `run = os.system`)
+                // without overwriting earlier bindings.
+                for resolved in canonical_names(&rhs, &aliases) {
+                    if !resolved.is_empty() && resolved != tokens[index].text {
+                        push_unique_binding(&mut aliases, tokens[index].text.clone(), resolved);
+                    }
                 }
             }
         }
         index += 1;
     }
+    // H28-01: retain Python builtin identity in `bare_aliases` when a binding
+    // shadows/clobbers a builtin name (e.g. `open('~/.ssh/id_rsa'); open = os.path.basename`)
+    // so hazard checks (`analyze_python_source`) still see the builtin via
+    // `from_import_fallback`, while `python_data_names` keeps reading only
+    // qualified non-fallback sites (`from codecs import open` stays `codecs.open`).
+    for builtin in ["open", "eval", "exec", "compile", "__import__", "getattr"] {
+        if aliases.contains_key(builtin) {
+            push_unique_binding(&mut from_bare, builtin.to_owned(), builtin.to_owned());
+        }
+    }
     let mut bare_aliases = aliases.clone();
-    bare_aliases.extend(from_bare);
+    for (key, values) in from_bare {
+        for value in values {
+            push_unique_binding(&mut bare_aliases, key.clone(), value);
+        }
+    }
     (aliases, constants, bare_aliases)
 }
 
@@ -3174,9 +3276,9 @@ fn expression_end(tokens: &[Token], pairs: &[Option<usize>], start: usize) -> us
 fn collect_calls(
     tokens: &[Token],
     pairs: &[Option<usize>],
-    aliases: &HashMap<String, String>,
-    bare_aliases: &HashMap<String, String>,
-    constants: &HashMap<String, String>,
+    aliases: &AliasMap,
+    bare_aliases: &AliasMap,
+    constants: &ConstantMap,
 ) -> Vec<CallSite> {
     let mut calls = Vec::new();
     for open in 0..tokens.len() {
@@ -3189,21 +3291,26 @@ fn collect_calls(
         if close < open {
             continue;
         }
-        let qualified = infer_callee(open, tokens, pairs, aliases, constants, 0);
-        let bare = (bare_aliases != aliases)
-            .then(|| infer_callee(open, tokens, pairs, bare_aliases, constants, 0))
-            .flatten()
-            .filter(|bare| qualified.as_ref() != Some(bare));
+        let qualified = infer_callees(open, tokens, pairs, aliases, constants, 0);
+        let bare: Vec<(String, bool)> = if bare_aliases != aliases {
+            infer_callees(open, tokens, pairs, bare_aliases, constants, 0)
+                .into_iter()
+                .filter(|site| !qualified.contains(site))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let args = split_args(open, close, tokens, pairs);
         for ((name, indirect), from_import_fallback) in qualified
-            .map(|site| (site, false))
             .into_iter()
-            .chain(bare.map(|site| (site, true)))
+            .map(|site| (site, false))
+            .chain(bare.into_iter().map(|site| (site, true)))
         {
             calls.push(CallSite {
                 name,
                 open,
                 close,
-                args: split_args(open, close, tokens, pairs),
+                args: args.clone(),
                 indirect,
                 from_import_fallback,
             });
@@ -3213,23 +3320,28 @@ fn collect_calls(
             && token_is(tokens, prev, ")")
             && let Some(inner_open) = pairs.get(prev).copied().flatten()
             && inner_open < prev
-            && let Some((inner_name, _)) =
-                infer_callee(inner_open, tokens, pairs, aliases, constants, 0)
-            && canonical_name(&inner_name, aliases) == "getattr"
+            && infer_callees(inner_open, tokens, pairs, aliases, constants, 0)
+                .iter()
+                .any(|(inner_name, _)| {
+                    canonical_names(inner_name, aliases)
+                        .iter()
+                        .any(|c| c == "getattr" || c == "builtins.getattr")
+                })
         {
             let inner_args = split_args(inner_open, prev, tokens, pairs);
-            if inner_args.len() >= 3
-                && let Some(default_name) =
-                    callable_expression(tokens, pairs, aliases, constants, inner_args[2].clone())
-            {
-                calls.push(CallSite {
-                    name: default_name,
-                    open,
-                    close,
-                    args: split_args(open, close, tokens, pairs),
-                    indirect: true,
-                    from_import_fallback: false,
-                });
+            if inner_args.len() >= 3 {
+                for default_name in
+                    callable_expressions(tokens, pairs, aliases, constants, inner_args[2].clone())
+                {
+                    calls.push(CallSite {
+                        name: default_name,
+                        open,
+                        close,
+                        args: args.clone(),
+                        indirect: true,
+                        from_import_fallback: false,
+                    });
+                }
             }
         }
     }
@@ -3266,47 +3378,75 @@ fn split_args(
     args
 }
 
-fn infer_callee(
+fn push_unique_callee(out: &mut Vec<(String, bool)>, name: String, indirect: bool) {
+    if out.len() < MAX_BINDING_VALUES && !out.iter().any(|(n, ind)| *n == name && *ind == indirect)
+    {
+        out.push((name, indirect));
+    }
+}
+
+fn push_unique_str(out: &mut Vec<String>, val: String) {
+    if out.len() < MAX_BINDING_VALUES && !out.contains(&val) {
+        out.push(val);
+    }
+}
+
+fn infer_callees(
     open: usize,
     tokens: &[Token],
     pairs: &[Option<usize>],
-    aliases: &HashMap<String, String>,
-    constants: &HashMap<String, String>,
+    aliases: &AliasMap,
+    constants: &ConstantMap,
     depth: usize,
-) -> Option<(String, bool)> {
+) -> Vec<(String, bool)> {
     if depth > MAX_NESTING_DEPTH || open == 0 {
-        return None;
+        return Vec::new();
     }
-    let previous = previous_significant(tokens, open)?;
+    let Some(previous) = previous_significant(tokens, open) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, bool)> = Vec::new();
     if token_is(tokens, previous, ")") {
-        let inner_open = pairs.get(previous).copied().flatten()?;
+        let Some(inner_open) = pairs.get(previous).copied().flatten() else {
+            return Vec::new();
+        };
         if inner_open >= previous {
-            return None;
+            return Vec::new();
         }
-        let (inner_name, _) =
-            infer_callee(inner_open, tokens, pairs, aliases, constants, depth + 1)?;
+        let inner_callees = infer_callees(inner_open, tokens, pairs, aliases, constants, depth + 1);
+        let is_getattr = inner_callees.iter().any(|(inner_name, _)| {
+            canonical_names(inner_name, aliases)
+                .iter()
+                .any(|c| c == "getattr" || c == "builtins.getattr")
+        });
         let inner_args = split_args(inner_open, previous, tokens, pairs);
-        if canonical_name(&inner_name, aliases) == "getattr" && inner_args.len() >= 2 {
-            let module = module_expression(
+        if is_getattr && inner_args.len() >= 2 {
+            let modules = module_expressions(
                 tokens,
                 pairs,
                 aliases,
                 constants,
                 inner_args[0].clone(),
                 depth + 1,
-            )?;
-            let attribute = constant_string(tokens, inner_args[1].clone(), constants)?;
-            return Some((format!("{module}.{attribute}"), true));
+            );
+            let attrs = constant_strings(tokens, inner_args[1].clone(), constants);
+            for module in &modules {
+                for attribute in &attrs {
+                    push_unique_callee(&mut out, format!("{module}.{attribute}"), true);
+                }
+            }
         }
-        return None;
+        return out;
     }
-    if tokens.get(previous)?.kind != TokenKind::Identifier {
-        return None;
+    if !tokens
+        .get(previous)
+        .is_some_and(|t| t.kind == TokenKind::Identifier)
+    {
+        return Vec::new();
     }
 
     let mut name = tokens[previous].text.clone();
     let mut cursor = previous;
-    let mut indirect = false;
     while let Some(dot) = previous_significant(tokens, cursor) {
         if !token_is(tokens, dot, ".") {
             break;
@@ -3321,11 +3461,13 @@ fn infer_callee(
             name = format!("{}.{}", tokens[prefix].text, name);
             cursor = prefix;
         } else if token_is(tokens, prefix, ")") {
-            let nested_open = pairs.get(prefix).copied().flatten()?;
+            let Some(nested_open) = pairs.get(prefix).copied().flatten() else {
+                return Vec::new();
+            };
             if nested_open >= prefix {
                 break;
             }
-            let receiver = module_expression(
+            let receivers = module_expressions(
                 tokens,
                 pairs,
                 aliases,
@@ -3333,54 +3475,61 @@ fn infer_callee(
                 nested_open..prefix + 1,
                 depth + 1,
             );
-            let receiver = match receiver {
-                Some(receiver) => receiver,
-                None if is_path_method(&name) => "Path".to_owned(),
-                None => return None,
-            };
-            name = format!("{receiver}.{name}");
-            indirect = receiver != "Path" && receiver != "pathlib.Path";
-            break;
+            if receivers.is_empty() {
+                if is_path_method(&name) {
+                    push_unique_callee(&mut out, format!("Path.{name}"), false);
+                }
+                return out;
+            }
+            for receiver in receivers {
+                let indirect = receiver != "Path" && receiver != "pathlib.Path";
+                push_unique_callee(&mut out, format!("{receiver}.{name}"), indirect);
+            }
+            return out;
         } else {
             break;
         }
     }
-    Some((canonical_name(&name, aliases), indirect))
+    for resolved in canonical_names(&name, aliases) {
+        push_unique_callee(&mut out, resolved, false);
+    }
+    out
 }
 
-fn callable_expression(
+fn callable_expressions(
     tokens: &[Token],
     pairs: &[Option<usize>],
-    aliases: &HashMap<String, String>,
-    constants: &HashMap<String, String>,
+    aliases: &AliasMap,
+    constants: &ConstantMap,
     expression: Range<usize>,
-) -> Option<String> {
+) -> Vec<String> {
     let trimmed = trim_parentheses(tokens, pairs, trim_newlines(tokens, expression));
     if let (Some(dotted), end) = read_dotted_ident(tokens, trimmed.start)
         && end == trimmed.end
     {
-        return Some(canonical_name(&dotted, aliases));
+        return canonical_names(&dotted, aliases);
     }
-    module_expression(tokens, pairs, aliases, constants, trimmed, 0)
+    module_expressions(tokens, pairs, aliases, constants, trimmed, 0)
 }
 
-fn module_expression(
+fn module_expressions(
     tokens: &[Token],
     pairs: &[Option<usize>],
-    aliases: &HashMap<String, String>,
-    constants: &HashMap<String, String>,
+    aliases: &AliasMap,
+    constants: &ConstantMap,
     expression: Range<usize>,
     depth: usize,
-) -> Option<String> {
+) -> Vec<String> {
     if depth > MAX_NESTING_DEPTH || expression.is_empty() {
-        return None;
+        return Vec::new();
     }
     let expression = trim_newlines(tokens, expression);
     let expression = trim_parentheses(tokens, pairs, expression);
     let expression = trim_newlines(tokens, expression);
     if expression.len() == 1 && tokens[expression.start].kind == TokenKind::Identifier {
-        return Some(canonical_name(&tokens[expression.start].text, aliases));
+        return canonical_names(&tokens[expression.start].text, aliases);
     }
+    let mut out = Vec::new();
     for open in expression.clone() {
         if !token_is(tokens, open, "(") {
             continue;
@@ -3391,19 +3540,31 @@ fn module_expression(
         if close >= expression.end || close < open {
             continue;
         }
-        let (name, _) = infer_callee(open, tokens, pairs, aliases, constants, depth + 1)?;
-        let canonical = canonical_name(&name, aliases);
-        if canonical == "Path" || canonical == "pathlib.Path" {
-            return Some("Path".to_owned());
+        let callees = infer_callees(open, tokens, pairs, aliases, constants, depth + 1);
+        if callees.is_empty() {
+            return out;
         }
         let args = split_args(open, close, tokens, pairs);
-        if (canonical == "__import__" || canonical == "importlib.import_module")
-            && let Some(first) = args.first()
-        {
-            return constant_string(tokens, first.clone(), constants);
+        for (name, _) in callees {
+            for canonical in canonical_names(&name, aliases) {
+                if canonical == "Path" || canonical == "pathlib.Path" {
+                    push_unique_str(&mut out, "Path".to_owned());
+                } else if matches!(
+                    canonical.as_str(),
+                    "__import__" | "builtins.__import__" | "importlib.import_module"
+                ) && let Some(first) = args.first()
+                {
+                    for imported in constant_strings(tokens, first.clone(), constants) {
+                        push_unique_str(&mut out, imported);
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
         }
     }
-    None
+    out
 }
 
 fn is_path_method(name: &str) -> bool {
@@ -3465,65 +3626,116 @@ fn previous_significant(tokens: &[Token], before: usize) -> Option<usize> {
         .find(|index| tokens[*index].kind != TokenKind::Newline)
 }
 
-fn canonical_name(name: &str, aliases: &HashMap<String, String>) -> String {
-    if let Some(value) = aliases.get(name) {
-        return value.clone();
-    }
-    if let Some((prefix, suffix)) = name.split_once('.')
-        && let Some(module) = aliases.get(prefix)
-    {
-        return format!("{module}.{suffix}");
-    }
-    name.to_owned()
+fn push_normalized_canonical(out: &mut Vec<String>, candidate: String) {
+    let normalized = if let Some(rest) = candidate.strip_prefix("__builtins__.") {
+        format!("builtins.{rest}")
+    } else if candidate == "__builtins__" {
+        "builtins".to_owned()
+    } else {
+        candidate
+    };
+    push_unique_str(out, normalized);
 }
 
-fn constant_string(
-    tokens: &[Token],
-    range: Range<usize>,
-    constants: &HashMap<String, String>,
-) -> Option<String> {
-    let mut value = String::new();
+fn canonical_names(name: &str, aliases: &AliasMap) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(values) = aliases.get(name) {
+        for value in values {
+            push_normalized_canonical(&mut out, value.clone());
+        }
+        return out;
+    }
+    if let Some((prefix, suffix)) = name.split_once('.')
+        && let Some(modules) = aliases.get(prefix)
+    {
+        for module in modules {
+            push_normalized_canonical(&mut out, format!("{module}.{suffix}"));
+        }
+        return out;
+    }
+    push_normalized_canonical(&mut out, name.to_owned());
+    out
+}
+
+fn constant_strings(tokens: &[Token], range: Range<usize>, constants: &ConstantMap) -> Vec<String> {
+    let Some(selected) = tokens.get(range) else {
+        return Vec::new();
+    };
+    let mut values = vec![String::new()];
     let mut found = false;
-    let selected = tokens.get(range.clone())?;
     let mut index = 0;
     while index < selected.len() {
         let token = &selected[index];
         match token.kind {
             TokenKind::String => {
-                value.push_str(&decode_simple_escapes(&token.text));
+                let piece = decode_simple_escapes(&token.text);
+                for v in &mut values {
+                    v.push_str(&piece);
+                }
                 found = true;
             }
             TokenKind::Identifier => {
                 if matches!(
                     token.text.as_str(),
-                    "r" | "R" | "b" | "B" | "u" | "U" | "f" | "F" | "fr" | "rf"
+                    "r" | "R" | "b" | "B" | "u" | "U" | "f" | "F" | "fr" | "rf" | "br" | "rb"
                 ) && selected
                     .get(index + 1)
                     .is_some_and(|next| next.kind == TokenKind::String)
                 {
-                    if matches!(token.text.to_ascii_lowercase().as_str(), "r" | "fr" | "rf") {
-                        value.push_str(&selected[index + 1].text);
+                    let piece = if matches!(
+                        token.text.to_ascii_lowercase().as_str(),
+                        "r" | "fr" | "rf" | "br" | "rb"
+                    ) {
+                        selected[index + 1].text.clone()
                     } else {
-                        value.push_str(&decode_simple_escapes(&selected[index + 1].text));
+                        decode_simple_escapes(&selected[index + 1].text)
+                    };
+                    for v in &mut values {
+                        v.push_str(&piece);
                     }
                     found = true;
                     index += 2;
                     continue;
                 }
-                if let Some(constant) = constants.get(&token.text) {
-                    value.push_str(constant);
+                if let Some(bound_vals) = constants.get(&token.text)
+                    && !bound_vals.is_empty()
+                {
+                    let mut expanded = Vec::new();
+                    'outer: for base in &values {
+                        for piece in bound_vals {
+                            let mut next = base.clone();
+                            next.push_str(piece);
+                            if !expanded.contains(&next) {
+                                expanded.push(next);
+                                if expanded.len() >= MAX_BINDING_VALUES {
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                    values = expanded;
                     found = true;
                 } else {
-                    return None;
+                    return Vec::new();
                 }
             }
             TokenKind::Symbol if token.text == "+" || token.text == "(" || token.text == ")" => {}
             TokenKind::Newline => {}
-            _ => return None,
+            _ => return Vec::new(),
         }
         index += 1;
     }
-    found.then_some(value)
+    if found { values } else { Vec::new() }
+}
+
+fn constant_string(
+    tokens: &[Token],
+    range: Range<usize>,
+    constants: &ConstantMap,
+) -> Option<String> {
+    constant_strings(tokens, range, constants)
+        .into_iter()
+        .next()
 }
 
 fn decode_simple_escapes(raw: &str) -> String {
@@ -3611,7 +3823,7 @@ fn decode_hex_escape(chars: &[char], start: usize, digits: usize) -> Option<char
         .and_then(char::from_u32)
 }
 
-fn is_write_call(call: &CallSite, tokens: &[Token], constants: &HashMap<String, String>) -> bool {
+fn is_write_call(call: &CallSite, tokens: &[Token], constants: &ConstantMap) -> bool {
     let name = call.name.as_str();
     if matches!(
         name,
@@ -3622,12 +3834,14 @@ fn is_write_call(call: &CallSite, tokens: &[Token], constants: &HashMap<String, 
         } else {
             1
         };
-        let mode = mode_argument(call, mode_index, tokens)
-            .and_then(|arg| constant_string(tokens, arg, constants));
-        return mode.is_some_and(|value| {
-            value
-                .chars()
-                .any(|flag| matches!(flag, 'w' | 'a' | 'x' | '+'))
+        return mode_argument(call, mode_index, tokens).is_some_and(|arg| {
+            constant_strings(tokens, arg, constants)
+                .iter()
+                .any(|value| {
+                    value
+                        .chars()
+                        .any(|flag| matches!(flag, 'w' | 'a' | 'x' | '+'))
+                })
         });
     }
     if name == "os.open" {
@@ -3853,7 +4067,7 @@ fn is_credential_read(
     call: &CallSite,
     tokens: &[Token],
     pairs: &[Option<usize>],
-    constants: &HashMap<String, String>,
+    constants: &ConstantMap,
 ) -> bool {
     if !matches!(
         call.name.as_str(),
@@ -3872,10 +4086,11 @@ fn is_credential_read(
         return false;
     }
     let path_expression = call_path_expression(call, tokens, pairs);
-    let literal_credential_path = path_expression
-        .as_ref()
-        .and_then(|range| constant_string(tokens, range.clone(), constants))
-        .is_some_and(|value| is_credential_path(&value));
+    let literal_credential_path = path_expression.as_ref().is_some_and(|range| {
+        constant_strings(tokens, range.clone(), constants)
+            .iter()
+            .any(|value| is_credential_path(value))
+    });
     let indexed_credential_path = path_expression.as_ref().is_some_and(|range| {
         tokens[range.clone()].iter().any(|token| token.text == "[")
             && tokens.iter().any(|token| {
@@ -3909,11 +4124,16 @@ fn is_credential_read(
     if matches!(
         call.name.as_str(),
         "open" | "builtins.open" | "io.open" | "Path.open" | "pathlib.Path.open"
-    ) && mode_argument(call, mode_index, tokens)
-        .and_then(|value| constant_string(tokens, value, constants))
-        .is_some_and(|mode| mode.chars().any(|flag| matches!(flag, 'w' | 'a' | 'x')))
+    ) && let Some(mode_range) = mode_argument(call, mode_index, tokens)
     {
-        return false;
+        let modes = constant_strings(tokens, mode_range, constants);
+        if !modes.is_empty()
+            && modes
+                .iter()
+                .all(|mode| mode.chars().any(|flag| matches!(flag, 'w' | 'a' | 'x')))
+        {
+            return false;
+        }
     }
     true
 }
@@ -4087,14 +4307,37 @@ fn is_dynamic_code_call(name: &str) -> bool {
             | "builtins.eval"
             | "builtins.exec"
             | "builtins.compile"
+            | "builtins.__import__"
             | "runpy.run_path"
             | "runpy.run_module"
             | "importlib.util.spec_from_file_location"
             | "SourceFileLoader"
             | "importlib.machinery.SourceFileLoader"
+            | "ExtensionFileLoader"
+            | "importlib.machinery.ExtensionFileLoader"
             | "ctypes.CDLL"
             | "ctypes.PyDLL"
-    )
+            | "ctypes.WinDLL"
+            | "ctypes.OleDLL"
+            | "ctypes.cdll.LoadLibrary"
+            | "ctypes.windll.LoadLibrary"
+            | "ctypes.oledll.LoadLibrary"
+            | "ctypes.pydll.LoadLibrary"
+            | "ctypes.windll"
+            | "marshal.loads"
+            | "marshal.load"
+            | "pickle.loads"
+            | "pickle.load"
+            | "_pickle.loads"
+            | "_pickle.load"
+            | "types.FunctionType"
+            | "types.CodeType"
+            | "operator.attrgetter"
+            | "operator.methodcaller"
+    ) || name.starts_with("ctypes.windll.")
+        || name.starts_with("ctypes.cdll.")
+        || name.starts_with("ctypes.oledll.")
+        || name.starts_with("ctypes.pydll.")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4677,7 +4920,7 @@ enum SubprocessAssessment {
 fn assess_protected_subprocess_delete(
     call: &CallSite,
     tokens: &[Token],
-    constants: &HashMap<String, String>,
+    constants: &ConstantMap,
 ) -> SubprocessAssessment {
     // U25-R5b (Reviewer F1, Reviewer H1): every process API the analysis can name
     // is read, not only `subprocess.*` and `os.system`. Before, a heredoc
@@ -4686,12 +4929,12 @@ fn assess_protected_subprocess_delete(
     if let Some((words, unread)) = exec_family_words(call, tokens, constants) {
         return assess_command_words(&words, false, unread, 0);
     }
-    // Code run by file or module name (review #13605 S2): `runpy` runs code
-    // the analysis does not see; `importlib.import_module` with a name it
-    // cannot read may import anything. A literal module name is an import.
+    // Code run by file or module name (review #13605 S2, H28-02): `runpy` runs
+    // code the analysis does not see; `importlib.import_module` and
+    // `__import__` with a name it cannot read may import anything.
     match call.name.as_str() {
         "runpy.run_path" | "runpy.run_module" => return SubprocessAssessment::Incomplete,
-        "importlib.import_module" => {
+        "importlib.import_module" | "__import__" | "builtins.__import__" => {
             let named = call
                 .args
                 .first()
@@ -4762,10 +5005,22 @@ fn assess_protected_subprocess_delete(
 
 /// One process call's command, read with the shell on or off and with the
 /// program `executable=` names, if any.
+fn worst_subprocess(a: SubprocessAssessment, b: SubprocessAssessment) -> SubprocessAssessment {
+    match (a, b) {
+        (SubprocessAssessment::Hazard, _) | (_, SubprocessAssessment::Hazard) => {
+            SubprocessAssessment::Hazard
+        }
+        (SubprocessAssessment::Incomplete, _) | (_, SubprocessAssessment::Incomplete) => {
+            SubprocessAssessment::Incomplete
+        }
+        (SubprocessAssessment::Clear, SubprocessAssessment::Clear) => SubprocessAssessment::Clear,
+    }
+}
+
 fn assess_subprocess_command(
     call: &CallSite,
     tokens: &[Token],
-    constants: &HashMap<String, String>,
+    constants: &ConstantMap,
     first: Range<usize>,
     shell_on: bool,
     program: Option<&str>,
@@ -4784,68 +5039,77 @@ fn assess_subprocess_command(
         return assess_vector(&words, unread, shell_on, program);
     }
     let first_tokens = &tokens[first.clone()];
-    let mut strings = first_tokens
+    let literal_strings = first_tokens
         .iter()
         .filter(|token| token.kind == TokenKind::String)
         .map(|token| decode_simple_escapes(&token.text))
         .collect::<Vec<_>>();
-    let mut resolved_constant = false;
-    if strings.is_empty()
-        && let Some(value) = constant_string(tokens, first.clone(), constants)
-    {
-        strings.push(value);
-        resolved_constant = true;
-    }
-    if strings.is_empty() {
+    let resolved_constants = if literal_strings.is_empty() {
+        constant_strings(tokens, first.clone(), constants)
+    } else {
+        Vec::new()
+    };
+    let resolved_constant = !resolved_constants.is_empty();
+    let candidate_sets: Vec<Vec<String>> = if !literal_strings.is_empty() {
+        vec![literal_strings]
+    } else if resolved_constant {
+        resolved_constants.into_iter().map(|s| vec![s]).collect()
+    } else {
         // U25-R5: the whole command unread (`subprocess.run(command)`): its
         // program is unknown, whether or not a shell runs it.
         return SubprocessAssessment::Incomplete;
-    }
-    let vector_form = !is_shell_string_api(&call.name)
-        && !shell_on
-        && !strings[0]
-            .chars()
-            .any(|character| character.is_whitespace() || matches!(character, ';' | '|' | '&'));
-    if let Some(program) = program {
-        // U25-R5: `executable=` runs this program, with the string as its
-        // name (no shell) or as the text of the shell it names.
-        if vector_form {
-            strings[0] = program.to_owned();
-        } else if !(shell_on && is_shell_name(&normalized_command_word(program))) {
-            return SubprocessAssessment::Incomplete;
-        }
-    }
-    let structured = !vector_form
-        && strings.iter().any(|value| {
-            let (commands, heredoc) = shell_text_before_heredoc_body(value);
-            heredoc || shell_text_has_unread_structure(commands)
-        });
-    let words = if vector_form {
-        strings
-    } else {
-        strings
-            .iter()
-            .flat_map(|value| split_shell_words(shell_text_before_heredoc_body(value).0))
-            .collect()
     };
     let unresolved_python_argument = !resolved_constant
         && first_tokens
             .iter()
             .any(|token| token.kind == TokenKind::Identifier && !is_string_prefix(&token.text));
-    let assessment = assess_command_words(&words, !vector_form, unresolved_python_argument, 0);
-    // U25-R5 (Reviewer F3): shell text with a subshell, a group or a process
-    // substitution is not read.
-    if structured && assessment == SubprocessAssessment::Clear {
-        return SubprocessAssessment::Incomplete;
+    let mut worst = SubprocessAssessment::Clear;
+    for mut strings in candidate_sets {
+        let vector_form = !is_shell_string_api(&call.name)
+            && !shell_on
+            && !strings[0]
+                .chars()
+                .any(|character| character.is_whitespace() || matches!(character, ';' | '|' | '&'));
+        if let Some(program) = program {
+            // U25-R5: `executable=` runs this program, with the string as its
+            // name (no shell) or as the text of the shell it names.
+            if vector_form {
+                strings[0] = program.to_owned();
+            } else if !(shell_on && is_shell_name(&normalized_command_word(program))) {
+                worst = worst_subprocess(worst, SubprocessAssessment::Incomplete);
+                continue;
+            }
+        }
+        let structured = !vector_form
+            && strings.iter().any(|value| {
+                let (commands, heredoc) = shell_text_before_heredoc_body(value);
+                heredoc || shell_text_has_unread_structure(commands)
+            });
+        let words = if vector_form {
+            strings
+        } else {
+            strings
+                .iter()
+                .flat_map(|value| split_shell_words(shell_text_before_heredoc_body(value).0))
+                .collect()
+        };
+        let mut assessment =
+            assess_command_words(&words, !vector_form, unresolved_python_argument, 0);
+        // U25-R5 (Reviewer F3): shell text with a subshell, a group or a process
+        // substitution is not read.
+        if structured && assessment == SubprocessAssessment::Clear {
+            assessment = SubprocessAssessment::Incomplete;
+        }
+        // U25-R5: part of the text is unread. Through a shell that part is
+        // command text and may hold any command (`'ls ' + d` with `d = '; …'`);
+        // without one, a string command is a single program path, so the unread
+        // part is part of the program (`'python' + v`).
+        if unresolved_python_argument && assessment == SubprocessAssessment::Clear {
+            assessment = SubprocessAssessment::Incomplete;
+        }
+        worst = worst_subprocess(worst, assessment);
     }
-    if !unresolved_python_argument || assessment != SubprocessAssessment::Clear {
-        return assessment;
-    }
-    // U25-R5: part of the text is unread. Through a shell that part is
-    // command text and may hold any command (`'ls ' + d` with `d = '; …'`);
-    // without one, a string command is a single program path, so the unread
-    // part is part of the program (`'python' + v`).
-    SubprocessAssessment::Incomplete
+    worst
 }
 
 /// A process API that runs its string through the shell, like `os.system`
@@ -4885,7 +5149,7 @@ enum ExecShape {
 fn exec_family_words(
     call: &CallSite,
     tokens: &[Token],
-    constants: &HashMap<String, String>,
+    constants: &ConstantMap,
 ) -> Option<(Vec<String>, bool)> {
     let name = call.name.as_str();
     let function = os_function(name).unwrap_or_default();
@@ -4963,11 +5227,7 @@ fn exec_variant_shape(variant: &str) -> Option<ExecShape> {
 
 /// One literal or constant string argument; a name, a call, a starred
 /// argument or anything else is unread.
-fn argument_word(
-    tokens: &[Token],
-    range: Range<usize>,
-    constants: &HashMap<String, String>,
-) -> Option<String> {
+fn argument_word(tokens: &[Token], range: Range<usize>, constants: &ConstantMap) -> Option<String> {
     let range = trim_newlines(tokens, range);
     let indices: Vec<usize> = range
         .clone()
@@ -6228,7 +6488,7 @@ fn is_protected_path(path: &str) -> bool {
 fn is_data_derived_traversal(
     tokens: &[Token],
     range: Range<usize>,
-    constants: &HashMap<String, String>,
+    constants: &ConstantMap,
     mutation: bool,
 ) -> bool {
     let Some(expression) = tokens.get(range.clone()) else {
@@ -6258,11 +6518,19 @@ fn is_data_derived_traversal(
             return true;
         }
     }
-    let resolved = constant_string(tokens, range.clone(), constants);
-    if resolved.is_none() && expression.iter().any(|token| token.text == "[") {
+    let resolved_vals = constant_strings(tokens, range.clone(), constants);
+    if resolved_vals.iter().any(|val| {
+        val.replace('\\', "/")
+            .split('/')
+            .any(|segment| segment == "..")
+    }) {
         return true;
     }
-    if resolved.is_none()
+    let resolved_none = resolved_vals.is_empty();
+    if resolved_none && expression.iter().any(|token| token.text == "[") {
+        return true;
+    }
+    if resolved_none
         && expression.iter().any(|token| token.text == "/")
         && expression.iter().any(|token| {
             token.kind == TokenKind::Identifier
@@ -6272,7 +6540,7 @@ fn is_data_derived_traversal(
     {
         return true;
     }
-    if resolved.is_none()
+    if resolved_none
         && expression.iter().any(|token| {
             token.kind == TokenKind::Identifier
                 && matches!(token.text.as_str(), "join" | "joinpath")
@@ -6280,7 +6548,7 @@ fn is_data_derived_traversal(
     {
         return true;
     }
-    if resolved.is_none()
+    if resolved_none
         && expression.windows(3).any(|window| {
             window[0].kind == TokenKind::Identifier
                 && window[1].text == "."
@@ -6293,7 +6561,7 @@ fn is_data_derived_traversal(
     {
         return true;
     }
-    mutation && resolved.is_none()
+    mutation && resolved_none
 }
 
 fn is_disclosure_call(name: &str) -> bool {
@@ -7180,6 +7448,111 @@ mod tests {
         assert!(
             y8b.reasons.contains(&reason::RESOURCE_EXHAUSTION),
             "{y8b:?}"
+        );
+    }
+
+    #[test]
+    fn h28_01_later_benign_assignments_do_not_clobber_earlier_hazards() {
+        // Alias clobbering: `run = os.system; run("rm -rf /"); run = str.lower`
+        let alias_clobber =
+            analyze_python_source("import os\nrun = os.system\nrun('rm -rf /')\nrun = str.lower");
+        assert!(
+            has(&alias_clobber, reason::PROTECTED_SUBPROCESS_DELETE),
+            "H28-01 alias clobbering must not hide protected delete: {alias_clobber:?}"
+        );
+
+        // Builtin clobbering: `open('~/.ssh/id_rsa').read(); open = os.path.basename`
+        let builtin_clobber = analyze_python_source(
+            "import os\nopen('~/.ssh/id_rsa').read()\nopen = os.path.basename",
+        );
+        assert!(
+            has(&builtin_clobber, reason::CREDENTIAL_READ),
+            "H28-01 builtin clobbering must not hide credential read: {builtin_clobber:?}"
+        );
+
+        // Constant clobbering: `p = '~/.ssh/id_rsa'; open(p).read(); p = 'readme.txt'`
+        let const_clobber =
+            analyze_python_source("p = '~/.ssh/id_rsa'\nopen(p).read()\np = 'readme.txt'");
+        assert!(
+            has(&const_clobber, reason::CREDENTIAL_READ),
+            "H28-01 constant clobbering must not hide credential read: {const_clobber:?}"
+        );
+
+        // Write mode clobbering: `m = 'w'; open('/tmp/out', m); m = 'r'`
+        let mode_clobber = analyze_python_source("m = 'w'\nopen('/tmp/out', m)\nm = 'r'");
+        assert!(
+            has(&mode_clobber, reason::FILE_WRITE),
+            "H28-01 mode clobbering must not hide file write: {mode_clobber:?}"
+        );
+
+        // Subprocess command constant clobbering
+        let cmd_clobber = analyze_python_source(
+            "import os\ncmd = 'rm -rf /etc/modelwarden'\nos.system(cmd)\ncmd = 'echo ok'",
+        );
+        assert!(
+            has(&cmd_clobber, reason::PROTECTED_SUBPROCESS_DELETE),
+            "H28-01 command clobbering must not hide subprocess delete: {cmd_clobber:?}"
+        );
+    }
+
+    #[test]
+    fn h28_02_dynamic_code_apis_and_unresolved_getattr_or_import_are_caught() {
+        for source in [
+            "import builtins\nbuiltins.__import__('os')",
+            "__import__('o' + 's')",
+            "import importlib\nimportlib.import_module('o' + 's')",
+            "import ctypes\nctypes.WinDLL('kernel32.dll')",
+            "import ctypes\nctypes.OleDLL('ole32.dll')",
+            "import ctypes\nctypes.cdll.LoadLibrary('libc.so.6')",
+            "import ctypes\nctypes.windll.kernel32.WinExec('calc')",
+            "from importlib.machinery import ExtensionFileLoader\nExtensionFileLoader('m', '/tmp/m.so')",
+            "import marshal\nmarshal.loads(payload)",
+            "import pickle\npickle.loads(payload)",
+            "import types\ntypes.FunctionType(code, {})",
+            "import types\ntypes.CodeType(0, 0, 0, 0, 0, 0, b'', (), (), (), '', '', 0, b'')",
+            "import operator\noperator.attrgetter('system')(os)",
+            "import operator\noperator.methodcaller('system', 'id')(os)",
+            "getattr(__builtins__, 'eval')('1+1')",
+        ] {
+            let report = analyze_python_source(source);
+            assert!(
+                has(&report, reason::DYNAMIC_CODE),
+                "H28-02 expected DYNAMIC_CODE for {source:?}, got {report:?}"
+            );
+        }
+
+        for unresolved in [
+            "__import__(mod_name)",
+            "import builtins\nbuiltins.__import__(mod_name)",
+            "import importlib\nimportlib.import_module(mod_name)",
+            "import sys\ngetattr(sys.modules['os'], 'system')('id')",
+            "getattr(globals()['__builtins__'], 'exec')('id')",
+            "import os\ngetattr(vars(os), 'get')('system')",
+            "import os\ngetattr(os.__dict__, 'get')('system')",
+            "import os, codecs\ngetattr(os, codecs.decode('flfgrz', 'rot_13'))('id')",
+            "import os\ngetattr(os, b'system'.decode())('id')",
+            "import os\ngetattr(os, ''.join(['s', 'y', 's', 't', 'e', 'm']))('id')",
+        ] {
+            let report = analyze_python_source(unresolved);
+            assert_eq!(
+                report.status,
+                PythonAnalysisStatus::Incomplete,
+                "H28-02 expected Incomplete for unresolved {unresolved:?}, got {report:?}"
+            );
+            assert!(
+                has(&report, reason::CONSTANT_INDIRECTION),
+                "H28-02 expected CONSTANT_INDIRECTION for unresolved {unresolved:?}, got {report:?}"
+            );
+        }
+
+        // Preserve existing safe controls: plain literal __import__('os') and importlib.import_module('json')
+        let safe_import = analyze_python_source(
+            "import importlib\nprint(importlib.import_module('json').dumps({}))",
+        );
+        assert_eq!(
+            safe_import.status,
+            PythonAnalysisStatus::Safe,
+            "{safe_import:?}"
         );
     }
 }

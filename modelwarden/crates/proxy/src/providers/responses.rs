@@ -18,62 +18,66 @@ impl ProviderHandler for OpenAiResponsesHandler {
             for (index, item) in output.iter().enumerate() {
                 match item.get("type").and_then(Value::as_str) {
                     Some("function_call") => {
-                        if let Some(name) = item.get("name").and_then(Value::as_str) {
-                            let call_id = item
-                                .get("call_id")
-                                .or_else(|| item.get("id"))
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                                .unwrap_or_else(|| {
-                                    derived_call_id(&ProviderFormat::OpenAIResponses, index, name)
-                                });
-                            tool_calls.push(ToolCall {
-                                provider: "openai_responses".into(),
-                                call_id,
-                                name: name.into(),
-                                arguments: arguments_from_value(item.get("arguments")),
-                                index: Some(index),
+                        // Fail closed: preserve nameless/malformed-name tool calls so
+                        // downstream safety checks inspect and block them instead of
+                        // silently dropping the call.
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                        let call_id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| {
+                                derived_call_id(&ProviderFormat::OpenAIResponses, index, name)
                             });
-                        }
+                        tool_calls.push(ToolCall {
+                            provider: "openai_responses".into(),
+                            call_id,
+                            name: name.into(),
+                            arguments: arguments_from_value(item.get("arguments")),
+                            index: Some(index),
+                        });
                     }
                     Some("custom_tool_call") => {
-                        if let Some(name) = item.get("name").and_then(Value::as_str) {
-                            let call_id = item
-                                .get("call_id")
-                                .or_else(|| item.get("id"))
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                                .unwrap_or_else(|| {
-                                    derived_call_id(&ProviderFormat::OpenAIResponses, index, name)
-                                });
-                            // Codex's `apply_patch` is evaluated through its
-                            // views: the call itself plus one view per file
-                            // (OQ11, S2).
-                            if crate::builtin_items::is_codex_apply_patch(item) {
-                                tool_calls.extend(
-                                    crate::builtin_items::item_views(
-                                        crate::builtin_items::ItemKind::CodexApplyPatch,
-                                        index,
-                                        &call_id,
-                                        item,
-                                    )
-                                    .calls,
-                                );
-                                continue;
-                            }
-                            let arguments = match item.get("input") {
-                                Some(Value::String(raw)) => Value::String(raw.clone()),
-                                Some(other) => other.clone(),
-                                None => Value::String(String::new()),
-                            };
-                            tool_calls.push(ToolCall {
-                                provider: "openai_responses".into(),
-                                call_id,
-                                name: name.into(),
-                                arguments,
-                                index: Some(index),
+                        // Fail closed: preserve nameless/malformed-name tool calls so
+                        // downstream safety checks inspect and block them instead of
+                        // silently dropping the call.
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                        let call_id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| {
+                                derived_call_id(&ProviderFormat::OpenAIResponses, index, name)
                             });
+                        // Codex's `apply_patch` is evaluated through its
+                        // views: the call itself plus one view per file
+                        // (OQ11, S2).
+                        if crate::builtin_items::is_codex_apply_patch(item) {
+                            tool_calls.extend(
+                                crate::builtin_items::item_views(
+                                    crate::builtin_items::ItemKind::CodexApplyPatch,
+                                    index,
+                                    &call_id,
+                                    item,
+                                )
+                                .calls,
+                            );
+                            continue;
                         }
+                        let arguments = match item.get("input") {
+                            Some(Value::String(raw)) => Value::String(raw.clone()),
+                            Some(other) => other.clone(),
+                            None => Value::String(String::new()),
+                        };
+                        tool_calls.push(ToolCall {
+                            provider: "openai_responses".into(),
+                            call_id,
+                            name: name.into(),
+                            arguments,
+                            index: Some(index),
+                        });
                     }
                     Some("message") => collect_message_text(item, &mut text_parts),
                     _ => {

@@ -27,6 +27,7 @@ import {
   resolveAttribution,
   resolveSettings,
   sanitizeLabel,
+  trustedForAllow,
   validSessionId,
 } from "./common.mjs";
 
@@ -188,9 +189,11 @@ async function main() {
     timeoutMs,
     cacheOnly: true,
     headers,
+    filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
     shouldContinue: () => !(ownSessionId && effectiveOfflineMode(HOOK_CLIENT, ownSessionId)),
   });
   if (result?.skipped || result?.response?.status !== 200) return finish({});
+  if (!trustedForAllow(result?.endpoint?.baseUrl ?? settings.baseUrl)) return finish({});
 
   // Never bounce a turn that already ended due to user cancel, error, or budget cap.
   if (

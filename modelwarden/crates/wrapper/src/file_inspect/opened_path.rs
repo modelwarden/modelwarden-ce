@@ -74,6 +74,14 @@ pub(crate) fn open(canonical: &Path, directory: bool) -> io::Result<File> {
                     io::ErrorKind::InvalidInput,
                     "opened path is not a regular file",
                 ));
+            } else {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "opened path must have a single link (multiple hard links refused)",
+                    ));
+                }
             }
             return Ok(file);
         }
@@ -151,8 +159,32 @@ pub(crate) fn directory_names(
 }
 
 #[cfg(windows)]
+pub(crate) fn windows_file_link_count(file: &File) -> io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is an open handle kept live across the call and `info`
+    // is a properly aligned mutable `BY_HANDLE_FILE_INFORMATION`.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks)
+}
+
+#[cfg(windows)]
 pub(crate) fn open(canonical: &Path, directory: bool) -> io::Result<File> {
-    windows::open(canonical, directory)
+    let file = windows::open(canonical, directory)?;
+    if !directory && !matches!(windows_file_link_count(&file), Ok(1)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened path must have a single link (multiple hard links refused)",
+        ));
+    }
+    Ok(file)
 }
 
 #[cfg(windows)]
@@ -246,5 +278,25 @@ mod tests {
         std::fs::write(top.join("plain.txt"), "plain\n").unwrap();
         assert!(super::open(&top.join("plain.txt"), false).is_ok());
         assert!(super::open(&top, true).is_ok());
+    }
+
+    #[test]
+    fn h94_01_hardlinked_regular_files_are_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let top = directory.path().canonicalize().unwrap();
+        let solo = top.join("solo.txt");
+        std::fs::write(&solo, "solo\n").unwrap();
+        assert!(super::open(&solo, false).is_ok());
+        assert!(super::open(&top, true).is_ok());
+
+        let original = top.join("orig.txt");
+        let alias = top.join("alias.txt");
+        std::fs::write(&original, "secret\n").unwrap();
+        std::fs::hard_link(&original, &alias).unwrap();
+
+        let err_orig = super::open(&original, false).unwrap_err();
+        assert_eq!(err_orig.kind(), std::io::ErrorKind::InvalidInput);
+        let err_alias = super::open(&alias, false).unwrap_err();
+        assert_eq!(err_alias.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

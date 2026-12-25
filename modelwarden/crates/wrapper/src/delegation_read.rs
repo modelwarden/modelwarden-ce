@@ -26,6 +26,17 @@ pub fn delegation_read_allowed(
     ) {
         return false;
     }
+    let fold = mw_core::mount_casefold::deny_fold_for_local_path(checked.path());
+    if mw_core::credential_paths::holds_store_dir_with(checked.path(), fold)
+        || checked
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| mw_core::credential_paths::sensitive_name_with(name, fold))
+            .is_some()
+    {
+        return false;
+    }
     let mut blocked = crate::default_blocked_prefixes();
     blocked.extend(config.judge.read_lists_for(client).text_blocked());
     blocked.extend_from_slice(admin.blocked());
@@ -59,6 +70,25 @@ mod tests {
         )));
         config.judge.read_lists.host_mut().blocked_prefixes.clear();
         config.wrapper_runtime.mode = WrapperMode::Remote;
+        assert!(!scope.with_checked_read(|checked| delegation_read_allowed(
+            checked,
+            &config,
+            ClientOs::host()
+        )));
+    }
+
+    #[test]
+    fn delegation_read_rejects_sensitive_names_and_store_dirs() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let pem = root.join("client.pem");
+        std::fs::write(&pem, "fake").unwrap();
+        let scope = mw_core::judge_delegation::scope::Scope {
+            working_directory: root.to_str().unwrap().into(),
+            tool: "Read".into(),
+            arguments: serde_json::json!({"file_path": "client.pem"}),
+        };
+        let config = ModelWardenConfig::default_valid();
         assert!(!scope.with_checked_read(|checked| delegation_read_allowed(
             checked,
             &config,

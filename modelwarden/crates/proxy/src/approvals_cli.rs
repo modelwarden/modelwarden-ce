@@ -31,7 +31,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::operator_auth::{AuthVia, OPERATOR_AUTOMATION_TOKEN_ENV, PasswordCheck};
+pub use crate::operator_auth::OPERATOR_AUTOMATION_TOKEN_ENV;
+use crate::operator_auth::{AuthVia, MIN_OPERATOR_AUTOMATION_TOKEN_BYTES, PasswordCheck};
 use axum::http::{HeaderMap, HeaderValue, header};
 use mw_core::{
     approvals::{DecideOutcome, DecisionSource, HoldClass, OperatorDecision, TokenStatus},
@@ -91,6 +92,12 @@ pub enum CliRequest {
         version: u8,
         context: String,
     },
+    VerifyOperator {
+        version: u8,
+        context: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth: Option<CliAuth>,
+    },
     List {
         version: u8,
         context: String,
@@ -115,6 +122,9 @@ impl CliRequest {
     fn valid_context(&self, expected_id: &str) -> bool {
         let (version, context) = match self {
             Self::AuthInfo { version, context }
+            | Self::VerifyOperator {
+                version, context, ..
+            }
             | Self::List {
                 version, context, ..
             }
@@ -128,6 +138,7 @@ impl CliRequest {
     fn set_context(&mut self, id: String) {
         match self {
             Self::AuthInfo { context, .. }
+            | Self::VerifyOperator { context, .. }
             | Self::List { context, .. }
             | Self::Decide { context, .. } => {
                 *context = id;
@@ -165,6 +176,9 @@ pub enum CliResponse {
         protected: bool,
         read_only_fallback: bool,
         disabled: bool,
+    },
+    OperatorVerified {
+        decision_source: String,
     },
     Pending {
         items: Vec<CliPendingApproval>,
@@ -349,11 +363,14 @@ async fn verify_cli_caller(
             }
         }
         None => {
-            if !is_enabled && !is_read_only {
-                return Ok(VerifiedCliCaller::Operator(DecisionSource::LegacySession));
-            }
-            if !require_operator_mutation && is_read_only {
+            if !require_operator_mutation && (!is_enabled || is_read_only) {
                 return Ok(VerifiedCliCaller::ReadOnlyList);
+            }
+            if !is_enabled && !is_read_only {
+                return Err(cli_error(
+                    "operator_auth_required",
+                    "operator authentication is disabled or uninitialized; configure an operator password or `MW_OPERATOR_AUTOMATION_TOKEN` (>= 32 bytes) before approving or denying",
+                ));
             }
             if !is_enabled && is_read_only {
                 return Err(cli_error(
@@ -462,6 +479,18 @@ pub async fn handle_cli_request(
                 protected: auth.is_protected(),
                 read_only_fallback: is_read_only,
                 disabled: !is_enabled && !is_read_only,
+            }
+        }
+        CliRequest::VerifyOperator { auth, .. } => {
+            match verify_cli_caller(state, limiter, auth, true).await {
+                Ok(VerifiedCliCaller::Operator(source)) => CliResponse::OperatorVerified {
+                    decision_source: decision_source_label(source).to_string(),
+                },
+                Ok(VerifiedCliCaller::ReadOnlyList) => cli_error(
+                    "operator_auth_required",
+                    "read-only authentication cannot perform operator CLI mutations",
+                ),
+                Err(err) => err,
             }
         }
         CliRequest::List { auth, .. } => {
@@ -650,27 +679,271 @@ pub(crate) fn attach(router: axum::Router, state: AppState) -> axum::Router {
     }
 }
 
+async fn send_cli_request_raw(
+    config_path: &Path,
+    request: CliRequest,
+) -> Result<CliResponse, std::io::Error> {
+    #[cfg(unix)]
+    {
+        unix::exchange(config_path, request).await
+    }
+    #[cfg(windows)]
+    {
+        windows::exchange(config_path, request).await
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (config_path, request);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "local approvals CLI IPC is not supported on this platform",
+        ))
+    }
+}
+
 /// Send one [`CliRequest`] to the running local proxy for `config_path`.
 pub async fn send_cli_request(
     config_path: &Path,
     request: CliRequest,
 ) -> Result<CliResponse, String> {
-    #[cfg(unix)]
-    {
-        unix::exchange(config_path, request)
-            .await
-            .map_err(|err| format_ipc_error(config_path, &err))
+    send_cli_request_raw(config_path, request)
+        .await
+        .map_err(|err| format_ipc_error(config_path, &err))
+}
+
+/// Reject symlink configuration paths before reading or mutating operator-owned
+/// CLI state such as MCP tool pins (H41-18).
+pub fn reject_symlink_config_path(config_path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(config_path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing symlink config path: {}",
+            config_path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "failed to inspect config path {}: {err}",
+            config_path.display()
+        )),
     }
-    #[cfg(windows)]
-    {
-        windows::exchange(config_path, request)
-            .await
-            .map_err(|err| format_ipc_error(config_path, &err))
+}
+
+fn load_offline_operator_auth(
+    config_path: &Path,
+    config: &mw_core::config::ModelWardenConfig,
+) -> Result<crate::operator_auth::OperatorAuthState, String> {
+    let client_key =
+        mw_core::client_credentials::PreparedClientKey::prepare_sync(config).map_err(|_| {
+            "failed to load client key credential for operator auth verification".to_string()
+        })?;
+    let hmac_key = [0u8; 32];
+    if let Some(paths) = mw_core::dashboard_auth_store::StorePaths::for_config(config_path) {
+        let stored = mw_core::dashboard_auth_store::load(&paths);
+        match stored {
+            mw_core::dashboard_auth_store::StoredAuth::Protected(_) => {
+                let (state, result) = crate::operator_auth::OperatorAuthState::from_store(
+                    paths,
+                    stored,
+                    config,
+                    hmac_key,
+                    &client_key,
+                );
+                result.map_err(|_| {
+                    "operator authentication store is locked or unreadable; repair operator auth before mutating MCP pins".to_string()
+                })?;
+                return Ok(state);
+            }
+            mw_core::dashboard_auth_store::StoredAuth::Locked(reason) => {
+                return Err(format!(
+                    "operator authentication store is locked ({}); repair operator auth before mutating MCP pins",
+                    reason.code()
+                ));
+            }
+            mw_core::dashboard_auth_store::StoredAuth::Absent => {}
+        }
     }
-    #[cfg(not(any(unix, windows)))]
+    let state = crate::operator_auth::OperatorAuthState::from_config_with_client_key(
+        config,
+        hmac_key,
+        &client_key,
+    )
+    .map_err(|_| {
+        "operator authentication is locked or invalid; repair operator auth before mutating MCP pins".to_string()
+    })?;
+    Ok(state)
+}
+
+fn is_ipc_proxy_offline(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+async fn verify_operator_cli_auth_offline(
+    config_path: &Path,
+    config: &mw_core::config::ModelWardenConfig,
+    presented_password: Option<String>,
+    is_tty: bool,
+) -> Result<(), String> {
+    reject_symlink_config_path(config_path)?;
+    let auth_state = load_offline_operator_auth(config_path, config)?;
+
+    if !auth_state.is_enabled() || auth_state.is_read_only_mode() {
+        return Err(format!(
+            "operator authentication required: operator authentication is uninitialized or read-only; configure an operator password or run a proxy with `{OPERATOR_AUTOMATION_TOKEN_ENV}` (>= {MIN_OPERATOR_AUTOMATION_TOKEN_BYTES} bytes) before mutating MCP pins"
+        ));
+    }
+
+    if let Some(password) = presented_password {
+        return match auth_state.check_current_password(password).await {
+            PasswordCheck::Verified => Ok(()),
+            PasswordCheck::Wrong => Err("invalid operator password".to_string()),
+            PasswordCheck::Busy => {
+                Err("password verification is temporarily busy; retry shortly".to_string())
+            }
+        };
+    }
+
+    if !is_tty {
+        return Err(format!(
+            "operator password required in non-interactive mode; start the proxy with {OPERATOR_AUTOMATION_TOKEN_ENV} or pass the operator password via --operator-token-stdin"
+        ));
+    }
+
+    let password = tokio::task::spawn_blocking(|| {
+        dialoguer::Password::new()
+            .with_prompt("ModelWarden operator password")
+            .interact()
+            .map_err(|err| format!("failed to read password: {err}"))
+    })
+    .await
+    .map_err(|err| format!("password prompt aborted: {err}"))??;
+
+    match auth_state.check_current_password(password).await {
+        PasswordCheck::Verified => Ok(()),
+        PasswordCheck::Wrong => Err("invalid operator password".to_string()),
+        PasswordCheck::Busy => {
+            Err("password verification is temporarily busy; retry shortly".to_string())
+        }
+    }
+}
+
+/// Authenticate a local operator CLI mutation (such as `mw-proxy mcp pins approve|reset`)
+/// against either the running proxy's approvals IPC or the local operator credential
+/// store/config when the proxy is offline (H41-14, H41-18, H111-01). Fails closed on
+/// symlinks, uninitialized auth, offline `MW_OPERATOR_AUTOMATION_TOKEN` self-auth,
+/// non-TTY password prompts, or invalid/agent credentials.
+pub async fn require_operator_cli_auth(
+    config_path: &Path,
+    config: &mw_core::config::ModelWardenConfig,
+    operator_token_stdin: bool,
+) -> Result<(), String> {
+    reject_symlink_config_path(config_path)?;
+    let env_token = resolve_env_operator_token();
+    let presented_token = if operator_token_stdin {
+        Some(read_operator_token_from_stdin()?)
+    } else {
+        env_token
+    };
+
+    if let Some(token) = presented_token {
+        match send_cli_request_raw(
+            config_path,
+            CliRequest::VerifyOperator {
+                version: 1,
+                context: String::new(),
+                auth: Some(CliAuth::OperatorToken {
+                    token: token.clone(),
+                }),
+            },
+        )
+        .await
+        {
+            Ok(CliResponse::OperatorVerified { .. }) => return Ok(()),
+            Ok(CliResponse::Error { message, .. }) => return Err(message),
+            Ok(_) => {
+                return Err("unexpected operator verification reply from running proxy".to_string());
+            }
+            Err(err) if is_ipc_proxy_offline(&err) => {
+                // H111-01: Never self-authenticate caller-supplied env
+                // MW_OPERATOR_AUTOMATION_TOKEN when the proxy is offline.
+                // Stdin input may verify against an initialized local operator
+                // password hash; env tokens strictly require a running proxy.
+                if operator_token_stdin {
+                    return verify_operator_cli_auth_offline(
+                        config_path,
+                        config,
+                        Some(token),
+                        false,
+                    )
+                    .await;
+                }
+                return Err(format!(
+                    "operator authentication failed: proxy is offline; {OPERATOR_AUTOMATION_TOKEN_ENV} requires a running ModelWarden proxy — start the proxy or authenticate with an initialized operator password via interactive TTY or --operator-token-stdin"
+                ));
+            }
+            Err(err) => return Err(format_ipc_error(config_path, &err)),
+        }
+    }
+
+    match send_cli_request_raw(
+        config_path,
+        CliRequest::AuthInfo {
+            version: 1,
+            context: String::new(),
+        },
+    )
+    .await
     {
-        let _ = (config_path, request);
-        Err("local approvals CLI IPC is not supported on this platform".to_string())
+        Ok(CliResponse::AuthInfo {
+            password_required, ..
+        }) => {
+            if !password_required {
+                return Err(format!(
+                    "operator authentication required: operator authentication is uninitialized or read-only; configure an operator password or `{OPERATOR_AUTOMATION_TOKEN_ENV}` (>= {MIN_OPERATOR_AUTOMATION_TOKEN_BYTES} bytes) before mutating MCP pins"
+                ));
+            }
+            if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                return Err(format!(
+                    "operator password required in non-interactive mode; set {OPERATOR_AUTOMATION_TOKEN_ENV} or pass --operator-token-stdin"
+                ));
+            }
+            let password = tokio::task::spawn_blocking(|| {
+                dialoguer::Password::new()
+                    .with_prompt("ModelWarden operator password")
+                    .interact()
+                    .map_err(|err| format!("failed to read password: {err}"))
+            })
+            .await
+            .map_err(|err| format!("password prompt aborted: {err}"))??;
+            match send_cli_request(
+                config_path,
+                CliRequest::VerifyOperator {
+                    version: 1,
+                    context: String::new(),
+                    auth: Some(CliAuth::Password { password }),
+                },
+            )
+            .await?
+            {
+                CliResponse::OperatorVerified { .. } => Ok(()),
+                CliResponse::Error { message, .. } => Err(message),
+                _ => Err("unexpected operator verification reply from running proxy".to_string()),
+            }
+        }
+        Ok(CliResponse::Error { message, .. }) => Err(message),
+        Ok(_) => Err("unexpected auth probe reply from running proxy".to_string()),
+        Err(err) if is_ipc_proxy_offline(&err) => {
+            verify_operator_cli_auth_offline(
+                config_path,
+                config,
+                None,
+                std::io::IsTerminal::is_terminal(&std::io::stdin()),
+            )
+            .await
+        }
+        Err(err) => Err(format_ipc_error(config_path, &err)),
     }
 }
 
@@ -874,7 +1147,9 @@ pub async fn run_cli_command(
             Ok(())
         }
         CliResponse::Error { message, .. } => Err(message),
-        CliResponse::AuthInfo { .. } => Err("unexpected auth reply".to_string()),
+        CliResponse::AuthInfo { .. } | CliResponse::OperatorVerified { .. } => {
+            Err("unexpected auth reply".to_string())
+        }
     }
 }
 
@@ -1784,5 +2059,181 @@ mod tests {
         assert!(non_shell_item.command_breakdown.is_none());
         let non_shell_json = serde_json::to_string(&non_shell_item).unwrap();
         assert!(!non_shell_json.contains("command_breakdown"));
+    }
+
+    #[tokio::test]
+    async fn h41_17_disabled_and_uninitialized_auth_reject_cli_decide_while_preserving_list() {
+        let mut config = mw_core::config::ModelWardenConfig::default_valid();
+        config.enabled = true;
+        config.approvals.mode = ApprovalsMode::Hold;
+        config.api_key.clear();
+        config.dashboard.password.clear();
+        config.audit.persist_enabled = false;
+        config.session_replay.persist_enabled = false;
+        let built = crate::server::build_router_with_options(
+            std::sync::Arc::new(tokio::sync::RwLock::new(config)),
+            None,
+            std::sync::Arc::new(InMemoryAuditStore::new(256)),
+            None,
+        );
+        let mut disabled_state = built.state.clone();
+        disabled_state.authentication =
+            crate::operator_auth::OperatorAuthState::new_legacy(None, [11; 32]);
+
+        let reg = disabled_state.approvals_registry.register(RegisterRequest {
+            session_id: "sess-h41-17".into(),
+            trace_id: None,
+            tool_name: "Bash".into(),
+            call_id: "call-h41-17".into(),
+            args_redacted: json!({"command": "echo hi"}),
+            judge_reasoning: "check".into(),
+            ttl_secs: 60,
+            expiry_action: ExpiryAction::Deny,
+            want_hold: true,
+            max_concurrent_holds: 2,
+            call_digest: [9; 32],
+        });
+        let limiter = CliPasswordLimiter::default();
+
+        // Read-only List remains allowed when operator auth is disabled/uninitialized.
+        let list_resp = handle_cli_request(
+            &disabled_state,
+            &limiter,
+            CliRequest::List {
+                version: 1,
+                context: String::new(),
+                auth: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                list_resp,
+                CliResponse::Pending {
+                    read_only: true,
+                    ..
+                }
+            ),
+            "expected read-only Pending list, got {list_resp:?}"
+        );
+
+        // Unauthenticated Decide MUST fail closed (never grant Operator(LegacySession)).
+        for state in [&built.state, &disabled_state] {
+            let decide_resp = handle_cli_request(
+                state,
+                &limiter,
+                CliRequest::Decide {
+                    version: 1,
+                    context: String::new(),
+                    target: reg.token.clone(),
+                    decision: CliDecision::Approve,
+                    reason: None,
+                    once: true,
+                    auth: None,
+                },
+            )
+            .await;
+            assert!(
+                matches!(
+                    decide_resp,
+                    CliResponse::Error { ref code, .. } if code == "operator_auth_required"
+                ),
+                "H41-17/H72-02: Decide with auth=None must fail closed, got {decide_resp:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn h41_14_require_operator_cli_auth_blocks_unauth_agent_env_symlink_and_wrong_token() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+        cfg.api_key = "client-api-key-that-must-not-work-0123456789".into();
+        cfg.dashboard.password.clear();
+        std::fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        // 1. Unauthenticated offline call with uninitialized password fails closed.
+        let err = verify_operator_cli_auth_offline(&config_path, &cfg, None, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("operator authentication required")
+                && err.contains(OPERATOR_AUTOMATION_TOKEN_ENV),
+            "expected actionable auth error, got: {err}"
+        );
+
+        // 2. Arbitrary credential against uninitialized config still fails closed (H111-01).
+        let uninit_pw_err = verify_operator_cli_auth_offline(
+            &config_path,
+            &cfg,
+            Some("op-automation-token-32-plus-bytes-h4114-valid-9999".into()),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            uninit_pw_err.contains("uninitialized"),
+            "offline credential against uninitialized config must fail closed: {uninit_pw_err}"
+        );
+
+        // 3. Configured operator password: non-TTY without password fails, wrong password
+        //    and client API key fail, correct password succeeds.
+        let mut pw_cfg = cfg.clone();
+        pw_cfg.dashboard.password = "OwnerStrongPassword!2026".into();
+        let non_tty_err = verify_operator_cli_auth_offline(&config_path, &pw_cfg, None, false)
+            .await
+            .unwrap_err();
+        assert!(non_tty_err.contains("non-interactive"), "{non_tty_err}");
+
+        let wrong_pw_err = verify_operator_cli_auth_offline(
+            &config_path,
+            &pw_cfg,
+            Some("wrong-password".into()),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            wrong_pw_err.contains("invalid operator password"),
+            "{wrong_pw_err}"
+        );
+
+        let api_key_err = verify_operator_cli_auth_offline(
+            &config_path,
+            &pw_cfg,
+            Some(pw_cfg.api_key.clone()),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            api_key_err.contains("invalid operator password"),
+            "client api_key must be rejected: {api_key_err}"
+        );
+
+        verify_operator_cli_auth_offline(
+            &config_path,
+            &pw_cfg,
+            Some("OwnerStrongPassword!2026".into()),
+            false,
+        )
+        .await
+        .expect("valid operator password must succeed");
+
+        // 4. Symlink config path is rejected immediately (H41-18).
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("symlink-config.json");
+            std::os::unix::fs::symlink(&config_path, &link_path).unwrap();
+            let sym_err = verify_operator_cli_auth_offline(
+                &link_path,
+                &pw_cfg,
+                Some("OwnerStrongPassword!2026".into()),
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(sym_err.contains("symlink"), "{sym_err}");
+        }
     }
 }

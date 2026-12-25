@@ -370,37 +370,386 @@ fn split_shell_words(text: &str) -> Vec<String> {
     words
 }
 
-fn powershell_or_cmd_credential_delete(text: &str) -> bool {
-    let mut active_cwd: Option<String> = None;
-    for stmt in text.split([';', '\n', '|']) {
-        let words = split_shell_words(stmt);
-        let Some(first) = words.first() else {
-            continue;
-        };
-        let cmd = first
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(first)
-            .to_ascii_lowercase();
-        let cmd = cmd.strip_suffix(".exe").unwrap_or(&cmd);
+const MAX_WINDOWS_DELETE_UNWRAP_DEPTH: usize = 4;
+
+fn split_windows_statements(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        match quote {
+            Some('\'') => {
+                cur.push(ch);
+                if ch == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        cur.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                cur.push(ch);
+                if ch == '`' && i + 1 < chars.len() {
+                    cur.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                    cur.push(ch);
+                } else if (ch == '`' || ch == '^') && i + 1 < chars.len() {
+                    cur.push(ch);
+                    cur.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                } else if matches!(ch, ';' | '\n' | '\r' | '|' | '&' | '(' | ')' | '{' | '}') {
+                    if !cur.trim().is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                    if matches!(ch, '|' | '&') && chars.get(i + 1) == Some(&ch) {
+                        i += 2;
+                        continue;
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn tokenize_windows_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        cur.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '`' && i + 1 < chars.len() {
+                    cur.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                } else if (ch == '`' || ch == '^') && i + 1 < chars.len() {
+                    cur.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                } else if ch.is_whitespace() {
+                    if !cur.is_empty() {
+                        words.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+        i += 1;
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn normalize_windows_delete_command(word: &str) -> (String, Option<&str>) {
+    let has_backslash = word.contains('\\');
+    let base = if has_backslash {
+        let after_bs = word.rsplit('\\').next().unwrap_or(word);
+        if let Some((head, _)) = after_bs.split_once('/') {
+            let head_lower = head.to_ascii_lowercase();
+            let head_stripped = head_lower.strip_suffix(".exe").unwrap_or(&head_lower);
+            if matches!(
+                head_stripped,
+                "del" | "erase" | "rd" | "rmdir" | "ren" | "rename" | "move" | "cmd"
+            ) {
+                return (head_stripped.to_string(), Some(&after_bs[head.len()..]));
+            }
+        }
+        after_bs
+    } else if word.starts_with('/') || word.starts_with("./") || word.starts_with("../") {
+        word.rsplit('/').next().unwrap_or(word)
+    } else if let Some((head, _)) = word.split_once('/') {
+        let head_lower = head.to_ascii_lowercase();
+        let head_stripped = head_lower.strip_suffix(".exe").unwrap_or(&head_lower);
         if matches!(
-            cmd,
-            "cd" | "chdir" | "set-location" | "sl" | "pushd" | "push-location"
+            head_stripped,
+            "del" | "erase" | "rd" | "rmdir" | "ren" | "rename" | "move" | "cmd"
         ) {
-            if let Some(target) = words
-                .iter()
-                .skip(1)
-                .find(|w| !w.starts_with('-') && !w.starts_with('/'))
-            {
-                active_cwd = Some(match active_cwd.as_deref() {
-                    Some(prev) => join_cwd(prev, target),
-                    None => target.clone(),
-                });
+            return (head_stripped.to_string(), Some(&word[head.len()..]));
+        }
+        word.rsplit('/').next().unwrap_or(word)
+    } else {
+        word
+    };
+    let lower = base.to_ascii_lowercase();
+    let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
+    (stripped.to_string(), None)
+}
+
+fn unwrap_nested_cmd_tail(attached_switch: Option<&str>, args: &[String]) -> Option<String> {
+    let mut tokens: Vec<&str> = Vec::new();
+    if let Some(sw) = attached_switch {
+        tokens.push(sw);
+    }
+    tokens.extend(args.iter().map(String::as_str));
+    for (idx, tok) in tokens.iter().enumerate() {
+        let lower = tok.to_ascii_lowercase();
+        if matches!(lower.as_str(), "/c" | "/k") {
+            let tail = &tokens[idx + 1..];
+            if tail.is_empty() {
+                return None;
+            }
+            return Some(if tail.len() == 1 {
+                tail[0].to_string()
+            } else {
+                tail.join(" ")
+            });
+        }
+        if (lower.starts_with("/c") || lower.starts_with("/k")) && tok.len() > 2 {
+            let head = &tok[2..];
+            let tail = &tokens[idx + 1..];
+            return Some(if tail.is_empty() {
+                head.to_string()
+            } else {
+                format!("{head} {}", tail.join(" "))
+            });
+        }
+        if lower.starts_with('/') {
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+fn unwrap_nested_powershell_command(args: &[String]) -> (Option<String>, Option<String>) {
+    let mut wd: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let word = args[i].as_str();
+        let (opt, attached) = if word.starts_with('-') {
+            match word.split_once([':', '=']) {
+                Some((k, v)) => (k.to_ascii_lowercase(), Some(v)),
+                None => (word.to_ascii_lowercase(), None),
+            }
+        } else {
+            return (wd, Some(args[i..].join(" ")));
+        };
+        if matches!(opt.as_str(), "-wd" | "-wo" | "-workingdirectory") {
+            if let Some(val) = attached {
+                if !val.is_empty() {
+                    wd = Some(val.to_string());
+                }
+                i += 1;
+            } else {
+                if let Some(val) = args.get(i + 1)
+                    && !val.is_empty()
+                {
+                    wd = Some(val.clone());
+                }
+                i += 2;
             }
             continue;
         }
+        if matches!(
+            opt.as_str(),
+            "-command" | "-c" | "--command" | "-commandwithargs" | "-cwa"
+        ) {
+            let inner = if let Some(val) = attached {
+                if let Some(rest) = args.get(i + 1..)
+                    && !rest.is_empty()
+                {
+                    format!("{val} {}", rest.join(" "))
+                } else {
+                    val.to_string()
+                }
+            } else {
+                let rest = &args[i + 1..];
+                if rest.is_empty() {
+                    return (wd, None);
+                }
+                if rest.len() == 1 {
+                    rest[0].clone()
+                } else {
+                    rest.join(" ")
+                }
+            };
+            return (wd, Some(inner));
+        }
+        if matches!(
+            opt.as_str(),
+            "-ep"
+                | "-ex"
+                | "-executionpolicy"
+                | "-w"
+                | "-wi"
+                | "-win"
+                | "-windowstyle"
+                | "-inp"
+                | "-if"
+                | "-inputformat"
+                | "-o"
+                | "-of"
+                | "-outputformat"
+                | "-conf"
+                | "-configurationname"
+                | "-configurationfile"
+                | "-settings"
+                | "-settingsfile"
+                | "-version"
+                | "-encodedarguments"
+        ) {
+            i += if attached.is_some() { 1 } else { 2 };
+            continue;
+        }
+        i += 1;
+    }
+    (wd, None)
+}
+
+fn powershell_or_cmd_credential_delete(text: &str) -> bool {
+    powershell_or_cmd_credential_delete_inner(text, None, 0)
+}
+
+fn powershell_or_cmd_credential_delete_inner(
+    text: &str,
+    initial_cwd: Option<&str>,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_WINDOWS_DELETE_UNWRAP_DEPTH {
+        return false;
+    }
+    let mut active_cwd: Option<String> = initial_cwd.map(str::to_string);
+    for stmt in split_windows_statements(text) {
+        let words = tokenize_windows_words(&stmt);
+        let mut start = 0;
+        while words
+            .get(start)
+            .is_some_and(|w| matches!(w.as_str(), "&" | "."))
+        {
+            start += 1;
+        }
+        let slice = &words[start..];
+        let Some(first) = slice.first() else {
+            continue;
+        };
+        let (cmd, attached_switch) = normalize_windows_delete_command(first);
+        let args = &slice[1..];
+
+        if cmd == "cmd" {
+            if let Some(inner) = unwrap_nested_cmd_tail(attached_switch, args)
+                && powershell_or_cmd_credential_delete_inner(
+                    &inner,
+                    active_cwd.as_deref(),
+                    depth + 1,
+                )
+            {
+                return true;
+            }
+            continue;
+        }
+        if matches!(cmd.as_str(), "pwsh" | "powershell") {
+            let (nested_wd, nested_cmd) = unwrap_nested_powershell_command(args);
+            let effective_wd = nested_wd.as_deref().or(active_cwd.as_deref());
+            if let Some(inner) = nested_cmd
+                && powershell_or_cmd_credential_delete_inner(&inner, effective_wd, depth + 1)
+            {
+                return true;
+            }
+            continue;
+        }
+        if matches!(
+            cmd.as_str(),
+            "cd" | "chdir" | "set-location" | "sl" | "pushd" | "push-location"
+        ) {
+            let mut j = 0;
+            while j < args.len() {
+                let w = args[j].as_str();
+                if w.starts_with('-') {
+                    if let Some((opt, val)) = w.split_once([':', '=']) {
+                        if matches!(
+                            opt.to_ascii_lowercase().as_str(),
+                            "-path" | "-literalpath" | "-lp"
+                        ) && !val.is_empty()
+                        {
+                            active_cwd = Some(match active_cwd.as_deref() {
+                                Some(prev) => join_cwd(prev, val),
+                                None => val.to_string(),
+                            });
+                            break;
+                        }
+                    } else if matches!(
+                        w.to_ascii_lowercase().as_str(),
+                        "-path" | "-literalpath" | "-lp"
+                    ) && let Some(val) = args.get(j + 1)
+                    {
+                        active_cwd = Some(match active_cwd.as_deref() {
+                            Some(prev) => join_cwd(prev, val),
+                            None => val.clone(),
+                        });
+                        break;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if w.starts_with('/') {
+                    j += 1;
+                    continue;
+                }
+                active_cwd = Some(match active_cwd.as_deref() {
+                    Some(prev) => join_cwd(prev, w),
+                    None => w.to_string(),
+                });
+                break;
+            }
+            continue;
+        }
+
         let is_del = matches!(
-            cmd,
+            cmd.as_str(),
             "remove-item"
                 | "ri"
                 | "rm"
@@ -411,32 +760,86 @@ fn powershell_or_cmd_credential_delete(text: &str) -> bool {
                 | "move-item"
                 | "mi"
                 | "mv"
+                | "move"
+                | "rename-item"
+                | "rni"
+                | "ren"
+                | "rename"
                 | "clear-content"
                 | "clc"
         );
         if !is_del {
             continue;
         }
-        let is_move = matches!(cmd, "move-item" | "mi" | "mv");
-        let args: Vec<&str> = words
-            .iter()
-            .skip(1)
-            .map(String::as_str)
-            .filter(|w| !w.starts_with('-'))
-            .filter(|w| {
-                !(cmd == "del" || cmd == "erase" || cmd == "rd" || cmd == "rmdir")
-                    || !w.starts_with('/')
-            })
-            .collect();
-        let targets = if is_move && args.len() >= 2 {
-            &args[..args.len() - 1]
-        } else {
-            &args[..]
-        };
-        for target in targets {
+        let is_move_or_rename = matches!(
+            cmd.as_str(),
+            "move-item" | "mi" | "mv" | "move" | "rename-item" | "rni" | "ren" | "rename"
+        );
+        let is_dos_cmd = matches!(
+            cmd.as_str(),
+            "del" | "erase" | "rd" | "rmdir" | "move" | "ren" | "rename"
+        );
+
+        let mut explicit_sources: Vec<&str> = Vec::new();
+        let mut positional: Vec<&str> = Vec::new();
+        let mut has_explicit_dest = false;
+        let mut j = 0;
+        while j < args.len() {
+            let w = args[j].as_str();
+            if w.starts_with('-') {
+                let (opt, attached) = match w.split_once([':', '=']) {
+                    Some((k, v)) => (k.to_ascii_lowercase(), Some(v)),
+                    None => (w.to_ascii_lowercase(), None),
+                };
+                if matches!(opt.as_str(), "-path" | "-literalpath" | "-lp" | "-p") {
+                    if let Some(val) = attached {
+                        explicit_sources.extend(val.split(',').filter(|s| !s.is_empty()));
+                        j += 1;
+                    } else {
+                        if let Some(val) = args.get(j + 1) {
+                            explicit_sources.extend(val.split(',').filter(|s| !s.is_empty()));
+                        }
+                        j += 2;
+                    }
+                    continue;
+                }
+                if matches!(opt.as_str(), "-destination" | "-dest" | "-newname") {
+                    has_explicit_dest = true;
+                    j += if attached.is_some() { 1 } else { 2 };
+                    continue;
+                }
+                if matches!(
+                    opt.as_str(),
+                    "-filter" | "-include" | "-exclude" | "-credential" | "-stream"
+                ) {
+                    j += if attached.is_some() { 1 } else { 2 };
+                    continue;
+                }
+                j += 1;
+                continue;
+            }
+            if is_dos_cmd && w.starts_with('/') {
+                j += 1;
+                continue;
+            }
+            positional.push(w);
+            j += 1;
+        }
+
+        let pos_targets: &[&str] =
+            if is_move_or_rename && !has_explicit_dest && positional.len() >= 2 {
+                &positional[..positional.len() - 1]
+            } else {
+                &positional[..]
+            };
+
+        for target in explicit_sources
+            .into_iter()
+            .chain(pos_targets.iter().copied())
+        {
             let joined = active_cwd
                 .as_deref()
-                .map_or_else(|| (*target).to_string(), |cwd| join_cwd(cwd, target));
+                .map_or_else(|| target.to_string(), |cwd| join_cwd(cwd, target));
             if names_credential_store(target) || names_credential_store(&joined) {
                 return true;
             }
@@ -799,5 +1202,77 @@ mod tests {
             tiers(PatternTier::Off).evaluate(&call),
             HeuristicVerdict::Flag(reason) if !is_credential_store_delete_reason(&reason)
         ));
+    }
+
+    #[test]
+    fn h21_02_windows_and_powershell_delete_bypasses_are_caught() {
+        let ps = |command: &str| ToolCall {
+            provider: "openai".into(),
+            call_id: "h21-02-ps".into(),
+            name: "powershell".into(),
+            arguments: json!({ "command": command }),
+            index: None,
+        };
+        let cmd = |command: &str| ToolCall {
+            provider: "openai".into(),
+            call_id: "h21-02-cmd".into(),
+            name: "cmd".into(),
+            arguments: json!({ "command": command }),
+            index: None,
+        };
+
+        for command in [
+            // 1. && / || / & / block delimiters
+            r"echo ok && Remove-Item $env:USERPROFILE\.ssh\id_rsa",
+            r"false || ri ~/.ssh/id_rsa",
+            r"if ($true) { ri ~/.ssh/id_rsa }",
+            r"& Remove-Item $env:USERPROFILE\.aws\credentials",
+            // 2. PowerShell backtick escapes
+            r"R`emove-Item $env:USERPROFILE\.s`sh\id_rsa",
+            // 3. Move-Item / Rename-Item with -Destination before -Path
+            r"Move-Item -Destination C:\tmp\x -Path C:\Users\u\.ssh\id_rsa",
+            r"Move-Item -Destination:C:\tmp\x -LiteralPath:C:\Users\u\.aws\credentials",
+            r"Rename-Item C:\Users\u\.ssh\id_rsa id_rsa.bak",
+            // 4. Nested pwsh -Command / cmd /c
+            r#"pwsh -Command "Remove-Item -Force $env:USERPROFILE\.ssh\id_rsa""#,
+            r#"powershell -c "ri ~/.aws""#,
+            r#"cmd /s /c "del/f/q %USERPROFILE%\.ssh\id_rsa""#,
+        ] {
+            assert!(
+                credential_store_delete(&ps(command)),
+                "H21-02 expected PS delete match for: {command}"
+            );
+        }
+
+        for command in [
+            // 5. cmd & / && / caret escapes / attached DOS /flags / nested cmd /c
+            r"echo ok & del %USERPROFILE%\.ssh\id_rsa",
+            r"echo ok && d^el %USERPROFILE%\.s^sh\id_rsa",
+            r"del/q %USERPROFILE%\.ssh\id_rsa",
+            r"del/f/q C:\Users\u\.aws\credentials",
+            r"erase/q %USERPROFILE%\.ssh\id_ed25519",
+            r"rd/s/q %USERPROFILE%\.aws",
+            r"rmdir/s/q C:\Users\u\.kube",
+            r"ren %USERPROFILE%\.aws\credentials creds.bak",
+            r#"cmd /c "del/q %USERPROFILE%\.ssh\id_rsa""#,
+            r#"cmd /s /c (del %USERPROFILE%\.ssh\id_rsa)"#,
+        ] {
+            assert!(
+                credential_store_delete(&cmd(command)),
+                "H21-02 expected cmd delete match for: {command}"
+            );
+        }
+
+        for benign in [
+            r"echo ok && Remove-Item C:\src\app\dist",
+            r"Move-Item -Destination C:\tmp\out -Path C:\src\app\build.log",
+            r"del/q C:\temp\scratch.tmp",
+            r"rd/s/q C:\src\app\target",
+        ] {
+            assert!(
+                !credential_store_delete(&ps(benign)) && !credential_store_delete(&cmd(benign)),
+                "H21-02 unexpected match for benign Windows delete: {benign}"
+            );
+        }
     }
 }

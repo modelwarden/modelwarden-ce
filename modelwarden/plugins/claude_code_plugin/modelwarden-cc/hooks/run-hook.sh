@@ -24,11 +24,18 @@ codex_plugin_root="${PLUGIN_ROOT:-}"
 claude_plugin_root="${CLAUDE_PLUGIN_ROOT:-}"
 codex_plugin_data="${PLUGIN_DATA:-}"
 claude_plugin_data="${CLAUDE_PLUGIN_DATA:-}"
-if [ -n "$codex_plugin_root" ] && [ -n "$codex_plugin_data" ] &&
+has_codex_marker=false
+if [ -n "${CODEX_THREAD_ID:-}" ] || [ -n "${CODEX_HOME:-}" ] ||
+   [ -n "${CODEX_SANDBOX:-}" ] || [ -n "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE:-}" ] ||
+   [ -n "${CODEX_CI:-}" ] || [ -n "${CODEX_MANAGED_BY_NPM:-}" ]; then
+  has_codex_marker=true
+fi
+if [ "$has_codex_marker" = true ] &&
+   [ -n "$codex_plugin_root" ] && [ -n "$codex_plugin_data" ] &&
    [ -n "$claude_plugin_data" ] &&
    [ "${codex_plugin_data%/}" = "${claude_plugin_data%/}" ]; then
   current_plugin_root=$(CDPATH= cd "$dir/.." 2>/dev/null && pwd -P)
-  if [ "${codex_plugin_root%/}" = "${claude_plugin_root%/}" ] ||
+  if { [ -n "$claude_plugin_root" ] && [ "${codex_plugin_root%/}" = "${claude_plugin_root%/}" ]; } ||
      [ "${codex_plugin_root%/}" = "${current_plugin_root%/}" ]; then
     exit 0
   fi

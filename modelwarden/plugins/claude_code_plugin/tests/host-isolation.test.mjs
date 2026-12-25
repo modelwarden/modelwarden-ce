@@ -87,6 +87,7 @@ function codexEnv(plugin = PLUGIN) {
     PLUGIN_DATA: path.join(HOME, "codex-data"),
     CLAUDE_PLUGIN_ROOT: plugin,
     CLAUDE_PLUGIN_DATA: path.join(HOME, "codex-data"),
+    CODEX_THREAD_ID: "codex-host-thread",
   };
 }
 
@@ -280,6 +281,22 @@ for (const mode of MODES) {
     const server = await fakeServer(t);
     const result = await run(mode, "pre-tool-use", {
       env: { CODEX_THREAD_ID: "parent-thread", CODEX_CI: "1", CLAUDE_PLUGIN_ROOT: PLUGIN, MODELWARDEN_BASE_URL: server.url },
+    });
+    assertDeny(result, /host fixture deny/);
+    assert.equal(server.requests.length, 1);
+  });
+
+  test(`${mode}: ambient PLUGIN_ROOT and PLUGIN_DATA without Codex runtime marker retain Claude enforcement (H7-03)`, async (t) => {
+    const server = await fakeServer(t);
+    const data = path.join(HOME, "ambient-data");
+    const result = await run(mode, "pre-tool-use", {
+      env: {
+        PLUGIN_ROOT: PLUGIN,
+        PLUGIN_DATA: data,
+        CLAUDE_PLUGIN_ROOT: PLUGIN,
+        CLAUDE_PLUGIN_DATA: data,
+        MODELWARDEN_BASE_URL: server.url,
+      },
     });
     assertDeny(result, /host fixture deny/);
     assert.equal(server.requests.length, 1);

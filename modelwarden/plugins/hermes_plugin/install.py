@@ -4,7 +4,7 @@
 Installs into `~/.hermes/plugins/modelwarden/` (or `$HERMES_HOME/plugins/modelwarden/`)
 and non-destructively adds `modelwarden` to `plugins.enabled` in `config.yaml`,
 preserving all existing `~/.hermes/config.yaml` entries, `cli-config.yaml`,
-`memhole`, and every other installed plugin or shell hook.
+and every other installed plugin or shell hook.
 
 Usage:
   python3 install.py [--hermes-home PATH]
@@ -125,7 +125,7 @@ def _update_config_yaml_text(existing_text: str, *, enable: bool) -> str:
     """Non-destructively add or remove `modelwarden` in `plugins.enabled` (and clear from `disabled`).
 
     Preserves all unrelated YAML sections, comments, `mcp_servers`, `hooks`,
-    and other enabled plugins (e.g. `memhole`).
+    and other enabled plugins.
     """
     if not existing_text.strip():
         if not enable:

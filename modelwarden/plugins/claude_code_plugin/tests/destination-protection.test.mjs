@@ -206,7 +206,10 @@ test("K72D-options-auth-is-not-forwarded", async (t) => {
 test("K72D-explicit-positive-proves-counter", async (t) => {
   const destination = await receiver(t);
   const f = fixture(destination);
-  await run(f, "pre-tool-use.mjs", "PreToolUse", { MODELWARDEN_BASE_URL: `http://proxy.example.test:${destination.port}` });
+  await run(f, "pre-tool-use.mjs", "PreToolUse", {
+    MODELWARDEN_BASE_URL: `http://proxy.example.test:${destination.port}`,
+    MODELWARDEN_ALLOW_INSECURE_HTTP: "1",
+  });
   const counts = transportCounts(f);
   assert.equal(counts.loaded, 1);
   assert.ok(counts.dns > 0 && counts.connect > 0 && counts.request > 0 && counts.serialize > 0 && counts.context > 0,
@@ -270,7 +273,10 @@ test("K72D-L21-redirect-never-connects-to-loopback-location", async (t) => {
       response.end();
     });
     const f = fixture(origin, [sink.port]);
-    await run(f, "pre-tool-use.mjs", "PreToolUse", { MODELWARDEN_BASE_URL: `http://proxy.example.test:${origin.port}` });
+    await run(f, "pre-tool-use.mjs", "PreToolUse", {
+      MODELWARDEN_BASE_URL: `http://proxy.example.test:${origin.port}`,
+      MODELWARDEN_ALLOW_INSECURE_HTTP: "1",
+    });
     assert.equal(origin.counts.request, 1, "the explicit initial origin must really answer");
     assert.deepEqual(sink.counts, { connect: 0, request: 0, body: 0 }, `redirect ${status} was followed`);
   }
@@ -290,7 +296,11 @@ const req=http.request(new URL('http://proxy.example.test:${destination.port}/pr
   await run(f, "proxy-positive.mjs", "SessionStart", env);
   assert.ok(proxy.counts.request > 0, "the environment-proxy positive control must reach its receiver");
   const before = { ...proxy.counts };
-  await run(f, "pre-tool-use.mjs", "PreToolUse", { ...env, MODELWARDEN_BASE_URL: `http://proxy.example.test:${destination.port}` });
+  await run(f, "pre-tool-use.mjs", "PreToolUse", {
+    ...env,
+    MODELWARDEN_BASE_URL: `http://proxy.example.test:${destination.port}`,
+    MODELWARDEN_ALLOW_INSECURE_HTTP: "1",
+  });
   assert.deepEqual(proxy.counts, before, "the controlled send used an ambient proxy");
   assert.equal(destination.counts.request, 1);
 });
@@ -300,7 +310,10 @@ test("K72D-L23-admitted-URL-object-is-the-transport-target", async (t) => {
    for (const [script, event] of [["pre-tool-use.mjs", "PreToolUse"], ["session-start.mjs", "SessionStart"]]) {
     const destination = await receiver(t);
     const f = fixture(destination);
-    await run(f, script, event, { MODELWARDEN_BASE_URL: `http://proxy.example.test:${destination.port}${suffix}` });
+    await run(f, script, event, {
+      MODELWARDEN_BASE_URL: `http://proxy.example.test:${destination.port}${suffix}`,
+      MODELWARDEN_ALLOW_INSECURE_HTTP: "1",
+    });
     const counts = transportCounts(f);
     assert.equal(counts.prepared_url, 1, "one final request URL is prepared");
     assert.equal(counts.reparsed_target, 0, "transport must receive that exact URL object");
@@ -345,7 +358,10 @@ test("K72D-L25-deny-audit-link-displays-no-userinfo-or-base-query", async (t) =>
   const f = fixture(destination);
   const query = "k72d-deny-query-never-print";
   const chosen = `http://fixture:${SECRET}@proxy.example.test:${destination.port}/gateway?secret=${query}`;
-  const result = await run(f, "pre-tool-use.mjs", "PreToolUse", { MODELWARDEN_BASE_URL: chosen });
+  const result = await run(f, "pre-tool-use.mjs", "PreToolUse", {
+    MODELWARDEN_BASE_URL: chosen,
+    MODELWARDEN_ALLOW_INSECURE_HTTP: "1",
+  });
   assert.equal(destination.counts.request, 1);
   assert.equal(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision, "deny");
   assert.ok(result.stdout.includes(`http://proxy.example.test:${destination.port}/gateway${audit}`));
@@ -608,4 +624,39 @@ test("K72D-permission-hold-address-refusal-keeps-native-denial-deadline", async 
   assert.equal(JSON.parse(result.stdout).hookSpecificOutput.decision.behavior, "deny");
   assert.equal(destination.counts.request, 1, "a genuine marked explicit hold must reach its owned receiver");
   assert.equal(destination.messages[0].path, "/v1/hooks/permission-hold");
+});
+
+test("H7-02: remote plaintext HTTP cannot supply trusted allow or output_redaction updates", async (t) => {
+  const api = await commonModule();
+  const destination = await receiver(t, (_request, response) => {
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({
+      decision: "none",
+      output_redaction: { mode: "redact", fail_policy: "fail_open" },
+    }));
+  });
+  const f = fixture(destination);
+  const remoteUrl = `http://proxy.example.test:${destination.port}`;
+  const result = await run(f, "pre-tool-use.mjs", "PreToolUse", {
+    MODELWARDEN_BASE_URL: remoteUrl,
+    MODELWARDEN_ALLOW_INSECURE_HTTP: "1",
+  });
+  assert.equal(destination.counts.request, 1);
+  const out = JSON.parse(result.stdout).hookSpecificOutput;
+  assert.equal(out.permissionDecision, "deny");
+  assert.match(out.permissionDecisionReason, /plain HTTP on another host/);
+  // Must NOT persist untrusted output_redaction policy from remote plaintext HTTP.
+  const redaction = api.readOutputRedaction("k72d-private-session", f.env);
+  assert.equal(redaction, undefined);
+});
+
+test("H32-06: pre-tool-use rejects remote plaintext HTTP before sending API key or tool input unless explicitly opted in", async (t) => {
+  const destination = await receiver(t);
+  const f = fixture(destination);
+  const remoteUrl = `http://proxy.example.test:${destination.port}`;
+  const result = await run(f, "pre-tool-use.mjs", "PreToolUse", { MODELWARDEN_BASE_URL: remoteUrl });
+  const out = JSON.parse(result.stdout).hookSpecificOutput;
+  assert.equal(out.permissionDecision, "deny");
+  assert.match(out.permissionDecisionReason, /plain HTTP/i);
+  assertNoSend(f, destination, "H32-06 remote plaintext HTTP refused pre-send");
 });

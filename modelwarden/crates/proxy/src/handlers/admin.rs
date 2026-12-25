@@ -6110,11 +6110,30 @@ mod secure_write_tests {
         send_config_write_raw(state, headers, axum::body::Bytes::from(body.to_string())).await
     }
 
+    const TEST_OPERATOR_TOKEN: &str = "mwop_admin_test_operator_automation_token_0123456789";
+
     async fn send_config_write_raw(
         state: &AppState,
-        headers: axum::http::HeaderMap,
+        mut headers: axum::http::HeaderMap,
         body: axum::body::Bytes,
     ) -> (StatusCode, serde_json::Value) {
+        // Antinomy #007 / H72-01: raw config writes reject agent-readable
+        // Bearer tokens fail-closed (`403 owner_only_setting`). Tests
+        // exercising non-auth config-write invariants authenticate via the
+        // dedicated headless `OperatorToken` whenever they present a valid
+        // fixture bearer.
+        if state.authentication.authenticated_bearer(&headers) {
+            state
+                .authentication
+                .set_operator_token(Some(
+                    mw_core::credentials::SecretValue::new(TEST_OPERATOR_TOKEN.to_owned()).unwrap(),
+                ))
+                .expect("install test operator token");
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {TEST_OPERATOR_TOKEN}").parse().unwrap(),
+            );
+        }
         let response =
             handle_config_write(axum::extract::State(state.clone()), headers, body).await;
         let status = response.status();
@@ -6123,6 +6142,41 @@ mod secure_write_tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
         (status, body)
+    }
+
+    #[tokio::test]
+    async fn h72_01_raw_config_write_rejects_agent_readable_bearer_even_on_benign_edit() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("admin-bearer-fail-closed.json");
+        let initial = initial_config();
+        let original = serde_json::to_vec_pretty(&initial).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let shared = Arc::new(RwLock::new(initial.clone()));
+        let state = config_write_state(shared.clone(), path.clone());
+        let bearer = bearer_for(&initial);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {bearer}").parse().unwrap(),
+        );
+
+        let response = handle_config_write(
+            axum::extract::State(state),
+            headers,
+            axum::body::Bytes::from(test_config_value("bearer-should-fail").to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body_bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(
+            body["error"],
+            serde_json::json!(crate::owner_only::OWNER_ONLY_CODE)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(shared.read().await.version, "initial");
     }
 
     #[cfg(unix)]

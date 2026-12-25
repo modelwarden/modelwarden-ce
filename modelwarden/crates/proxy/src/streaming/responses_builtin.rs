@@ -664,11 +664,16 @@ impl StreamPipeline {
         let explicit_session = self
             .allocation_session_explicit
             .then(|| self.session_id.clone());
+        let principal = self
+            .safety
+            .as_ref()
+            .and_then(|safety| safety.authenticated_principal())
+            .map(str::to_owned);
         let mut state = self.computer_state.take().unwrap_or_else(|| {
             crate::computer_use::session_state_from_request(
                 &mw_core::types::ProviderFormat::OpenAIResponses,
                 request_body,
-                None,
+                principal.as_deref(),
                 explicit_session.as_deref(),
             )
         });
@@ -691,7 +696,11 @@ impl StreamPipeline {
             state.typed_buffer = crate::computer_use::TypedBuffer::unknown();
         }
         if let Some(session) = &explicit_session {
-            crate::computer_use::remember_session_state_scoped(None, session, &state);
+            crate::computer_use::remember_session_state_scoped(
+                principal.as_deref(),
+                session,
+                &state,
+            );
         }
         self.computer_state = Some(state);
         input

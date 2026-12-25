@@ -167,7 +167,8 @@ describe("launch marker", () => {
     const data = freshDir();
     const file = path.join(freshDir(), "env.sh");
     const r = await sessionStart({ env: { PLUGIN_ROOT: PLUGIN, CLAUDE_PLUGIN_ROOT: PLUGIN, PLUGIN_DATA: data,
-      CLAUDE_PLUGIN_DATA: data, CLAUDE_ENV_FILE: file, MODELWARDEN_BASE_URL: await closedUrl() } });
+      CLAUDE_PLUGIN_DATA: data, CODEX_THREAD_ID: "codex-launch-thread",
+      CLAUDE_ENV_FILE: file, MODELWARDEN_BASE_URL: await closedUrl() } });
     assert.equal(r.code, 0, r.stderr);
     assert.equal(r.stdout, "");
     assert.equal(existsSync(file), false);

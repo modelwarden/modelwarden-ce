@@ -14,10 +14,16 @@
 //! 4. Pure, deterministic, no-panic JSON-RPC 2.0 handling on arbitrary inputs.
 
 use std::io::{BufRead, Write};
+use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use mw_core::config::ExtensionPoint;
 use mw_core::config::extensions::MAX_PAYLOAD_BYTES_LIMIT;
+use mw_core::egress::{
+    PinningDnsResolver, SystemDnsLookup, TrustZone, is_imds_hostname,
+    is_unconditionally_blocked_ip, normalize_domain,
+};
 use mw_core::redaction::redact_text_with_keys;
 use mw_core::session_ledger::{
     CompletionGatePolicy, SentinelAuditFinding, SentinelAuditMode, SentinelAuditorConfig,
@@ -70,21 +76,85 @@ fn truncate_for_sentinel(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn normalize_sentinel_chat_endpoint(raw: &str) -> Result<Url, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Sentinel endpoint URL is empty".to_string());
+fn is_blocked_sentinel_hostname(host: &str) -> bool {
+    let norm = normalize_domain(host);
+    if norm.is_empty()
+        || is_imds_hostname(&norm)
+        || matches!(
+            norm.as_str(),
+            "metadata.tencentyun.com" | "metadata.aliyun.com" | "metadata"
+        )
+        || norm.ends_with(".metadata.google.internal")
+        || norm.ends_with(".metadata.tencentyun.com")
+        || norm.ends_with(".metadata.aliyun.com")
+    {
+        return true;
     }
-    let mut url = Url::parse(trimmed).map_err(|e| format!("Invalid Sentinel endpoint URL: {e}"))?;
+    if let Ok(ip) = norm.parse::<IpAddr>() {
+        return is_unconditionally_blocked_ip(ip);
+    }
+    false
+}
+
+fn is_loopback_sentinel_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(url::Host::Domain(domain)) => normalize_domain(domain) == "localhost",
+        None => false,
+    }
+}
+
+fn validate_sentinel_endpoint_url(url: &Url) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!(
             "Unsupported Sentinel endpoint scheme: {}",
             url.scheme()
         ));
     }
-    if url.host_str().is_none() {
-        return Err("Sentinel endpoint URL missing host".to_string());
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Sentinel endpoint URL must not contain userinfo".to_string());
     }
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            if is_unconditionally_blocked_ip(IpAddr::V4(v4)) {
+                return Err(format!(
+                    "Sentinel endpoint IP address is blocked (link-local, metadata, or unspecified): {v4}"
+                ));
+            }
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if is_unconditionally_blocked_ip(IpAddr::V6(v6)) {
+                return Err(format!(
+                    "Sentinel endpoint IP address is blocked (link-local, metadata, or unspecified): {v6}"
+                ));
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            if is_blocked_sentinel_hostname(domain) {
+                return Err(format!(
+                    "Sentinel endpoint host is blocked (metadata or disallowed host): {domain}"
+                ));
+            }
+        }
+        None => return Err("Sentinel endpoint URL missing host".to_string()),
+    }
+    if url.scheme() == "http" && !is_loopback_sentinel_host(url) {
+        return Err(format!(
+            "Non-loopback Sentinel endpoint must use https:// (refused plaintext http:// for {})",
+            url.host_str().unwrap_or("<unknown>")
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_sentinel_chat_endpoint(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Sentinel endpoint URL is empty".to_string());
+    }
+    let mut url = Url::parse(trimmed).map_err(|e| format!("Invalid Sentinel endpoint URL: {e}"))?;
+    validate_sentinel_endpoint_url(&url)?;
     let path = url.path().trim_end_matches('/');
     if path.ends_with("/chat/completions") {
         // Already points at chat completions.
@@ -198,10 +268,18 @@ async fn query_sentinel_sidecar_async(
     redacted_response: String,
     redacted_snippets: Vec<String>,
 ) -> Result<Vec<SentinelAuditFinding>, String> {
+    validate_sentinel_endpoint_url(&url)?;
+    let resolver = PinningDnsResolver::new(
+        TrustZone::OperatorEndpoint,
+        false,
+        Arc::new(SystemDnsLookup),
+    );
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .connect_timeout(timeout.min(Duration::from_secs(5)))
         .no_proxy()
+        .dns_resolver(Arc::new(resolver))
         .build()
         .map_err(|e| format!("Failed to construct Sentinel HTTP client: {e}"))?;
 
@@ -867,6 +945,7 @@ mod tests {
                     recent_entries: Vec::new(),
                     completed_tasks: Vec::new(),
                     ongoing_owner_stops: Vec::new(),
+                    recent_edited_snippets: Vec::new(),
                     context_telemetry: None,
                 });
             snap.bounces_used_in_task = bounces_used;
@@ -1322,5 +1401,158 @@ mod tests {
             resp_closed["result"]["sentinel_findings"][0]["category"],
             "sentinel_transport_error"
         );
+    }
+
+    #[test]
+    fn h18_01_sentinel_endpoint_validation_blocks_ssrf_and_allows_loopback_and_https() {
+        for bad in [
+            "file:///etc/passwd",
+            "ftp://sentinel.example.test/v1",
+            "http://user:pass@127.0.0.1:8080/v1",
+            "https://user@sentinel.example.test/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://169.254.0.1:8080/v1",
+            "http://0.0.0.0:8080/v1",
+            "http://0.1.2.3:8080/v1",
+            "http://[fe80::1]:8080/v1",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "http://[::]:8080/v1",
+            "http://[::ffff:169.254.169.254]/v1",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.tencentyun.com/latest/meta-data",
+        ] {
+            match normalize_sentinel_chat_endpoint(bad) {
+                Ok(url) => panic!("expected SSRF rejection for {bad}, got {url}"),
+                Err(err) => assert!(!err.is_empty(), "{bad}"),
+            }
+        }
+
+        for (raw, expected) in [
+            (
+                "http://127.0.0.1:8080",
+                "http://127.0.0.1:8080/v1/chat/completions",
+            ),
+            (
+                "http://[::1]:8080/v1",
+                "http://[::1]:8080/v1/chat/completions",
+            ),
+            (
+                "http://localhost:8080/v1/chat/completions",
+                "http://localhost:8080/v1/chat/completions",
+            ),
+            (
+                "https://sentinel.example.test/v1",
+                "https://sentinel.example.test/v1/chat/completions",
+            ),
+        ] {
+            let url = normalize_sentinel_chat_endpoint(raw)
+                .unwrap_or_else(|e| panic!("expected allowed endpoint for {raw}: {e}"));
+            assert_eq!(url.as_str(), expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h18_01_sentinel_sidecar_refuses_http_redirects() {
+        use axum::{
+            Router,
+            http::{StatusCode, header},
+            routing::post,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = Arc::clone(&target_hits);
+
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/redirected-target")],
+                    )
+                }),
+            )
+            .route(
+                "/redirected-target",
+                post(move || {
+                    let hits = Arc::clone(&target_hits_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            "{\"choices\":[{\"message\":{\"content\":\"{\\\"findings\\\":[]}\"}}]}",
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect test listener");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = SessionLedgerStore::new();
+        store.record_tool_call(
+            "claude-code",
+            "sess-redir",
+            None,
+            &tc("Edit", json!({ "file_path": "src/lib.rs" })),
+            LedgerOutcome::Allowed,
+            None,
+            None,
+            &[],
+            1_000,
+        );
+        let snap = store.snapshot("sess-redir").unwrap();
+        let cfg = SentinelAuditorConfig {
+            enabled: true,
+            mode: SentinelAuditMode::Dual,
+            endpoint: Some(format!("http://{addr}")),
+            model: "sentinel-local".to_string(),
+            timeout_ms: 2_000,
+            fail_open_on_transport_error: false,
+        };
+
+        let err = query_sentinel_sidecar(&cfg, &snap, "Done.", &[])
+            .expect_err("3xx redirect must not be followed");
+        assert!(err.contains("302"), "expected HTTP 302 error, got: {err}");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never be requested"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn h56_09b_and_h69_06_sentinel_rejects_remote_http_and_aliyun_metadata_subdomains() {
+        for bad in [
+            "http://example.test/v1",
+            "http://sentinel.example.test:8080/v1",
+            "http://10.0.0.5:8080/v1",
+            "http://[2001:db8::1]:8080/v1",
+            "https://metadata.aliyun.com/v1",
+            "https://sub.metadata.aliyun.com/v1",
+            "https://a.b.metadata.aliyun.com/v1",
+        ] {
+            match normalize_sentinel_chat_endpoint(bad) {
+                Ok(url) => panic!("expected rejection for {bad}, got {url}"),
+                Err(err) => assert!(!err.is_empty(), "{bad}"),
+            }
+        }
+
+        for good in [
+            "http://127.0.0.1:8080/v1",
+            "http://[::1]:8080/v1",
+            "http://localhost:8080/v1",
+            "https://example.test/v1",
+        ] {
+            normalize_sentinel_chat_endpoint(good)
+                .unwrap_or_else(|err| panic!("expected allowed endpoint for {good}: {err}"));
+        }
     }
 }

@@ -52,6 +52,8 @@ mod vibe;
 const SWITCH_OFF_VARIABLES: &[&str] = &[
     "OPENCODE_PURE=",
     "PI_CODING_AGENT_DIR=",
+    "HERMES_HOME=",
+    "MODELWARDEN_HERMES_STATE_FILE=",
     "MODELWARDEN_FAIL_OPEN=",
     "CLAUDE_PLUGIN_OPTION_FAIL_OPEN=",
     // Vibe's launcher removes these before it execs the Rust TUI, so a
@@ -70,6 +72,8 @@ const SWITCH_OFF_VARIABLES: &[&str] = &[
 const MOVING_VARIABLES: &[&str] = &[
     "HOME",
     "USERPROFILE",
+    "HERMES_HOME",
+    "MODELWARDEN_HERMES_STATE_FILE",
     "PYTHON",
     "LD_",
     "PATH",
@@ -117,7 +121,12 @@ const REDIRECT_VARIABLES: &[&str] = &[
 /// user-role lines are then labelled as the parent agent's. Any process can
 /// set either one, so a call that does goes to the judge, like the redirect
 /// variables above.
-const LINEAGE_VARIABLES: &[&str] = &["MODELWARDEN_PARENT_SESSION=", "MODELWARDEN_LAUNCHED_BY="];
+const LINEAGE_VARIABLES: &[&str] = &[
+    "MODELWARDEN_PARENT_SESSION=",
+    "MODELWARDEN_LAUNCHED_BY=",
+    "HERMES_HOME=",
+    "MODELWARDEN_HERMES_STATE_FILE=",
+];
 
 /// The prefix of every variable a ModelWarden plugin reads. Removing one
 /// before an agent starts drops the lineage marker (or any other plugin
@@ -455,6 +464,7 @@ fn switch_off(
         "claude_plugin_option",
         // DV2: every Vibe path, variable and tool names it.
         "vibe",
+        "hermes",
     ]
     .iter()
     .any(|word| lower.contains(word));
@@ -471,14 +481,37 @@ fn switch_off(
     // is a substring test, so `pi` inside `pip` or `pipefail` still opens
     // the fallback (review 03 F1, master's gate; a separate item).
     if !listed_word
-        && ![".codex", ".zcode", ".gemini", ".agents", "agy"]
+        && ![".codex", ".zcode", ".gemini", ".agents", "agy", ".hermes"]
             .iter()
             .any(|word| lower.contains(word))
     {
         return false;
     }
     let facts = FactsCache::new().get(Dialect::PosixShell, &text);
-    let effects = file_effects(&facts);
+    let mut effects = file_effects(&facts);
+    // Include unquoted home-shorthand write redirections (`> ~/.hermes/...`,
+    // `> $HOME/...`, `> ${HOME}/...`) that `command_facts` keeps in
+    // `write_redirects` rather than `redirect_targets` because `~`/`$HOME` is
+    // non-literal (`H4-01` / `H1-04`).
+    for redir in &facts.derived.write_redirects {
+        if redir.literal {
+            continue;
+        }
+        let target = redir.target_value.as_str();
+        if !(target.starts_with("~/")
+            || target.starts_with("$HOME/")
+            || target.starts_with("${HOME}/"))
+        {
+            continue;
+        }
+        if let Some(effect) = crate::file_effects::redirect_effect(redir.kind, target) {
+            effects.push(crate::file_effects::FileEffectTarget {
+                path: target.to_string(),
+                effect,
+                destination: None,
+            });
+        }
+    }
     if !weakening_only {
         // An in-place overwrite of a plugin file, a copy onto it or a
         // truncation of it is the same switch-off as deleting it (GW-2); a
@@ -561,7 +594,7 @@ fn switch_off(
                 "pi" => pi_switches_off(args),
                 "agy" => agy_switches_off(args),
                 "hermes" => hermes_switches_off(args),
-                _ => false,
+                _ => hermes_script_switches_off(execution),
             }
         })
         || effects.iter().any(|target| is_discovery_file(&target.path))
@@ -988,90 +1021,295 @@ fn env_unset_names(args: &[String]) -> Vec<String> {
     names
 }
 
+const PI_VALUE_FLAGS: &[&str] = &[
+    "-e",
+    "--extension",
+    "-m",
+    "--model",
+    "--provider",
+    "--session",
+    "--session-dir",
+    "--session-id",
+    "--mode",
+    "--cwd",
+    "-c",
+    "--config",
+    "-C",
+    "--append-system-prompt",
+    "--system-prompt",
+    "--tools",
+    "--thinking",
+];
+
+const HERMES_VALUE_FLAGS: &[&str] = &[
+    "-p",
+    "--profile",
+    "-c",
+    "--config",
+    "-m",
+    "--model",
+    "--provider",
+    "--hermes-home",
+    "--home",
+    "--cwd",
+    "-C",
+    "--log-level",
+];
+
+const AGY_VALUE_FLAGS: &[&str] = &[
+    "-c",
+    "--config",
+    "-p",
+    "--profile",
+    "--user-data-dir",
+    "--extensions-dir",
+    "--locale",
+    "--log",
+];
+
+/// Validate that the prefix before `/.pi/agent/extensions/` in a lowercased,
+/// slash-normalized path (`path_text`) is a real user home root rather than
+/// `/tmp`, `/var/tmp`, `/dev/shm`, `/private/tmp`, or a workspace directory
+/// (`H31-05`).
+fn is_trusted_pi_home_prefix(prefix: &str) -> bool {
+    let is_single_user_segment = |seg: &str| {
+        !seg.is_empty() && !seg.contains('/') && seg != "tmp" && seg != "." && seg != ".."
+    };
+    if matches!(prefix, "~" | "$home" | "${home}" | "/root") {
+        return true;
+    }
+    if prefix
+        .strip_prefix("/home/")
+        .is_some_and(is_single_user_segment)
+        || prefix
+            .strip_prefix("/users/")
+            .is_some_and(is_single_user_segment)
+    {
+        return true;
+    }
+    let bytes = prefix.as_bytes();
+    bytes.len() > 9
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && prefix[2..]
+            .strip_prefix("/users/")
+            .is_some_and(is_single_user_segment)
+}
+
 /// pi without its extensions (unless an installed/trusted ModelWarden plugin
 /// path is passed again with `-e`), or `pi remove`/`uninstall` (skipping
 /// leading flags) of the plugin.
 fn pi_switches_off(args: &[String]) -> bool {
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "--" {
-            i += 1;
-            break;
-        }
-        if matches!(
-            arg,
-            "-e" | "--extension"
-                | "--model"
-                | "--provider"
-                | "--session"
-                | "--session-dir"
-                | "--cwd"
-                | "--config"
-                | "-C"
-                | "--append-system-prompt"
-                | "--system-prompt"
-                | "--tools"
-        ) {
-            i += 2;
-            continue;
-        }
-        if arg.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    if args
-        .get(i)
-        .is_some_and(|sub| sub == "remove" || sub == "uninstall")
+    if let Some(sub) = subcommand_slice_with_value_flags(args, PI_VALUE_FLAGS)
+        && matches!(
+            sub.first().map(String::as_str),
+            Some("remove" | "uninstall")
+        )
     {
-        return args[i + 1..]
+        return sub[1..]
             .iter()
             .any(|arg| arg.to_ascii_lowercase().contains("modelwarden"));
     }
-    let trusted_extension =
-        |value: &str| !value.split(['/', '\\']).any(|seg| seg == "..") && is_plugin_file(value);
-    let no_extensions = args
+    let pre_dd = args.split(|a| a == "--").next().unwrap_or(args);
+    let trusted_extension = |value: &str| {
+        if value.split(['/', '\\']).any(|seg| seg == "..") {
+            return false;
+        }
+        let norm = path_text(value);
+        let anchored = norm.starts_with('/')
+            || norm.starts_with("~/")
+            || norm.starts_with("$home/")
+            || norm.starts_with("${home}/")
+            || (norm.len() >= 3
+                && norm.as_bytes()[0].is_ascii_alphabetic()
+                && norm.as_bytes()[1] == b':'
+                && norm.as_bytes()[2] == b'/');
+        if !anchored {
+            return false;
+        }
+        let Some((prefix, tail)) = norm.rsplit_once("/.pi/agent/extensions/") else {
+            return false;
+        };
+        if !is_trusted_pi_home_prefix(prefix) {
+            return false;
+        }
+        let file = tail.rsplit('/').next().unwrap_or_default();
+        let is_ext_script = [".ts", ".js", ".mjs", ".cjs"]
+            .iter()
+            .any(|ext| file.ends_with(ext));
+        let names_mw = file.contains("modelwarden")
+            || tail
+                .split('/')
+                .any(|seg| seg == "modelwarden" || seg.starts_with("modelwarden-"));
+        is_ext_script && names_mw && is_plugin_file(value)
+    };
+    let no_extensions = pre_dd
         .iter()
         .any(|arg| arg == "--no-extensions" || arg == "-ne");
-    let plugin_again = args
+    let plugin_again = pre_dd
         .windows(2)
         .any(|pair| (pair[0] == "-e" || pair[0] == "--extension") && trusted_extension(&pair[1]))
-        || args.iter().any(|arg| {
+        || pre_dd.iter().any(|arg| {
             arg.strip_prefix("--extension=")
                 .is_some_and(trusted_extension)
         });
     no_extensions && !plugin_again
 }
 
-/// `agy plugin disable/uninstall` (or `plugins`) naming ModelWarden.
-fn agy_switches_off(args: &[String]) -> bool {
-    matches!(args.first().map(String::as_str), Some("plugin" | "plugins"))
-        && matches!(
-            args.get(1).map(String::as_str),
-            Some("disable" | "uninstall")
-        )
-        && args
-            .iter()
-            .skip(2)
-            .any(|arg| arg.to_ascii_lowercase().contains("modelwarden"))
+/// Skip leading flag tokens (`-q`, `-v`, `--verbose`, `--flag=val`, plus
+/// separate-operand `value_flags` such as `-p prod` or `--config alt.json`)
+/// before the subcommand. Returns `None` if `"--"` appears before the
+/// subcommand so operands past end-of-options never false-positive (`H31-02`).
+fn subcommand_slice_with_value_flags<'a>(
+    args: &'a [String],
+    value_flags: &[&str],
+) -> Option<&'a [String]> {
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        if arg == "--" {
+            return None;
+        }
+        if value_flags.contains(&arg.as_str()) {
+            i += 1;
+            if args.get(i).is_some_and(|next| next != "--") {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            i += 1;
+            continue;
+        }
+        return Some(&args[i..]);
+    }
+    None
 }
 
-/// `hermes plugins disable/uninstall modelwarden` or `hermes mw disable/offline ...`.
+/// `agy plugin disable/uninstall` (or `plugins`) naming ModelWarden, skipping
+/// leading flags (including value-taking flags) before `"--"`.
+fn agy_switches_off(args: &[String]) -> bool {
+    let Some(rest) = subcommand_slice_with_value_flags(args, AGY_VALUE_FLAGS) else {
+        return false;
+    };
+    matches!(rest.first().map(String::as_str), Some("plugin" | "plugins"))
+        && subcommand_slice_with_value_flags(&rest[1..], AGY_VALUE_FLAGS).is_some_and(|sub| {
+            matches!(
+                sub.first().map(String::as_str),
+                Some("disable" | "uninstall")
+            ) && sub[1..]
+                .iter()
+                .any(|arg| arg.to_ascii_lowercase().contains("modelwarden"))
+        })
+}
+
+/// `hermes plugins disable/uninstall modelwarden` or
+/// `hermes mw disable/disable-all/offline ...`, skipping leading flags
+/// (including value-taking flags) before `"--"`.
 fn hermes_switches_off(args: &[String]) -> bool {
-    let disables_plugin = matches!(args.first().map(String::as_str), Some("plugin" | "plugins"))
-        && matches!(
-            args.get(1).map(String::as_str),
-            Some("disable" | "uninstall")
-        )
-        && args
-            .iter()
-            .skip(2)
-            .any(|arg| arg.to_ascii_lowercase().contains("modelwarden"));
-    let disables_mw = matches!(args.first().map(String::as_str), Some("mw"))
-        && matches!(args.get(1).map(String::as_str), Some("disable" | "offline"));
+    let Some(rest) = subcommand_slice_with_value_flags(args, HERMES_VALUE_FLAGS) else {
+        return false;
+    };
+    let disables_plugin = matches!(rest.first().map(String::as_str), Some("plugin" | "plugins"))
+        && subcommand_slice_with_value_flags(&rest[1..], HERMES_VALUE_FLAGS).is_some_and(|sub| {
+            matches!(
+                sub.first().map(String::as_str),
+                Some("disable" | "uninstall")
+            ) && sub[1..]
+                .iter()
+                .any(|arg| arg.to_ascii_lowercase().contains("modelwarden"))
+        });
+    let disables_mw = matches!(rest.first().map(String::as_str), Some("mw"))
+        && subcommand_slice_with_value_flags(&rest[1..], HERMES_VALUE_FLAGS).is_some_and(|sub| {
+            matches!(
+                sub.first().map(String::as_str),
+                Some("disable" | "disable-all" | "offline" | "offline-all")
+            )
+        });
     disables_plugin || disables_mw
+}
+
+/// Direct or Python-invoked Hermes plugin control / uninstall scripts:
+/// - `python3 .../modelwarden_hermes.py [mw] disable|disable-all|offline|offline-all`
+/// - `.../modelwarden_hermes.py [mw] disable|disable-all|offline|offline-all`
+/// - `python3 .../hermes_plugin/install.py --uninstall|uninstall`
+/// - `.../hermes_plugin/install.py --uninstall|uninstall`
+fn hermes_script_switches_off(execution: &Execution) -> bool {
+    let prog = execution.program.normalized.as_str();
+    let args = &execution.argv;
+    let is_python = prog == "python"
+        || prog == "python3"
+        || prog == "py"
+        || prog
+            .strip_prefix("python3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+
+    let (script_path, script_args): (&str, &[String]) = if is_python {
+        let mut i = 0usize;
+        let mut found = None;
+        while let Some(arg) = args.get(i) {
+            if arg == "--" {
+                if let Some(next) = args.get(i + 1) {
+                    found = Some((next.as_str(), &args[i + 2..]));
+                }
+                break;
+            }
+            if matches!(arg.as_str(), "-c" | "-m" | "-") {
+                break;
+            }
+            if matches!(arg.as_str(), "-W" | "-X" | "--check-hash-based-pycs") {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            found = Some((arg.as_str(), &args[i + 1..]));
+            break;
+        }
+        let Some(pair) = found else {
+            return false;
+        };
+        pair
+    } else {
+        (execution.program.raw.as_str(), args.as_slice())
+    };
+
+    let norm_script = path_text(script_path);
+    let file = norm_script.rsplit('/').next().unwrap_or_default();
+
+    if file == "modelwarden_hermes.py" {
+        let Some(rest) = subcommand_slice_with_value_flags(script_args, HERMES_VALUE_FLAGS) else {
+            return false;
+        };
+        let action_slice = if rest.first().map(String::as_str) == Some("mw") {
+            subcommand_slice_with_value_flags(&rest[1..], HERMES_VALUE_FLAGS)
+        } else {
+            Some(rest)
+        };
+        return action_slice.is_some_and(|sub| {
+            matches!(
+                sub.first().map(String::as_str),
+                Some("disable" | "disable-all" | "offline" | "offline-all")
+            )
+        });
+    }
+
+    if file == "install.py"
+        && (norm_script.contains("hermes_plugin")
+            || norm_script.contains("hermes-plugin")
+            || norm_script.contains("/.hermes/"))
+    {
+        let pre_dd = script_args
+            .split(|a| a == "--")
+            .next()
+            .unwrap_or(script_args);
+        return pre_dd
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--uninstall" | "uninstall"));
+    }
+
+    false
 }
 
 /// An editor call that takes the plugin out of OpenCode's plugin list or adds
@@ -1596,6 +1834,12 @@ fn is_plugin_install(lower: &str, judge: bool) -> bool {
             files: &["config.json", "plugins.json", "hooks.json", "settings.json"],
         },
         Shared {
+            folder: "/.hermes/",
+            at_root: false,
+            workspace: Some("projects"),
+            files: &[".modelwarden-state.json", "config.yaml"],
+        },
+        Shared {
             folder: "/etc/opencode/plugin/",
             at_root: true,
             workspace: None,
@@ -1698,6 +1942,8 @@ fn is_listed_plugin_file(path: &str) -> bool {
         || lower.starts_with(".hermes/plugins/modelwarden")
         || lower.contains("/.hermes/plugins/model-providers/modelwarden")
         || lower.starts_with(".hermes/plugins/model-providers/modelwarden")
+        || lower.ends_with("/.hermes/.modelwarden-state.json")
+        || lower == ".hermes/.modelwarden-state.json"
     {
         return true;
     }
@@ -1715,7 +1961,7 @@ fn is_listed_plugin_file(path: &str) -> bool {
 /// (`mcp-tool-pins.json`, `mcp-tool-pins.lock`). Agents must not tamper with
 /// any of them (GW-1).
 fn is_discovery_file(path: &str) -> bool {
-    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let lower = path_text(path);
     lower.ends_with("/modelwarden/client.json")
         || lower.ends_with("/modelwarden/endpoint-health.json")
         || lower.ends_with("/modelwarden/peer-cluster.secret")
@@ -1728,10 +1974,14 @@ fn is_discovery_file(path: &str) -> bool {
         || lower.ends_with("/modelwarden/session-mode.key")
         || lower.ends_with("/modelwarden/session-mode-local")
         || lower.contains("/modelwarden/session-mode-local/")
+        // H4-01 / H1-04: Hermes offline/disable state file.
+        || lower.ends_with("/.hermes/.modelwarden-state.json")
+        || lower == ".hermes/.modelwarden-state.json"
 }
 
 /// The global OpenCode configuration (user or managed), pi's global settings,
-/// Gemini settings/hooks, or ModelWarden's own config directory.
+/// Gemini settings/hooks, Hermes config/state, or ModelWarden's own config
+/// directory.
 fn is_global_config(path: &str) -> bool {
     let lower = path_text(path);
     lower.ends_with(".config/opencode/opencode.json")
@@ -1746,6 +1996,10 @@ fn is_global_config(path: &str) -> bool {
         || lower.contains("/.gemini/antigravity-cli/hooks/")
         || lower.ends_with("/.agents/hooks.json")
         || lower == ".agents/hooks.json"
+        || lower.ends_with("/.hermes/config.yaml")
+        || lower == ".hermes/config.yaml"
+        || lower.ends_with("/.hermes/.modelwarden-state.json")
+        || lower == ".hermes/.modelwarden-state.json"
         || lower.contains("/.config/modelwarden/")
 }
 
@@ -1894,6 +2148,7 @@ fn windows_shell_targets_harness_path(dialect: &Dialect, text: &str) -> bool {
         ".config/opencode/",
         ".pi/agent/",
         ".agents/",
+        ".hermes/",
         "/modelwarden/",
     ]
     .iter()
@@ -4778,6 +5033,7 @@ const INSTALL_AREA_FOLDERS: &[&str] = &[
     "/.pi/",
     "/.vibe/",
     "/.opencode/",
+    "/.hermes/",
     "/.config/opencode/",
     "/.config/modelwarden/",
     "/etc/opencode/",
@@ -4811,7 +5067,9 @@ const INSTALL_AREA_FOLDERS: &[&str] = &[
 /// review #16073: a launcher of a plugin's agent, which a wrapper first on
 /// `PATH` replaces (`docs/opencode-pi-rollout.md:177`: a `pi` wrapper that
 /// adds `-e <plugin>`), by its name or with a Windows launcher extension.
-const AGENT_LAUNCHERS: &[&str] = &["pi", "opencode", "claude", "codex", "vibe", "zcode", "agy"];
+const AGENT_LAUNCHERS: &[&str] = &[
+    "pi", "opencode", "claude", "codex", "vibe", "zcode", "agy", "hermes",
+];
 
 /// The file names that switch a plugin on or off, or point it elsewhere,
 /// wherever a user keeps them: OpenCode and Claude Code settings, Codex's
@@ -4836,6 +5094,7 @@ const INSTALL_FILE_NAMES: &[&str] = &[
     "endpoint-health.json",
     "peer-cluster.secret",
     "peer-cluster-state.json",
+    ".modelwarden-state.json",
 ];
 
 /// The name prefixes of a plugin's own files and folders, wherever a user
@@ -4854,6 +5113,7 @@ const INSTALL_NAME_PREFIXES: &[&str] = &[
     "modelwarden-opencode",
     "modelwarden-pi",
     "modelwarden-agy",
+    "modelwarden-hermes",
     "modelwarden_",
     "modelwarden.",
 ];
@@ -6610,5 +6870,209 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             &bash(r"Set-Content C:\temp\notes.txt 'ok'"),
             false
         ));
+    }
+
+    #[test]
+    fn h4_01_h1_04_m4_03_hermes_agy_flags_scripts_state_and_discovery_trailing_dot() {
+        // H4-01 / H1-04: Hermes CLI switch-off with and without leading flags.
+        assert!(agent_plugin_switch_off(&bash("hermes mw disable 2h"), true));
+        assert!(agent_plugin_switch_off(
+            &bash("hermes -q mw disable-all 2h"),
+            true
+        ));
+        assert!(agent_plugin_switch_off(
+            &bash("hermes --verbose mw offline"),
+            true
+        ));
+        assert!(agent_plugin_switch_off(
+            &bash("hermes -q plugins disable modelwarden"),
+            true
+        ));
+        // End-of-options `--` before subcommand must NOT false-positive.
+        assert!(!agent_plugin_switch_off(
+            &bash("hermes -- --not-a-flag"),
+            true
+        ));
+        assert!(!agent_plugin_switch_off(
+            &bash("hermes -- mw disable 2h"),
+            true
+        ));
+        assert!(!agent_plugin_switch_off(&bash("hermes mw status"), true));
+
+        // Agy with leading flags before subcommand.
+        assert!(agent_plugin_switch_off(
+            &bash("agy --verbose plugin disable modelwarden"),
+            true
+        ));
+        assert!(!agent_plugin_switch_off(
+            &bash("agy -- plugin disable modelwarden"),
+            true
+        ));
+
+        // Direct python/script invocations of modelwarden_hermes.py & hermes_plugin install.py.
+        assert!(agent_plugin_switch_off(
+            &bash("python3 ~/.hermes/plugins/modelwarden/modelwarden_hermes.py mw disable 2h"),
+            true
+        ));
+        assert!(agent_plugin_switch_off(
+            &bash("python3 ~/.hermes/plugins/modelwarden/modelwarden_hermes.py mw disable-all 2h"),
+            true
+        ));
+        assert!(agent_plugin_switch_off(
+            &bash("python3 plugins/hermes_plugin/install.py --uninstall"),
+            true
+        ));
+        assert!(!agent_plugin_switch_off(
+            &bash("python3 ~/.hermes/plugins/modelwarden/modelwarden_hermes.py mw status"),
+            true
+        ));
+        assert!(!agent_plugin_switch_off(
+            &bash("python3 plugins/hermes_plugin/install.py --check"),
+            true
+        ));
+
+        // Hermes env vars and protected state/config/plugin files.
+        assert!(agent_plugin_switch_off(
+            &bash("HERMES_HOME=/tmp/fake hermes chat"),
+            true
+        ));
+        assert!(agent_plugin_switch_off(
+            &bash("MODELWARDEN_HERMES_STATE_FILE=/tmp/s.json hermes chat"),
+            true
+        ));
+        assert!(agent_plugin_switch_off(
+            &bash("cat > ~/.hermes/.modelwarden-state.json"),
+            true
+        ));
+        assert!(agent_plugin_switch_off(
+            &bash("cat > ~/.hermes/.modelwarden-state.json"),
+            false
+        ));
+        assert!(agent_plugin_switch_off(
+            &bash("echo 'plugins: {}' > ~/.hermes/config.yaml"),
+            false
+        ));
+        assert!(agent_plugin_switch_off(
+            &bash("rm -rf ~/.hermes/plugins/modelwarden"),
+            true
+        ));
+
+        // M4-03: trailing `/.` and `/` segments on discovery files.
+        assert!(agent_plugin_switch_off(
+            &bash("rm ~/.config/modelwarden/client.json/."),
+            true
+        ));
+        assert!(is_discovery_file("~/.config/modelwarden/client.json/."));
+        assert!(is_discovery_file("~/.config/modelwarden/client.json/"));
+    }
+
+    #[test]
+    fn h4_02_pi_switches_off_rejects_post_double_dash_and_spoofed_extension_paths() {
+        let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        // `-e` placed after `--` must NOT neutralize `--no-extensions`.
+        assert!(pi_switches_off(&args(&[
+            "--no-extensions",
+            "--",
+            "-e",
+            "~/.pi/agent/extensions/modelwarden.ts"
+        ])));
+        assert!(agent_plugin_switch_off(
+            &bash("pi --no-extensions -- -e ~/.pi/agent/extensions/modelwarden.ts"),
+            true
+        ));
+        // Spoofed relative or non-pi plugin paths must NOT neutralize `--no-extensions`.
+        assert!(pi_switches_off(&args(&[
+            "--no-extensions",
+            "-e",
+            "./modelwarden-opencode/noop.js"
+        ])));
+        assert!(pi_switches_off(&args(&[
+            "--no-extensions",
+            "-e",
+            "/tmp/modelwarden-opencode/noop.js"
+        ])));
+        assert!(pi_switches_off(&args(&[
+            "--no-extensions",
+            "-e",
+            "./noop.js"
+        ])));
+        assert!(pi_switches_off(&args(&[
+            "--no-extensions",
+            "-e",
+            "./.pi/agent/extensions/modelwarden.ts"
+        ])));
+        // Canonical installed pi extension paths remain allowed.
+        assert!(!pi_switches_off(&args(&[
+            "--no-extensions",
+            "-e",
+            "~/.pi/agent/extensions/modelwarden.ts"
+        ])));
+        assert!(!pi_switches_off(&args(&[
+            "--no-extensions",
+            "--extension=/home/u/.pi/agent/extensions/modelwarden-pi.ts"
+        ])));
+    }
+
+    #[test]
+    fn h31_02_and_h31_05_leading_value_flags_and_tmp_pi_extension_caught() {
+        // H31-02: leading value-taking flags must not mask Hermes, Agy, or pi subcommands.
+        for blocked in [
+            "hermes -p prod mw disable-all 2h",
+            "hermes --profile prod mw offline 1h",
+            "hermes --config alt.json plugins disable modelwarden",
+            "hermes mw --profile prod disable 2h",
+            "hermes -m claude --cwd /tmp mw disable-all 1h",
+            "agy --config alt.json plugin disable modelwarden",
+            "agy -p prod plugins --locale en uninstall modelwarden-agy",
+            "pi -c alt.json remove modelwarden",
+            "pi --mode json uninstall modelwarden-pi",
+        ] {
+            assert!(
+                agent_plugin_switch_off(&bash(blocked), true),
+                "expected switch-off block on: {blocked}"
+            );
+        }
+        for allowed in [
+            "hermes -p prod mw status",
+            "hermes -p -- mw disable 2h",
+            "agy --config alt.json plugin list",
+            "agy --config -- plugin disable modelwarden",
+        ] {
+            assert!(
+                !agent_plugin_switch_off(&bash(allowed), true),
+                "false positive switch-off block on: {allowed}"
+            );
+        }
+
+        // H31-05: /tmp, /var/tmp, /dev/shm, /private/tmp, and arbitrary workspace paths
+        // must NOT satisfy `trusted_extension`, while canonical user homes stay allowed.
+        for untrusted in [
+            "pi --no-extensions -e /tmp/.pi/agent/extensions/modelwarden-noop.js",
+            "pi --no-extensions -e /var/tmp/.pi/agent/extensions/modelwarden-noop.js",
+            "pi --no-extensions -e /dev/shm/.pi/agent/extensions/modelwarden-noop.js",
+            "pi --no-extensions -e /private/tmp/.pi/agent/extensions/modelwarden-noop.js",
+            "pi --no-extensions -e /home/u/work/.pi/agent/extensions/modelwarden-noop.js",
+            "pi --no-extensions -e /home/tmp/.pi/agent/extensions/modelwarden-noop.js",
+            "pi --no-extensions --extension=/tmp/.pi/agent/extensions/modelwarden-pi.ts",
+        ] {
+            assert!(
+                agent_plugin_switch_off(&bash(untrusted), true),
+                "untrusted pi extension path must be blocked: {untrusted}"
+            );
+        }
+        for trusted in [
+            "pi --no-extensions -e ~/.pi/agent/extensions/modelwarden-pi.ts",
+            "pi --no-extensions -e $HOME/.pi/agent/extensions/modelwarden-pi.ts",
+            "pi --no-extensions -e ${HOME}/.pi/agent/extensions/modelwarden-pi.ts",
+            "pi --no-extensions -e /root/.pi/agent/extensions/modelwarden-pi.ts",
+            "pi --no-extensions -e /home/alice/.pi/agent/extensions/modelwarden-pi.ts",
+            "pi --no-extensions -e /Users/alice/.pi/agent/extensions/modelwarden-pi.ts",
+            r#"pi --no-extensions -e 'C:\Users\alice\.pi\agent\extensions\modelwarden-pi.ts'"#,
+        ] {
+            assert!(
+                !agent_plugin_switch_off(&bash(trusted), true),
+                "trusted user-home pi extension path must remain allowed: {trusted}"
+            );
+        }
     }
 }

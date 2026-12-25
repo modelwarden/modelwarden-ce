@@ -1268,6 +1268,107 @@ fn estimate_unchanged_prefix_bytes(
     prefix_bytes
 }
 
+#[derive(Debug, Deserialize)]
+struct VirtualContextReadRefRequest {
+    session_id: String,
+    ref_id: String,
+    #[serde(default)]
+    offset_lines: usize,
+    #[serde(default = "default_read_ref_limit_lines")]
+    limit_lines: usize,
+}
+
+fn default_read_ref_limit_lines() -> usize {
+    200
+}
+
+/// Authenticated hook endpoint `POST /v1/hooks/virtual-context/read-ref` for
+/// session-isolated line-sliced recall of L3 paged-out observations (`mw_read_ref`).
+pub(crate) async fn handle_hook_virtual_context_read_ref(
+    axum::extract::State(state): axum::extract::State<crate::server::AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::Json;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    if state.kill_switch.is_active().await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "error": crate::pipeline::capacity::KILL_SWITCH_DENY_REASON,
+            })),
+        )
+            .into_response();
+    }
+
+    {
+        let config = state.config.read().await;
+        let client_key = state.client_key.snapshot();
+        if !crate::auth::validate_hook_client_key(&headers, &config, &client_key) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "Invalid API key" })),
+            )
+                .into_response();
+        }
+    }
+
+    let req: VirtualContextReadRefRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "Invalid virtual-context read-ref JSON body" })),
+            )
+                .into_response();
+        }
+    };
+
+    let principal = crate::response::authenticated_principal_key(&headers);
+    let scoped_session = scoped_virtual_context_session_key(&principal, &req.session_id);
+    let limit = req.limit_lines.min(2_000);
+    let result =
+        state
+            .virtual_context
+            .read_ref(&scoped_session, &req.ref_id, req.offset_lines, limit);
+
+    match result {
+        Ok(content) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "ref_id": req.ref_id,
+                "offset_lines": req.offset_lines,
+                "limit_lines": limit,
+                "content": content,
+            })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Virtual context reference not found" })),
+        )
+            .into_response(),
+    }
+}
+
+/// Namespace virtual-context session keys by authenticated principal so two
+/// clients sharing a session label cannot access each other's `0600` refs.
+pub(crate) fn scoped_virtual_context_session_key(principal: &str, session_id: &str) -> String {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if principal.is_empty() {
+        trimmed.to_string()
+    } else {
+        format!("{principal}:{trimmed}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1731,5 +1832,217 @@ mod tests {
         // Newest ref survives; oldest ref was evicted to honor 400-byte quota.
         assert!(store.read_ref("sess-quota", &ref_b, 0, 5).is_ok());
         assert!(store.read_ref("sess-quota", &ref_a, 0, 5).is_err());
+    }
+
+    #[tokio::test]
+    async fn phase3b_read_ref_hook_recalls_paged_slice_and_isolates_sessions() {
+        let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+        cfg.api_key = "vctx-key".into();
+        let state = crate::server::test_state(cfg);
+
+        let policy = VirtualContextPolicy {
+            empty_result_wrapping: false,
+            paging_enabled: true,
+            hot_recent_turns: 1,
+            min_evict_chars: 120,
+            remaining_turns_estimate: 100.0,
+            cache_read_weight: 0.1,
+            cache_write_weight: 0.2,
+            ..Default::default()
+        };
+        let payload = (0..20)
+            .map(|i| format!("line-{i}: payload-content-padding-text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut req = json!({
+            "messages": [
+                {"role": "assistant", "content": "a1"},
+                {"role": "tool", "tool_call_id": "t1", "content": payload},
+                {"role": "assistant", "content": "a2"},
+                {"role": "tool", "tool_call_id": "t2", "content": "hot"}
+            ]
+        });
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("authorization", "Bearer vctx-key".parse().unwrap());
+        let principal = crate::response::authenticated_principal_key(&headers);
+        let scoped_session = scoped_virtual_context_session_key(&principal, "sess-hook-vctx");
+        let stats = state.virtual_context.apply_to_request(
+            &scoped_session,
+            &mut req,
+            ProviderFormat::OpenAI,
+            false,
+            &policy,
+        );
+        assert_eq!(stats.newly_evicted_refs, 1);
+        let ref_id = stats.paged_ref_ids[0].clone();
+
+        let ok_resp = handle_hook_virtual_context_read_ref(
+            axum::extract::State(state.clone()),
+            headers.clone(),
+            axum::body::Bytes::from(
+                json!({
+                    "session_id": "sess-hook-vctx",
+                    "ref_id": ref_id,
+                    "offset_lines": 2,
+                    "limit_lines": 3,
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), axum::http::StatusCode::OK);
+        let ok_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_body["ok"], true);
+        let slice = ok_body["content"].as_str().unwrap();
+        assert!(slice.contains("line-2:"));
+        assert!(slice.contains("line-4:"));
+        assert!(!slice.contains("line-5:"));
+
+        let cross_resp = handle_hook_virtual_context_read_ref(
+            axum::extract::State(state),
+            headers,
+            axum::body::Bytes::from(
+                json!({
+                    "session_id": "other-session",
+                    "ref_id": ref_id,
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(cross_resp.status(), axum::http::StatusCode::NOT_FOUND);
+        let cross_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(cross_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cross_body["error"], "Virtual context reference not found");
+    }
+
+    #[tokio::test]
+    async fn read_ref_hook_blocks_cross_principal_scoped_key_spoofing_and_kill_switch() {
+        let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+        cfg.api_key = "principal-a-key".into();
+        let state = crate::server::test_state(cfg);
+
+        let policy = VirtualContextPolicy {
+            empty_result_wrapping: false,
+            paging_enabled: true,
+            hot_recent_turns: 1,
+            min_evict_chars: 120,
+            remaining_turns_estimate: 100.0,
+            cache_read_weight: 0.1,
+            cache_write_weight: 0.2,
+            ..Default::default()
+        };
+        let payload = (0..20)
+            .map(|i| format!("victim-line-{i}: confidential-payload-padding"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let make_req = || {
+            json!({
+                "messages": [
+                    {"role": "assistant", "content": "a1"},
+                    {"role": "tool", "tool_call_id": "t1", "content": payload},
+                    {"role": "assistant", "content": "a2"},
+                    {"role": "tool", "tool_call_id": "t2", "content": "hot"}
+                ]
+            })
+        };
+
+        let victim_key_scoped =
+            scoped_virtual_context_session_key("key:0123456789abcdef", "victim-sid");
+        let mut victim_req = make_req();
+        let victim_stats = state.virtual_context.apply_to_request(
+            &victim_key_scoped,
+            &mut victim_req,
+            ProviderFormat::OpenAI,
+            false,
+            &policy,
+        );
+        assert_eq!(victim_stats.newly_evicted_refs, 1);
+        let victim_ref = victim_stats.paged_ref_ids[0].clone();
+
+        let keyless_scoped = scoped_virtual_context_session_key("keyless", "victim-sid");
+        let mut keyless_req = make_req();
+        let keyless_stats = state.virtual_context.apply_to_request(
+            &keyless_scoped,
+            &mut keyless_req,
+            ProviderFormat::OpenAI,
+            false,
+            &policy,
+        );
+        assert_eq!(keyless_stats.newly_evicted_refs, 1);
+        let keyless_ref = keyless_stats.paged_ref_ids[0].clone();
+
+        let mut attacker_headers = axum::http::HeaderMap::new();
+        attacker_headers.insert("authorization", "Bearer principal-a-key".parse().unwrap());
+
+        for (spoofed_session, target_ref) in [
+            (victim_key_scoped.as_str(), victim_ref.as_str()),
+            (keyless_scoped.as_str(), keyless_ref.as_str()),
+            ("victim-sid", victim_ref.as_str()),
+        ] {
+            let resp = handle_hook_virtual_context_read_ref(
+                axum::extract::State(state.clone()),
+                attacker_headers.clone(),
+                axum::body::Bytes::from(
+                    json!({
+                        "session_id": spoofed_session,
+                        "ref_id": target_ref,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::NOT_FOUND,
+                "principal A must not read principal B ref via session_id={spoofed_session}"
+            );
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["ok"], false);
+            assert_eq!(body["error"], "Virtual context reference not found");
+        }
+
+        // Kill switch active returns 503 Service Unavailable before reading refs.
+        state
+            .kill_switch
+            .set_source(mw_core::kill_switch::KillSwitchSource::Dashboard, true)
+            .await;
+        let ks_resp = handle_hook_virtual_context_read_ref(
+            axum::extract::State(state),
+            attacker_headers,
+            axum::body::Bytes::from(
+                json!({
+                    "session_id": "any-session",
+                    "ref_id": victim_ref,
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            ks_resp.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let ks_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ks_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ks_body["ok"], false);
     }
 }

@@ -201,4 +201,13 @@ describe("Claude Code Stop hook", () => {
       await srv.close();
     }
   });
+
+  test("H7-02: non-loopback plaintext HTTP endpoint cannot trigger Stop bounce", async () => {
+    const res = await runStop(
+      { hook_event_name: "Stop", session_id: "cc-remote-http", last_assistant_message: "done" },
+      { MODELWARDEN_BASE_URL: "http://proxy.example.test:3758" },
+    );
+    assert.equal(res.code, 0);
+    assert.equal(res.stdout, "");
+  });
 });

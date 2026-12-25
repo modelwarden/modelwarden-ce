@@ -39,8 +39,8 @@ logger = logging.getLogger(__name__)
 PLUGIN_VERSION = "1.2.0"
 HOOK_CLIENT = "hermes"
 DEFAULT_BASE_URL = "http://127.0.0.1:3758"
-DEFAULT_TIMEOUT_SECONDS = 280.0
-DEFAULT_FAIL_OPEN_TIMEOUT_SECONDS = 250.0
+DEFAULT_TIMEOUT_SECONDS = 600.0
+DEFAULT_FAIL_OPEN_TIMEOUT_SECONDS = 570.0
 DEFAULT_HOOK_BUDGET_MS = 240_000
 MAX_HOOK_TIMEOUT_SECONDS = 3590.0
 DEFAULT_CONNECT_TIMEOUT_MS = 1000
@@ -87,6 +87,7 @@ DELEGATION_GUARD_TTL_SECONDS = 600.0
 MODE_DEFAULT_SECS = 7200
 MODE_MIN_SECS = 60
 MODE_MAX_SECS = 31_536_000_000
+LOCAL_FALLBACK_MAX_SECS = 86_400
 MODE_UNIT_SECS: dict[str, int] = {
     "m": 60,
     "h": 3600,
@@ -237,6 +238,19 @@ _LAST_HOOK_BUDGET_MS: dict[str, int] = {}
 _LAST_USER_PROMPT: dict[str, str] = {}
 _LAST_MODELS: list[str] = []
 _LAST_MODELS_REFRESHED_AT: float | None = None
+_SESSION_HOOK_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_session_hook_lock(session_id: str) -> threading.Lock:
+    key = session_id or GLOBAL_SESSION_KEY
+    with _STATE_LOCK:
+        lock = _SESSION_HOOK_LOCKS.get(key)
+        if lock is None:
+            if len(_SESSION_HOOK_LOCKS) > 512:
+                _SESSION_HOOK_LOCKS.clear()
+            lock = threading.Lock()
+            _SESSION_HOOK_LOCKS[key] = lock
+        return lock
 
 
 class HookError(Exception):
@@ -265,6 +279,7 @@ def _reset_state_for_tests() -> None:
         _LAST_HOOK_BUDGET_MS.clear()
         _LAST_USER_PROMPT.clear()
         _LAST_MODELS.clear()
+        _SESSION_HOOK_LOCKS.clear()
         _LAST_MODELS_REFRESHED_AT = None
         _LAST_SESSION_ID = ""
 
@@ -467,19 +482,10 @@ def discovery_file_path(env: Mapping[str, str] | None = None) -> Path | None:
     for var in ("MODELWARDEN_CLIENT_FILE", "MODELWARDEN_DISCOVERY_FILE"):
         explicit = (environ.get(var) or "").strip()
         if explicit:
-            return Path(explicit).expanduser()
-    home_raw = (environ.get("HOME") or environ.get("USERPROFILE") or "").strip()
-    if sys.platform == "win32":
-        appdata = (environ.get("APPDATA") or "").strip()
-        return Path(appdata) / "modelwarden" / "client.json" if appdata else None
-    if sys.platform == "darwin":
-        return Path(home_raw) / "Library" / "Application Support" / "modelwarden" / "client.json" if home_raw else None
-    xdg = (environ.get("XDG_CONFIG_HOME") or "").strip()
-    if xdg and os.path.isabs(xdg):
-        return Path(xdg) / "modelwarden" / "client.json"
-    if home_raw:
-        return Path(home_raw) / ".config" / "modelwarden" / "client.json"
-    return Path.home() / ".config" / "modelwarden" / "client.json"
+            explicit_path = Path(explicit).expanduser()
+            return explicit_path if _is_trusted_explicit_discovery_path(explicit_path) else None
+    directory = _canonical_discovery_dir(environ)
+    return directory / "client.json" if directory is not None else None
 
 
 def _normalize_priority(value: Any, fallback: int) -> int:
@@ -1117,6 +1123,54 @@ def _canonical_discovery_dir(env: Mapping[str, str] | None = None) -> Path | Non
     return Path.home() / ".config" / "modelwarden"
 
 
+def _is_trusted_explicit_discovery_path(explicit_path: Path) -> bool:
+    """Validate an explicit discovery file path (H32-05).
+
+    Requires an absolute path without '..' segments. On POSIX, checks the
+    target (when present), its parent directory, and ancestors with os.lstat to
+    reject symlinks, foreign owners, and group/world-writable directories.
+    """
+    if not explicit_path.is_absolute() or ".." in explicit_path.parts:
+        return False
+    if os.name != "posix":
+        return True
+    euid = os.geteuid()
+    try:
+        target_stat = os.lstat(explicit_path)
+    except FileNotFoundError:
+        target_stat = None
+    except OSError:
+        return False
+    if target_stat is not None:
+        if stat.S_ISLNK(target_stat.st_mode) or not stat.S_ISREG(target_stat.st_mode):
+            return False
+        if target_stat.st_uid != euid or (target_stat.st_mode & 0o022) != 0:
+            return False
+
+    parent = explicit_path.parent
+    try:
+        parent_stat = os.lstat(parent)
+    except OSError:
+        return False
+    if stat.S_ISLNK(parent_stat.st_mode) or not stat.S_ISDIR(parent_stat.st_mode):
+        return False
+    if parent_stat.st_uid != euid or (parent_stat.st_mode & 0o022) != 0:
+        return False
+
+    for ancestor in parent.parents:
+        try:
+            anc_stat = os.lstat(ancestor)
+        except OSError:
+            return False
+        if stat.S_ISLNK(anc_stat.st_mode) or not stat.S_ISDIR(anc_stat.st_mode):
+            return False
+        if anc_stat.st_uid not in (0, euid):
+            return False
+        if (anc_stat.st_mode & 0o022) != 0 and not (anc_stat.st_mode & stat.S_ISVTX):
+            return False
+    return True
+
+
 def session_mode_dir(env: Mapping[str, str] | None = None) -> Path | None:
     """Locate the directory holding ModelWarden's session-mode ledger & local owner overrides."""
     environ = env if env is not None else os.environ
@@ -1124,7 +1178,7 @@ def session_mode_dir(env: Mapping[str, str] | None = None) -> Path | None:
         explicit = (environ.get(var) or "").strip()
         if explicit:
             explicit_path = Path(explicit).expanduser()
-            if not explicit_path.is_absolute() or ".." in explicit_path.parts:
+            if not _is_trusted_explicit_discovery_path(explicit_path):
                 return None
             return explicit_path.parent
     return _canonical_discovery_dir(environ)
@@ -1402,13 +1456,19 @@ def _report_local_override_best_effort(
     if record.get("mode") != "offline" or record.get("reported_to_proxy") is True:
         return False
     sid = str(record.get("session_id") or "hermes-default")
+    ended_int = int(ended_at)
+    created_at = int(record.get("created_at") or ended_int)
+    if created_at > ended_int:
+        created_at = ended_int
+    raw_expires_at = int(record.get("expires_at") or ended_int)
+    clamped_expires_at = min(max(raw_expires_at, created_at), created_at + LOCAL_FALLBACK_MAX_SECS)
     body = {
         "client": HOOK_CLIENT,
         "session_id": sid,
         "origin": "unsigned_local",
-        "created_at": int(record.get("created_at") or ended_at),
-        "expires_at": int(record.get("expires_at") or ended_at),
-        "ended_at": int(ended_at),
+        "created_at": created_at,
+        "expires_at": clamped_expires_at,
+        "ended_at": ended_int,
         "kind": "refused",
     }
     try:
@@ -2065,13 +2125,13 @@ def _remember_output_redaction(session_id: str, active_base: str, capability: An
             _OUTPUT_REDACTION.pop(session_id, None)
             return
         mode = str(capability.get("mode") or "").strip().lower()
-        fail_policy = str(capability.get("fail_policy") or "fail_open").strip().lower()
+        fail_policy = str(capability.get("fail_policy") or "fail_closed").strip().lower()
         if mode not in ("redact", "block"):
             _OUTPUT_REDACTION.pop(session_id, None)
             return
         _OUTPUT_REDACTION[session_id] = {
             "mode": mode,
-            "fail_policy": "fail_closed" if fail_policy == "fail_closed" else "fail_open",
+            "fail_policy": "fail_open" if fail_policy == "fail_open" else "fail_closed",
             "origin": normalize_base_url(active_base),
         }
 
@@ -2387,31 +2447,6 @@ def handle_slash_directive(
         exp_int = now_int + int(duration_secs)
         human_dur = _format_duration_human(int(duration_secs))
 
-        # Write durable local 0600 owner override FIRST so `mw disable <xhours>`
-        # succeeds immediately even when ModelWarden is down, hung, or returning 5xx.
-        _write_owner_mode_record(
-            sid,
-            "offline",
-            session_id=sid,
-            created_at=now_int,
-            expires_at=exp_int,
-            reported_to_proxy=False,
-            kind="local_fallback",
-            env=environ,
-        )
-        if apply_global or sid == "hermes-default":
-            _write_owner_mode_record(
-                GLOBAL_SESSION_KEY,
-                "offline",
-                session_id=sid,
-                created_at=now_int,
-                expires_at=exp_int,
-                reported_to_proxy=False,
-                kind="local_fallback",
-                env=environ,
-            )
-        set_session_offline(sid, float(exp_int), environ)
-
         body = {
             "client": HOOK_CLIENT,
             "session_id": sid,
@@ -2429,6 +2464,7 @@ def handle_slash_directive(
                 extra_headers=extra_headers,
                 timeout_seconds=OFFLINE_PROXY_NOTIFY_TIMEOUT_SECONDS,
                 with_auth=True,
+                session_id=sid,
                 env=environ,
             )
             if status == 200 and isinstance(answer, Mapping) and answer.get("ok") is True:
@@ -2448,7 +2484,7 @@ def handle_slash_directive(
                     kind="proxy_recorded",
                     env=environ,
                 )
-                if apply_global or sid == "hermes-default":
+                if apply_global:
                     _write_owner_mode_record(
                         GLOBAL_SESSION_KEY,
                         "offline",
@@ -2473,14 +2509,52 @@ def handle_slash_directive(
                 if isinstance(answer, Mapping) and isinstance(answer.get("error"), str) and answer["error"].strip()
                 else f"HTTP {status}"
             )
+            if status in (400, 401, 403, 404, 409, 422) or (
+                status == 200 and isinstance(answer, Mapping) and answer.get("ok") is False
+            ) or status < 500:
+                return False, f"ModelWarden refused offline mode: {why}."
             proxy_note = why
+        except KeyResolutionError as exc:
+            return False, (
+                f"ModelWarden refused offline mode: client key error ({exc}). "
+                "Fix the client API key configuration instead of using local offline fallback."
+            )
         except HookError as exc:
             proxy_note = str(exc)
 
-        until_str = _format_utc_until(exp_int, now_int)
-        scope_label = "Hermes" if (apply_global or sid == "hermes-default") else "this Hermes session"
+        # Write durable local 0600 emergency fallback ONLY when the proxy is
+        # unreachable (HookError) or returned 5xx; cap unsigned fallback to 24h
+        # so recovery reporting to `/v1/hooks/session-mode/local-report` succeeds.
+        fallback_secs = min(int(duration_secs), LOCAL_FALLBACK_MAX_SECS)
+        fallback_exp = now_int + fallback_secs
+        fallback_human = _format_duration_human(fallback_secs)
+        _write_owner_mode_record(
+            sid,
+            "offline",
+            session_id=sid,
+            created_at=now_int,
+            expires_at=fallback_exp,
+            reported_to_proxy=False,
+            kind="local_fallback",
+            env=environ,
+        )
+        if apply_global:
+            _write_owner_mode_record(
+                GLOBAL_SESSION_KEY,
+                "offline",
+                session_id=sid,
+                created_at=now_int,
+                expires_at=fallback_exp,
+                reported_to_proxy=False,
+                kind="local_fallback",
+                env=environ,
+            )
+        set_session_offline(sid, float(fallback_exp), environ)
+
+        until_str = _format_utc_until(fallback_exp, now_int)
+        scope_label = "Hermes" if apply_global else "this Hermes session"
         return True, (
-            f"ModelWarden disabled (Offline mode) for {scope_label} until {until_str} ({human_dur}). "
+            f"ModelWarden disabled (Offline mode) for {scope_label} until {until_str} ({fallback_human}). "
             f"Tool calls will run without ModelWarden checks (proxy was unavailable: {proxy_note}, "
             "so a local session override is active; re-enable anytime with 'mw enable' or '/mw enable')."
         )
@@ -2608,7 +2682,7 @@ def handle_slash_directive(
 def _extract_recent_context(conversation_history: Any, user_message: Any) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     if isinstance(conversation_history, list):
-        for msg in conversation_history[-MAX_CONTEXT_MESSAGES:]:
+        for msg in conversation_history:
             if not isinstance(msg, Mapping):
                 continue
             role = msg.get("role")
@@ -2617,6 +2691,8 @@ def _extract_recent_context(conversation_history: Any, user_message: Any) -> lis
             content = msg.get("content")
             if isinstance(content, str) and content.strip():
                 out.append({"role": role, "content": content[:MAX_CONTEXT_MESSAGE_CHARS]})
+        if len(out) > MAX_CONTEXT_MESSAGES:
+            out = out[-MAX_CONTEXT_MESSAGES:]
     if isinstance(user_message, str) and user_message.strip():
         text = user_message[:MAX_CONTEXT_MESSAGE_CHARS]
         if not out or out[-1] != {"role": "user", "content": text}:
@@ -2744,8 +2820,14 @@ def on_pre_tool_call(
         "tool_name": canonical_name,
         "tool_input": canonical_input,
         "client_os": sys.platform,
-        "client_deadline_ms": max(1, int(timeout_seconds * 1000)),
     }
+    if str(environ.get("MODELWARDEN_SEND_CLIENT_DEADLINE", "1")).strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        payload["client_deadline_ms"] = max(1, int(timeout_seconds * 1000))
     hold_secs = _resolve_hold_secs(environ)
     if hold_secs is not None:
         payload["hold_secs"] = hold_secs
@@ -2777,15 +2859,24 @@ def on_pre_tool_call(
         extra_headers["x-modelwarden-host"] = host
 
     try:
-        status, verdict, active_base = request_with_failover(
-            "POST",
-            "/v1/hooks/tool-call",
-            payload=payload,
-            extra_headers=extra_headers,
-            timeout_seconds=timeout_seconds,
-            with_auth=True,
-            session_id=sid,
-            env=environ,
+        with _get_session_hook_lock(sid):
+            status, verdict, active_base = request_with_failover(
+                "POST",
+                "/v1/hooks/tool-call",
+                payload=payload,
+                extra_headers=extra_headers,
+                timeout_seconds=timeout_seconds,
+                with_auth=True,
+                session_id=sid,
+                env=environ,
+            )
+    except KeyResolutionError as exc:
+        if is_session_offline(sid, environ):
+            return None
+        return _block_response(
+            f"Blocked by ModelWarden (fail-closed): client API key resolution failed ({exc}). "
+            "How to resolve: verify client_key in client.json, MODELWARDEN_API_KEY, "
+            "MODELWARDEN_CLIENT_API_KEY_FILE, or MODELWARDEN_CLIENT_KEY_HELPER."
         )
     except HookError as exc:
         if is_session_offline(sid, environ):
@@ -2975,7 +3066,7 @@ def on_transform_tool_result(
     if policy is None or not isinstance(result, str) or not result:
         return None
 
-    fail_closed = policy.get("fail_policy") == "fail_closed"
+    fail_closed = policy.get("fail_policy") != "fail_open"
 
     def _blocked_str(reason: str) -> str:
         return json.dumps({"error": reason}, ensure_ascii=False)
@@ -3195,6 +3286,105 @@ def on_subagent_stop(
     )
 
 
+def _truthy_marker(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(value)
+
+
+def _non_empty_marker(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return bool(value)
+
+
+def _positive_depth_marker(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value > 0
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return False
+        try:
+            return int(raw) > 0
+        except ValueError:
+            return False
+    return False
+
+
+def _has_subagent_marker(
+    *,
+    session_id: str = "",
+    is_subagent: Any = False,
+    agent_id: Any = "",
+    subagent_id: Any = "",
+    parent_session_id: Any = "",
+    subagent_depth: Any = None,
+    spawned_by: Any = "",
+    payload: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    environ = env if env is not None else os.environ
+    extra = (
+        payload.get("extra")
+        if isinstance(payload, Mapping) and isinstance(payload.get("extra"), Mapping)
+        else {}
+    )
+    if _truthy_marker(is_subagent):
+        return True
+    if isinstance(payload, Mapping) and (
+        _truthy_marker(payload.get("is_subagent")) or _truthy_marker(extra.get("is_subagent"))
+    ):
+        return True
+    for depth_val in (
+        subagent_depth,
+        payload.get("subagent_depth") if isinstance(payload, Mapping) else None,
+        extra.get("subagent_depth") if isinstance(extra, Mapping) else None,
+        environ.get("HERMES_SUBAGENT_DEPTH"),
+    ):
+        if _positive_depth_marker(depth_val):
+            return True
+    for val in (
+        agent_id,
+        subagent_id,
+        parent_session_id,
+        spawned_by,
+        payload.get("agent_id") if isinstance(payload, Mapping) else None,
+        extra.get("agent_id") if isinstance(extra, Mapping) else None,
+        payload.get("subagent_id") if isinstance(payload, Mapping) else None,
+        extra.get("subagent_id") if isinstance(extra, Mapping) else None,
+        payload.get("parent_session_id") if isinstance(payload, Mapping) else None,
+        extra.get("parent_session_id") if isinstance(extra, Mapping) else None,
+        payload.get("parent_session") if isinstance(payload, Mapping) else None,
+        extra.get("parent_session") if isinstance(extra, Mapping) else None,
+        payload.get("spawned_by") if isinstance(payload, Mapping) else None,
+        extra.get("spawned_by") if isinstance(extra, Mapping) else None,
+    ):
+        if _non_empty_marker(val):
+            return True
+    if _truthy_marker(environ.get("HERMES_SUBAGENT")):
+        return True
+    for env_key in (
+        "HERMES_PARENT_SESSION",
+        "HERMES_PARENT_SESSION_ID",
+        "HERMES_SPAWNED_BY",
+        "MODELWARDEN_AGENT_ID",
+    ):
+        if _non_empty_marker(environ.get(env_key)):
+            return True
+    if isinstance(session_id, str) and session_id.endswith("_bg_review"):
+        return True
+    return False
+
+
 def on_pre_llm_call(
     *,
     session_id: str = "",
@@ -3202,15 +3392,31 @@ def on_pre_llm_call(
     user_message: Any = None,
     conversation_history: Any = None,
     notice: Any = None,
-    is_subagent: bool = False,
+    is_subagent: Any = False,
+    agent_id: Any = "",
+    subagent_id: Any = "",
+    parent_session_id: Any = "",
     cwd: str = "",
     env: Mapping[str, str] | None = None,
-    **_: Any,
+    **kwargs: Any,
 ) -> dict[str, str] | None:
     """Hermes `pre_llm_call` hook: handle user `mw disable`/`/modelwarden-*` directives, live prompt ping, and queued notices."""
     environ = env if env is not None else os.environ
     sid = _effective_session_id(session_id, task_id, env=environ)
-    is_root_user_turn = (not is_subagent) and (_active_delegation_count() == 0)
+    is_root_user_turn = (
+        (
+            not _has_subagent_marker(
+                session_id=sid,
+                is_subagent=is_subagent,
+                agent_id=agent_id,
+                subagent_id=subagent_id,
+                parent_session_id=parent_session_id,
+                payload=kwargs,
+                env=environ,
+            )
+        )
+        and (_active_delegation_count() == 0)
+    )
     if is_root_user_turn:
         _remember_session(sid)
         if isinstance(user_message, str) and user_message.strip():
@@ -3358,6 +3564,11 @@ def handle_shell_hook_payload(
             env=environ,
         )
     if event == "pre_llm_call":
+        subagent_flag = _has_subagent_marker(
+            session_id=_effective_session_id(session_id, task_id, env=environ),
+            payload=data,
+            env=environ,
+        )
         return on_pre_llm_call(
             session_id=session_id,
             task_id=task_id,
@@ -3368,6 +3579,14 @@ def handle_shell_hook_payload(
                 else extra.get("conversation_history")
             ),
             notice=data.get("notice") if "notice" in data else extra.get("notice"),
+            is_subagent=subagent_flag,
+            agent_id=data.get("agent_id") if "agent_id" in data else extra.get("agent_id", ""),
+            subagent_id=data.get("subagent_id") if "subagent_id" in data else extra.get("subagent_id", ""),
+            parent_session_id=(
+                data.get("parent_session_id")
+                if "parent_session_id" in data
+                else extra.get("parent_session_id", "")
+            ),
             cwd=cwd,
             env=environ,
         )
@@ -3396,6 +3615,11 @@ def main(argv: list[str] | None = None) -> int:
             "judge",
             "append-extra-judge-instructions",
         ):
+            if _has_subagent_marker(env=os.environ):
+                sys.stdout.write(
+                    "ModelWarden refused command: subagents cannot change ModelWarden protection state.\n"
+                )
+                return 1
             rest = " ".join(args[1:]).strip()
             ok, msg = handle_slash_directive(
                 head,

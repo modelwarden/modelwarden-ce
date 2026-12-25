@@ -502,10 +502,7 @@ async fn run() -> Result<(), String> {
         tool,
     } = args.command
     {
-        let path = args
-            .config
-            .or_else(mw_core::config_paths::config_file_path)
-            .unwrap_or_else(|| PathBuf::from("modelwarden.json"));
+        let path = args.config.map(Ok).unwrap_or_else(default_config_path)?;
         let result = mw_proxy::allocations_inspect::check(&path, &command, route.as_deref(), &tool)
             .await
             .map_err(|error| error.to_string())?;
@@ -914,17 +911,13 @@ async fn run() -> Result<(), String> {
 
 /// The configuration file used when no `--config` is given.
 fn default_config_path() -> Result<PathBuf, String> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(mw_core::config_paths::config_file_path()
-            .unwrap_or_else(|| PathBuf::from("modelwarden.json")))
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    if let Some(path) = mw_core::config_paths::config_file_path() {
+        return Ok(path);
     }
-    #[cfg(target_os = "macos")]
-    {
-        mw_core::config_paths::runtime_paths()
-            .map(|paths| paths.config_dir.join("config.json"))
-            .map_err(|error| format!("failed to resolve default config path: {error}"))
-    }
+    mw_core::config_paths::runtime_paths()
+        .map(|paths| paths.config_dir.join("config.json"))
+        .map_err(|error| format!("failed to resolve default config path: {error}"))
 }
 
 fn console_log_filter(raw: Option<&str>) -> tracing_subscriber::filter::Targets {
@@ -1104,15 +1097,33 @@ async fn run_openai_auth_login(args: AuthOpenAiLoginArgs) -> Result<(), String> 
     Ok(())
 }
 
+async fn check_protected_config_exists(config_path: &Path) -> Result<bool, String> {
+    let path = config_path.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || {
+        mw_core::sensitive_file::open_protected_file(
+            &path,
+            mw_core::sensitive_file::ProtectedFileAccess::ReadOnly,
+        )
+        .map(|_| ())
+    })
+    .await
+    .map_err(|_| "IO worker failed checking config path".to_string())?;
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "failed to access config {}: {error}",
+            config_path.display()
+        )),
+    }
+}
+
 /// `models-dev import` — fetch, validate, and persist the models.dev
 /// advertisement catalog beside the config file (same path the proxy uses
 /// for hydration). Prints the imported counts; exits non-zero with the
 /// error details on failure.
 async fn run_models_dev_import(config_path: Option<PathBuf>) -> Result<(), String> {
-    let config_path = config_path.unwrap_or_else(|| {
-        mw_core::config_paths::config_file_path()
-            .unwrap_or_else(|| PathBuf::from("modelwarden.json"))
-    });
+    let config_path = config_path.map(Ok).unwrap_or_else(default_config_path)?;
     install_tls_provider_from_optional_config(Some(&config_path));
     let store_path = config_path.with_file_name(mw_core::models_dev::FILE_NAME);
     let catalog = mw_core::models_dev::import()
@@ -1280,6 +1291,7 @@ enum McpPinsAction {
 struct McpPinsArgs {
     action: McpPinsAction,
     json: bool,
+    operator_token_stdin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1953,6 +1965,7 @@ where
     let mut digest_flag: Option<String> = None;
     let mut all = false;
     let mut json = false;
+    let mut operator_token_stdin = false;
     let mut positional: Vec<String> = Vec::new();
 
     while let Some(arg) = iter.next() {
@@ -1993,6 +2006,7 @@ where
             }
             "--all" => all = true,
             "--json" => json = true,
+            "--operator-token-stdin" => operator_token_stdin = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown mcp pins argument: {other}"));
             }
@@ -2072,7 +2086,11 @@ where
     };
 
     Ok(Args {
-        command: Command::McpPins(McpPinsArgs { action, json }),
+        command: Command::McpPins(McpPinsArgs {
+            action,
+            json,
+            operator_token_stdin,
+        }),
         config,
         host: None,
         port: None,
@@ -2327,16 +2345,11 @@ async fn run_mcp_gateway(mcp: McpArgs, config_path: Option<PathBuf>) -> Result<(
     #[cfg(unix)]
     apply_jemalloc_tuning()?;
 
-    let config_path = config_path.unwrap_or_else(|| {
-        mw_core::config_paths::config_file_path()
-            .unwrap_or_else(|| PathBuf::from("modelwarden.json"))
-    });
+    let config_path = config_path.map(Ok).unwrap_or_else(default_config_path)?;
+    mw_proxy::approvals_cli::reject_symlink_config_path(&config_path)?;
     // The gateway's judge never reads this configuration directory.
     mw_proxy::protect_active_config_path(&config_path);
-    if !tokio::fs::try_exists(&config_path)
-        .await
-        .map_err(|e| format!("IO error checking config: {e}"))?
-    {
+    if !check_protected_config_exists(&config_path).await? {
         return Err(format!(
             "config file not found: {}. Run `mw-proxy --init` first or pass --config.",
             config_path.display()
@@ -2384,27 +2397,59 @@ async fn run_mcp_gateway(mcp: McpArgs, config_path: Option<PathBuf>) -> Result<(
     .await
 }
 
+/// Strip ANSI escape sequences (CSI/OSC) and control characters from untrusted
+/// MCP server/tool/diff fields before printing human-readable CLI output (H41-18/H87-09).
+fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch.is_control() {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 async fn run_mcp_pins_cli(args: McpPinsArgs, config_path: Option<PathBuf>) -> Result<(), String> {
     let config_path = match config_path.or_else(mw_core::config_paths::config_file_path) {
         Some(path) => path,
         None => default_config_path()?,
     };
+    mw_proxy::approvals_cli::reject_symlink_config_path(&config_path)?;
     let store_path = mw_core::mcp_pins::pin_store_path_for_config(&config_path);
-    let max_pinned = if config_path.exists() {
-        match ConfigManager::load(&config_path).await {
-            Ok(manager) => {
-                manager
-                    .get()
-                    .await
-                    .mcp_gateway
-                    .schema_pinning
-                    .max_pinned_tools
-            }
-            Err(_) => mw_core::config::McpSchemaPinningConfig::default().max_pinned_tools,
-        }
-    } else {
-        mw_core::config::McpSchemaPinningConfig::default().max_pinned_tools
-    };
 
     match args.action {
         McpPinsAction::List { server } => {
@@ -2456,19 +2501,24 @@ async fn run_mcp_pins_cli(args: McpPinsArgs, config_path: Option<PathBuf>) -> Re
                 println!("No MCP tool pins recorded.");
             } else {
                 for row in rows {
-                    let srv = row["server"].as_str().unwrap_or("");
-                    let tool = row["tool"].as_str().unwrap_or("");
-                    let status = row["status"].as_str().unwrap_or("");
-                    let pinned = row["pinned_digest"]
-                        .as_str()
-                        .map(mw_core::mcp_pins::digest_prefix)
-                        .unwrap_or("(none)");
-                    if let Some(pending) = row.get("pending_drift").filter(|v| v.is_object()) {
-                        let obs = pending["observed_digest"]
+                    let srv = sanitize_terminal_text(row["server"].as_str().unwrap_or(""));
+                    let tool = sanitize_terminal_text(row["tool"].as_str().unwrap_or(""));
+                    let status = sanitize_terminal_text(row["status"].as_str().unwrap_or(""));
+                    let pinned = sanitize_terminal_text(
+                        row["pinned_digest"]
                             .as_str()
                             .map(mw_core::mcp_pins::digest_prefix)
-                            .unwrap_or("");
-                        let summary = pending["diff_summary"].as_str().unwrap_or("");
+                            .unwrap_or("(none)"),
+                    );
+                    if let Some(pending) = row.get("pending_drift").filter(|v| v.is_object()) {
+                        let obs = sanitize_terminal_text(
+                            pending["observed_digest"]
+                                .as_str()
+                                .map(mw_core::mcp_pins::digest_prefix)
+                                .unwrap_or(""),
+                        );
+                        let summary =
+                            sanitize_terminal_text(pending["diff_summary"].as_str().unwrap_or(""));
                         println!(
                             "{srv}:{tool}\t{status}\tpinned={pinned}\tobserved={obs}\t{summary}"
                         );
@@ -2485,6 +2535,24 @@ async fn run_mcp_pins_cli(args: McpPinsArgs, config_path: Option<PathBuf>) -> Re
             all,
             digest,
         } => {
+            let config = if config_path.exists() {
+                ConfigManager::load(&config_path)
+                    .await
+                    .map_err(|err| {
+                        format!("failed to load config {}: {err}", config_path.display())
+                    })?
+                    .get()
+                    .await
+            } else {
+                mw_core::config::ModelWardenConfig::default_valid()
+            };
+            mw_proxy::approvals_cli::require_operator_cli_auth(
+                &config_path,
+                &config,
+                args.operator_token_stdin,
+            )
+            .await?;
+            let max_pinned = config.mcp_gateway.schema_pinning.max_pinned_tools;
             let approved = if all {
                 mw_core::mcp_pins::McpPinStore::approve_all_locked(&store_path, &server)
                     .map_err(|err| format!("{err}"))?
@@ -2514,15 +2582,34 @@ async fn run_mcp_pins_cli(args: McpPinsArgs, config_path: Option<PathBuf>) -> Re
                 for rec in approved {
                     println!(
                         "Approved MCP tool pin {}:{} -> {}",
-                        rec.server,
-                        rec.tool,
-                        mw_core::mcp_pins::digest_prefix(&rec.approved_digest)
+                        sanitize_terminal_text(&rec.server),
+                        sanitize_terminal_text(&rec.tool),
+                        sanitize_terminal_text(mw_core::mcp_pins::digest_prefix(
+                            &rec.approved_digest
+                        ))
                     );
                 }
             }
             Ok(())
         }
         McpPinsAction::Reset { server, tool, all } => {
+            let config = if config_path.exists() {
+                ConfigManager::load(&config_path)
+                    .await
+                    .map_err(|err| {
+                        format!("failed to load config {}: {err}", config_path.display())
+                    })?
+                    .get()
+                    .await
+            } else {
+                mw_core::config::ModelWardenConfig::default_valid()
+            };
+            mw_proxy::approvals_cli::require_operator_cli_auth(
+                &config_path,
+                &config,
+                args.operator_token_stdin,
+            )
+            .await?;
             if all {
                 let removed =
                     mw_core::mcp_pins::McpPinStore::reset_server_locked(&store_path, &server)
@@ -2538,7 +2625,10 @@ async fn run_mcp_pins_cli(args: McpPinsArgs, config_path: Option<PathBuf>) -> Re
                         .map_err(|e| e.to_string())?
                     );
                 } else {
-                    println!("Reset {removed} MCP tool pin(s) for server '{server}'.");
+                    println!(
+                        "Reset {removed} MCP tool pin(s) for server '{}'.",
+                        sanitize_terminal_text(&server)
+                    );
                 }
             } else {
                 let tool_name = tool.ok_or_else(|| "missing tool name".to_string())?;
@@ -2560,9 +2650,17 @@ async fn run_mcp_pins_cli(args: McpPinsArgs, config_path: Option<PathBuf>) -> Re
                         .map_err(|e| e.to_string())?
                     );
                 } else if removed {
-                    println!("Reset MCP tool pin {server}:{tool_name}.");
+                    println!(
+                        "Reset MCP tool pin {}:{}.",
+                        sanitize_terminal_text(&server),
+                        sanitize_terminal_text(&tool_name)
+                    );
                 } else {
-                    println!("No MCP tool pin found for {server}:{tool_name}.");
+                    println!(
+                        "No MCP tool pin found for {}:{}.",
+                        sanitize_terminal_text(&server),
+                        sanitize_terminal_text(&tool_name)
+                    );
                 }
             }
             Ok(())
@@ -2923,17 +3021,7 @@ fn storage_migration_config_path(
     if let Some(path) = config_override {
         return Ok(path);
     }
-    #[cfg(target_os = "macos")]
-    {
-        mw_core::config_paths::runtime_paths()
-            .map(|paths| paths.config_dir.join("config.json"))
-            .map_err(|_| "default configuration path could not be resolved")
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(mw_core::config_paths::config_file_path()
-            .unwrap_or_else(|| PathBuf::from("modelwarden.json")))
-    }
+    default_config_path().map_err(|_| "default configuration path could not be resolved")
 }
 
 async fn load_storage_migration_config(
@@ -3945,6 +4033,7 @@ mod ha_cli_parser_tests {
                     server: Some("github".into()),
                 },
                 json: true,
+                operator_token_stdin: false,
             })
         );
         assert_eq!(
@@ -3963,6 +4052,7 @@ mod ha_cli_parser_tests {
             digest_hex.to_uppercase(),
             "--config".into(),
             "c.json".into(),
+            "--operator-token-stdin".into(),
         ])
         .unwrap();
         assert_eq!(
@@ -3975,6 +4065,7 @@ mod ha_cli_parser_tests {
                     digest: Some(digest_hex),
                 },
                 json: false,
+                operator_token_stdin: true,
             })
         );
 
@@ -3996,6 +4087,7 @@ mod ha_cli_parser_tests {
                     digest: None,
                 },
                 json: false,
+                operator_token_stdin: false,
             })
         );
 
@@ -4005,6 +4097,7 @@ mod ha_cli_parser_tests {
             "reset".into(),
             "fs".into(),
             "read_file".into(),
+            "--operator-token-stdin".into(),
         ])
         .unwrap();
         assert_eq!(
@@ -4016,8 +4109,14 @@ mod ha_cli_parser_tests {
                     all: false,
                 },
                 json: false,
+                operator_token_stdin: true,
             })
         );
+
+        // H41-18/H87-09: ANSI CSI/OSC and control characters are stripped before terminal display.
+        let dirty = "\x1b[31mred\x1b[0m\x1b]0;pwn\x07line1\nline2\x00ok";
+        let clean = super::sanitize_terminal_text(dirty);
+        assert_eq!(clean, "redline1 line2ok");
 
         assert!(
             Args::parse([
@@ -4043,5 +4142,91 @@ mod ha_cli_parser_tests {
             ])
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn h41_14_and_h41_18_run_mcp_pins_cli_rejects_symlink_and_unauthenticated_mutations() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+        cfg.api_key.clear();
+        cfg.dashboard.password.clear();
+        mw_core::sensitive_file::write_protected_file_sync(
+            &config_path,
+            &serde_json::to_vec(&cfg).unwrap(),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("config-link.json");
+            std::os::unix::fs::symlink(&config_path, &link_path).unwrap();
+            let list_err = super::run_mcp_pins_cli(
+                McpPinsArgs {
+                    action: McpPinsAction::List { server: None },
+                    json: false,
+                    operator_token_stdin: false,
+                },
+                Some(link_path.clone()),
+            )
+            .await
+            .unwrap_err();
+            assert!(list_err.contains("symlink"), "{list_err}");
+
+            let approve_err = super::run_mcp_pins_cli(
+                McpPinsArgs {
+                    action: McpPinsAction::Approve {
+                        server: "fs".into(),
+                        tool: Some("read_file".into()),
+                        all: false,
+                        digest: None,
+                    },
+                    json: false,
+                    operator_token_stdin: false,
+                },
+                Some(link_path),
+            )
+            .await
+            .unwrap_err();
+            assert!(approve_err.contains("symlink"), "{approve_err}");
+        }
+
+        if std::env::var(mw_proxy::approvals_cli::OPERATOR_AUTOMATION_TOKEN_ENV).is_err() {
+            let approve_err = super::run_mcp_pins_cli(
+                McpPinsArgs {
+                    action: McpPinsAction::Approve {
+                        server: "fs".into(),
+                        tool: Some("read_file".into()),
+                        all: false,
+                        digest: None,
+                    },
+                    json: false,
+                    operator_token_stdin: false,
+                },
+                Some(config_path.clone()),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                approve_err.contains("operator authentication"),
+                "{approve_err}"
+            );
+
+            let reset_err = super::run_mcp_pins_cli(
+                McpPinsArgs {
+                    action: McpPinsAction::Reset {
+                        server: "fs".into(),
+                        tool: Some("read_file".into()),
+                        all: false,
+                    },
+                    json: false,
+                    operator_token_stdin: false,
+                },
+                Some(config_path),
+            )
+            .await
+            .unwrap_err();
+            assert!(reset_err.contains("operator authentication"), "{reset_err}");
+        }
     }
 }

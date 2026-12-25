@@ -329,6 +329,7 @@ describe("tool-outcome report", () => {
       PLUGIN_ROOT: path.resolve(HOOKS, ".."),
       PLUGIN_DATA: data,
       CLAUDE_PLUGIN_DATA: data,
+      CODEX_THREAD_ID: "codex-outcome-thread",
     });
     await srv.close();
     assert.deepEqual([r.code, r.stdout, r.stderr], [0, "", ""]);

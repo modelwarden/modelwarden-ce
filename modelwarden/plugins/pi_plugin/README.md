@@ -45,7 +45,7 @@ legacy package scopes have not been verified.
    mv modelwarden-pi.ts ~/.pi/agent/extensions/modelwarden-pi.ts
    ```
    This drop-in file coexists cleanly alongside sibling extensions in
-   `~/.pi/agent/extensions/` (such as `memhole.js` or other hook/activity
+   `~/.pi/agent/extensions/` (such as `sibling-hook.js` or other hook/activity
    extensions) without modifying `settings.json` or other extensions.
 3. If `~/.pi/agent/models.json` already defines a `modelwarden` provider,
    remove duplicate static `models` entries so the extension owns the dynamic

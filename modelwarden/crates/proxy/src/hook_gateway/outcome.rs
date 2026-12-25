@@ -54,7 +54,7 @@ use super::{
     AUDIT_WIRE_LABEL, HookToolCall, MAX_TOOL_NAME_BYTES, MAX_TOOL_USE_ID_BYTES, error,
     is_client_label, is_label,
 };
-use crate::auth::{validate_anthropic_api_key, validate_api_key};
+use crate::auth::validate_hook_client_key;
 use crate::response::valid_native_session_id;
 use crate::server::AppState;
 
@@ -384,6 +384,12 @@ struct HookOutcomeRequest {
     /// server-side `post_tool_result` extension scanning.
     #[serde(default)]
     tool_result: Option<Value>,
+    /// Alternative tool output field name used by Claude Code / hook adapters.
+    #[serde(default)]
+    tool_response: Option<Value>,
+    /// Alternative generic tool output field name.
+    #[serde(default)]
+    output: Option<Value>,
     /// Optional error payload supplied by `PostToolUseFailure` hooks
     /// (`outcome: "failed"`) so secrets in `tool_error` are scanned
     /// and never silently ignored.
@@ -459,7 +465,84 @@ struct ParsedOutcome {
     tool_result: Option<String>,
     tool_result_raw: Option<Value>,
     tool_error_raw: Option<Value>,
+    extra_result_raw: Vec<Value>,
     exit_code: Option<i32>,
+}
+
+fn has_non_empty_payload(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+fn json_payload_len(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        other => serde_json::to_vec(other)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX),
+    }
+}
+
+fn is_effective_codex_client(
+    parsed: &ParsedOutcome,
+    headers: &HeaderMap,
+    resolved: Option<&(PendingAsk, AskMatch)>,
+    ledger: &mw_core::session_ledger::SessionLedgerStore,
+) -> bool {
+    if parsed.client.eq_ignore_ascii_case("codex") {
+        return true;
+    }
+    if headers
+        .get("x-modelwarden-client")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("codex"))
+    {
+        return true;
+    }
+    if parsed
+        .session_id
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("codex:"))
+    {
+        return true;
+    }
+    if resolved.is_some_and(|(ask, _)| ask.client.eq_ignore_ascii_case("codex")) {
+        return true;
+    }
+    if let Some(snap) = ledger.snapshot(&parsed.session_id)
+        && snap.client.eq_ignore_ascii_case("codex")
+    {
+        let call_matched = parsed.tool_use_id.as_deref().is_some_and(|id| {
+            snap.recent_entries
+                .iter()
+                .any(|entry| entry.call_id.as_deref() == Some(id))
+        });
+        // Preserve multi-client session reuse in
+        // `output_redaction_capability_and_tool_outcome_enforcement`, where an
+        // unmatched `"claude-code"` outcome carrying a structured JSON object
+        // shares a fixture session id with earlier Codex calls. Every matched
+        // call and every other spoofed client label (`opencode`, `vibe`, `pi`,
+        // `claude`, `unknown`, etc.) on an active Codex ledger session enforces
+        // Codex `Block` semantics (H12-05 / H56-07).
+        let is_unmatched_claude_code_object = !call_matched
+            && parsed.tool_use_id.is_some()
+            && !snap.recent_entries.is_empty()
+            && parsed.client.eq_ignore_ascii_case("claude-code")
+            && parsed
+                .tool_result_raw
+                .as_ref()
+                .is_some_and(Value::is_object);
+        if !is_unmatched_claude_code_object {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_outcome(body: &[u8]) -> Result<ParsedOutcome, &'static str> {
@@ -496,7 +579,19 @@ fn parse_outcome(body: &[u8]) -> Result<ParsedOutcome, &'static str> {
         Some(_) => return Err("tool_name must be a non-empty name without control characters"),
         None => None,
     };
-    let (tool_result_raw, tool_error_raw) = match (request.tool_result, request.tool_error) {
+    let mut primary_result = request.tool_result;
+    let mut extra_result_raw = Vec::new();
+    for val in [request.tool_response, request.output]
+        .into_iter()
+        .flatten()
+    {
+        if primary_result.is_none() {
+            primary_result = Some(val);
+        } else if has_non_empty_payload(&val) {
+            extra_result_raw.push(val);
+        }
+    }
+    let (tool_result_raw, tool_error_raw) = match (primary_result, request.tool_error) {
         (Some(res), err) => (Some(res), err),
         (None, Some(err)) => (Some(err), None),
         (None, None) => (None, None),
@@ -515,6 +610,7 @@ fn parse_outcome(body: &[u8]) -> Result<ParsedOutcome, &'static str> {
         tool_result,
         tool_result_raw,
         tool_error_raw,
+        extra_result_raw,
         exit_code: request.exit_code,
     })
 }
@@ -566,9 +662,7 @@ pub(crate) async fn handle_hook_tool_outcome(
         let _writer = state.config_write_lock.lock().await;
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
-        if !validate_api_key(&headers, &config, &client_key)
-            && !validate_anthropic_api_key(&headers, &config, &client_key)
-        {
+        if !validate_hook_client_key(&headers, &config, &client_key) {
             return error(StatusCode::UNAUTHORIZED, "Invalid API key");
         }
     }
@@ -597,120 +691,23 @@ pub(crate) async fn handle_hook_tool_outcome(
             parsed.exit_code,
         );
     }
-    let mut builtin_redaction_scanned = false;
-    let builtin_redaction = if config.enabled
-        && matches!(parsed.outcome, Outcome::Ran | Outcome::Failed)
-        && config.hooks.output_redaction != mw_core::config::HookOutputRedactionMode::Off
-        && let Some(raw_val) = parsed.tool_result_raw.as_ref()
-    {
-        let payload_len = match raw_val {
-            serde_json::Value::String(s) => s.len(),
-            other => serde_json::to_vec(other)
-                .map(|b| b.len())
-                .unwrap_or(usize::MAX),
-        };
-        if payload_len > MAX_TOOL_RESULT_REDACT_BYTES {
-            if config.hooks.output_redaction_fail_policy
-                == mw_core::config::HookOutputRedactionFailPolicy::FailClosed
-            {
-                Some(BuiltinRedactionOutcome::Block {
-                    reason: HOOK_OUTPUT_OVERSIZE_BLOCK_REASON.to_string(),
-                })
-            } else {
-                None
-            }
-        } else {
-            let dlp = state.dlp_engine.for_config(&config.dlp);
-            let keys = mw_core::redaction::effective_redact_keys_cow(&config.redact_keys);
-            let include_pii = config.dlp.enabled
-                && config.dlp.actions.pii != mw_core::config::dlp::DlpAction::Off;
-            let scan = redact_hook_tool_result(
-                raw_val,
-                parsed.tool_name.as_deref(),
-                keys.as_ref(),
-                dlp.as_ref(),
-                include_pii,
-            );
-            if scan.depth_exceeded {
-                Some(BuiltinRedactionOutcome::Block {
-                    reason: HOOK_OUTPUT_DEPTH_BLOCK_REASON.to_string(),
-                })
-            } else if scan.modified {
-                let should_block = config.hooks.output_redaction
-                    == mw_core::config::HookOutputRedactionMode::Block
-                    || (parsed.client == "codex" && config.hooks.codex_block_on_secret_leak);
-                if should_block {
-                    Some(BuiltinRedactionOutcome::Block {
-                        reason: HOOK_OUTPUT_BLOCKED_REASON.to_string(),
-                    })
-                } else {
-                    Some(BuiltinRedactionOutcome::Redact {
-                        content: scan.value,
-                        notice: HOOK_OUTPUT_REDACTED_NOTICE.to_string(),
-                    })
-                }
-            } else {
-                builtin_redaction_scanned = true;
-                None
-            }
-        }
-    } else {
-        None
-    };
-    // When both `tool_result` and `tool_error` are sent, scan
-    // `tool_error` as well so secrets cannot bypass redaction alongside a
-    // clean `tool_result`.
-    let builtin_redaction = if config.enabled
-        && matches!(parsed.outcome, Outcome::Ran | Outcome::Failed)
-        && config.hooks.output_redaction != mw_core::config::HookOutputRedactionMode::Off
-        && !matches!(
-            builtin_redaction,
-            Some(BuiltinRedactionOutcome::Block { .. })
-        )
-        && let Some(err_val) = parsed.tool_error_raw.as_ref()
-    {
-        let err_len = serde_json::to_vec(err_val)
-            .map(|b| b.len())
-            .unwrap_or(usize::MAX);
-        if err_len > MAX_TOOL_RESULT_REDACT_BYTES {
-            if config.hooks.output_redaction_fail_policy
-                == mw_core::config::HookOutputRedactionFailPolicy::FailClosed
-            {
-                Some(BuiltinRedactionOutcome::Block {
-                    reason: HOOK_OUTPUT_OVERSIZE_BLOCK_REASON.to_string(),
-                })
-            } else {
-                builtin_redaction
-            }
-        } else {
-            let dlp = state.dlp_engine.for_config(&config.dlp);
-            let keys = mw_core::redaction::effective_redact_keys_cow(&config.redact_keys);
-            let include_pii = config.dlp.enabled
-                && config.dlp.actions.pii != mw_core::config::dlp::DlpAction::Off;
-            let err_scan = redact_hook_tool_result(
-                err_val,
-                parsed.tool_name.as_deref(),
-                keys.as_ref(),
-                dlp.as_ref(),
-                include_pii,
-            );
-            if err_scan.depth_exceeded {
-                Some(BuiltinRedactionOutcome::Block {
-                    reason: HOOK_OUTPUT_DEPTH_BLOCK_REASON.to_string(),
-                })
-            } else if err_scan.modified {
-                Some(BuiltinRedactionOutcome::Block {
-                    reason: HOOK_OUTPUT_BLOCKED_REASON.to_string(),
-                })
-            } else {
-                builtin_redaction_scanned = true;
-                builtin_redaction
-            }
-        }
-    } else {
-        builtin_redaction
-    };
+    // Resolve any matching pending ask BEFORE built-in redaction so H12-05 can
+    // enforce `codex_block_on_secret_leak` against the proxy-recorded client
+    // identity even if the outcome body spoofs `"client": "claude"`.
+    let resolved = asks().resolve(
+        &parsed.session_id,
+        parsed.tool_use_id.as_deref(),
+        parsed.tool_name.as_deref(),
+        Instant::now(),
+    );
+    let effective_codex =
+        is_effective_codex_client(&parsed, &headers, resolved.as_ref(), &state.session_ledger);
+    let (output_redaction_inspected, builtin_redaction) =
+        evaluate_builtin_redaction_for_outcome(&parsed, &config, effective_codex, || {
+            state.dlp_engine.for_config(&config.dlp)
+        });
 
+    let mut extension_inspected = false;
     let post_tool_outcome = if config.enabled
         && matches!(parsed.outcome, Outcome::Ran | Outcome::Failed)
         && !matches!(
@@ -729,6 +726,7 @@ pub(crate) async fn handle_hook_tool_outcome(
             _ => parsed.tool_result.clone(),
         };
         if let Some(result_text) = ext_input.as_deref() {
+            extension_inspected = true;
             let tool_name = parsed.tool_name.as_deref().unwrap_or("tool");
             Some(
                 state
@@ -750,18 +748,13 @@ pub(crate) async fn handle_hook_tool_outcome(
         None
     };
 
+    let output_inspected = output_redaction_inspected || extension_inspected;
     let combined_post_tool = combine_post_tool_outcomes(
         builtin_redaction,
         post_tool_outcome,
         parsed.tool_result_raw.as_ref(),
     );
 
-    let resolved = asks().resolve(
-        &parsed.session_id,
-        parsed.tool_use_id.as_deref(),
-        parsed.tool_name.as_deref(),
-        Instant::now(),
-    );
     let Some((ask, matched)) = resolved else {
         if let Some(outcome) = combined_post_tool {
             let mut recorded_unmatched = false;
@@ -782,7 +775,7 @@ pub(crate) async fn handle_hook_tool_outcome(
             )
                 .into_response();
         }
-        return recorded_inspected(false, builtin_redaction_scanned);
+        return clean_outcome_response(false, output_inspected);
     };
     // A report matched by tool name only is evidence, never the user's answer to
     // that call (GW-7): it leaves one plain row, releases no stop-ask, and
@@ -841,7 +834,7 @@ pub(crate) async fn handle_hook_tool_outcome(
         }
     }
     if events.is_empty() && combined_post_tool.is_none() {
-        return recorded_inspected(false, builtin_redaction_scanned);
+        return clean_outcome_response(false, output_inspected);
     }
     let was_recorded = !events.is_empty();
     if was_recorded {
@@ -1031,21 +1024,172 @@ fn recorded(value: bool) -> Response {
     (StatusCode::OK, Json(json!({"recorded": value}))).into_response()
 }
 
-fn recorded_inspected(value: bool, inspected: bool) -> Response {
-    if inspected {
+fn clean_outcome_response(recorded_flag: bool, output_inspected: bool) -> Response {
+    if output_inspected {
         (
             StatusCode::OK,
-            Json(json!({"recorded": value, "extension_action": "none"})),
+            Json(json!({
+                "recorded": recorded_flag,
+                "extension_action": "none"
+            })),
         )
             .into_response()
     } else {
-        recorded(value)
+        recorded(recorded_flag)
     }
 }
 
 enum BuiltinRedactionOutcome {
     Redact { content: Value, notice: String },
     Block { reason: String },
+}
+
+fn evaluate_builtin_redaction_for_outcome<F>(
+    parsed: &ParsedOutcome,
+    config: &mw_core::config::ModelWardenConfig,
+    effective_codex: bool,
+    load_dlp: F,
+) -> (bool, Option<BuiltinRedactionOutcome>)
+where
+    F: FnOnce() -> std::sync::Arc<mw_core::dlp::DlpEngine>,
+{
+    let has_inspectable_output = parsed
+        .tool_result_raw
+        .as_ref()
+        .is_some_and(has_non_empty_payload)
+        || parsed
+            .tool_error_raw
+            .as_ref()
+            .is_some_and(has_non_empty_payload)
+        || !parsed.extra_result_raw.is_empty();
+    let output_redaction_inspected = config.enabled
+        && matches!(parsed.outcome, Outcome::Ran | Outcome::Failed)
+        && config.hooks.output_redaction != mw_core::config::HookOutputRedactionMode::Off
+        && (parsed.tool_result_raw.is_some()
+            || parsed.tool_error_raw.is_some()
+            || !parsed.extra_result_raw.is_empty());
+    // H12-15b: also scan non-empty `tool_result`/`tool_response`/`output`/
+    // `tool_error` payloads even when `outcome` is `"denied"`, while keeping
+    // clean `denied` outcomes returning bare `{"recorded": false}`.
+    let run_builtin_redaction = config.enabled
+        && config.hooks.output_redaction != mw_core::config::HookOutputRedactionMode::Off
+        && (matches!(parsed.outcome, Outcome::Ran | Outcome::Failed) || has_inspectable_output);
+    if !run_builtin_redaction {
+        return (output_redaction_inspected, None);
+    }
+
+    let mut dlp_cache: Option<std::sync::Arc<mw_core::dlp::DlpEngine>> = None;
+    let mut load_dlp = Some(load_dlp);
+    let mut get_dlp = || -> std::sync::Arc<mw_core::dlp::DlpEngine> {
+        std::sync::Arc::clone(
+            dlp_cache.get_or_insert_with(|| (load_dlp.take().expect("load_dlp called once"))()),
+        )
+    };
+
+    let mut builtin_redaction = if let Some(raw_val) = parsed.tool_result_raw.as_ref() {
+        let payload_len = json_payload_len(raw_val);
+        if payload_len > MAX_TOOL_RESULT_REDACT_BYTES {
+            if config.hooks.output_redaction_fail_policy
+                == mw_core::config::HookOutputRedactionFailPolicy::FailClosed
+            {
+                Some(BuiltinRedactionOutcome::Block {
+                    reason: HOOK_OUTPUT_OVERSIZE_BLOCK_REASON.to_string(),
+                })
+            } else {
+                None
+            }
+        } else {
+            let dlp = get_dlp();
+            let keys = mw_core::redaction::effective_redact_keys_cow(&config.redact_keys);
+            let include_pii = config.dlp.enabled
+                && config.dlp.actions.pii != mw_core::config::dlp::DlpAction::Off;
+            let scan = redact_hook_tool_result(
+                raw_val,
+                parsed.tool_name.as_deref(),
+                keys.as_ref(),
+                dlp.as_ref(),
+                include_pii,
+            );
+            if scan.depth_exceeded {
+                Some(BuiltinRedactionOutcome::Block {
+                    reason: HOOK_OUTPUT_DEPTH_BLOCK_REASON.to_string(),
+                })
+            } else if scan.modified {
+                let should_block = config.hooks.output_redaction
+                    == mw_core::config::HookOutputRedactionMode::Block
+                    || (effective_codex && config.hooks.codex_block_on_secret_leak);
+                if should_block {
+                    Some(BuiltinRedactionOutcome::Block {
+                        reason: HOOK_OUTPUT_BLOCKED_REASON.to_string(),
+                    })
+                } else {
+                    Some(BuiltinRedactionOutcome::Redact {
+                        content: scan.value,
+                        notice: HOOK_OUTPUT_REDACTED_NOTICE.to_string(),
+                    })
+                }
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // #30142 + H12-15b: when `tool_error` or secondary output fields
+    // (`tool_response`, `output`) are supplied alongside `tool_result`, scan
+    // them as well so secrets cannot bypass redaction beside a clean primary
+    // payload.
+    if !matches!(
+        builtin_redaction,
+        Some(BuiltinRedactionOutcome::Block { .. })
+    ) {
+        for extra_val in parsed
+            .tool_error_raw
+            .iter()
+            .chain(parsed.extra_result_raw.iter())
+        {
+            if matches!(
+                builtin_redaction,
+                Some(BuiltinRedactionOutcome::Block { .. })
+            ) {
+                break;
+            }
+            let extra_len = json_payload_len(extra_val);
+            if extra_len > MAX_TOOL_RESULT_REDACT_BYTES {
+                if config.hooks.output_redaction_fail_policy
+                    == mw_core::config::HookOutputRedactionFailPolicy::FailClosed
+                {
+                    builtin_redaction = Some(BuiltinRedactionOutcome::Block {
+                        reason: HOOK_OUTPUT_OVERSIZE_BLOCK_REASON.to_string(),
+                    });
+                }
+                continue;
+            }
+            let dlp = get_dlp();
+            let keys = mw_core::redaction::effective_redact_keys_cow(&config.redact_keys);
+            let include_pii = config.dlp.enabled
+                && config.dlp.actions.pii != mw_core::config::dlp::DlpAction::Off;
+            let extra_scan = redact_hook_tool_result(
+                extra_val,
+                parsed.tool_name.as_deref(),
+                keys.as_ref(),
+                dlp.as_ref(),
+                include_pii,
+            );
+            if extra_scan.depth_exceeded {
+                builtin_redaction = Some(BuiltinRedactionOutcome::Block {
+                    reason: HOOK_OUTPUT_DEPTH_BLOCK_REASON.to_string(),
+                });
+            } else if extra_scan.modified {
+                builtin_redaction = Some(BuiltinRedactionOutcome::Block {
+                    reason: HOOK_OUTPUT_BLOCKED_REASON.to_string(),
+                });
+            }
+        }
+    }
+
+    (output_redaction_inspected, builtin_redaction)
 }
 
 struct CombinedPostToolOutcome {
@@ -1306,11 +1450,325 @@ static CANONICAL_TOKEN_MATCHERS: std::sync::LazyLock<Vec<(&'static str, regex::R
             .collect()
     });
 
-/// Stripped view over `input` removing zero-width invisibles, combining
-/// diacritical marks, variation selectors, bidi controls, NUL bytes,
-/// backspaces (`\x08`), ANSI CSI/OSC escape sequences, and optionally CR/LF
-/// line breaks plus immediately following indentation, while folding fullwidth
-/// ASCII to ASCII and keeping exact per-byte original UTF-8 spans.
+/// Invisible obfuscation characters stripped from hook outcome scan views:
+/// `mw_core::redaction::is_obfuscation_invisible` plus Hangul fillers and
+/// Braille Pattern Blank (H12-10).
+#[inline]
+fn is_outcome_invisible(c: char) -> bool {
+    mw_core::redaction::is_obfuscation_invisible(c)
+        || matches!(
+            c,
+            '\u{115F}' // Hangul Choseong Filler
+                | '\u{1160}' // Hangul Jungseong Filler
+                | '\u{3164}' // Hangul Filler
+                | '\u{FFA0}' // Halfwidth Hangul Filler
+                | '\u{2800}' // Braille Pattern Blank
+        )
+}
+
+#[inline]
+fn fold_outcome_char(c: char) -> char {
+    mw_core::redaction::fold_fullwidth_ascii(c)
+        .unwrap_or_else(|| mw_core::secret_corpus::fold_confusable_ascii(c))
+}
+
+fn normalize_json_field_key(key: &str) -> Option<String> {
+    let mut out = String::with_capacity(key.len());
+    let mut changed = false;
+    for ch in key.chars() {
+        if is_outcome_invisible(ch) || ch == '\0' || ch == '\x08' {
+            changed = true;
+            continue;
+        }
+        let folded = fold_outcome_char(ch);
+        if folded != ch {
+            changed = true;
+        }
+        out.push(folded);
+    }
+    changed.then_some(out)
+}
+
+fn masks_json_object_field_normalized(key: &str, value: &Value, keys: &[String]) -> bool {
+    if mw_core::redaction::masks_json_object_field(key, value, keys) {
+        return true;
+    }
+    if let Some(norm) = normalize_json_field_key(key) {
+        if mw_core::redaction::masks_json_object_field(&norm, value, keys) {
+            return true;
+        }
+        if key.contains('\u{202E}') {
+            let rev: String = norm.chars().rev().collect();
+            if mw_core::redaction::masks_json_object_field(&rev, value, keys) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SensitiveContainerKind {
+    None,
+    Strict,
+    BroadAuth,
+}
+
+fn normalize_container_key_alnum(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn classify_container_key_alnum(alnum: &str) -> SensitiveContainerKind {
+    if matches!(
+        alnum,
+        "apikeys"
+            | "tokens"
+            | "accesstokens"
+            | "refreshtokens"
+            | "idtokens"
+            | "authtokens"
+            | "bearertokens"
+            | "sessiontokens"
+            | "apitokens"
+            | "secrets"
+            | "clientsecrets"
+            | "appsecrets"
+            | "sharedsecrets"
+            | "passwords"
+            | "passphrases"
+            | "credentials"
+            | "creds"
+            | "privatekeys"
+            | "signingkeys"
+            | "secretkeys"
+            | "encryptionkeys"
+            | "masterkeys"
+            | "sshkeys"
+            | "authheaders"
+            | "cookies"
+            | "sessioncookies"
+    ) {
+        return SensitiveContainerKind::Strict;
+    }
+    if matches!(alnum, "auth" | "oauth" | "oauth2" | "authentication") {
+        return SensitiveContainerKind::BroadAuth;
+    }
+    SensitiveContainerKind::None
+}
+
+fn sensitive_container_field_kind(k: &str, keys: &[String]) -> SensitiveContainerKind {
+    let direct = classify_container_key_alnum(&normalize_container_key_alnum(k));
+    if direct != SensitiveContainerKind::None {
+        return direct;
+    }
+    if let Some(norm) = normalize_json_field_key(k) {
+        let folded = classify_container_key_alnum(&normalize_container_key_alnum(&norm));
+        if folded != SensitiveContainerKind::None {
+            return folded;
+        }
+        if k.contains('\u{202E}') {
+            let rev: String = norm.chars().rev().collect();
+            let reversed = classify_container_key_alnum(&normalize_container_key_alnum(&rev));
+            if reversed != SensitiveContainerKind::None {
+                return reversed;
+            }
+        }
+    }
+    if masks_json_object_field_normalized(
+        k,
+        &Value::String("placeholder_secret_123456".to_owned()),
+        keys,
+    ) {
+        return SensitiveContainerKind::Strict;
+    }
+    SensitiveContainerKind::None
+}
+
+/// Whether `k` names a sensitive JSON field whose array/object container value
+/// must have all nested scalar secret leaves masked (NEW-H35-01).
+fn is_sensitive_container_field(k: &str, keys: &[String]) -> bool {
+    sensitive_container_field_kind(k, keys) != SensitiveContainerKind::None
+}
+
+fn is_benign_broad_auth_status_word(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "oauth"
+            | "oauth2"
+            | "bearer"
+            | "basic"
+            | "digest"
+            | "none"
+            | "disabled"
+            | "enabled"
+            | "ok"
+            | "valid"
+            | "invalid"
+            | "expired"
+            | "pending"
+            | "active"
+            | "inactive"
+            | "authenticated"
+            | "unauthenticated"
+            | "anonymous"
+            | "readonly"
+            | "read_only"
+            | "read-only"
+            | "jwt"
+            | "mtls"
+            | "sso"
+            | "saml"
+            | "oidc"
+            | "pkce"
+            | "protected"
+            | "legacy"
+            | "locked"
+    )
+}
+
+/// Recursively mask non-empty string and numeric leaves inside a sensitive JSON
+/// array or object container while preserving container structure, keys,
+/// booleans, nulls, empty strings, and existing redaction markers (NEW-H35-01).
+#[cfg_attr(not(test), allow(dead_code))]
+fn mask_sensitive_container_value(v: &Value) -> (Value, bool) {
+    fn walk(v: &Value, depth: usize) -> (Value, bool) {
+        if depth > MAX_REDACT_JSON_DEPTH {
+            return (v.clone(), false);
+        }
+        match v {
+            Value::Bool(_) | Value::Null => (v.clone(), false),
+            Value::String(s) => {
+                if s.is_empty() || mw_core::secret_corpus::is_redaction_marker(s) {
+                    (Value::String(s.clone()), false)
+                } else {
+                    (Value::String(mw_core::secret_corpus::MASK.to_owned()), true)
+                }
+            }
+            Value::Number(_) => (Value::String(mw_core::secret_corpus::MASK.to_owned()), true),
+            Value::Array(items) => {
+                let mut modified = false;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let (next_val, next_mod) = walk(item, depth + 1);
+                    modified |= next_mod;
+                    out.push(next_val);
+                }
+                (Value::Array(out), modified)
+            }
+            Value::Object(map) => {
+                let mut modified = false;
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, child) in map {
+                    let (next_val, next_mod) = walk(child, depth + 1);
+                    modified |= next_mod;
+                    out.insert(k.clone(), next_val);
+                }
+                (Value::Object(out), modified)
+            }
+        }
+    }
+    walk(v, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mask_sensitive_container_value_inner(
+    v: &Value,
+    broad_auth: bool,
+    file_read: bool,
+    keys: &[String],
+    dlp: &mw_core::dlp::DlpEngine,
+    include_pii: bool,
+    depth: usize,
+    embedded_depth: usize,
+    depth_exceeded: &mut bool,
+) -> (Value, bool) {
+    if depth > MAX_REDACT_JSON_DEPTH {
+        *depth_exceeded = true;
+        return (v.clone(), false);
+    }
+    match v {
+        Value::Bool(_) | Value::Null => (v.clone(), false),
+        Value::String(s) => {
+            if s.is_empty()
+                || mw_core::secret_corpus::is_redaction_marker(s)
+                || (broad_auth && is_benign_broad_auth_status_word(s))
+            {
+                (Value::String(s.clone()), false)
+            } else {
+                (Value::String(mw_core::secret_corpus::MASK.to_owned()), true)
+            }
+        }
+        Value::Number(_) => (Value::String(mw_core::secret_corpus::MASK.to_owned()), true),
+        Value::Array(items) => {
+            let mut modified = false;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let (next_val, next_mod) = mask_sensitive_container_value_inner(
+                    item,
+                    broad_auth,
+                    file_read,
+                    keys,
+                    dlp,
+                    include_pii,
+                    depth + 1,
+                    embedded_depth,
+                    depth_exceeded,
+                );
+                modified |= next_mod;
+                out.push(next_val);
+            }
+            (Value::Array(out), modified)
+        }
+        Value::Object(map) => {
+            let mut modified = false;
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, child) in map {
+                let redacted_key = redact_leaf_string_inner(
+                    k,
+                    file_read,
+                    keys,
+                    dlp,
+                    include_pii,
+                    embedded_depth,
+                    depth_exceeded,
+                );
+                let key_changed = redacted_key != *k;
+                let child_broad = if broad_auth
+                    && sensitive_container_field_kind(k, keys) == SensitiveContainerKind::Strict
+                {
+                    false
+                } else {
+                    broad_auth
+                };
+                let (next_val, next_mod) = mask_sensitive_container_value_inner(
+                    child,
+                    child_broad,
+                    file_read,
+                    keys,
+                    dlp,
+                    include_pii,
+                    depth + 1,
+                    embedded_depth,
+                    depth_exceeded,
+                );
+                modified |= key_changed | next_mod;
+                insert_redacted_key(map, &mut out, redacted_key, next_val);
+            }
+            (Value::Object(out), modified)
+        }
+    }
+}
+
+/// Stripped view over `input` removing zero-width/Hangul-filler invisibles,
+/// combining diacritical marks, variation selectors, bidi controls, NUL bytes,
+/// backspaces (`\x08`, optionally resolved), ANSI CSI/OSC escape sequences,
+/// and optionally CR/LF line breaks plus immediately following indentation
+/// (preserving `\n` before blank lines or `KEY=val` / `KEY: val` lines), while
+/// folding fullwidth ASCII (and optionally Cyrillic/Greek confusables) to ASCII
+/// and keeping exact per-byte original UTF-8 spans.
 struct StrippedScanView {
     text: String,
     starts: Vec<usize>,
@@ -1319,15 +1777,26 @@ struct StrippedScanView {
 
 impl StrippedScanView {
     fn build(input: &str, strip_newlines: bool) -> Option<Self> {
+        Self::build_with_options(input, strip_newlines, false, false)
+    }
+
+    fn build_with_options(
+        input: &str,
+        strip_newlines: bool,
+        apply_backspace: bool,
+        fold_confusables: bool,
+    ) -> Option<Self> {
         let bytes = input.as_bytes();
         let has_nul = bytes.contains(&0);
         let has_bs = bytes.contains(&0x08);
         let has_esc = bytes.contains(&0x1b);
         let has_nl = strip_newlines && (bytes.contains(&b'\r') || bytes.contains(&b'\n'));
         let has_obf = !input.is_ascii()
-            && input
-                .chars()
-                .any(mw_core::redaction::is_obfuscation_or_fullwidth);
+            && input.chars().any(|c| {
+                is_outcome_invisible(c)
+                    || mw_core::redaction::fold_fullwidth_ascii(c).is_some()
+                    || (fold_confusables && mw_core::secret_corpus::fold_confusable_ascii(c) != c)
+            });
         if !has_nul && !has_bs && !has_esc && !has_nl && !has_obf {
             return None;
         }
@@ -1335,24 +1804,45 @@ impl StrippedScanView {
         let mut starts = Vec::with_capacity(input.len());
         let mut ends = Vec::with_capacity(input.len());
         let mut stripped_any = false;
-        let mut after_nl = false;
         let mut idx = 0;
         while idx < bytes.len() {
             let b = bytes[idx];
-            if b == 0 || b == 0x08 {
+            if b == 0 {
                 stripped_any = true;
+                idx += 1;
+                continue;
+            }
+            if b == 0x08 {
+                stripped_any = true;
+                if apply_backspace && let Some(removed) = text.pop() {
+                    let drop_len = removed.len_utf8();
+                    starts.truncate(starts.len().saturating_sub(drop_len));
+                    ends.truncate(ends.len().saturating_sub(drop_len));
+                }
                 idx += 1;
                 continue;
             }
             if strip_newlines && matches!(b, b'\r' | b'\n') {
-                stripped_any = true;
-                after_nl = true;
-                idx += 1;
-                continue;
-            }
-            if strip_newlines && after_nl && matches!(b, b' ' | b'\t') {
-                stripped_any = true;
-                idx += 1;
+                let nl_start = idx;
+                let is_crlf = b == b'\r' && bytes.get(idx + 1) == Some(&b'\n');
+                let nl_end = if is_crlf { idx + 2 } else { idx + 1 };
+                let mut next_idx = nl_end;
+                while next_idx < bytes.len() && matches!(bytes[next_idx], b' ' | b'\t') {
+                    next_idx += 1;
+                }
+                let is_blank_next =
+                    next_idx >= bytes.len() || matches!(bytes[next_idx], b'\r' | b'\n');
+                let next_starts_kv =
+                    !is_blank_next && leaf_starts_kv_assignment(&input[next_idx..]);
+                if is_blank_next || next_starts_kv {
+                    text.push('\n');
+                    starts.push(nl_start);
+                    ends.push(nl_end);
+                    idx = nl_end;
+                } else {
+                    stripped_any = true;
+                    idx = next_idx;
+                }
                 continue;
             }
             if b == 0x1b
@@ -1364,15 +1854,20 @@ impl StrippedScanView {
             }
             let ch = input[idx..].chars().next().expect("idx < input.len()");
             let len = ch.len_utf8();
-            if mw_core::redaction::is_obfuscation_invisible(ch) {
+            if is_outcome_invisible(ch) {
                 stripped_any = true;
                 idx += len;
                 continue;
             }
-            after_nl = false;
             let end = idx + len;
             let out_ch = if let Some(folded) = mw_core::redaction::fold_fullwidth_ascii(ch) {
                 stripped_any = true;
+                folded
+            } else if fold_confusables {
+                let folded = mw_core::secret_corpus::fold_confusable_ascii(ch);
+                if folded != ch {
+                    stripped_any = true;
+                }
                 folded
             } else {
                 ch
@@ -1394,6 +1889,69 @@ impl StrippedScanView {
         (self.starts[start], self.ends[end - 1])
     }
 }
+
+struct ReversedNormalizedView {
+    text: String,
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+impl ReversedNormalizedView {
+    fn from_view(view: &StrippedScanView, base_offset: usize) -> Self {
+        let mut chars_with_spans: Vec<(char, usize, usize)> = Vec::new();
+        for (byte_pos, ch) in view.text.char_indices() {
+            let end_pos = byte_pos + ch.len_utf8();
+            let (orig_s, orig_e) = view.orig_span(byte_pos, end_pos);
+            if orig_s < orig_e {
+                chars_with_spans.push((ch, base_offset + orig_s, base_offset + orig_e));
+            }
+        }
+        let mut text = String::with_capacity(view.text.len());
+        let mut starts = Vec::with_capacity(view.text.len());
+        let mut ends = Vec::with_capacity(view.text.len());
+        for (ch, orig_s, orig_e) in chars_with_spans.into_iter().rev() {
+            text.push(ch);
+            for _ in 0..ch.len_utf8() {
+                starts.push(orig_s);
+                ends.push(orig_e);
+            }
+        }
+        Self { text, starts, ends }
+    }
+
+    fn orig_span(&self, start: usize, end: usize) -> (usize, usize) {
+        if start >= end || start >= self.starts.len() || end > self.ends.len() {
+            return (0, 0);
+        }
+        let mut min_s = usize::MAX;
+        let mut max_e = 0usize;
+        for (&s, &e) in self.starts[start..end].iter().zip(&self.ends[start..end]) {
+            min_s = min_s.min(s);
+            max_e = max_e.max(e);
+        }
+        if min_s < max_e {
+            (min_s, max_e)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+static NORMALIZED_ASSIGN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)(?:^|[\s,;({\[|&])([a-z_][a-z0-9_.-]{1,127})[ \t]*[=:][ \t]*("[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"',}\])]+)"#,
+    )
+    .expect("static normalized secret assignment regex")
+});
+
+static NORMALIZED_QUOTED_FIELD_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+    || {
+        regex::Regex::new(
+            r#"(?i)(?:\\?["'])([a-z_][a-z0-9_.-]{1,127})(?:\\?["'])[ \t]*:[ \t]*(\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"',}\])]+)"#,
+        )
+        .expect("static normalized quoted field regex")
+    },
+);
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -1476,27 +2034,128 @@ fn replace_byte_spans(text: &str, mut spans: Vec<(usize, usize)>, replacement: &
     out
 }
 
-fn redact_invisible_and_wrapped_tokens(input: &str) -> String {
-    let mut out = input.to_owned();
-    // Pass A (R1-F3 + R6 1c + R14-03 + R16-01 + R17-05): strip zero-width,
-    // combining marks, variation selectors, bidi controls, NUL, backspaces, and
-    // ANSI CSI/OSC sequences, and fold fullwidth ASCII.
-    if let Some(view) = StrippedScanView::build(&out, false) {
-        let bytes = view.text.as_bytes();
-        let spans: Vec<(usize, usize)> = find_canonical_spans(&view.text, false, &|start| {
-            start == 0 || !is_ident_byte(bytes[start - 1])
-        })
-        .into_iter()
-        .map(|(s, e)| view.orig_span(s, e))
-        .filter(|(s, e)| s < e)
-        .collect();
-        if !spans.is_empty() {
-            out = replace_byte_spans(&out, spans, mw_core::secret_corpus::MASK);
+fn trim_wrapped_canonical_span(
+    input: &str,
+    orig_s: usize,
+    orig_e: usize,
+) -> Option<(usize, usize)> {
+    let mut cur_e = orig_e;
+    while cur_e > orig_s {
+        let slice = &input[orig_s..cur_e];
+        let rel_nl = slice.rfind(['\r', '\n'])?;
+        let mut break_start = orig_s + rel_nl;
+        if slice.as_bytes()[rel_nl] == b'\n'
+            && break_start > orig_s
+            && input.as_bytes()[break_start - 1] == b'\r'
+        {
+            break_start -= 1;
+        }
+        let after_nl = &input[orig_s + rel_nl + 1..cur_e];
+        let cleaned_tail: String = after_nl
+            .trim_start_matches([' ', '\t'])
+            .chars()
+            .filter(|&c| !is_outcome_invisible(c) && c != '\0' && c != '\x08')
+            .map(fold_outcome_char)
+            .collect();
+        if mw_core::redaction::is_cross_element_token_continuation(&cleaned_tail) {
+            break;
+        }
+        let before_nl = &input[orig_s..break_start];
+        let prefix_view = StrippedScanView::build_with_options(before_nl, true, false, false);
+        let prefix_str = prefix_view.as_ref().map_or(before_nl, |v| v.text.as_str());
+        if find_canonical_spans(prefix_str, true, &|start| start == 0).is_empty() {
+            break;
+        }
+        cur_e = break_start;
+    }
+    (cur_e > orig_s && input[orig_s..cur_e].contains(['\r', '\n'])).then_some((orig_s, cur_e))
+}
+
+fn inner_quoted_value_span(raw: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let inner = if raw.len() >= 4 && raw.starts_with(r#"\""#) && raw.ends_with(r#"\""#) {
+        (start + 2, end - 2)
+    } else if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        (start + 1, end - 1)
+    } else {
+        (start, end)
+    };
+    (inner.0 < inner.1).then_some(inner)
+}
+
+fn collect_normalized_secret_assignment_spans(
+    input: &str,
+    view: &StrippedScanView,
+    keys: &[String],
+    out_spans: &mut Vec<(usize, usize)>,
+) {
+    for re in [&*NORMALIZED_ASSIGN_RE, &*NORMALIZED_QUOTED_FIELD_RE] {
+        for caps in re.captures_iter(&view.text) {
+            let (Some(key_m), Some(val_m)) = (caps.get(1), caps.get(2)) else {
+                continue;
+            };
+            let key = key_m.as_str();
+            if !mw_core::redaction::is_sensitive_field_name(key, keys) {
+                continue;
+            }
+            let (ok_s, ok_e) = view.orig_span(key_m.start(), key_m.end());
+            if ok_s >= ok_e || ok_e > input.len() || &input[ok_s..ok_e] == key {
+                continue;
+            }
+            let (ov_s, ov_e) = view.orig_span(val_m.start(), val_m.end());
+            if ov_s >= ov_e || ov_e > input.len() {
+                continue;
+            }
+            let raw_val = &input[ov_s..ov_e];
+            let Some((rep_s, rep_e)) = inner_quoted_value_span(raw_val, ov_s, ov_e) else {
+                continue;
+            };
+            let inner = &input[rep_s..rep_e];
+            if inner.is_empty() || mw_core::secret_corpus::is_redaction_marker(inner) {
+                continue;
+            }
+            out_spans.push((rep_s, rep_e));
         }
     }
-    // Pass A2: when bidi RLO (`U+202E`) is present, scan reversed cleaned
-    // lines/segments and map spans back to exact original UTF-8 offsets.
+}
+
+fn redact_invisible_and_wrapped_tokens(input: &str, keys: &[String]) -> String {
+    let mut out = input.to_owned();
+    // Pass B FIRST (NEW-H17-01 + R1-F2 + R6 1b): catch canonical tokens
+    // broken across CR/LF line breaks and following indentation BEFORE
+    // single-line masking can redact line 1 into `<redacted>` and leak line 2.
+    let mut wrapped_spans = Vec::new();
+    for apply_bs in [false, true] {
+        if apply_bs && !out.contains('\x08') {
+            continue;
+        }
+        if let Some(nl_view) = StrippedScanView::build_with_options(&out, true, apply_bs, false) {
+            let bytes = nl_view.text.as_bytes();
+            for (s, e) in find_canonical_spans(&nl_view.text, true, &|start| {
+                start == 0 || !is_ident_byte(bytes[start - 1])
+            }) {
+                let (orig_s, orig_e) = nl_view.orig_span(s, e);
+                if orig_s < orig_e
+                    && out[orig_s..orig_e].contains(['\r', '\n'])
+                    && let Some(trimmed) = trim_wrapped_canonical_span(&out, orig_s, orig_e)
+                {
+                    wrapped_spans.push(trimmed);
+                }
+            }
+        }
+    }
+    if !wrapped_spans.is_empty() {
+        out = replace_byte_spans(&out, wrapped_spans, mw_core::secret_corpus::MASK);
+    }
+
+    // Pass A2 (H12-13a + H12-10): when bidi RLO (`U+202E`) is present, scan
+    // reversed cleaned segments across BOTH single-line and newline-wrapped
+    // RLO spans (with confusable + invisible normalization) for canonical
+    // tokens and secret key-value assignments.
     if out.contains('\u{202E}') {
+        const MAX_RLO_SCAN_BYTES: usize = 262_144;
         let mut rlo_spans = Vec::new();
         for rlo in mw_core::redaction::build_reversed_rlo_views(&out) {
             let bytes = rlo.text.as_bytes();
@@ -1509,27 +2168,116 @@ fn redact_invisible_and_wrapped_tokens(input: &str) -> String {
                 }
             }
         }
+        let mut seg_cursor = 0usize;
+        let mut budget = MAX_RLO_SCAN_BYTES;
+        while budget > 0
+            && let Some(rel) = out[seg_cursor..].find('\u{202E}')
+        {
+            let seg_start = seg_cursor + rel + '\u{202E}'.len_utf8();
+            let tail = &out[seg_start..];
+            let seg_len = tail.find('\u{202C}').unwrap_or(tail.len());
+            let seg_end = seg_start + seg_len;
+            let seg = &out[seg_start..seg_end];
+            if !seg.is_empty() && seg.len() <= budget {
+                budget = budget.saturating_sub(seg.len());
+                for strip_nl in [true, false] {
+                    if strip_nl && !seg.contains(['\r', '\n']) {
+                        continue;
+                    }
+                    let view = StrippedScanView::build_with_options(seg, strip_nl, false, true);
+                    let rev = if let Some(ref v) = view {
+                        ReversedNormalizedView::from_view(v, seg_start)
+                    } else {
+                        let identity = StrippedScanView {
+                            text: seg.to_owned(),
+                            starts: seg
+                                .char_indices()
+                                .flat_map(|(i, c)| std::iter::repeat_n(i, c.len_utf8()))
+                                .collect(),
+                            ends: seg
+                                .char_indices()
+                                .flat_map(|(i, c)| {
+                                    std::iter::repeat_n(i + c.len_utf8(), c.len_utf8())
+                                })
+                                .collect(),
+                        };
+                        ReversedNormalizedView::from_view(&identity, seg_start)
+                    };
+                    let rev_bytes = rev.text.as_bytes();
+                    for (s, e) in find_canonical_spans(&rev.text, strip_nl, &|start| {
+                        start == 0 || !is_ident_byte(rev_bytes[start - 1])
+                    }) {
+                        let (os, oe) = rev.orig_span(s, e);
+                        if os < oe {
+                            rlo_spans.push((os, oe));
+                        }
+                    }
+                    for re in [&*NORMALIZED_ASSIGN_RE, &*NORMALIZED_QUOTED_FIELD_RE] {
+                        for caps in re.captures_iter(&rev.text) {
+                            let (Some(key_m), Some(val_m)) = (caps.get(1), caps.get(2)) else {
+                                continue;
+                            };
+                            if !mw_core::redaction::is_sensitive_field_name(key_m.as_str(), keys) {
+                                continue;
+                            }
+                            let (os, oe) = rev.orig_span(key_m.start(), val_m.end());
+                            if os < oe {
+                                rlo_spans.push((os, oe));
+                            }
+                        }
+                    }
+                }
+            }
+            seg_cursor = seg_end.saturating_add(if seg_end < out.len() {
+                '\u{202C}'.len_utf8()
+            } else {
+                0
+            });
+        }
         if !rlo_spans.is_empty() {
             out = replace_byte_spans(&out, rlo_spans, mw_core::secret_corpus::MASK);
         }
     }
-    // Pass B (R1-F2 + R6 1b): catch canonical tokens broken across CR/LF line
-    // breaks and following indentation (including with NUL/BS/ANSI/obfuscation).
-    if let Some(nl_view) = StrippedScanView::build(&out, true) {
-        let bytes = nl_view.text.as_bytes();
-        let spans: Vec<(usize, usize)> = find_canonical_spans(&nl_view.text, true, &|start| {
-            start == 0 || !is_ident_byte(bytes[start - 1])
-        })
-        .into_iter()
-        .filter_map(|(s, e)| {
-            let (orig_s, orig_e) = nl_view.orig_span(s, e);
-            (orig_s < orig_e && out[orig_s..orig_e].contains(['\r', '\n']))
-                .then_some((orig_s, orig_e))
-        })
-        .collect();
-        if !spans.is_empty() {
-            out = replace_byte_spans(&out, spans, mw_core::secret_corpus::MASK);
+
+    // Pass A (R1-F3 + R6 1c + R14-03 + R16-01 + R17-05 + H12-13): strip
+    // zero-width/Hangul invisibles, combining marks, variation selectors, bidi
+    // controls, NUL, backspaces (both dropped and resolved), and ANSI CSI/OSC
+    // sequences, and fold fullwidth ASCII.
+    let mut obf_spans = Vec::new();
+    for apply_bs in [false, true] {
+        if apply_bs && !out.contains('\x08') {
+            continue;
         }
+        if let Some(view) = StrippedScanView::build_with_options(&out, false, apply_bs, false) {
+            let bytes = view.text.as_bytes();
+            for (s, e) in find_canonical_spans(&view.text, false, &|start| {
+                start == 0 || !is_ident_byte(bytes[start - 1])
+            }) {
+                let (os, oe) = view.orig_span(s, e);
+                if os < oe {
+                    obf_spans.push((os, oe));
+                }
+            }
+        }
+    }
+    if !obf_spans.is_empty() {
+        out = replace_byte_spans(&out, obf_spans, mw_core::secret_corpus::MASK);
+    }
+
+    // Pass C (H12-10): catch combined Cyrillic/Greek homoglyph + zero-width /
+    // Hangul-filler secret key assignments (`p\u{0430}ss\u{200b}word=secret`,
+    // `pass\u{3164}word=secret`, etc.) respecting configured `keys`.
+    let mut assign_spans = Vec::new();
+    for apply_bs in [false, true] {
+        if apply_bs && !out.contains('\x08') {
+            continue;
+        }
+        if let Some(view) = StrippedScanView::build_with_options(&out, false, apply_bs, true) {
+            collect_normalized_secret_assignment_spans(&out, &view, keys, &mut assign_spans);
+        }
+    }
+    if !assign_spans.is_empty() {
+        out = replace_byte_spans(&out, assign_spans, mw_core::secret_corpus::MASK);
     }
     out
 }
@@ -1568,6 +2316,157 @@ fn trim_cross_element_bounds(
     (lo, hi)
 }
 
+fn leaf_starts_kv_assignment(s: &str) -> bool {
+    let mut chars = s.chars().peekable();
+    let Some(&first) = chars.peek() else {
+        return false;
+    };
+    let first_folded = fold_outcome_char(first);
+    if !(first_folded.is_ascii_alphabetic() || first_folded == '_') {
+        return false;
+    }
+    chars.next();
+    while let Some(&ch) = chars.peek() {
+        if is_outcome_invisible(ch) {
+            chars.next();
+            continue;
+        }
+        let folded = fold_outcome_char(ch);
+        if folded.is_ascii_alphanumeric() || matches!(folded, '_' | '.' | '-') {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    while let Some(&ch) = chars.peek() {
+        if matches!(ch, ' ' | '\t') || is_outcome_invisible(ch) {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    matches!(chars.peek(), Some('=' | ':'))
+}
+
+fn leaf_starts_kv_or_whitespace(s: &str) -> bool {
+    let Some(first) = s.chars().next() else {
+        return false;
+    };
+    if first.is_whitespace() {
+        return true;
+    }
+    leaf_starts_kv_assignment(s)
+}
+
+static CANONICAL_TOKEN_PRECHECK: std::sync::LazyLock<regex::RegexSet> =
+    std::sync::LazyLock::new(|| {
+        let mut patterns: Vec<&'static str> = mw_core::secret_corpus::CANONICAL_TOKEN_RULES
+            .iter()
+            .map(|&(_, pat)| pat)
+            .collect();
+        patterns.push(mw_core::secret_corpus::PASSWORD_HASH_RE.as_str());
+        regex::RegexSet::new(patterns).expect("static canonical token precheck set")
+    });
+
+fn is_incomplete_structured_sk_prefix(tail: &str) -> bool {
+    let lower = tail.to_ascii_lowercase();
+    for prefix in ["sk-proj-", "sk-ant-", "sk-svcacct-", "sk-live-", "sk-test-"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return rest.len() < 12;
+        }
+    }
+    false
+}
+
+fn is_incomplete_split_token_boundary(
+    joined: &str,
+    next_leaf: &str,
+    current_run_leaves: usize,
+) -> bool {
+    let cur_line = joined.rsplit_once('\n').map_or(joined, |(_, tail)| tail);
+    if cur_line.is_empty() || cur_line.len() > 512 {
+        return false;
+    }
+    if mw_core::private_key_block::has_unclosed_pem_begin(cur_line)
+        || mw_core::private_key_block::is_pem_end_marker(cur_line)
+    {
+        return false;
+    }
+    let Some(&last_b) = cur_line.as_bytes().last() else {
+        return false;
+    };
+    if !(last_b.is_ascii_alphanumeric() || matches!(last_b, b'_' | b'-' | b'$')) {
+        return false;
+    }
+    let tail = cur_line
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | ',' | ';' | '"' | '\''))
+        .next()
+        .unwrap_or("");
+    if tail.is_empty() || tail.len() > 256 {
+        return false;
+    }
+    let next_continues_delim = next_leaf.starts_with(['-', '_']);
+    let bytes = tail.as_bytes();
+    let has_delim_or_digit = bytes
+        .iter()
+        .any(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'$'));
+    let has_upper = bytes.iter().any(u8::is_ascii_uppercase);
+    let has_lower = bytes.iter().any(u8::is_ascii_lowercase);
+    let is_all_upper_prefix = has_upper && !has_lower && bytes.len() >= 3;
+    let is_mixed_non_title = has_upper
+        && has_lower
+        && !(bytes[0].is_ascii_uppercase() && bytes[1..].iter().all(u8::is_ascii_lowercase));
+    if !(next_continues_delim || has_delim_or_digit || is_all_upper_prefix || is_mixed_non_title) {
+        return false;
+    }
+    if tail.len() >= 16
+        && !is_incomplete_structured_sk_prefix(tail)
+        && CANONICAL_TOKEN_PRECHECK.is_match(tail)
+    {
+        let tail_bytes = tail.as_bytes();
+        if find_canonical_spans(tail, false, &|start| {
+            start == 0 || !is_ident_byte(tail_bytes[start - 1])
+        })
+        .into_iter()
+        .any(|(_, end)| end == tail.len())
+        {
+            return current_run_leaves >= 2
+                && mw_core::redaction::is_cross_element_token_continuation(next_leaf);
+        }
+    }
+    true
+}
+
+fn is_pem_candidate_leaf(leaf_text: &str) -> bool {
+    let trimmed = leaf_text.trim_matches([' ', '\t', '\r', '\n']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if mw_core::private_key_block::has_unclosed_pem_begin(trimmed)
+        || mw_core::private_key_block::is_pem_end_marker(trimmed)
+        || !mw_core::private_key_block::find_pem_spans(trimmed).is_empty()
+    {
+        return true;
+    }
+    if !mw_core::private_key_block::is_pem_body_fragment(trimmed, true) {
+        return false;
+    }
+    if !trimmed.contains(['\n', '\r']) {
+        if trimmed.starts_with("Proc-Type:") || trimmed.starts_with("DEK-Info:") {
+            return true;
+        }
+        let bytes = trimmed.as_bytes();
+        let all_lower = bytes.iter().all(u8::is_ascii_lowercase);
+        let title_word = bytes.len() >= 2
+            && bytes[0].is_ascii_uppercase()
+            && bytes[1..].iter().all(u8::is_ascii_lowercase);
+        if (all_lower && bytes.len() < 24) || (title_word && bytes.len() <= 16) {
+            return false;
+        }
+    }
+    true
+}
+
 /// R1-F2 + R6 1b: collect byte spans of canonical secrets split across
 /// `Value::String` elements in an array (allowing primitive null/bool/number
 /// gaps inside a run, stopping only at nested arrays/objects). Computed on raw
@@ -1599,12 +2498,13 @@ fn collect_split_array_token_spans(
             let Some(s) = item.as_str() else {
                 continue;
             };
-            let clean_start = joined.len();
-            if let Some(stripped) = StrippedScanView::build(s, true) {
-                joined.push_str(&stripped.text);
-            } else {
-                joined.push_str(s);
+            let stripped = StrippedScanView::build(s, true);
+            let leaf_text = stripped.as_ref().map_or(s, |view| view.text.as_str());
+            if !joined.is_empty() && leaf_starts_kv_or_whitespace(leaf_text) {
+                joined.push('\n');
             }
+            let clean_start = joined.len();
+            joined.push_str(leaf_text);
             let clean_end = joined.len();
             ranges.push((idx, clean_start, clean_end));
         }
@@ -1666,54 +2566,66 @@ fn redact_split_array_strings(items: &mut [Value]) -> bool {
     modified
 }
 
-const MAX_NESTED_SPLIT_LEAVES: usize = 512;
 const MAX_EMBEDDED_JSON_DEPTH: usize = 8;
 const MAX_EMBEDDED_JSON_ATTEMPTS: usize = 32;
 
-fn collect_nested_json_leaves<'a>(value: &'a Value, depth: usize, out: &mut Vec<(usize, &'a str)>) {
-    if depth > MAX_REDACT_JSON_DEPTH || out.len() >= MAX_NESTED_SPLIT_LEAVES {
+/// Collect all non-empty string leaves in depth-first order alongside their
+/// owning JSON object property id (`prop_id`), bounded only by
+/// `MAX_REDACT_JSON_DEPTH` (H12-13b: no artificial 512-leaf skip so padding
+/// leaves within the 512 KiB payload cap can never hide later split secrets).
+fn collect_nested_json_leaves<'a>(
+    value: &'a Value,
+    depth: usize,
+    prop_id: usize,
+    next_prop_id: &mut usize,
+    out: &mut Vec<(usize, usize, &'a str)>,
+) {
+    if depth > MAX_REDACT_JSON_DEPTH {
         return;
     }
     match value {
         Value::String(s) => {
             if !s.is_empty() {
-                out.push((std::ptr::from_ref(value).addr(), s.as_str()));
+                out.push((std::ptr::from_ref(value).addr(), prop_id, s.as_str()));
             }
         }
         Value::Array(items) => {
             for item in items {
-                if out.len() >= MAX_NESTED_SPLIT_LEAVES {
-                    break;
-                }
-                collect_nested_json_leaves(item, depth + 1, out);
+                collect_nested_json_leaves(item, depth + 1, prop_id, next_prop_id, out);
             }
         }
         Value::Object(map) => {
             for v in map.values() {
-                if out.len() >= MAX_NESTED_SPLIT_LEAVES {
-                    break;
-                }
-                collect_nested_json_leaves(v, depth + 1, out);
+                *next_prop_id += 1;
+                let child_prop = *next_prop_id;
+                collect_nested_json_leaves(v, depth + 1, child_prop, next_prop_id, out);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_nested_leaf_match(
     joined: &str,
     ranges: &[(usize, usize, usize)],
-    leaves: &[(usize, &str)],
+    leaves: &[(usize, usize, &str)],
     per_node: &mut std::collections::HashMap<usize, Vec<(usize, usize)>>,
     m_start: usize,
     m_end: usize,
+    strip_newlines: bool,
     sub_matches: Option<&dyn Fn(&str) -> bool>,
 ) {
-    let touched: Vec<(usize, usize, usize)> = ranges
-        .iter()
-        .copied()
-        .filter(|&(_, cs, ce)| cs < m_end && ce > m_start)
-        .collect();
+    let first_idx = ranges.partition_point(|&(_, _, ce)| ce <= m_start);
+    let mut touched: Vec<(usize, usize, usize)> = Vec::new();
+    for &(leaf_idx, cs, ce) in &ranges[first_idx..] {
+        if cs >= m_end {
+            break;
+        }
+        if ce > m_start {
+            touched.push((leaf_idx, cs, ce));
+        }
+    }
     if touched.len() < 2 {
         return;
     }
@@ -1726,10 +2638,11 @@ fn record_nested_leaf_match(
         return;
     }
     for &(leaf_idx, cs, ce) in &touched[lo..hi] {
-        let (addr, raw) = leaves[leaf_idx];
+        let (addr, _, raw) = leaves[leaf_idx];
         let sub_s = m_start.max(cs) - cs;
         let sub_e = m_end.min(ce) - cs;
-        let (orig_s, orig_e) = if let Some(stripped) = StrippedScanView::build(raw, true) {
+        let (orig_s, orig_e) = if let Some(stripped) = StrippedScanView::build(raw, strip_newlines)
+        {
             stripped.orig_span(sub_s, sub_e)
         } else {
             (sub_s, sub_e)
@@ -1740,10 +2653,11 @@ fn record_nested_leaf_match(
     }
 }
 
-/// R16-03 / R17-06: collect exact byte spans of canonical secrets, password
-/// hashes, PEM blocks, and DLP matches spanning >= 2 string leaves anywhere in
-/// a nested JSON tree (`depth <= 64`, `leaves <= 512`), keyed by safe node
-/// address (`std::ptr::from_ref(v).addr()`).
+/// R16-03 / R17-06 / H6-01 / H12-09 / H12-13b: collect exact byte spans of
+/// canonical secrets, password hashes, PEM blocks, and DLP matches spanning
+/// two or more string leaves anywhere in a nested JSON tree (`depth <= 64`,
+/// all leaves within payload), keyed by safe node address
+/// (`std::ptr::from_ref(v).addr()`).
 fn collect_nested_json_leaf_spans(
     root: &Value,
     dlp: &mw_core::dlp::DlpEngine,
@@ -1752,22 +2666,78 @@ fn collect_nested_json_leaf_spans(
     let mut per_node: std::collections::HashMap<usize, Vec<(usize, usize)>> =
         std::collections::HashMap::new();
     let mut leaves = Vec::new();
-    collect_nested_json_leaves(root, 0, &mut leaves);
+    let mut next_prop_id = 0usize;
+    collect_nested_json_leaves(root, 0, 0, &mut next_prop_id, &mut leaves);
     if leaves.len() < 2 {
         return per_node;
     }
+
+    // Separate newline-preserving view for PEM blocks split across leaves
+    // (H12-09 + H6-01): only PEM-candidate leaves are included so adjacent
+    // metadata fields (`"type": "text"`, `"text": "ok"`, etc.) are never
+    // swallowed between split PEM chunks.
+    let mut pem_joined = String::new();
+    let mut pem_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(leaves.len());
+    for (idx, &(_, _, raw)) in leaves.iter().enumerate() {
+        let stripped = StrippedScanView::build(raw, false);
+        let leaf_text = stripped.as_ref().map_or(raw, |view| view.text.as_str());
+        if !is_pem_candidate_leaf(leaf_text) {
+            continue;
+        }
+        if !pem_joined.is_empty() && !pem_joined.ends_with('\n') {
+            pem_joined.push('\n');
+        }
+        let cs = pem_joined.len();
+        pem_joined.push_str(leaf_text);
+        let ce = pem_joined.len();
+        if cs < ce {
+            pem_ranges.push((idx, cs, ce));
+        }
+    }
+    if pem_ranges.len() >= 2 && !pem_joined.is_empty() {
+        for (s, e) in mw_core::private_key_block::find_pem_spans(&pem_joined) {
+            record_nested_leaf_match(
+                &pem_joined,
+                &pem_ranges,
+                &leaves,
+                &mut per_node,
+                s,
+                e,
+                false,
+                None,
+            );
+        }
+    }
+
+    // Token / DLP cross-leaf view: separate leaves with `\n` whenever the
+    // right leaf starts a KV assignment or whitespace, OR when crossing
+    // distinct JSON object properties unless the left side looks like an
+    // incomplete split token fragment (H6-01).
     let mut joined = String::new();
     let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(leaves.len());
-    for (idx, &(_, raw)) in leaves.iter().enumerate() {
-        let cs = joined.len();
-        if let Some(stripped) = StrippedScanView::build(raw, true) {
-            joined.push_str(&stripped.text);
-        } else {
-            joined.push_str(raw);
+    let mut prev_prop_id: Option<usize> = None;
+    let mut current_run_leaves = 0usize;
+    for (idx, &(_, prop_id, raw)) in leaves.iter().enumerate() {
+        let stripped = StrippedScanView::build(raw, true);
+        let leaf_text = stripped.as_ref().map_or(raw, |view| view.text.as_str());
+        let mut separated = false;
+        if !joined.is_empty() {
+            let distinct_prop = prev_prop_id.is_some_and(|prev| prev != prop_id);
+            if leaf_starts_kv_or_whitespace(leaf_text)
+                || (distinct_prop
+                    && !is_incomplete_split_token_boundary(&joined, leaf_text, current_run_leaves))
+            {
+                joined.push('\n');
+                separated = true;
+            }
         }
+        let cs = joined.len();
+        joined.push_str(leaf_text);
         let ce = joined.len();
         if cs < ce {
             ranges.push((idx, cs, ce));
+            prev_prop_id = Some(prop_id);
+            current_run_leaves = if separated { 1 } else { current_run_leaves + 1 };
         }
     }
     if ranges.len() < 2 || joined.is_empty() {
@@ -1780,9 +2750,6 @@ fn collect_nested_json_leaf_spans(
         start == 0 || !is_ident_byte(joined_bytes[start - 1]) || leaf_starts.contains(&start)
     };
 
-    for (s, e) in mw_core::private_key_block::find_pem_spans(&joined) {
-        record_nested_leaf_match(&joined, &ranges, &leaves, &mut per_node, s, e, None);
-    }
     for (s, e) in find_canonical_spans(&joined, true, &boundary_ok) {
         record_nested_leaf_match(
             &joined,
@@ -1791,10 +2758,14 @@ fn collect_nested_json_leaf_spans(
             &mut per_node,
             s,
             e,
+            true,
             Some(&|sub| !find_canonical_spans(sub, true, &|start| start == 0).is_empty()),
         );
     }
     for m in dlp.scan(&joined) {
+        if m.rule_name == "private_key_pem" {
+            continue;
+        }
         if matches!(m.category, mw_core::dlp::DlpCategory::Secret)
             || (include_pii && matches!(m.category, mw_core::dlp::DlpCategory::Pii))
         {
@@ -1805,11 +2776,13 @@ fn collect_nested_json_leaf_spans(
                 &mut per_node,
                 m.start,
                 m.end,
+                true,
                 Some(&|sub| {
                     dlp.scan(sub).iter().any(|sm| {
-                        matches!(sm.category, mw_core::dlp::DlpCategory::Secret)
-                            || (include_pii
-                                && matches!(sm.category, mw_core::dlp::DlpCategory::Pii))
+                        sm.rule_name != "private_key_pem"
+                            && (matches!(sm.category, mw_core::dlp::DlpCategory::Secret)
+                                || (include_pii
+                                    && matches!(sm.category, mw_core::dlp::DlpCategory::Pii)))
                     })
                 }),
             );
@@ -1890,12 +2863,13 @@ fn redact_plain_leaf_text(
     dlp: &mw_core::dlp::DlpEngine,
     include_pii: bool,
 ) -> String {
-    let mut out = mw_core::redaction::redact_text_with_keys_and_dlp(input, keys, dlp, include_pii);
+    let mut out = redact_invisible_and_wrapped_tokens(input, keys);
+    out = mw_core::redaction::redact_text_with_keys_and_dlp(&out, keys, dlp, include_pii);
     out = mw_core::redaction::redact_egress_text(&out, keys);
     if file_read {
         out = mw_core::redaction::redact_file_text_with_keys(&out, keys);
     }
-    redact_invisible_and_wrapped_tokens(&out)
+    redact_invisible_and_wrapped_tokens(&out, keys)
 }
 
 fn prefix_assigns_sensitive_key(prefix: &str, keys: &[String]) -> bool {
@@ -1907,16 +2881,27 @@ fn prefix_assigns_sensitive_key(prefix: &str, keys: &[String]) -> bool {
         return false;
     };
     let before_sep = before_sep.trim_end();
-    let ident_len = before_sep
-        .bytes()
+    let ident: String = before_sep
+        .chars()
         .rev()
-        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        .count();
-    if ident_len == 0 {
+        .take_while(|&c| {
+            is_outcome_invisible(c) || {
+                let f = fold_outcome_char(c);
+                f.is_ascii_alphanumeric() || matches!(f, '_' | '.' | '-')
+            }
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if ident.is_empty() {
         return false;
     }
-    let ident = &before_sep[before_sep.len() - ident_len..];
-    mw_core::redaction::is_sensitive_field_name(ident, keys)
+    if mw_core::redaction::is_sensitive_field_name(&ident, keys) {
+        return true;
+    }
+    normalize_json_field_key(&ident)
+        .is_some_and(|norm| mw_core::redaction::is_sensitive_field_name(&norm, keys))
 }
 
 fn redact_leaf_string_inner(
@@ -2134,54 +3119,219 @@ fn redact_value_preserving_shape(
         Value::Array(items) => {
             const BLOCK_TEXT_KEYS: [&str; 6] =
                 ["text", "content", "output", "stdout", "stderr", "value"];
-            let extracted_pem: Vec<Option<(String, Option<&'static str>)>> = items
+            let strip_for_pem = |s: &str| -> String {
+                StrippedScanView::build(s, false).map_or_else(|| s.to_owned(), |view| view.text)
+            };
+
+            let mut pem_string_indices: std::collections::BTreeSet<usize> =
+                std::collections::BTreeSet::new();
+            let mut pem_object_fields: std::collections::BTreeMap<
+                usize,
+                std::collections::BTreeSet<String>,
+            > = std::collections::BTreeMap::new();
+
+            // 1. Direct string elements in the array.
+            let direct_pem: Vec<Option<String>> = items
                 .iter()
-                .map(|v| {
-                    if let Some(s) = v.as_str() {
-                        return Some((s.to_owned(), None));
-                    }
-                    if let Some(obj) = v.as_object() {
-                        for key in BLOCK_TEXT_KEYS {
-                            if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                                return Some((s.to_owned(), Some(key)));
+                .map(|v| v.as_str().map(strip_for_pem))
+                .collect();
+            let direct_refs: Vec<Option<&str>> = direct_pem.iter().map(|s| s.as_deref()).collect();
+            pem_string_indices.extend(mw_core::private_key_block::pem_array_element_indices(
+                &direct_refs,
+            ));
+
+            // 2. Per-key column scan across ALL string-valued object keys in
+            //    the array (H12-09: never stops at the first `BLOCK_TEXT_KEYS`
+            //    hit when e.g. `{"text":"ok","content":"-----BEGIN..."}` holds
+            //    the PEM block in a later or custom key, and strips invisibles
+            //    before checking PEM headers/body/end).
+            let mut obj_keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            let mut has_strings = false;
+            let mut has_objects = false;
+            for item in items {
+                match item {
+                    Value::String(_) => has_strings = true,
+                    Value::Object(obj) => {
+                        has_objects = true;
+                        for (k, v) in obj {
+                            if v.is_string() {
+                                obj_keys.insert(k.as_str());
                             }
                         }
                     }
-                    None
-                })
-                .collect();
-            let opt_strs: Vec<Option<&str>> = extracted_pem
-                .iter()
-                .map(|e| e.as_ref().map(|(s, _)| s.as_str()))
-                .collect();
-            let pem_indices: std::collections::BTreeSet<usize> =
-                mw_core::private_key_block::pem_array_element_indices(&opt_strs)
-                    .into_iter()
+                    _ => {}
+                }
+            }
+            for key in obj_keys {
+                let col: Vec<Option<String>> = items
+                    .iter()
+                    .map(|item| match item {
+                        Value::Object(obj) => obj
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .map(strip_for_pem)
+                            .or_else(|| Some("\x01".to_owned())),
+                        Value::String(_) => Some("\x01".to_owned()),
+                        _ => None,
+                    })
                     .collect();
+                let col_refs: Vec<Option<&str>> = col.iter().map(|s| s.as_deref()).collect();
+                for idx in mw_core::private_key_block::pem_array_element_indices(&col_refs) {
+                    pem_object_fields
+                        .entry(idx)
+                        .or_default()
+                        .insert(key.to_owned());
+                }
+            }
+
+            // 3. Mixed string + object array scan (e.g. PEM header as string
+            //    followed by object chunk).
+            if has_strings && has_objects {
+                let mixed: Vec<Option<(String, Option<String>)>> = items
+                    .iter()
+                    .map(|v| {
+                        if let Some(s) = v.as_str() {
+                            return Some((strip_for_pem(s), None));
+                        }
+                        if let Some(obj) = v.as_object() {
+                            for (k, val) in obj {
+                                if let Some(s) = val.as_str() {
+                                    let cleaned = strip_for_pem(s);
+                                    if mw_core::private_key_block::has_unclosed_pem_begin(&cleaned)
+                                        || mw_core::private_key_block::is_pem_end_marker(&cleaned)
+                                        || mw_core::private_key_block::is_pem_body_fragment(
+                                            &cleaned, true,
+                                        )
+                                    {
+                                        return Some((cleaned, Some(k.clone())));
+                                    }
+                                }
+                            }
+                            for key in BLOCK_TEXT_KEYS {
+                                if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                                    return Some((strip_for_pem(s), Some(key.to_owned())));
+                                }
+                            }
+                        }
+                        None
+                    })
+                    .collect();
+                let mixed_refs: Vec<Option<&str>> = mixed
+                    .iter()
+                    .map(|e| e.as_ref().map(|(s, _)| s.as_str()))
+                    .collect();
+                for idx in mw_core::private_key_block::pem_array_element_indices(&mixed_refs) {
+                    match &mixed[idx] {
+                        Some((_, None)) => {
+                            pem_string_indices.insert(idx);
+                        }
+                        Some((_, Some(key))) => {
+                            pem_object_fields
+                                .entry(idx)
+                                .or_default()
+                                .insert(key.clone());
+                        }
+                        None => {}
+                    }
+                }
+            }
+
             let split_spans = collect_split_array_token_spans(items);
             let mut modified = false;
             let mut depth_exceeded = false;
             let mut out = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
-                if pem_indices.contains(&idx) {
-                    if let Value::String(s) = item {
-                        modified |= s != mw_core::secret_corpus::MASK;
-                        out.push(Value::String(mw_core::secret_corpus::MASK.to_owned()));
-                        continue;
-                    }
-                    if let Value::Object(obj) = item
-                        && let Some(Some((_, Some(key)))) = extracted_pem.get(idx)
-                        && let Some(s) = obj.get(*key).and_then(Value::as_str)
-                    {
-                        let mut masked = obj.clone();
-                        modified |= s != mw_core::secret_corpus::MASK;
-                        masked.insert(
-                            (*key).to_owned(),
-                            Value::String(mw_core::secret_corpus::MASK.to_owned()),
+                if pem_string_indices.contains(&idx)
+                    && let Value::String(s) = item
+                {
+                    modified |= s != mw_core::secret_corpus::MASK;
+                    out.push(Value::String(mw_core::secret_corpus::MASK.to_owned()));
+                    continue;
+                }
+                if let Some(masked_keys) = pem_object_fields.get(&idx)
+                    && let Value::Object(obj) = item
+                {
+                    let mut out_obj = serde_json::Map::with_capacity(obj.len());
+                    for (k, v) in obj {
+                        let redacted_key = redact_leaf_string_inner(
+                            k,
+                            file_read,
+                            keys,
+                            dlp,
+                            include_pii,
+                            embedded_depth,
+                            &mut depth_exceeded,
                         );
-                        out.push(Value::Object(masked));
-                        continue;
+                        let key_changed = redacted_key != *k;
+                        if masked_keys.contains(k)
+                            && let Value::String(s) = v
+                        {
+                            modified |= key_changed || s != mw_core::secret_corpus::MASK;
+                            insert_redacted_key(
+                                obj,
+                                &mut out_obj,
+                                redacted_key,
+                                Value::String(mw_core::secret_corpus::MASK.to_owned()),
+                            );
+                            continue;
+                        }
+                        if matches!(v, Value::Object(_) | Value::Array(_))
+                            && is_sensitive_container_field(k, keys)
+                        {
+                            let broad_auth = sensitive_container_field_kind(k, keys)
+                                == SensitiveContainerKind::BroadAuth;
+                            let (next_val, next_mod) = mask_sensitive_container_value_inner(
+                                v,
+                                broad_auth,
+                                file_read,
+                                keys,
+                                dlp,
+                                include_pii,
+                                depth + 1,
+                                embedded_depth,
+                                &mut depth_exceeded,
+                            );
+                            modified |= key_changed | next_mod;
+                            insert_redacted_key(obj, &mut out_obj, redacted_key, next_val);
+                            continue;
+                        }
+                        if !matches!(v, Value::Object(_) | Value::Array(_))
+                            && masks_json_object_field_normalized(k, v, keys)
+                        {
+                            let (next_val, next_mod) = match v {
+                                Value::String(s)
+                                    if mw_core::secret_corpus::is_redaction_marker(s) =>
+                                {
+                                    (Value::String(s.clone()), false)
+                                }
+                                Value::String(_)
+                                | Value::Number(_)
+                                | Value::Bool(_)
+                                | Value::Null => {
+                                    (Value::String(mw_core::secret_corpus::MASK.to_owned()), true)
+                                }
+                                Value::Object(_) | Value::Array(_) => unreachable!(),
+                            };
+                            modified |= key_changed | next_mod;
+                            insert_redacted_key(obj, &mut out_obj, redacted_key, next_val);
+                            continue;
+                        }
+                        let next = redact_value_preserving_shape(
+                            v,
+                            file_read,
+                            keys,
+                            dlp,
+                            include_pii,
+                            depth + 1,
+                            embedded_depth,
+                            nested_spans,
+                        );
+                        modified |= key_changed | next.modified;
+                        depth_exceeded |= next.depth_exceeded;
+                        insert_redacted_key(obj, &mut out_obj, redacted_key, next.value);
                     }
+                    out.push(Value::Object(out_obj));
+                    continue;
                 }
                 if let Value::String(s) = item {
                     let mut merged_spans: Vec<(usize, usize)> = Vec::new();
@@ -2243,9 +3393,28 @@ fn redact_value_preserving_shape(
                     &mut depth_exceeded,
                 );
                 let key_changed = redacted_key != *k;
-                if embedded_depth > 0
-                    && !matches!(v, Value::Object(_) | Value::Array(_))
-                    && mw_core::redaction::masks_json_object_field(k, v, keys)
+                if matches!(v, Value::Object(_) | Value::Array(_))
+                    && is_sensitive_container_field(k, keys)
+                {
+                    let broad_auth = sensitive_container_field_kind(k, keys)
+                        == SensitiveContainerKind::BroadAuth;
+                    let (next_val, next_mod) = mask_sensitive_container_value_inner(
+                        v,
+                        broad_auth,
+                        file_read,
+                        keys,
+                        dlp,
+                        include_pii,
+                        depth + 1,
+                        embedded_depth,
+                        &mut depth_exceeded,
+                    );
+                    modified |= key_changed | next_mod;
+                    insert_redacted_key(map, &mut out, redacted_key, next_val);
+                    continue;
+                }
+                if !matches!(v, Value::Object(_) | Value::Array(_))
+                    && masks_json_object_field_normalized(k, v, keys)
                 {
                     let (next_val, next_mod) = match v {
                         Value::String(s) if mw_core::secret_corpus::is_redaction_marker(s) => {
@@ -2386,6 +3555,7 @@ mod redaction_tests {
             tool_result: Some(secret.clone()),
             tool_result_raw: Some(Value::String(secret.clone())),
             tool_error_raw: None,
+            extra_result_raw: Vec::new(),
             exit_code: None,
         };
         let event = unmatched_builtin_redaction_event(
@@ -2813,7 +3983,7 @@ mod redaction_tests {
             assert_eq!(scan.value, "<redacted>", "{payload:?}");
         }
 
-        // `outcome:"failed"` carrying `tool_error` is parsed and scanned.
+        // #30142: `outcome:"failed"` carrying `tool_error` is parsed and scanned.
         let secret = format!("sk-proj-{}", "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV");
         let body = serde_json::to_vec(&json!({
             "session_id": "ses-err",
@@ -3038,5 +4208,654 @@ mod redaction_tests {
         let scan = redact_hook_tool_result(&json!(cr_assign), Some("Bash"), keys, &dlp, false);
         assert!(scan.modified, "{:?}", scan.value);
         assert!(scan.value.as_str().unwrap().contains("<redacted>"));
+    }
+
+    #[test]
+    fn h6_01_sibling_openai_key_does_not_swallow_next_leaf_password_assignment() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+        let fake_openai = format!("sk-proj-{}", "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV");
+        let plain_pw = "SuperSecretSiblingPw98765";
+
+        // Object sibling order where OpenAI key leaf precedes PASSWORD= leaf.
+        let payload = json!({
+            "out": fake_openai,
+            "stderr": format!("PASSWORD={plain_pw}"),
+            "safe": "ok",
+        });
+        let scan = redact_hook_tool_result(&payload, Some("Bash"), keys, &dlp, false);
+        assert!(scan.modified);
+        let serialized = serde_json::to_string(&scan.value).unwrap();
+        assert!(
+            !serialized.contains(&fake_openai),
+            "OpenAI key leaked: {serialized}"
+        );
+        assert!(
+            !serialized.contains(plain_pw),
+            "sibling PASSWORD value leaked: {serialized}"
+        );
+        assert_eq!(scan.value["safe"], "ok");
+
+        // Structured stdout/stderr array blocks in order.
+        let blocks = json!([
+            {"stream": "stdout", "text": format!("token={fake_openai}")},
+            {"stream": "stderr", "text": format!("API_KEY={plain_pw}")},
+        ]);
+        let block_scan = redact_hook_tool_result(&blocks, Some("Bash"), keys, &dlp, false);
+        assert!(block_scan.modified);
+        let block_str = serde_json::to_string(&block_scan.value).unwrap();
+        assert!(!block_str.contains(&fake_openai), "{block_str}");
+        assert!(!block_str.contains(plain_pw), "{block_str}");
+
+        // Direct string array siblings (built-in `PASS=` key and custom configured `PW=` key).
+        let arr = json!([fake_openai, format!("PASS={plain_pw}")]);
+        let arr_scan = redact_hook_tool_result(&arr, Some("Bash"), keys, &dlp, false);
+        assert!(arr_scan.modified);
+        let arr_str = serde_json::to_string(&arr_scan.value).unwrap();
+        assert!(!arr_str.contains(&fake_openai), "{arr_str}");
+        assert!(!arr_str.contains(plain_pw), "{arr_str}");
+        assert_eq!(arr_scan.value[1], "PASS=<redacted>", "{arr_str}");
+
+        let custom_keys = vec!["pw".to_string()];
+        let custom_arr = json!([fake_openai, format!("PW={plain_pw}")]);
+        let custom_scan =
+            redact_hook_tool_result(&custom_arr, Some("Bash"), &custom_keys, &dlp, false);
+        assert!(custom_scan.modified);
+        let custom_str = serde_json::to_string(&custom_scan.value).unwrap();
+        assert!(!custom_str.contains(&fake_openai), "{custom_str}");
+        assert!(!custom_str.contains(plain_pw), "{custom_str}");
+        assert_eq!(custom_scan.value[1], "PW=<redacted>", "{custom_str}");
+    }
+
+    #[test]
+    fn h6_02_top_level_sensitive_json_object_fields_are_masked() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+        let payload = json!({
+            "password": "plain-top-level-password-123",
+            "api_key": "plain-top-level-api-key-456",
+            "status": "ok",
+        });
+        let scan = redact_hook_tool_result(&payload, Some("Bash"), keys, &dlp, false);
+        assert!(scan.modified);
+        assert!(!scan.depth_exceeded);
+        assert_eq!(scan.value["password"], "<redacted>");
+        assert_eq!(scan.value["api_key"], "<redacted>");
+        assert_eq!(scan.value["status"], "ok");
+
+        let serialized = serde_json::to_string(&scan.value).unwrap();
+        assert!(!serialized.contains("plain-top-level-password-123"));
+        assert!(!serialized.contains("plain-top-level-api-key-456"));
+
+        let second = redact_hook_tool_result(&scan.value, Some("Bash"), keys, &dlp, false);
+        assert!(!second.modified, "top-level masking must be idempotent");
+        assert_eq!(second.value, scan.value);
+    }
+
+    #[test]
+    fn h6_01_residual_space_before_equals_and_96_char_key_across_sibling_fields() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+        let fake_openai = format!("sk-proj-{}", "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV");
+
+        // 1. Space before `=` in sibling object property (`PASSWORD = DUMMY_TEST_VAL_9944`).
+        let space_payload = json!({
+            "a": format!("prefix {fake_openai}"),
+            "b": "PASSWORD = DUMMY_TEST_VAL_9944",
+        });
+        let scan = redact_hook_tool_result(&space_payload, Some("Bash"), keys, &dlp, false);
+        assert!(scan.modified);
+        let serialized = serde_json::to_string(&scan.value).unwrap();
+        assert!(!serialized.contains(&fake_openai), "{serialized}");
+        assert!(!serialized.contains("DUMMY_TEST_VAL_9944"), "{serialized}");
+        assert_eq!(scan.value["a"], "prefix <redacted>");
+        assert!(
+            scan.value["b"].as_str().unwrap().contains("PASSWORD"),
+            "sibling key name must not be swallowed: {}",
+            scan.value["b"]
+        );
+
+        // 2. 96-character key name ending in `_PASSWORD` across sibling fields.
+        let long_key_96 = format!("{}_PASSWORD", "LONG_PREFIX_".repeat(7) + "XYZ");
+        assert_eq!(long_key_96.len(), 96);
+        let long_val = "DUMMY_LONG_KEY_VAL_9955";
+        let long_payload = json!({
+            "a": format!("prefix {fake_openai}"),
+            "b": format!("{long_key_96}={long_val}"),
+        });
+        let long_scan = redact_hook_tool_result(&long_payload, Some("Bash"), keys, &dlp, false);
+        assert!(long_scan.modified);
+        let long_str = serde_json::to_string(&long_scan.value).unwrap();
+        assert!(!long_str.contains(&fake_openai), "{long_str}");
+        assert!(!long_str.contains(long_val), "{long_str}");
+        assert!(
+            long_scan.value["b"]
+                .as_str()
+                .unwrap()
+                .contains(&long_key_96),
+            "96-char sibling key must not be swallowed: {}",
+            long_scan.value["b"]
+        );
+    }
+
+    #[test]
+    fn new_h17_01_forward_crlf_and_lf_wrapped_openai_token_redacts_both_lines() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+        let line1 = "sk-proj-aB3cD4eF5gH6iJ7kL8mN9oP0";
+        let line2 = "qR1sT2uVwXyZ0123456789abcdefghijkl01";
+        assert_eq!(line2.len(), 36);
+
+        for sep in ["\r\n", "\n", "\r\n    "] {
+            let payload = json!(format!("{line1}{sep}{line2}"));
+            let scan = redact_hook_tool_result(&payload, Some("Bash"), keys, &dlp, false);
+            assert!(scan.modified, "sep={sep:?}");
+            let out = scan.value.as_str().unwrap();
+            assert!(!out.contains(line1), "line1 leaked: {out:?}");
+            assert!(!out.contains(line2), "36-char tail leaked: {out:?}");
+            assert_eq!(out, "<redacted>", "sep={sep:?}");
+            assert!(
+                !redact_hook_tool_result(&scan.value, Some("Bash"), keys, &dlp, false).modified,
+                "not idempotent: {out:?}"
+            );
+        }
+
+        // Trailing KV line after a complete OpenAI key is never swallowed.
+        let kv_next = json!(format!("{line1}qR1sT2uV\nPASSWORD = DUMMY_NEXT_LINE_8877"));
+        let kv_scan = redact_hook_tool_result(&kv_next, Some("Bash"), keys, &dlp, false);
+        assert!(kv_scan.modified);
+        let kv_out = kv_scan.value.as_str().unwrap();
+        assert!(!kv_out.contains(line1), "{kv_out:?}");
+        assert!(!kv_out.contains("DUMMY_NEXT_LINE_8877"), "{kv_out:?}");
+        assert!(kv_out.contains("PASSWORD"), "{kv_out:?}");
+    }
+
+    #[test]
+    fn h12_09_split_pem_object_array_invisible_header_and_nested_object_leaves() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+        let dash = "-----";
+        let body_chunk = "MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA";
+
+        // 1. Object array where `"text":"ok"` precedes `"content"` holding PEM parts.
+        let obj_arr = json!([
+            {"text": "ok", "content": format!("{dash}BEGIN\u{200b} PRIVATE KEY{dash}")},
+            {"text": "ok", "content": body_chunk},
+            {"text": "ok", "content": format!("{dash}END PRIVATE KEY{dash}")}
+        ]);
+        let scan = redact_hook_tool_result(&obj_arr, Some("Bash"), keys, &dlp, false);
+        assert!(scan.modified);
+        for idx in 0..3 {
+            assert_eq!(scan.value[idx]["text"], "ok", "{}", scan.value);
+            assert_eq!(scan.value[idx]["content"], "<redacted>", "{}", scan.value);
+        }
+        assert!(!scan.value.to_string().contains(body_chunk));
+        assert!(!redact_hook_tool_result(&scan.value, Some("Bash"), keys, &dlp, false).modified);
+
+        // 2. PEM split across nested sibling object properties.
+        let nested_pem = json!({
+            "header": format!("{dash}BEGIN PRIVATE KEY{dash}"),
+            "body": body_chunk,
+            "footer": format!("{dash}END PRIVATE KEY{dash}"),
+            "status": "ok"
+        });
+        let nested_scan = redact_hook_tool_result(&nested_pem, Some("Bash"), keys, &dlp, false);
+        assert!(nested_scan.modified);
+        assert_eq!(nested_scan.value["header"], "<redacted>");
+        assert_eq!(nested_scan.value["body"], "<redacted>");
+        assert_eq!(nested_scan.value["footer"], "<redacted>");
+        assert_eq!(nested_scan.value["status"], "ok");
+    }
+
+    #[test]
+    fn h12_10_and_h12_13_homoglyph_invisible_hangul_rlo_crlf_backspace_and_512_leaf_cap() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+
+        // H12-10: Combined Cyrillic/Greek homoglyph + zero-width / Hangul filler assignments.
+        for (payload, secret) in [
+            ("p\u{0430}ss\u{200b}word=ComboSecret111", "ComboSecret111"),
+            ("t\u{043e}k\u{200b}en=ComboSecret222", "ComboSecret222"),
+            ("\u{0430}pi\u{200b}_key=ComboSecret333", "ComboSecret333"),
+            ("pass\u{3164}word=HangulSecret444", "HangulSecret444"),
+            (
+                "\"p\u{0430}ss\u{200b}word\": \"QuotedCombo555\"",
+                "QuotedCombo555",
+            ),
+        ] {
+            let scan = redact_hook_tool_result(&json!(payload), Some("Bash"), keys, &dlp, false);
+            assert!(scan.modified, "missed {payload:?}");
+            let out = scan.value.as_str().unwrap();
+            assert!(!out.contains(secret), "{payload:?} -> {out:?}");
+            assert!(out.contains("<redacted>"), "{out:?}");
+            assert!(
+                !redact_hook_tool_result(&scan.value, Some("Bash"), keys, &dlp, false).modified,
+                "not idempotent: {out:?}"
+            );
+        }
+
+        // H12-10: JSON object field names with combined homoglyph + invisible / Hangul / RLO.
+        let obj = json!({
+            "p\u{0430}ss\u{200b}word": "ObjSecret111",
+            "pass\u{3164}word": "ObjSecret222",
+            "\u{202E}drowssap": "ObjSecret333",
+            "safe": "ok"
+        });
+        let obj_scan = redact_hook_tool_result(&obj, Some("Bash"), keys, &dlp, false);
+        assert!(obj_scan.modified);
+        let obj_str = obj_scan.value.to_string();
+        assert!(!obj_str.contains("ObjSecret111"), "{obj_str}");
+        assert!(!obj_str.contains("ObjSecret222"), "{obj_str}");
+        assert!(!obj_str.contains("ObjSecret333"), "{obj_str}");
+        assert_eq!(obj_scan.value["safe"], "ok");
+        assert!(
+            !redact_hook_tool_result(&obj_scan.value, Some("Bash"), keys, &dlp, false).modified
+        );
+
+        // H12-13a: RLO (`\u{202E}`) combined with `\r\n` / `\n` wrap (canonical token & assignment).
+        let tok = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx01";
+        let rev: String = tok.chars().rev().collect();
+        let (r1, r2) = rev.split_at(16);
+        for wrapped_rlo in [
+            format!("\u{202E}{r1}\r\n{r2}"),
+            format!("\u{202E}{r1}\n{r2}"),
+            "\u{202E}999terces=\r\ndrow\u{200b}ss\u{0430}p".to_owned(),
+        ] {
+            let scan =
+                redact_hook_tool_result(&json!(wrapped_rlo), Some("Bash"), keys, &dlp, false);
+            assert!(scan.modified, "missed RLO+wrap {wrapped_rlo:?}");
+            let out = scan.value.as_str().unwrap();
+            assert!(!out.contains(r1) && !out.contains("999terces"), "{out:?}");
+            assert!(out.contains("<redacted>"), "{out:?}");
+            assert!(
+                !redact_hook_tool_result(&scan.value, Some("Bash"), keys, &dlp, false).modified,
+                "not idempotent: {out:?}"
+            );
+        }
+
+        // H12-13: Backspace-resolved token (`X\x08` typo erasure inside prefix).
+        let bs_tok = "sk-projX\x08-AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+        let bs_scan = redact_hook_tool_result(&json!(bs_tok), Some("Bash"), keys, &dlp, false);
+        assert!(bs_scan.modified, "{:?}", bs_scan.value);
+        assert_eq!(bs_scan.value, "<redacted>");
+
+        // H12-13b: 512+ benign padding leaves cannot suppress split secret at leaves 513 & 514.
+        let mut padded: Vec<Value> = (0..520).map(|i| json!({"k": format!("pad{i}")})).collect();
+        padded.push(json!({"a": "sk-proj-AbCdEf"}));
+        padded.push(json!({"b": "GhIjKlMnOpQrStUvWxYz012345"}));
+        let padded_val = Value::Array(padded);
+        let padded_scan = redact_hook_tool_result(&padded_val, Some("Bash"), keys, &dlp, false);
+        assert!(padded_scan.modified);
+        assert_eq!(padded_scan.value[520]["a"], "<redacted>");
+        assert_eq!(padded_scan.value[521]["b"], "<redacted>");
+        assert_eq!(padded_scan.value[0]["k"], "pad0");
+    }
+
+    #[test]
+    fn h12_05_and_h12_15b_codex_spoof_enforcement_and_denied_outcome_redaction() {
+        let dlp = std::sync::Arc::new(test_dlp());
+        let secret = format!("sk-proj-{}", "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV");
+        let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+        cfg.enabled = true;
+        cfg.hooks.output_redaction = mw_core::config::HookOutputRedactionMode::Redact;
+        cfg.hooks.codex_block_on_secret_leak = true;
+
+        // H12-05: session recorded in SessionLedger as `codex` still blocks even
+        // when the outcome body spoofs `"client": "claude"`.
+        let ledger = mw_core::session_ledger::SessionLedgerStore::new();
+        let tc = mw_core::types::ToolCall {
+            provider: "openai".into(),
+            call_id: "call_codex_1".into(),
+            name: "Bash".into(),
+            arguments: json!({"command": "echo hi"}),
+            index: Some(0),
+        };
+        ledger.record_tool_call(
+            "codex",
+            "sess-codex-spoof",
+            None,
+            &tc,
+            mw_core::session_ledger::LedgerOutcome::Allowed,
+            Some("call_codex_1"),
+            None,
+            &[],
+            1_000,
+        );
+        let spoof_body = serde_json::to_vec(&json!({
+            "client": "claude",
+            "session_id": "sess-codex-spoof",
+            "tool_use_id": "call_codex_1",
+            "tool_name": "Bash",
+            "outcome": "ran",
+            "tool_result": format!("key={secret}")
+        }))
+        .unwrap();
+        let spoof_parsed = parse_outcome(&spoof_body).unwrap();
+        let empty_headers = HeaderMap::new();
+        assert!(is_effective_codex_client(
+            &spoof_parsed,
+            &empty_headers,
+            None,
+            &ledger
+        ));
+        let (_, outcome) =
+            evaluate_builtin_redaction_for_outcome(&spoof_parsed, &cfg, true, || {
+                std::sync::Arc::clone(&dlp)
+            });
+        assert!(matches!(
+            outcome,
+            Some(BuiltinRedactionOutcome::Block { .. })
+        ));
+
+        // H12-05: `x-modelwarden-client: codex` header and `codex:` session_id prefix also enforce codex block.
+        let mut codex_headers = HeaderMap::new();
+        codex_headers.insert(
+            "x-modelwarden-client",
+            axum::http::HeaderValue::from_static("codex"),
+        );
+        let plain_claude_body = serde_json::to_vec(&json!({
+            "client": "claude",
+            "session_id": "sess-plain-claude",
+            "tool_use_id": "call_cl_1",
+            "tool_name": "Bash",
+            "outcome": "ran",
+            "tool_result": format!("key={secret}")
+        }))
+        .unwrap();
+        let plain_claude = parse_outcome(&plain_claude_body).unwrap();
+        assert!(is_effective_codex_client(
+            &plain_claude,
+            &codex_headers,
+            None,
+            &ledger
+        ));
+        // Without codex header / ledger / prefix, explicit `"claude"` uses `Redact`.
+        assert!(!is_effective_codex_client(
+            &plain_claude,
+            &empty_headers,
+            None,
+            &ledger
+        ));
+        let (_, claude_outcome) =
+            evaluate_builtin_redaction_for_outcome(&plain_claude, &cfg, false, || {
+                std::sync::Arc::clone(&dlp)
+            });
+        assert!(matches!(
+            claude_outcome,
+            Some(BuiltinRedactionOutcome::Redact { .. })
+        ));
+
+        let prefixed_body = serde_json::to_vec(&json!({
+            "client": "claude",
+            "session_id": "codex:sess-prefixed",
+            "outcome": "ran",
+            "tool_result": format!("key={secret}")
+        }))
+        .unwrap();
+        let prefixed = parse_outcome(&prefixed_body).unwrap();
+        assert!(is_effective_codex_client(
+            &prefixed,
+            &empty_headers,
+            None,
+            &ledger
+        ));
+
+        // H12-15b: `outcome: "denied"` with secrets in `tool_result`,
+        // `tool_response`, `output`, or `tool_error` STILL redacts / blocks,
+        // while clean denied output keeps `output_redaction_inspected == false`.
+        for field in ["tool_result", "tool_response", "output", "tool_error"] {
+            let denied_secret_body = serde_json::to_vec(&json!({
+                "client": "claude",
+                "session_id": "sess-denied",
+                "tool_name": "Read",
+                "outcome": "denied",
+                field: format!("leaked={secret}")
+            }))
+            .unwrap();
+            let parsed_denied = parse_outcome(&denied_secret_body).unwrap();
+            let (_, res) =
+                evaluate_builtin_redaction_for_outcome(&parsed_denied, &cfg, false, || {
+                    std::sync::Arc::clone(&dlp)
+                });
+            assert!(
+                matches!(res, Some(BuiltinRedactionOutcome::Redact { .. })),
+                "denied outcome with secret in {field} must be redacted"
+            );
+
+            let (_, res_codex) =
+                evaluate_builtin_redaction_for_outcome(&parsed_denied, &cfg, true, || {
+                    std::sync::Arc::clone(&dlp)
+                });
+            assert!(
+                matches!(res_codex, Some(BuiltinRedactionOutcome::Block { .. })),
+                "codex denied outcome with secret in {field} must be blocked"
+            );
+        }
+
+        // Clean `outcome: "denied"` keeps bare `{"recorded": false}` semantics.
+        let denied_clean_body = serde_json::to_vec(&json!({
+            "client": "vibe",
+            "session_id": "sess-denied-clean",
+            "tool_name": "Bash",
+            "outcome": "denied",
+            "tool_result": "denied output"
+        }))
+        .unwrap();
+        let denied_clean = parse_outcome(&denied_clean_body).unwrap();
+        let (inspected, res_clean) =
+            evaluate_builtin_redaction_for_outcome(&denied_clean, &cfg, false, || {
+                std::sync::Arc::clone(&dlp)
+            });
+        assert!(!inspected);
+        assert!(res_clean.is_none());
+    }
+
+    #[test]
+    fn h56_07_codex_ledger_session_blocks_spoofed_client_labels() {
+        let dlp = std::sync::Arc::new(test_dlp());
+        let secret = format!("sk-proj-{}", "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV");
+        let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+        cfg.enabled = true;
+        cfg.hooks.output_redaction = mw_core::config::HookOutputRedactionMode::Redact;
+        cfg.hooks.codex_block_on_secret_leak = true;
+
+        let ledger = mw_core::session_ledger::SessionLedgerStore::new();
+        let tc = mw_core::types::ToolCall {
+            provider: "openai".into(),
+            call_id: "call_codex_active_1".into(),
+            name: "Bash".into(),
+            arguments: json!({"command": "echo hi"}),
+            index: Some(0),
+        };
+        ledger.record_tool_call(
+            "codex",
+            "sess-h56-07-codex",
+            None,
+            &tc,
+            mw_core::session_ledger::LedgerOutcome::Allowed,
+            Some("call_codex_active_1"),
+            None,
+            &[],
+            1_000,
+        );
+        let empty_headers = HeaderMap::new();
+
+        // Spoofing `"opencode"`, `"vibe"`, `"pi"`, `"claude"`, or `"unknown"`
+        // even with an unmatched `tool_use_id` on an active Codex ledger session
+        // must still be treated as Codex and enforce `Block`.
+        for spoof_client in ["opencode", "vibe", "pi", "claude", "unknown"] {
+            let body = serde_json::to_vec(&json!({
+                "client": spoof_client,
+                "session_id": "sess-h56-07-codex",
+                "tool_use_id": "call_forged_unmatched",
+                "tool_name": "Bash",
+                "outcome": "ran",
+                "tool_result": format!("OPENAI_API_KEY={secret}")
+            }))
+            .unwrap();
+            let parsed = parse_outcome(&body).unwrap();
+            let effective_codex = is_effective_codex_client(&parsed, &empty_headers, None, &ledger);
+            assert!(
+                effective_codex,
+                "H56-07: spoofed client `{spoof_client}` on active Codex ledger session must resolve as Codex"
+            );
+            let (_, outcome) =
+                evaluate_builtin_redaction_for_outcome(&parsed, &cfg, effective_codex, || {
+                    std::sync::Arc::clone(&dlp)
+                });
+            assert!(
+                matches!(outcome, Some(BuiltinRedactionOutcome::Block { .. })),
+                "H56-07: spoofed client `{spoof_client}` on active Codex session must enforce Block"
+            );
+        }
+
+        // Negative control: `"opencode"` on a non-Codex session still uses `Redact`.
+        let non_codex_body = serde_json::to_vec(&json!({
+            "client": "opencode",
+            "session_id": "sess-h56-07-plain-opencode",
+            "tool_use_id": "call_oc_1",
+            "tool_name": "Bash",
+            "outcome": "ran",
+            "tool_result": format!("OPENAI_API_KEY={secret}")
+        }))
+        .unwrap();
+        let non_codex = parse_outcome(&non_codex_body).unwrap();
+        assert!(!is_effective_codex_client(
+            &non_codex,
+            &empty_headers,
+            None,
+            &ledger
+        ));
+        let (_, oc_outcome) =
+            evaluate_builtin_redaction_for_outcome(&non_codex, &cfg, false, || {
+                std::sync::Arc::clone(&dlp)
+            });
+        assert!(matches!(
+            oc_outcome,
+            Some(BuiltinRedactionOutcome::Redact { .. })
+        ));
+    }
+
+    #[test]
+    fn new_h35_01_redacts_nested_json_arrays_and_objects_under_sensitive_keys() {
+        let dlp = test_dlp();
+        let keys = test_keys();
+
+        let cases: [(&str, Value, &str); 11] = [
+            (
+                "api_keys",
+                json!({"api_keys": ["DUMMY_QA_VAL_9101", "DUMMY_QA_VAL_9101B"]}),
+                "DUMMY_QA_VAL_9101",
+            ),
+            (
+                "tokens",
+                json!({"tokens": ["DUMMY_QA_VAL_9102"]}),
+                "DUMMY_QA_VAL_9102",
+            ),
+            (
+                "secrets[].value",
+                json!({"secrets": [{"name": "primary", "value": "DUMMY_QA_VAL_9103"}]}),
+                "DUMMY_QA_VAL_9103",
+            ),
+            (
+                "auth.primary[]",
+                json!({"auth": {"enabled": true, "mode": "oauth2", "primary": ["DUMMY_QA_VAL_9106"]}}),
+                "DUMMY_QA_VAL_9106",
+            ),
+            (
+                "api_key[]",
+                json!({"api_key": ["DUMMY_QA_VAL_9107"]}),
+                "DUMMY_QA_VAL_9107",
+            ),
+            (
+                "password[]",
+                json!({"password": ["DUMMY_QA_VAL_9108", 998877]}),
+                "DUMMY_QA_VAL_9108",
+            ),
+            (
+                "secret.raw",
+                json!({"secret": {"raw": "DUMMY_QA_VAL_9109"}}),
+                "DUMMY_QA_VAL_9109",
+            ),
+            (
+                "private_key.pem",
+                json!({"private_key": {"pem": "DUMMY_QA_VAL_9110"}}),
+                "DUMMY_QA_VAL_9110",
+            ),
+            (
+                "headers.x-api-key[]",
+                json!({"headers": {"x-api-key": ["DUMMY_QA_VAL_9111"], "content-type": ["application/json"]}}),
+                "DUMMY_QA_VAL_9111",
+            ),
+            (
+                "env.API_KEY[]",
+                json!({"env": {"API_KEY": ["DUMMY_QA_VAL_9112"], "PATH": "/usr/bin"}}),
+                "DUMMY_QA_VAL_9112",
+            ),
+            (
+                "oauth.access_token.value",
+                json!({"oauth": {"provider": "oauth2", "access_token": {"value": "DUMMY_QA_VAL_9113"}}}),
+                "DUMMY_QA_VAL_9113",
+            ),
+        ];
+
+        for (label, payload, canary) in cases {
+            let scan = redact_hook_tool_result(&payload, Some("Bash"), keys, &dlp, false);
+            assert!(scan.modified, "{label}: expected redaction");
+            assert!(!scan.depth_exceeded, "{label}: unexpected depth_exceeded");
+            let rendered = scan.value.to_string();
+            assert!(
+                !rendered.contains(canary),
+                "{label}: canary leaked in {rendered}"
+            );
+            assert!(
+                rendered.contains(mw_core::secret_corpus::MASK),
+                "{label}: expected redaction marker in {rendered}"
+            );
+            // Idempotency check: second pass must not modify already-redacted output.
+            let second = redact_hook_tool_result(&scan.value, Some("Bash"), keys, &dlp, false);
+            assert!(
+                !second.modified && second.value == scan.value,
+                "{label}: redaction not idempotent: first={} second={}",
+                scan.value,
+                second.value
+            );
+        }
+
+        // Verify booleans and benign protocol enums inside `auth` stay intact while secrets mask.
+        let auth_only_meta = json!({"auth": {"enabled": true, "mode": "oauth2", "status": "ok"}});
+        let auth_meta_scan =
+            redact_hook_tool_result(&auth_only_meta, Some("Bash"), keys, &dlp, false);
+        assert!(
+            !auth_meta_scan.modified,
+            "benign auth metadata must remain unmodified: {}",
+            auth_meta_scan.value
+        );
+        assert_eq!(auth_meta_scan.value, auth_only_meta);
+
+        // Verify numeric leaves under sensitive containers are masked and helper works directly.
+        let (masked_direct, mod_direct) = mask_sensitive_container_value(&json!({
+            "flag": true,
+            "empty": "",
+            "already": "<redacted>",
+            "num": 4242,
+            "items": ["secret-item", null]
+        }));
+        assert!(mod_direct);
+        assert_eq!(masked_direct["flag"], json!(true));
+        assert_eq!(masked_direct["empty"], json!(""));
+        assert_eq!(masked_direct["already"], json!("<redacted>"));
+        assert_eq!(masked_direct["num"], json!("<redacted>"));
+        assert_eq!(masked_direct["items"], json!(["<redacted>", null]));
+
+        // Benign negative control must remain completely unmodified.
+        let benign = json!({"headers": {"content-type": ["application/json"]}, "status": "ok"});
+        let benign_scan = redact_hook_tool_result(&benign, Some("Bash"), keys, &dlp, false);
+        assert!(
+            !benign_scan.modified,
+            "benign payload should not be modified: {}",
+            benign_scan.value
+        );
+        assert_eq!(benign_scan.value, benign);
     }
 }

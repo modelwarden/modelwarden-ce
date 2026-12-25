@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::error;
-use crate::auth::{validate_anthropic_api_key, validate_api_key};
+use crate::auth::validate_hook_client_key;
 use crate::response::current_unix_time;
 use crate::server::AppState;
 
@@ -41,12 +41,17 @@ fn origin_valid_for_client(origin: &str, client: &str) -> bool {
     if !ORIGINS.contains(&origin) {
         return false;
     }
-    match origin {
-        "opencode_command" => client == "opencode",
-        "pi_command" => matches!(client, "pi" | "pi-bolt"),
-        "hermes_command" => client == "hermes",
-        _ => !matches!(client, "opencode" | "pi" | "pi-bolt"),
+    let normalized = mw_core::config::normalize_hook_client_label(client);
+    if let Some((_, bound_client)) = PLUGIN_COMMAND_ORIGINS
+        .iter()
+        .find(|(command, _)| *command == origin)
+    {
+        return normalized == *bound_client || (*bound_client == "pi" && normalized == "pi-bolt");
     }
+    !PLUGIN_COMMAND_ORIGINS.iter().any(|(_, bound_client)| {
+        (*bound_client == normalized || (*bound_client == "pi" && normalized == "pi-bolt"))
+            && *bound_client != "hermes"
+    })
 }
 
 #[derive(Deserialize)]
@@ -75,26 +80,33 @@ fn refused(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
-fn has_subagent_header(headers: &HeaderMap) -> bool {
+pub(super) fn has_subagent_header(headers: &HeaderMap) -> bool {
     ["x-modelwarden-agent-id", "x-subagent-id", "x-agent-id"]
         .iter()
         .any(|name| {
             headers
-                .get(*name)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| !v.trim().is_empty())
+                .get_all(*name)
+                .iter()
+                .any(|v| v.to_str().ok().is_some_and(|text| !text.trim().is_empty()))
         })
 }
 
 fn is_json_content_type(headers: &HeaderMap) -> bool {
-    headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-        })
+    let mut saw_any = false;
+    for value in headers.get_all(axum::http::header::CONTENT_TYPE) {
+        saw_any = true;
+        let Ok(raw) = value.to_str() else {
+            return false;
+        };
+        let is_json = raw
+            .split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+        if !is_json {
+            return false;
+        }
+    }
+    saw_any
 }
 
 fn valid_hook_goal_session(session_id: &str) -> bool {
@@ -109,27 +121,28 @@ fn valid_hook_goal_session(session_id: &str) -> bool {
 }
 
 fn header_client_matches(headers: &HeaderMap, req_client: &str) -> bool {
-    match headers
-        .get("x-modelwarden-client")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        Some(hdr) => hdr.eq_ignore_ascii_case(req_client),
-        None => true,
+    for value in headers.get_all("x-modelwarden-client") {
+        let Ok(raw) = value.to_str() else {
+            return false;
+        };
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(req_client) {
+            return false;
+        }
     }
+    true
 }
 
 fn header_session_matches(headers: &HeaderMap, req_session_id: &str) -> bool {
     for name in ["x-modelwarden-session", "x-session-id"] {
-        if let Some(hdr) = headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            && hdr != req_session_id
-        {
-            return false;
+        for value in headers.get_all(name) {
+            let Ok(raw) = value.to_str() else {
+                return false;
+            };
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed != req_session_id {
+                return false;
+            }
         }
     }
     true
@@ -157,8 +170,7 @@ async fn precheck_session_goal_auth(
     let key_result = client_key.key_for_config(&config);
     let has_key = matches!(key_result, Ok(Some(_)));
     let key_resolve_err = key_result.is_err();
-    let key_valid = validate_api_key(headers, &config, &client_key)
-        || validate_anthropic_api_key(headers, &config, &client_key);
+    let key_valid = validate_hook_client_key(headers, &config, &client_key);
     if is_remote && !has_key {
         return Err(error(StatusCode::UNAUTHORIZED, "API key required"));
     }
@@ -280,13 +292,13 @@ pub(crate) async fn handle_hook_session_goal(
     }
     let session_id = super::client_session_id(&req.client, &req.session_id);
     let action = req.action.as_deref().unwrap_or("set");
-    // Do not allow non-loopback callers to pin a session goal via the client
-    // API key alone (matches session_judge_instructions R19-B1 / R20-B).
-    if is_remote && action != "clear" {
+    // Do not allow non-loopback callers to pin or clear a session goal via the
+    // client API key alone (R19-B1 / R20-B / H6-07).
+    if is_remote {
         return refused(
             StatusCode::FORBIDDEN,
             "remote_goal_forbidden",
-            "remote callers cannot pin a session goal",
+            "remote callers cannot modify or clear a session goal",
         );
     }
     match action {
@@ -430,6 +442,13 @@ pub(crate) async fn handle_hook_session_goal_delete(
             "session header does not match request session_id",
         );
     }
+    if is_remote {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "remote_goal_forbidden",
+            "remote callers cannot modify or clear a session goal",
+        );
+    }
     let session_id = super::client_session_id(&req.client, &req.session_id);
     let scope = crate::session_goal::SessionGoalStore::scope_key(&req.client, &session_id);
     match state.session_goals.try_clear_scope(&scope) {
@@ -463,7 +482,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s3_remote_peer_cannot_pin_session_goal_but_can_clear_and_loopback_can_set() {
+    async fn s3_remote_peer_cannot_pin_or_clear_session_goal_and_loopback_can_set_and_clear() {
         let mut config = mw_core::config::ModelWardenConfig::default_valid();
         config.api_key = "client-key-secret".into();
         let state = crate::server::test_state(config);
@@ -495,14 +514,33 @@ mod tests {
         .await;
         assert_eq!(remote_set.status(), StatusCode::FORBIDDEN);
 
-        let remote_clear =
-            handle_hook_session_goal(State(state.clone()), remote_peer, mk_headers(), clear_body)
-                .await;
-        assert_eq!(remote_clear.status(), StatusCode::OK);
+        let remote_clear = handle_hook_session_goal(
+            State(state.clone()),
+            remote_peer,
+            mk_headers(),
+            clear_body.clone(),
+        )
+        .await;
+        assert_eq!(remote_clear.status(), StatusCode::FORBIDDEN);
+
+        let remote_delete = handle_hook_session_goal_delete(
+            State(state.clone()),
+            remote_peer,
+            mk_headers(),
+            clear_body.clone(),
+        )
+        .await;
+        assert_eq!(remote_delete.status(), StatusCode::FORBIDDEN);
 
         let local_set =
-            handle_hook_session_goal(State(state), loopback_peer, mk_headers(), set_body).await;
+            handle_hook_session_goal(State(state.clone()), loopback_peer, mk_headers(), set_body)
+                .await;
         assert_eq!(local_set.status(), StatusCode::OK);
+
+        let local_delete =
+            handle_hook_session_goal_delete(State(state), loopback_peer, mk_headers(), clear_body)
+                .await;
+        assert_eq!(local_delete.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -731,5 +769,74 @@ mod tests {
                     .await;
             assert_eq!(codex_resp.status(), StatusCode::OK);
         }
+    }
+
+    #[tokio::test]
+    async fn h130_10_duplicate_client_session_and_content_type_headers_fail_closed() {
+        let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+        cfg.api_key = "dup-secret".into();
+        cfg.judge.session_instructions_require_api_key = false;
+        let state = crate::server::test_state(cfg);
+        let loopback = Some(axum::Extension(axum::extract::ConnectInfo(
+            crate::response::PeerConnectAddr("127.0.0.1:44445".parse().unwrap()),
+        )));
+        let body = Bytes::from(
+            json!({
+                "client": "codex",
+                "session_id": "goal-dup-1",
+                "action": "set",
+                "origin": "user_prompt_submit",
+                "goal": "Ship safely"
+            })
+            .to_string(),
+        );
+
+        let mut dup_client = HeaderMap::new();
+        dup_client.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        dup_client.append(
+            "x-modelwarden-client",
+            axum::http::HeaderValue::from_static("codex"),
+        );
+        dup_client.append(
+            "x-modelwarden-client",
+            axum::http::HeaderValue::from_static("claude-code"),
+        );
+        let resp =
+            handle_hook_session_goal(State(state.clone()), loopback, dup_client, body.clone())
+                .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let mut dup_session = HeaderMap::new();
+        dup_session.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        dup_session.append(
+            "x-session-id",
+            axum::http::HeaderValue::from_static("goal-dup-1"),
+        );
+        dup_session.append(
+            "x-session-id",
+            axum::http::HeaderValue::from_static("other-session"),
+        );
+        let resp =
+            handle_hook_session_goal(State(state.clone()), loopback, dup_session, body.clone())
+                .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let mut dup_ct = HeaderMap::new();
+        dup_ct.append(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        dup_ct.append(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/plain"),
+        );
+        let resp = handle_hook_session_goal(State(state), loopback, dup_ct, body).await;
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 }

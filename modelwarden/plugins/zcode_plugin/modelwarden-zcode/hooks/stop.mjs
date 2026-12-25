@@ -27,6 +27,7 @@ import {
   sanitizeLabel,
   sessionIdOf,
   textField,
+  trustedForAllow,
   zcodeSessionKey,
 } from "./common.mjs";
 
@@ -138,9 +139,11 @@ async function main() {
     sessionId,
     timeoutMs,
     headers,
+    filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
     env: process.env,
   });
   if (result?.response?.status !== 200) return;
+  if (!trustedForAllow(result?.endpoint?.baseUrl ?? settings.baseUrl)) return;
   let answer;
   try {
     answer = JSON.parse(result.response.body);

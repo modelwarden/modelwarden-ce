@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HOOKS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../modelwarden-zcode/hooks");
 const stopMod = await import(pathToFileURL(path.join(HOOKS_DIR, "stop.mjs")).href);
+const commonMod = await import(pathToFileURL(path.join(HOOKS_DIR, "common.mjs")).href);
 
 const TMP = mkdtempSync(path.join(tmpdir(), "mw-zcode-stop-test-"));
 after(() => rmSync(TMP, { recursive: true, force: true }));
@@ -191,5 +192,34 @@ describe("ZCode Stop hook", () => {
       assert.equal(res.code, 0);
       assert.equal(res.stdout, "");
     }
+  });
+
+  test("H7-01: sessionModeDir rejects world-writable, /tmp, and symlinked dirs while allowing owner 0700/0755", { skip: process.platform === "win32" }, () => {
+    const dir = mkdtempSync(path.join(TMP, "zcode-smd-"));
+    chmodSync(dir, 0o700);
+    const ledger = path.join(dir, "ledger");
+    mkdirSync(ledger, { mode: 0o700 });
+    assert.equal(commonMod.sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: path.join(ledger, "client.json") }), ledger);
+    chmodSync(ledger, 0o755);
+    assert.equal(commonMod.sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: path.join(ledger, "client.json") }), ledger);
+
+    const worldWritable = path.join(dir, "world-writable");
+    mkdirSync(worldWritable, { mode: 0o777 });
+    chmodSync(worldWritable, 0o777);
+    assert.equal(commonMod.sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: path.join(worldWritable, "client.json") }), "");
+    assert.equal(commonMod.sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: "/tmp/client.json" }), "");
+
+    const symDir = path.join(dir, "ledger-link");
+    symlinkSync(ledger, symDir);
+    assert.equal(commonMod.sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: path.join(symDir, "client.json") }), "");
+  });
+
+  test("H7-02: non-loopback plaintext HTTP endpoint cannot trigger ZCode Stop bounce", async () => {
+    const res = await runStop(
+      { hookEventName: "Stop", sessionId: "sess_remote_http", lastAssistantMessage: "done" },
+      { MODELWARDEN_BASE_URL: "http://proxy.example.test:3758" },
+    );
+    assert.equal(res.code, 0);
+    assert.equal(res.stdout, "");
   });
 });

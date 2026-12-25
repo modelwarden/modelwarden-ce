@@ -608,28 +608,24 @@ impl AuditDayFile {
     /// The whole uncompressed stream from its start, owning the file: for
     /// readers that list a directory and read each file once.
     pub fn into_reader(self) -> Box<dyn BufRead> {
-        let encoding = self.encoding;
-        let stream_limit = if encoding == DayEncoding::Gzip
-            && !matches!(self.layout(), Ok(Layout::Blocks { .. }))
-        {
-            Some(stream_output_limit(self.stored_len().unwrap_or(0)))
-        } else {
-            None
-        };
-        let file = self.handle.into_file();
-        match encoding {
-            DayEncoding::Plain => Box::new(BufReader::with_capacity(IO_BUFFER, file)),
+        match self.encoding {
+            DayEncoding::Plain => {
+                Box::new(BufReader::with_capacity(IO_BUFFER, self.handle.into_file()))
+            }
             DayEncoding::Gzip => {
-                let decoder =
-                    flate2::bufread::MultiGzDecoder::new(BufReader::with_capacity(IO_BUFFER, file));
-                if let Some(limit) = stream_limit {
-                    Box::new(BufReader::with_capacity(
-                        IO_BUFFER,
-                        BoundedDecompressReader::new(decoder, limit),
-                    ))
-                } else {
-                    Box::new(BufReader::with_capacity(IO_BUFFER, decoder))
-                }
+                let stored_limit = stream_output_limit(self.stored_len().unwrap_or(0));
+                let limit = match self.layout() {
+                    Ok(Layout::Blocks { len, .. }) => (*len).min(stored_limit),
+                    Ok(Layout::Stream) | Err(_) => stored_limit,
+                };
+                let decoder = flate2::bufread::MultiGzDecoder::new(BufReader::with_capacity(
+                    IO_BUFFER,
+                    self.handle.into_file(),
+                ));
+                Box::new(BufReader::with_capacity(
+                    IO_BUFFER,
+                    BoundedDecompressReader::new(decoder, limit),
+                ))
             }
         }
     }
@@ -916,8 +912,12 @@ fn build_layout(file: &File, stored_len: u64) -> io::Result<Layout> {
             offset: len,
             len: member_len,
         });
-        stored += member_stored;
-        len += member_len;
+        stored = stored
+            .checked_add(member_stored)
+            .ok_or_else(|| invalid_data("compressed audit day stored length overflow"))?;
+        len = len
+            .checked_add(member_len)
+            .ok_or_else(|| invalid_data("compressed audit day length overflow"))?;
     }
     if members.is_empty() {
         return Err(invalid_data("compressed audit day is empty"));
@@ -1671,5 +1671,46 @@ mod stream_limit_tests {
         let mut reader = day.into_reader();
         let err = io::copy(&mut reader, &mut io::sink()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn h30_01_block_mode_forged_mw_header_gzip_bomb_fails_closed_in_into_reader() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+
+        // 1. Forged `MW` FEXTRA header claiming 64 uncompressed bytes while the
+        // deflate body actually expands to 64 KiB of zeros -> `into_reader` MUST fail closed.
+        let forged_path = dir.path().join("audit-2026-01-02.jsonl.gz");
+        {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(&vec![b'0'; 64 * 1024]).unwrap();
+            let raw_gz = enc.finish().unwrap();
+            assert!(raw_gz.len() > 10);
+            let deflate_and_trailer = &raw_gz[10..];
+            let stored = HEADER_BYTES + deflate_and_trailer.len();
+            let header = member_header(u32::try_from(stored).unwrap(), 64);
+            let mut file = File::create(&forged_path).unwrap();
+            file.write_all(&header).unwrap();
+            file.write_all(deflate_and_trailer).unwrap();
+        }
+        let forged_day = AuditDayFile::open_path(&forged_path, OpenMode::Plain).unwrap();
+        assert!(matches!(
+            forged_day.layout(),
+            Ok(Layout::Blocks { len: 64, .. })
+        ));
+        let mut reader = forged_day.into_reader();
+        let err = io::copy(&mut reader, &mut io::sink()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 2. Genuine block-member gzip file still reads cleanly end-to-end via `into_reader`.
+        let valid_path = dir.path().join("audit-2026-01-03.jsonl.gz");
+        let payload = b"{\"seq\":1}\n{\"seq\":2}\n".repeat(100);
+        {
+            let mut file = File::create(&valid_path).unwrap();
+            write_block_gzip(&mut io::Cursor::new(&payload), &mut file).unwrap();
+        }
+        let valid_day = AuditDayFile::open_path(&valid_path, OpenMode::Plain).unwrap();
+        let mut out = Vec::new();
+        valid_day.into_reader().read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload);
     }
 }

@@ -51,7 +51,7 @@ function withMockCatalog(models, fn) {
   });
 }
 
-test("sync-models.mjs preserves third-party hooks (memhole, chochin), plugins, and providers in ZCode config.json", async () => {
+test("sync-models.mjs preserves third-party hooks (sibling-notes, other-ext), plugins, and providers in ZCode config.json", async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "mw-zcode-coexist-"));
   const cfgDir = path.join(tmp, ".zcode", "v2");
   mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
@@ -71,17 +71,17 @@ test("sync-models.mjs preserves third-party hooks (memhole, chochin), plugins, a
         const initialConfig = {
           hooks: {
             PreToolUse: [
-              { hooks: [{ type: "command", command: "/usr/local/bin/memhole-hook" }] },
-              { hooks: [{ type: "command", command: "/usr/local/bin/chochin-hook" }] },
+              { hooks: [{ type: "command", command: "/usr/local/bin/sibling-notes-hook" }] },
+              { hooks: [{ type: "command", command: "/usr/local/bin/other-ext-hook" }] },
             ],
             Stop: [{ hooks: [{ type: "command", command: "/usr/local/bin/activity-hook" }] }],
           },
           plugins: {
-            "memhole@nanafy": { enabled: true },
-            "chochin@local": { enabled: true },
+            "sibling-notes@example": { enabled: true },
+            "other-ext@local": { enabled: true },
           },
           mcp: {
-            memhole: { command: "memhole", args: ["mcp"] },
+            "sibling-notes": { command: "sibling-notes", args: ["mcp"] },
           },
           provider: {
             "existing-provider": {

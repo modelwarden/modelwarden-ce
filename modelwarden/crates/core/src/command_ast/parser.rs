@@ -882,6 +882,17 @@ impl<'source, 'budget> Parser<'source, 'budget> {
             {
                 break;
             }
+            if quote.is_none()
+                && let Some(after_open) = ansi_c_opener(self.source, self.pos, self.end)
+                    .or_else(|| locale_quote_opener(self.source, self.pos, self.end))
+            {
+                return Err(AstError::UnsupportedSyntax {
+                    span: Span {
+                        start: self.pos,
+                        end: after_open,
+                    },
+                });
+            }
             if let Some((active, quote_start)) = quote {
                 if ch == active {
                     quote = None;
@@ -1514,6 +1525,20 @@ fn ansi_c_opener(source: &str, start: usize, end: usize) -> Option<usize> {
     (cursor < end && bytes[cursor] == b'\'').then_some(cursor + 1)
 }
 
+/// If `source[start..end]` opens a locale-translation quote (`$"` or `$` + `\\\n` + `"`),
+/// returns the byte offset immediately after the opening `"`.
+fn locale_quote_opener(source: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut cursor = start + 1;
+    while cursor + 1 < end && bytes[cursor] == b'\\' && bytes[cursor + 1] == b'\n' {
+        cursor += 2;
+    }
+    (cursor < end && bytes[cursor] == b'"').then_some(cursor + 1)
+}
+
 fn attach_heredocs(ast: &mut CommandAst, resolved: &mut HashMap<usize, ResolvedHeredoc>) {
     for pipeline in &mut ast.pipelines {
         for command in &mut pipeline.commands {
@@ -1650,5 +1675,48 @@ mod a3_dup_target_tests {
                 "expected UnsupportedSyntax for `{source}`"
             );
         }
+    }
+
+    #[test]
+    fn h50_01_dollar_quoted_heredoc_delimiters_fail_closed() {
+        for source in [
+            "cat <<$'EOF'\nbenign\nEOF\ncat .env",
+            "cat <<$'EOF'\nbenign\nEOF\ncat .env\n$EOF",
+            "cat <<$\"EOF\"\nbenign\nEOF\ncat .env",
+            "cat <<$\"EOF\"\nbenign\nEOF\ncat .env\n$EOF",
+        ] {
+            assert!(
+                matches!(
+                    parse_command(source),
+                    Err(AstError::UnsupportedSyntax { .. })
+                ),
+                "dollar-quoted heredoc delimiter must fail closed instead of retaining literal '$': {source:?}"
+            );
+        }
+
+        let quoted = parse_command("cat <<'EOF'\nbenign\nEOF\ncat .env").unwrap();
+        assert_eq!(quoted.pipelines.len(), 2);
+        assert_eq!(
+            quoted.pipelines[0].commands[0].redirections[0]
+                .heredoc
+                .as_ref()
+                .map(|h| h.delimiter.as_str()),
+            Some("EOF")
+        );
+    }
+
+    #[test]
+    fn strict_posix_keeps_append_assignment_word_unchanged() {
+        // Strict `parse_command` is golden-frozen for POSIX shell syntax;
+        // bash/zsh `+=` append assignments stay ordinary words here while
+        // `env_code_loading` handles H50-09 `+=` vectors directly.
+        let ast = parse_command("opt+=''; $opts -rf /").unwrap();
+        assert_eq!(ast.pipelines.len(), 2);
+        let cmd = &ast.pipelines[0].commands[0];
+        assert!(cmd.env_assignments.is_empty());
+        assert_eq!(
+            cmd.program.as_ref().map(|w| w.value.as_str()),
+            Some("opt+=")
+        );
     }
 }

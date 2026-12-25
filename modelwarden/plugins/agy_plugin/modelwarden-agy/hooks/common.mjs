@@ -625,7 +625,53 @@ export function sessionModeDir(env, platform = process.platform) {
   if (!explicit) return canonical;
   const pathImpl = platform === "win32" ? path.win32 : path.posix;
   if (!pathImpl.isAbsolute(explicit) || explicit.split(/[\\/]+/).includes("..")) return "";
-  return pathImpl.dirname(explicit);
+  const explicitDir = pathImpl.dirname(explicit);
+  if (platform !== "win32") {
+    let cur = pathImpl.resolve(explicitDir);
+    let existing = "";
+    while (true) {
+      let st;
+      try {
+        st = lstatSync(cur);
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          const parent = pathImpl.dirname(cur);
+          if (parent === cur) return "";
+          cur = parent;
+          continue;
+        }
+        return "";
+      }
+      if (
+        st.isSymbolicLink() ||
+        !st.isDirectory() ||
+        (typeof process.getuid === "function" && st.uid !== process.getuid()) ||
+        (st.mode & 0o022) !== 0
+      ) {
+        return "";
+      }
+      existing = cur;
+      break;
+    }
+    let anc = pathImpl.dirname(existing);
+    while (anc && anc !== pathImpl.dirname(anc)) {
+      let st;
+      try {
+        st = lstatSync(anc);
+      } catch {
+        return "";
+      }
+      if (
+        (st.isSymbolicLink() && st.uid !== 0) ||
+        (!st.isSymbolicLink() && !st.isDirectory()) ||
+        ((st.mode & 0o002) !== 0 && (st.mode & 0o1000) === 0)
+      ) {
+        return "";
+      }
+      anc = pathImpl.dirname(anc);
+    }
+  }
+  return explicitDir;
 }
 
 function ownerModeDir(env, platform) {

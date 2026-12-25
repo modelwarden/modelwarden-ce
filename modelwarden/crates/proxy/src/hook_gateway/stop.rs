@@ -45,7 +45,7 @@ use std::time::Instant;
 use uuid::Uuid;
 
 use super::{AUDIT_WIRE_LABEL, error, is_client_label};
-use crate::auth::{validate_anthropic_api_key, validate_api_key};
+use crate::auth::validate_hook_client_key;
 use crate::extensions::redact::redact_ipc_text;
 use crate::judge_client::{JudgeBudget, call_judge_with_limiter, no_deadline};
 use crate::judge_context::{ConversationMessage, JudgeContext};
@@ -114,6 +114,7 @@ fn empty_snapshot(client: &str, session_id: &str) -> SessionLedgerSnapshot {
         recent_entries: Vec::new(),
         completed_tasks: Vec::new(),
         ongoing_owner_stops: Vec::new(),
+        recent_edited_snippets: Vec::new(),
         context_telemetry: None,
     }
 }
@@ -304,9 +305,7 @@ pub(crate) async fn handle_hook_stop(
         let _writer = state.config_write_lock.lock().await;
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
-        if !validate_api_key(&headers, &config, &client_key)
-            && !validate_anthropic_api_key(&headers, &config, &client_key)
-        {
+        if !validate_hook_client_key(&headers, &config, &client_key) {
             return error(StatusCode::UNAUTHORIZED, "Invalid API key");
         }
     }
@@ -344,10 +343,27 @@ pub(crate) async fn handle_hook_stop(
             "agent_id must be at most 256 bytes without control characters",
         );
     }
+    for header_name in ["x-modelwarden-agent-id", "x-subagent-id", "x-agent-id"] {
+        for value in headers.get_all(header_name) {
+            let Ok(raw) = value.to_str() else {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{header_name} must be at most 256 bytes without control characters"),
+                );
+            };
+            if raw.len() > 256 || raw.chars().any(char::is_control) {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{header_name} must be at most 256 bytes without control characters"),
+                );
+            }
+        }
+    }
     let is_subagent = request
         .agent_id
         .as_deref()
-        .is_some_and(|id| !id.trim().is_empty());
+        .is_some_and(|id| !id.trim().is_empty())
+        || super::session_goal::has_subagent_header(&headers);
 
     let now_unix = u64::try_from(current_unix_time()).unwrap_or(0);
     let now_unix_ms = current_unix_ms();
@@ -664,12 +680,20 @@ pub(crate) async fn handle_hook_stop(
 
     let mut sentinel_findings: Vec<mw_core::session_ledger::SentinelAuditFinding> = Vec::new();
     if sentinel_enabled {
-        let redacted_snippets: Vec<String> = request
-            .edited_snippets
+        let mut redacted_snippets: Vec<String> = Vec::new();
+        for snippet in snapshot
+            .recent_edited_snippets
             .iter()
-            .take(8)
-            .map(|s| redact_ipc_text(s, &config.redact_keys, &dlp))
-            .collect();
+            .chain(request.edited_snippets.iter())
+        {
+            let redacted = redact_ipc_text(snippet, &config.redact_keys, &dlp);
+            if !redacted.trim().is_empty() && !redacted_snippets.contains(&redacted) {
+                redacted_snippets.push(redacted);
+                if redacted_snippets.len() >= mw_core::session_ledger::MAX_RECENT_EDITED_SNIPPETS {
+                    break;
+                }
+            }
+        }
         sentinel_findings = mw_core::session_ledger::evaluate_deterministic_sentinel(
             &snapshot,
             &redacted_final_response,
@@ -1648,5 +1672,56 @@ mod tests {
             "second stop must honor HARD_MAX_BOUNCES_PER_TASK=1: {body2}"
         );
         assert_eq!(body2["bounced"], false);
+    }
+
+    #[tokio::test]
+    async fn h93_b1_stop_hook_honors_and_validates_all_subagent_headers() {
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.api_key = String::new();
+        cfg.audit.enabled = false;
+        cfg.audit.persist_enabled = false;
+        let state = crate::server::test_state(cfg);
+        let payload = json!({
+            "client": "claude-code",
+            "session_id": "sess-h93-b1",
+            "final_response": "All done."
+        })
+        .to_string();
+
+        // All three subagent headers must trigger subagent isolation.
+        for header_name in ["x-modelwarden-agent-id", "x-subagent-id", "x-agent-id"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header_name, "sub-worker-1".parse().unwrap());
+            let resp =
+                handle_hook_stop(State(state.clone()), headers, Bytes::from(payload.clone())).await;
+            assert_eq!(resp.status(), StatusCode::OK, "header={header_name}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["reason"], "subagent_isolated",
+                "header={header_name} body={body}"
+            );
+        }
+
+        // Control characters and oversized (>256 byte) values must be rejected with 400
+        // across all three subagent headers.
+        let oversized = "a".repeat(257);
+        for header_name in ["x-modelwarden-agent-id", "x-subagent-id", "x-agent-id"] {
+            for bad_value in ["sub\tworker", oversized.as_str()] {
+                let mut headers = HeaderMap::new();
+                headers.insert(header_name, bad_value.parse().unwrap());
+                let resp =
+                    handle_hook_stop(State(state.clone()), headers, Bytes::from(payload.clone()))
+                        .await;
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::BAD_REQUEST,
+                    "header={header_name} len={}",
+                    bad_value.len()
+                );
+            }
+        }
     }
 }

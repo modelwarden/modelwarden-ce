@@ -139,7 +139,7 @@ impl DlpRequestScan {
         }
         if self.result.is_clear() && self.result.truncated {
             return Some(
-                "[ModelWarden DLP] Request scan hit max_scan_bytes before completing; no DLP hits were found in the scanned head/tail windows, and unscanned middle bytes were NOT checked. Raise dlp.max_scan_bytes to scan full payloads."
+                "[ModelWarden DLP] Request scan hit max_scan_bytes before completing; no DLP hits were found in the scanned head/middle/tail windows, and unscanned middle bytes were NOT checked. Raise dlp.max_scan_bytes to scan full payloads."
                     .to_string(),
             );
         }
@@ -269,12 +269,26 @@ fn inspect_collected_texts(
             scan_slice(idx, 0, text.value.len(), false);
         }
     } else {
-        // W6-4 + BUG-014-02: reserve part of the budget for the prefix (so head
-        // matches still block/redact) and part for the newest suffix (so padding
-        // in earlier/middle turns cannot push the latest message out of view).
-        let head_budget = budget.saturating_mul(3) / 5;
-        let tail_budget = budget.saturating_sub(head_budget);
+        // W6-4 + BUG-014-02 + H12-02: distribute `max_scan_bytes` across head,
+        // middle, and tail windows so prefix hits, centered midpoint secrets,
+        // and newest-turn suffix secrets are all inspected within the bounded
+        // budget while `truncated == true` is propagated for auditing/notices.
+        let (head_budget, tail_budget) = if budget < 256 {
+            (
+                budget.saturating_mul(55) / 100,
+                budget.saturating_mul(30) / 100,
+            )
+        } else {
+            (
+                budget.saturating_mul(45) / 100,
+                budget.saturating_mul(35) / 100,
+            )
+        };
+        let mid_budget = budget
+            .saturating_sub(head_budget)
+            .saturating_sub(tail_budget);
         let mut head_ends = vec![0usize; texts.len()];
+        let mut tail_starts: Vec<usize> = texts.iter().map(|t| t.value.len()).collect();
 
         let mut remaining_head = head_budget;
         for (idx, text) in texts.iter().enumerate() {
@@ -312,7 +326,47 @@ fn inspect_collected_texts(
             let scan_start = text.value.ceil_char_boundary(raw_start).max(floor_start);
             let scanned = text.value.len().saturating_sub(scan_start);
             remaining_tail = remaining_tail.saturating_sub(scanned);
+            tail_starts[idx] = scan_start;
             scan_slice(idx, scan_start, text.value.len(), truncated_here);
+        }
+
+        // H12-02: scan a centered middle window strictly inside the unscanned
+        // `[head_ends[idx]..tail_starts[idx]]` gap so slices remain disjoint
+        // for `apply_redactions` while covering midpoint secrets.
+        let total_gap: usize = head_ends
+            .iter()
+            .zip(tail_starts.iter())
+            .map(|(h, t)| t.saturating_sub(*h))
+            .sum();
+        if mid_budget > 0 && total_gap > 0 {
+            let (mid_start_global, mid_end_global) = if total_gap <= mid_budget {
+                (0, total_gap)
+            } else {
+                let offset = (total_gap - mid_budget) / 2;
+                (offset, offset + mid_budget)
+            };
+            let mut gap_cursor = 0usize;
+            for (idx, text) in texts.iter().enumerate() {
+                let gap_len = tail_starts[idx].saturating_sub(head_ends[idx]);
+                if gap_len == 0 {
+                    continue;
+                }
+                let local_s = mid_start_global.saturating_sub(gap_cursor);
+                let local_e = mid_end_global.saturating_sub(gap_cursor).min(gap_len);
+                if local_s < local_e {
+                    let raw_start = head_ends[idx] + local_s;
+                    let raw_end = head_ends[idx] + local_e;
+                    let scan_start = text.value.ceil_char_boundary(raw_start).max(head_ends[idx]);
+                    let scan_end = text
+                        .value
+                        .floor_char_boundary(raw_end)
+                        .min(tail_starts[idx]);
+                    if scan_start < scan_end {
+                        scan_slice(idx, scan_start, scan_end, true);
+                    }
+                }
+                gap_cursor += gap_len;
+            }
         }
     }
 
@@ -1947,6 +2001,7 @@ impl OutboundDlpStreamFilter {
                 if template.get("contentBlockDelta").is_some() {
                     let delta = match kind {
                         2 => json!({"reasoningContent": {"text": text}}),
+                        6 => json!({"reasoningContent": {"reasoningText": {"text": text}}}),
                         3 => json!({"toolUse": {"input": text}}),
                         _ => json!({"text": text}),
                     };
@@ -2076,53 +2131,105 @@ impl OutboundDlpStreamFilter {
                 .any(|ch| ch["delta"].get("function_call").is_some())
         });
 
-        // 1. Pure single-field text / refusal / reasoning delta on choices[0].
+        // 1. Text / refusal / reasoning delta(s) on choices[0] (H47-02: scan ALL
+        //    co-present non-empty fields on the same delta via distinct channels
+        //    rather than early-returning on the first hit).
         if !has_finish
             && !has_tool_calls
             && !has_function_call
             && value["choices"].as_array().is_some_and(|c| c.len() == 1)
         {
             let choice_idx = value["choices"][0]["index"].as_u64().unwrap_or(0);
-            for (kind, field) in [
+            let active_fields: Vec<(u8, &'static str, String)> = [
                 (0u8, "content"),
                 (1u8, "refusal"),
                 (2u8, "reasoning_content"),
-            ] {
-                if let Some(delta_str) = value["choices"][0]["delta"][field].as_str()
-                    && !delta_str.is_empty()
-                {
+            ]
+            .into_iter()
+            .filter_map(|(kind, field)| {
+                let text = value["choices"][0]["delta"][field].as_str()?;
+                (!text.is_empty()).then(|| (kind, field, text.to_owned()))
+            })
+            .collect();
+
+            if active_fields.len() == 1 {
+                let (kind, field, delta_str) = &active_fields[0];
+                let channel = (choice_idx, 0, *kind);
+                let emitted = self.push_and_emit_prefix(
+                    channel,
+                    delta_str,
+                    ChannelEnvelopeRef::Sse(event_name.as_deref()),
+                    value,
+                );
+                if self.blocked {
+                    return Vec::new();
+                }
+                return match emitted {
+                    Some(emit) => {
+                        value["choices"][0]["delta"][*field] = Value::String(emit);
+                        encode_sse_frame(
+                            event_name.as_deref(),
+                            &serde_json::to_string(value).unwrap_or_default(),
+                        )
+                    }
+                    None => Vec::new(),
+                };
+            } else if active_fields.len() > 1 {
+                let mut emitted_any = false;
+                for (kind, field, delta_str) in active_fields {
+                    let mut field_tpl = value.clone();
+                    if let Some(delta_obj) = field_tpl
+                        .pointer_mut("/choices/0/delta")
+                        .and_then(Value::as_object_mut)
+                    {
+                        delta_obj.clear();
+                        delta_obj.insert(field.into(), Value::String(delta_str.clone()));
+                    }
                     let channel = (choice_idx, 0, kind);
                     let emitted = self.push_and_emit_prefix(
                         channel,
-                        delta_str,
+                        &delta_str,
                         ChannelEnvelopeRef::Sse(event_name.as_deref()),
-                        value,
+                        &field_tpl,
                     );
-                    return match emitted {
-                        Some(emit) => {
-                            value["choices"][0]["delta"][field] = Value::String(emit);
-                            encode_sse_frame(
-                                event_name.as_deref(),
-                                &serde_json::to_string(value).unwrap_or_default(),
-                            )
-                        }
-                        None => Vec::new(),
-                    };
+                    if self.blocked {
+                        return Vec::new();
+                    }
+                    if let Some(emit) = emitted {
+                        value["choices"][0]["delta"][field] = Value::String(emit);
+                        emitted_any = true;
+                    } else if let Some(delta_obj) = value
+                        .pointer_mut("/choices/0/delta")
+                        .and_then(Value::as_object_mut)
+                    {
+                        delta_obj.remove(field);
+                    }
                 }
+                if emitted_any {
+                    return encode_sse_frame(
+                        event_name.as_deref(),
+                        &serde_json::to_string(value).unwrap_or_default(),
+                    );
+                }
+                return Vec::new();
             }
         }
 
-        // 2. Single tool_call argument delta on choices[0].
+        // 2. Single tool_call argument delta on choices[0] (H47-02: only when no
+        //    sibling content/refusal/reasoning_content/function_call coexists).
         if !has_finish
             && has_tool_calls
+            && !has_function_call
             && value["choices"].as_array().is_some_and(|c| c.len() == 1)
             && value["choices"][0]["delta"]["tool_calls"]
                 .as_array()
                 .is_some_and(|tcs| tcs.len() == 1)
-            && value["choices"][0]["delta"]
-                .get("content")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
+            && ["content", "refusal", "reasoning_content"].iter().all(|f| {
+                value["choices"][0]["delta"]
+                    .get(*f)
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            })
         {
             let choice_idx = value["choices"][0]["index"].as_u64().unwrap_or(0);
             let tc = &value["choices"][0]["delta"]["tool_calls"][0];
@@ -2136,6 +2243,9 @@ impl OutboundDlpStreamFilter {
                 // Metadata-only start frame (`id`, `type`, `name`, `arguments: ""`):
                 // flush prior text channels first, then forward verbatim.
                 let mut out = self.flush_non_tool_channels();
+                if self.blocked {
+                    return Vec::new();
+                }
                 out.extend_from_slice(&raw_event);
                 return out;
             }
@@ -2144,10 +2254,16 @@ impl OutboundDlpStreamFilter {
             let mut out = Vec::new();
             if has_meta {
                 out.extend(self.flush_non_tool_channels());
+                if self.blocked {
+                    return Vec::new();
+                }
                 if self.buffers.contains_key(&channel)
                     && let Some(prev) = self.flush_channel(channel)
                 {
                     out.extend(prev);
+                }
+                if self.blocked {
+                    return Vec::new();
                 }
             }
 
@@ -2162,6 +2278,9 @@ impl OutboundDlpStreamFilter {
                 ChannelEnvelopeRef::Sse(event_name.as_deref()),
                 value,
             );
+            if self.blocked {
+                return Vec::new();
+            }
             if let Some(emit) = emitted
                 && let Some((stored_env, stored_tpl)) = self.templates.get_mut(&channel)
             {
@@ -2176,14 +2295,18 @@ impl OutboundDlpStreamFilter {
             return out;
         }
 
-        // 3. Legacy `function_call.arguments` delta on choices[0].
+        // 3. Legacy `function_call.arguments` delta on choices[0] (H47-02: only
+        //    when no sibling content/refusal/reasoning_content/tool_calls coexists).
         if !has_finish
             && has_function_call
+            && !has_tool_calls
             && value["choices"].as_array().is_some_and(|c| c.len() == 1)
-            && value["choices"][0]["delta"]
-                .get("content")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
+            && ["content", "refusal", "reasoning_content"].iter().all(|f| {
+                value["choices"][0]["delta"]
+                    .get(*f)
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            })
         {
             let choice_idx = value["choices"][0]["index"].as_u64().unwrap_or(0);
             let fc = &value["choices"][0]["delta"]["function_call"];
@@ -2191,6 +2314,9 @@ impl OutboundDlpStreamFilter {
             let args_slice = fc["arguments"].as_str().unwrap_or("");
             if args_slice.is_empty() {
                 let mut out = self.flush_non_tool_channels();
+                if self.blocked {
+                    return Vec::new();
+                }
                 out.extend_from_slice(&raw_event);
                 return out;
             }
@@ -2198,10 +2324,16 @@ impl OutboundDlpStreamFilter {
             let mut out = Vec::new();
             if has_meta {
                 out.extend(self.flush_non_tool_channels());
+                if self.blocked {
+                    return Vec::new();
+                }
                 if self.buffers.contains_key(&channel)
                     && let Some(prev) = self.flush_channel(channel)
                 {
                     out.extend(prev);
+                }
+                if self.blocked {
+                    return Vec::new();
                 }
             }
             let emitted = self.push_and_emit_prefix(
@@ -2210,6 +2342,9 @@ impl OutboundDlpStreamFilter {
                 ChannelEnvelopeRef::Sse(event_name.as_deref()),
                 value,
             );
+            if self.blocked {
+                return Vec::new();
+            }
             if let Some(emit) = emitted
                 && let Some((stored_env, stored_tpl)) = self.templates.get_mut(&channel)
             {
@@ -2224,17 +2359,88 @@ impl OutboundDlpStreamFilter {
             return out;
         }
 
-        // 4. Flush held channels before finish_reason / multi-tool / snapshot frame.
-        let mut out = if has_finish || has_tool_calls || has_function_call {
-            self.flush_all_internal()
-        } else {
-            Vec::new()
-        };
+        // 4. H47-02: Incorporate any incoming text on matching buffered channels
+        //    BEFORE flushing on transitions to multi-field/tool/`finish_reason`
+        //    frames so cross-chunk DLP secrets are never split across the flush
+        //    boundary.
+        let mut modified = false;
+        if let Some(choices) = value["choices"].as_array_mut() {
+            for choice in choices {
+                let choice_idx = choice["index"].as_u64().unwrap_or(0);
+                if let Some(delta_obj) = choice.get_mut("delta").and_then(Value::as_object_mut) {
+                    for (kind, field) in [
+                        (0u8, "content"),
+                        (1u8, "refusal"),
+                        (2u8, "reasoning_content"),
+                    ] {
+                        let ch = (choice_idx, 0, kind);
+                        if self.buffers.contains_key(&ch)
+                            && let Some(text) = delta_obj.get(field).and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            if let Some(buf) = self.buffers.get_mut(&ch) {
+                                buf.push_str(text);
+                            }
+                            delta_obj.remove(field);
+                            modified = true;
+                        }
+                    }
+                    if let Some(tcs) = delta_obj
+                        .get_mut("tool_calls")
+                        .and_then(Value::as_array_mut)
+                    {
+                        for tc in tcs {
+                            let tc_idx = tc["index"].as_u64().unwrap_or(0);
+                            let has_meta = tc.get("id").is_some_and(|v| !v.is_null())
+                                || tc.get("type").is_some_and(|v| !v.is_null())
+                                || tc["function"].get("name").is_some_and(|v| !v.is_null());
+                            let ch = (choice_idx, tc_idx, 3);
+                            if !has_meta
+                                && self.buffers.contains_key(&ch)
+                                && let Some(args) = tc["function"]["arguments"].as_str()
+                                && !args.is_empty()
+                            {
+                                if let Some(buf) = self.buffers.get_mut(&ch) {
+                                    buf.push_str(args);
+                                }
+                                tc["function"]["arguments"] = Value::String(String::new());
+                                modified = true;
+                            }
+                        }
+                    }
+                    if let Some(fc) = delta_obj
+                        .get_mut("function_call")
+                        .and_then(Value::as_object_mut)
+                    {
+                        let has_meta = fc.get("name").is_some_and(|v| !v.is_null());
+                        let ch = (choice_idx, 0, 4);
+                        if !has_meta
+                            && self.buffers.contains_key(&ch)
+                            && let Some(args) = fc.get("arguments").and_then(Value::as_str)
+                            && !args.is_empty()
+                        {
+                            if let Some(buf) = self.buffers.get_mut(&ch) {
+                                buf.push_str(args);
+                            }
+                            fc.insert("arguments".into(), Value::String(String::new()));
+                            modified = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Flush held channels before finish_reason / multi-tool / multi-field / snapshot frame.
+        let mut out =
+            if has_finish || has_tool_calls || has_function_call || !self.buffers.is_empty() {
+                self.flush_all_internal()
+            } else {
+                Vec::new()
+            };
         if self.blocked {
             return Vec::new();
         }
-        // Scrub any complete text/tool_calls/function_call fields inside this frame.
-        let mut modified = false;
+        // Scrub any remaining text/tool_calls/function_call fields inside this frame.
         if let Some(choices) = value["choices"].as_array_mut() {
             for choice in choices {
                 for container in ["message", "delta"] {
@@ -2243,6 +2449,9 @@ impl OutboundDlpStreamFilter {
                             && !text.is_empty()
                         {
                             let scrubbed = self.scrub_text(text);
+                            if self.blocked {
+                                return Vec::new();
+                            }
                             if scrubbed != text {
                                 choice[container][field] = Value::String(scrubbed);
                                 modified = true;
@@ -2255,6 +2464,9 @@ impl OutboundDlpStreamFilter {
                                 && !args.is_empty()
                             {
                                 let scrubbed = self.scrub_text(args);
+                                if self.blocked {
+                                    return Vec::new();
+                                }
                                 if scrubbed != args {
                                     tc["function"]["arguments"] = Value::String(scrubbed);
                                     modified = true;
@@ -2266,6 +2478,9 @@ impl OutboundDlpStreamFilter {
                         && !args.is_empty()
                     {
                         let scrubbed = self.scrub_text(args);
+                        if self.blocked {
+                            return Vec::new();
+                        }
                         if scrubbed != args {
                             choice[container]["function_call"]["arguments"] =
                                 Value::String(scrubbed);
@@ -2624,11 +2839,38 @@ impl OutboundDlpStreamFilter {
             };
         }
 
+        // H47-02: Incorporate matching incoming text parts into active channel
+        // buffers BEFORE flushing on finishReason / multi-part frames so
+        // cross-chunk secrets cannot split across the flush boundary.
+        let mut absorbed = false;
+        if let Some(cands) = value["candidates"].as_array_mut()
+            && cands.len() == 1
+            && let Some(parts) = cands[0]["content"]["parts"].as_array_mut()
+        {
+            for part in parts.iter_mut() {
+                if part.get("functionCall").is_some() {
+                    continue;
+                }
+                let thought = part["thought"].as_bool().unwrap_or(false);
+                let ch = (0, 0, if thought { 2 } else { 0 });
+                if self.buffers.contains_key(&ch)
+                    && let Some(text) = part["text"].as_str()
+                    && !text.is_empty()
+                {
+                    if let Some(buf) = self.buffers.get_mut(&ch) {
+                        buf.push_str(text);
+                    }
+                    part["text"] = Value::String(String::new());
+                    absorbed = true;
+                }
+            }
+        }
+
         let mut out = self.flush_all_internal();
         if self.blocked {
             return Vec::new();
         }
-        if self.scrub_json_snapshot(value) {
+        if self.scrub_json_snapshot(value) || absorbed {
             if self.blocked {
                 return Vec::new();
             }
@@ -2757,11 +2999,39 @@ impl OutboundDlpStreamFilter {
             }
         }
 
+        // H47-02: Absorb matching buffered Ollama fields before flushing on
+        // `done: true` / multi-field / tool frames.
+        let mut absorbed = false;
+        if let Some(msg) = value.get_mut("message").and_then(Value::as_object_mut) {
+            for (ch, field) in [((0, 0, 0), "content"), ((0, 0, 2), "thinking")] {
+                if self.buffers.contains_key(&ch)
+                    && let Some(text) = msg.get(field).and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    if let Some(buf) = self.buffers.get_mut(&ch) {
+                        buf.push_str(text);
+                    }
+                    msg.insert(field.into(), Value::String(String::new()));
+                    absorbed = true;
+                }
+            }
+        }
+        if self.buffers.contains_key(&(0, 0, 5))
+            && let Some(text) = value["response"].as_str()
+            && !text.is_empty()
+        {
+            if let Some(buf) = self.buffers.get_mut(&(0, 0, 5)) {
+                buf.push_str(text);
+            }
+            value["response"] = Value::String(String::new());
+            absorbed = true;
+        }
+
         let mut out = self.flush_all_internal();
         if self.blocked {
             return Vec::new();
         }
-        if self.scrub_json_snapshot(value) {
+        if self.scrub_json_snapshot(value) || absorbed {
             if self.blocked {
                 return Vec::new();
             }
@@ -2787,72 +3057,171 @@ impl OutboundDlpStreamFilter {
         }
         if let Some(cbd) = value.get("contentBlockDelta") {
             let idx = cbd["contentBlockIndex"].as_u64().unwrap_or(0);
-            if let Some(delta) = cbd["delta"]["text"].as_str()
-                && !delta.is_empty()
-            {
-                let ch = (0, idx, 0);
-                let emitted = self.push_and_emit_prefix(
-                    ch,
-                    delta,
-                    ChannelEnvelopeRef::Sse(event_name.as_deref()),
-                    value,
-                );
-                return match emitted {
-                    Some(emit) => {
-                        value["contentBlockDelta"]["delta"]["text"] = Value::String(emit);
-                        encode_sse_frame(
-                            event_name.as_deref(),
-                            &serde_json::to_string(value).unwrap_or_default(),
-                        )
+            let text_delta = cbd["delta"]["text"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let reasoning_text_flat = cbd["delta"]["reasoningContent"]["text"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let reasoning_text_nested = cbd["delta"]["reasoningContent"]["reasoningText"]["text"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let tool_input_delta = cbd["delta"]["toolUse"]["input"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            let active_count = usize::from(text_delta.is_some())
+                + usize::from(reasoning_text_flat.is_some())
+                + usize::from(reasoning_text_nested.is_some())
+                + usize::from(tool_input_delta.is_some());
+
+            if active_count == 1 {
+                if let Some(delta) = text_delta {
+                    let ch = (0, idx, 0);
+                    let emitted = self.push_and_emit_prefix(
+                        ch,
+                        &delta,
+                        ChannelEnvelopeRef::Sse(event_name.as_deref()),
+                        value,
+                    );
+                    if self.blocked {
+                        return Vec::new();
                     }
-                    None => Vec::new(),
-                };
-            }
-            if let Some(delta) = cbd["delta"]["reasoningContent"]["text"].as_str()
-                && !delta.is_empty()
-            {
-                let ch = (0, idx, 2);
-                let emitted = self.push_and_emit_prefix(
-                    ch,
-                    delta,
-                    ChannelEnvelopeRef::Sse(event_name.as_deref()),
-                    value,
-                );
-                return match emitted {
-                    Some(emit) => {
-                        value["contentBlockDelta"]["delta"]["reasoningContent"]["text"] =
-                            Value::String(emit);
-                        encode_sse_frame(
-                            event_name.as_deref(),
-                            &serde_json::to_string(value).unwrap_or_default(),
-                        )
+                    return match emitted {
+                        Some(emit) => {
+                            value["contentBlockDelta"]["delta"]["text"] = Value::String(emit);
+                            encode_sse_frame(
+                                event_name.as_deref(),
+                                &serde_json::to_string(value).unwrap_or_default(),
+                            )
+                        }
+                        None => Vec::new(),
+                    };
+                }
+                if let Some(delta) = reasoning_text_flat {
+                    let ch = (0, idx, 2);
+                    let emitted = self.push_and_emit_prefix(
+                        ch,
+                        &delta,
+                        ChannelEnvelopeRef::Sse(event_name.as_deref()),
+                        value,
+                    );
+                    if self.blocked {
+                        return Vec::new();
                     }
-                    None => Vec::new(),
-                };
-            }
-            if let Some(delta) = cbd["delta"]["toolUse"]["input"].as_str()
-                && !delta.is_empty()
-            {
-                let ch = (0, idx, 3);
-                let emitted = self.push_and_emit_prefix(
-                    ch,
-                    delta,
-                    ChannelEnvelopeRef::Sse(event_name.as_deref()),
-                    value,
-                );
-                return match emitted {
-                    Some(emit) => {
-                        value["contentBlockDelta"]["delta"]["toolUse"]["input"] =
-                            Value::String(emit);
-                        encode_sse_frame(
-                            event_name.as_deref(),
-                            &serde_json::to_string(value).unwrap_or_default(),
-                        )
+                    return match emitted {
+                        Some(emit) => {
+                            value["contentBlockDelta"]["delta"]["reasoningContent"]["text"] =
+                                Value::String(emit);
+                            encode_sse_frame(
+                                event_name.as_deref(),
+                                &serde_json::to_string(value).unwrap_or_default(),
+                            )
+                        }
+                        None => Vec::new(),
+                    };
+                }
+                if let Some(delta) = reasoning_text_nested {
+                    let ch = (0, idx, 6);
+                    let emitted = self.push_and_emit_prefix(
+                        ch,
+                        &delta,
+                        ChannelEnvelopeRef::Sse(event_name.as_deref()),
+                        value,
+                    );
+                    if self.blocked {
+                        return Vec::new();
                     }
-                    None => Vec::new(),
-                };
+                    return match emitted {
+                        Some(emit) => {
+                            value["contentBlockDelta"]["delta"]["reasoningContent"]["reasoningText"]
+                                ["text"] = Value::String(emit);
+                            encode_sse_frame(
+                                event_name.as_deref(),
+                                &serde_json::to_string(value).unwrap_or_default(),
+                            )
+                        }
+                        None => Vec::new(),
+                    };
+                }
+                if let Some(delta) = tool_input_delta {
+                    let ch = (0, idx, 3);
+                    let emitted = self.push_and_emit_prefix(
+                        ch,
+                        &delta,
+                        ChannelEnvelopeRef::Sse(event_name.as_deref()),
+                        value,
+                    );
+                    if self.blocked {
+                        return Vec::new();
+                    }
+                    return match emitted {
+                        Some(emit) => {
+                            value["contentBlockDelta"]["delta"]["toolUse"]["input"] =
+                                Value::String(emit);
+                            encode_sse_frame(
+                                event_name.as_deref(),
+                                &serde_json::to_string(value).unwrap_or_default(),
+                            )
+                        }
+                        None => Vec::new(),
+                    };
+                }
             }
-            return raw_event;
+            // Multi-field or unrecognized Bedrock `contentBlockDelta`: absorb any
+            // matching buffered channels before falling through to flush + snapshot scrub.
+            let mut absorbed = false;
+            if let Some(delta) = text_delta
+                && let Some(buf) = self.buffers.get_mut(&(0, idx, 0))
+            {
+                buf.push_str(&delta);
+                value["contentBlockDelta"]["delta"]["text"] = Value::String(String::new());
+                absorbed = true;
+            }
+            if let Some(delta) = reasoning_text_flat
+                && let Some(buf) = self.buffers.get_mut(&(0, idx, 2))
+            {
+                buf.push_str(&delta);
+                value["contentBlockDelta"]["delta"]["reasoningContent"]["text"] =
+                    Value::String(String::new());
+                absorbed = true;
+            }
+            if let Some(delta) = reasoning_text_nested
+                && let Some(buf) = self.buffers.get_mut(&(0, idx, 6))
+            {
+                buf.push_str(&delta);
+                value["contentBlockDelta"]["delta"]["reasoningContent"]["reasoningText"]["text"] =
+                    Value::String(String::new());
+                absorbed = true;
+            }
+            if let Some(delta) = tool_input_delta
+                && let Some(buf) = self.buffers.get_mut(&(0, idx, 3))
+            {
+                buf.push_str(&delta);
+                value["contentBlockDelta"]["delta"]["toolUse"]["input"] =
+                    Value::String(String::new());
+                absorbed = true;
+            }
+            let mut out = self.flush_all_internal();
+            if self.blocked {
+                return Vec::new();
+            }
+            if self.scrub_json_snapshot(value) || absorbed {
+                if self.blocked {
+                    return Vec::new();
+                }
+                out.extend_from_slice(&encode_sse_frame(
+                    event_name.as_deref(),
+                    &serde_json::to_string(value).unwrap_or_default(),
+                ));
+            } else {
+                out.extend_from_slice(&raw_event);
+            }
+            return out;
         }
         if value.get("contentBlockStop").is_some()
             || value.get("messageStop").is_some()
@@ -2909,8 +3278,44 @@ pub(crate) enum DlpGate {
     Blocked(axum::response::Response),
 }
 
+fn is_numeric_only_json(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+        Value::String(_) => false,
+        Value::Array(items) => items.iter().all(is_numeric_only_json),
+        Value::Object(map) => map.values().all(is_numeric_only_json),
+    }
+}
+
+fn build_clean_dlp_envelope(
+    original: &Value,
+    scalar_meta_keys: &[&str],
+    numeric_meta_keys: &[&str],
+) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = original.as_object() {
+        for &key in scalar_meta_keys {
+            if let Some(val) = obj.get(key)
+                && matches!(val, Value::String(_) | Value::Number(_) | Value::Bool(_))
+            {
+                out.insert(key.into(), val.clone());
+            }
+        }
+        for &key in numeric_meta_keys {
+            if let Some(val) = obj.get(key)
+                && is_numeric_only_json(val)
+            {
+                out.insert(key.into(), val.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Replace a buffered provider response JSON body with a clean, wire-formatted
-/// outbound DLP refusal message containing zero leaked content (idea 027).
+/// outbound DLP refusal message containing zero leaked content (idea 027, H47-01).
+/// Rebuilds a fresh refusal object so blocked content cannot survive in sibling
+/// fields (`thinking`, `reasoning`, `error`, `container`, `output`, `tool_calls`, etc.).
 pub(crate) fn replace_buffered_response_with_dlp_block(
     value: &mut Value,
     format: &ProviderFormat,
@@ -2924,49 +3329,117 @@ pub(crate) fn replace_buffered_response_with_dlp_block(
     let refusal = format!(
         "[ModelWarden DLP] Response blocked by outbound DLP policy ({label}). Sensitive content was suppressed."
     );
-    match format {
+    let clean = match format {
         ProviderFormat::Anthropic => {
-            value["content"] = json!([{"type": "text", "text": refusal}]);
-            value["stop_reason"] = json!("end_turn");
+            let mut out = build_clean_dlp_envelope(value, &["id", "model"], &["usage"]);
+            out.insert("type".into(), json!("message"));
+            out.insert("role".into(), json!("assistant"));
+            out.insert("content".into(), json!([{"type": "text", "text": refusal}]));
+            out.insert("stop_reason".into(), json!("end_turn"));
+            out
         }
         ProviderFormat::OpenAIResponses => {
-            value["output"] = json!([{
-                "type": "message",
-                "role": "assistant",
-                "status": "completed",
-                "content": [{"type": "output_text", "text": refusal}]
-            }]);
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert("output_text".into(), json!(refusal));
-            }
+            let mut out = build_clean_dlp_envelope(
+                value,
+                &["id", "object", "created_at", "model"],
+                &["usage"],
+            );
+            out.insert("status".into(), json!("completed"));
+            out.insert(
+                "output".into(),
+                json!([{
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": refusal}]
+                }]),
+            );
+            out.insert("output_text".into(), json!(refusal));
+            out
         }
         ProviderFormat::Gemini => {
-            value["candidates"] = json!([{
-                "content": {"role": "model", "parts": [{"text": refusal}]},
-                "finishReason": "SAFETY"
-            }]);
+            let mut out = build_clean_dlp_envelope(
+                value,
+                &["responseId", "modelVersion"],
+                &["usageMetadata"],
+            );
+            out.insert(
+                "candidates".into(),
+                json!([{
+                    "content": {"role": "model", "parts": [{"text": refusal}]},
+                    "finishReason": "SAFETY"
+                }]),
+            );
+            out
         }
         ProviderFormat::Ollama => {
             if value.get("choices").is_some() {
-                value["choices"] = json!([{
+                let mut out = build_clean_dlp_envelope(
+                    value,
+                    &["id", "object", "created", "model"],
+                    &["usage"],
+                );
+                out.insert(
+                    "choices".into(),
+                    json!([{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": refusal},
+                        "finish_reason": "content_filter"
+                    }]),
+                );
+                out
+            } else if value.get("message").is_some() {
+                let mut out = build_clean_dlp_envelope(value, &["model", "created_at"], &[]);
+                out.insert(
+                    "message".into(),
+                    json!({"role": "assistant", "content": refusal}),
+                );
+                out.insert("done".into(), json!(true));
+                out.insert("done_reason".into(), json!("stop"));
+                out
+            } else {
+                let mut out = build_clean_dlp_envelope(value, &["model", "created_at"], &[]);
+                out.insert("response".into(), json!(refusal));
+                out.insert("done".into(), json!(true));
+                out.insert("done_reason".into(), json!("stop"));
+                out
+            }
+        }
+        ProviderFormat::Bedrock => {
+            let mut out = build_clean_dlp_envelope(value, &[], &["usage", "metrics"]);
+            out.insert(
+                "output".into(),
+                json!({
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"text": refusal}]
+                    }
+                }),
+            );
+            out.insert("stopReason".into(), json!("content_filtered"));
+            out
+        }
+        ProviderFormat::Mcp => {
+            let mut out = serde_json::Map::new();
+            out.insert("content".into(), json!([{"type": "text", "text": refusal}]));
+            out.insert("stopReason".into(), json!("end_turn"));
+            out
+        }
+        _ => {
+            let mut out =
+                build_clean_dlp_envelope(value, &["id", "object", "created", "model"], &["usage"]);
+            out.insert(
+                "choices".into(),
+                json!([{
                     "index": 0,
                     "message": {"role": "assistant", "content": refusal},
                     "finish_reason": "content_filter"
-                }]);
-            } else if value.get("message").is_some() {
-                value["message"] = json!({"role": "assistant", "content": refusal});
-            } else {
-                value["response"] = json!(refusal);
-            }
+                }]),
+            );
+            out
         }
-        _ => {
-            value["choices"] = json!([{
-                "index": 0,
-                "message": {"role": "assistant", "content": refusal},
-                "finish_reason": "content_filter"
-            }]);
-        }
-    }
+    };
+    *value = Value::Object(clean);
 }
 
 /// Build a strictly redacted synthetic tool call representing a flagged DLP
@@ -4536,5 +5009,341 @@ mod tests {
         assert!(!serialized.contains(extra_secret), "{serialized}");
         assert!(!serialized.contains(nested_secret), "{serialized}");
         assert!(serialized.contains(injection), "{serialized}");
+    }
+
+    #[test]
+    fn h12_02_midpoint_secret_scanned_within_and_past_max_scan_bytes() {
+        let mid_secret = concat!("sk-", "proj-", "MidpointSecretRegression0123456789abcd");
+        let head_secret = concat!("ghp_", "HeadSecretRegression0123456789abcdefgh");
+        let tail_secret = concat!("AKIA", "IOSFODNN7EXAMPLE");
+
+        // 1. Within `max_scan_bytes`: 100% scanned with zero 60/40 middle gap.
+        let mut exact_cfg = DlpConfig {
+            enabled: true,
+            max_scan_bytes: 512,
+            ..Default::default()
+        };
+        exact_cfg.actions.secrets = DlpAction::Redact;
+        exact_cfg.actions.pii = DlpAction::Off;
+        exact_cfg.redaction_placeholder = "<redacted>".into();
+        let exact_engine = DlpEngine::from_config(&exact_cfg);
+        let within_content = format!("{} {mid_secret} {}", "x".repeat(220), "y".repeat(220));
+        assert!(within_content.len() <= exact_cfg.max_scan_bytes);
+        let mut within_body = json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": within_content}]
+        });
+        let within_scan = inspect_request_for_wire(
+            &exact_engine,
+            &exact_cfg,
+            &mut within_body,
+            Some(WireProtocol::ChatCompletions),
+        );
+        assert!(!within_scan.result.truncated);
+        assert_eq!(within_scan.verdict_str(), "redacted");
+        assert!(
+            !within_body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(mid_secret),
+            "within-budget secret must be redacted: {within_body}"
+        );
+
+        // 2. Past `max_scan_bytes`: centered midpoint secret in a single oversized
+        //    string is detected and redacted alongside head & tail secrets, while
+        //    propagating `truncated == true`.
+        let mut over_cfg = exact_cfg.clone();
+        over_cfg.max_scan_bytes = 512;
+        let over_engine = DlpEngine::from_config(&over_cfg);
+        let oversized = format!(
+            "head {head_secret} {} {mid_secret} {} tail {tail_secret}",
+            "a".repeat(900),
+            "b".repeat(900)
+        );
+        assert!(oversized.len() > over_cfg.max_scan_bytes);
+        let mut over_body = json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": oversized}]
+        });
+        let over_scan = inspect_request_for_wire(
+            &over_engine,
+            &over_cfg,
+            &mut over_body,
+            Some(WireProtocol::ChatCompletions),
+        );
+        assert!(over_scan.result.truncated);
+        assert_eq!(over_scan.verdict_str(), "redacted");
+        assert_eq!(over_scan.redacted_span_count, 3);
+        let scrubbed = over_body["messages"][0]["content"].as_str().unwrap();
+        assert!(!scrubbed.contains(head_secret), "head leaked: {scrubbed}");
+        assert!(
+            !scrubbed.contains(mid_secret),
+            "midpoint leaked: {scrubbed}"
+        );
+        assert!(!scrubbed.contains(tail_secret), "tail leaked: {scrubbed}");
+
+        // 3. Past `max_scan_bytes` across multiple messages: midpoint message is
+        //    inspected and blocked when secrets action is Block.
+        let block_cfg = DlpConfig {
+            enabled: true,
+            max_scan_bytes: 512,
+            ..Default::default()
+        };
+        let block_engine = DlpEngine::from_config(&block_cfg);
+        let mut multi_body = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": "a".repeat(600)},
+                {"role": "user", "content": format!("mid {mid_secret}")},
+                {"role": "user", "content": "b".repeat(600)}
+            ]
+        });
+        let multi_scan = inspect_request_for_wire(
+            &block_engine,
+            &block_cfg,
+            &mut multi_body,
+            Some(WireProtocol::ChatCompletions),
+        );
+        assert!(multi_scan.result.truncated);
+        assert_eq!(multi_scan.result.action, DlpScanAction::Block);
+        assert_eq!(multi_scan.verdict_str(), "blocked");
+    }
+
+    #[test]
+    fn h47_01_bedrock_and_sibling_field_dlp_block_clears_blocked_content() {
+        let secret = concat!("sk-", "proj-", "H4701SiblingLeakSecret1234567890abcd");
+        let sibling_secret = concat!("ghp_", "H4701ExtraSiblingSecret1234567890abcd");
+
+        // 1. Bedrock Converse format gets a clean Bedrock refusal envelope with
+        //    no surviving `output.message.content`, `reasoningContent`, or sibling fields.
+        let mut bedrock = json!({
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"text": format!("leaked {secret}")},
+                        {"reasoningContent": {"reasoningText": {"text": sibling_secret}}}
+                    ]
+                }
+            },
+            "stopReason": "end_turn",
+            "thinking": sibling_secret,
+            "error": {"message": sibling_secret},
+            "usage": {"inputTokens": 12, "outputTokens": 34}
+        });
+        replace_buffered_response_with_dlp_block(
+            &mut bedrock,
+            &ProviderFormat::Bedrock,
+            &["secret"],
+        );
+        assert_eq!(bedrock["output"]["message"]["role"], json!("assistant"));
+        assert_eq!(bedrock["stopReason"], json!("content_filtered"));
+        assert!(
+            bedrock["output"]["message"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Response blocked by outbound DLP policy")
+        );
+        assert!(bedrock.get("thinking").is_none());
+        assert!(bedrock.get("error").is_none());
+        assert!(bedrock.get("choices").is_none());
+        assert_eq!(bedrock["usage"]["inputTokens"], json!(12));
+        let bedrock_rendered = bedrock.to_string();
+        assert!(!bedrock_rendered.contains(secret), "{bedrock_rendered}");
+        assert!(
+            !bedrock_rendered.contains(sibling_secret),
+            "{bedrock_rendered}"
+        );
+
+        // 2. Every provider format clears competing sibling fields (`thinking`,
+        //    `reasoning`, `error`, `container`, `output`, `tool_calls`, etc.).
+        for (format, mut payload) in [
+            (
+                ProviderFormat::OpenAI,
+                json!({
+                    "id": "chatcmpl-1",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": secret}}],
+                    "reasoning": sibling_secret,
+                    "thinking": sibling_secret,
+                    "error": sibling_secret,
+                    "output": sibling_secret,
+                    "tool_calls": [{"arguments": sibling_secret}]
+                }),
+            ),
+            (
+                ProviderFormat::OpenAIResponses,
+                json!({
+                    "id": "resp-1",
+                    "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": secret}]}],
+                    "reasoning": {"summary": sibling_secret},
+                    "error": {"message": sibling_secret},
+                    "container": {"secret": sibling_secret},
+                    "tool_calls": [sibling_secret]
+                }),
+            ),
+            (
+                ProviderFormat::Anthropic,
+                json!({
+                    "id": "msg-1",
+                    "content": [{"type": "text", "text": secret}],
+                    "thinking": sibling_secret,
+                    "container": {"id": sibling_secret},
+                    "error": sibling_secret,
+                    "output": sibling_secret
+                }),
+            ),
+            (
+                ProviderFormat::Gemini,
+                json!({
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": secret}]}}],
+                    "promptFeedback": {"blockReasonMessage": sibling_secret},
+                    "error": sibling_secret,
+                    "output": sibling_secret
+                }),
+            ),
+            (
+                ProviderFormat::Ollama,
+                json!({
+                    "model": "llama3",
+                    "message": {"role": "assistant", "content": secret, "thinking": sibling_secret},
+                    "response": sibling_secret,
+                    "thinking": sibling_secret,
+                    "error": sibling_secret
+                }),
+            ),
+        ] {
+            replace_buffered_response_with_dlp_block(&mut payload, &format, &["secret"]);
+            let rendered = payload.to_string();
+            assert!(!rendered.contains(secret), "{format:?}: {rendered}");
+            assert!(!rendered.contains(sibling_secret), "{format:?}: {rendered}");
+            assert!(
+                rendered.contains("Response blocked by outbound DLP policy"),
+                "{format:?}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn h47_02_streaming_dlp_scans_copresent_openai_fields_and_bedrock_reasoning_text() {
+        let mut cfg = DlpConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.actions.secrets = DlpAction::Redact;
+        cfg.actions.pii = DlpAction::Off;
+        cfg.actions.prompt_injection = DlpAction::Off;
+        cfg.redaction_placeholder = "<redacted>".into();
+        let engine = Arc::new(DlpEngine::from_config(&cfg));
+
+        let secret_a = concat!("sk-", "proj-", "H4702CoPresentContentSecret1234567890");
+        let secret_b = concat!("ghp_", "H4702CoPresentReasoningSecret1234567890");
+        let secret_c = concat!("sk-", "proj-", "H4702ToolSiblingRefusalSecret12345678");
+        let secret_bedrock = concat!("sk-", "proj-", "H4702BedrockReasoningTextSecret12345");
+        let secret_split = concat!("sk-", "proj-", "H4702SplitAcrossFinishBoundary123456");
+
+        // 1. OpenAI SSE delta with co-present `content` AND `reasoning_content`:
+        //    BOTH fields must be scanned and redacted (no early return leak).
+        let mut openai_multi =
+            OutboundDlpStreamFilter::new(engine.clone(), cfg.clone(), ProviderFormat::OpenAI)
+                .unwrap();
+        let multi_frame = format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "content": format!("answer {secret_a} done"),
+                        "reasoning_content": format!("thought {secret_b} end")
+                    }
+                }]
+            })
+        );
+        let mut out = openai_multi.filter_sse_event(multi_frame.into_bytes());
+        out.extend(openai_multi.flush_all());
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains(secret_a), "content leaked: {rendered}");
+        assert!(
+            !rendered.contains(secret_b),
+            "co-present reasoning_content leaked: {rendered}"
+        );
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+
+        // 2. OpenAI SSE delta with co-present `tool_calls` AND `reasoning_content` / `refusal`:
+        //    sibling fields must NOT bypass scanning.
+        let mut openai_tc =
+            OutboundDlpStreamFilter::new(engine.clone(), cfg.clone(), ProviderFormat::OpenAI)
+                .unwrap();
+        let tc_sibling_frame = format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "refusal": format!("refuse {secret_c}"),
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "echo", "arguments": ""}
+                        }]
+                    }
+                }]
+            })
+        );
+        let mut tc_out = openai_tc.filter_sse_event(tc_sibling_frame.into_bytes());
+        tc_out.extend(openai_tc.flush_all());
+        let tc_rendered = String::from_utf8(tc_out).unwrap();
+        assert!(
+            !tc_rendered.contains(secret_c),
+            "co-present refusal alongside tool_calls leaked: {tc_rendered}"
+        );
+        assert!(tc_rendered.contains("<redacted>"), "{tc_rendered}");
+
+        // 3. Bedrock ConverseStream `reasoningContent.reasoningText.text` with cross-chunk split.
+        let mut bedrock_filter =
+            OutboundDlpStreamFilter::new(engine.clone(), cfg.clone(), ProviderFormat::Bedrock)
+                .unwrap();
+        let (br_first, br_second) = secret_bedrock.split_at(16);
+        let br_f1 = format!(
+            "data: {}\n\n",
+            json!({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"reasoningText": {"text": format!("thinking {br_first}")}}}}})
+        );
+        let br_f2 = format!(
+            "data: {}\n\n",
+            json!({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"reasoningText": {"text": format!("{br_second} end")}}}}})
+        );
+        let mut br_out = bedrock_filter.filter_sse_event(br_f1.into_bytes());
+        br_out.extend(bedrock_filter.filter_sse_event(br_f2.into_bytes()));
+        br_out.extend(bedrock_filter.flush_all());
+        let br_rendered = String::from_utf8(br_out).unwrap();
+        assert!(
+            !br_rendered.contains(secret_bedrock) && !br_rendered.contains(br_second),
+            "Bedrock reasoningText.text leaked: {br_rendered}"
+        );
+        assert!(br_rendered.contains("<redacted>"), "{br_rendered}");
+        assert!(br_rendered.contains("reasoningText"), "{br_rendered}");
+
+        // 4. Cross-chunk secret split across OpenAI `finish_reason` boundary must be
+        //    incorporated into the active channel BEFORE flushing.
+        let mut split_filter =
+            OutboundDlpStreamFilter::new(engine, cfg, ProviderFormat::OpenAI).unwrap();
+        let (sp1, sp2) = secret_split.split_at(14);
+        let f1 = format!(
+            "data: {}\n\n",
+            json!({"choices": [{"index": 0, "delta": {"content": sp1}}]})
+        );
+        let f2 = format!(
+            "data: {}\n\n",
+            json!({"choices": [{"index": 0, "delta": {"content": sp2}, "finish_reason": "stop"}]})
+        );
+        let mut sp_out = split_filter.filter_sse_event(f1.into_bytes());
+        sp_out.extend(split_filter.filter_sse_event(f2.into_bytes()));
+        sp_out.extend(split_filter.flush_all());
+        let sp_rendered = String::from_utf8(sp_out).unwrap();
+        assert!(
+            !sp_rendered.contains(secret_split) && !sp_rendered.contains(sp2),
+            "secret split across finish_reason flush boundary leaked: {sp_rendered}"
+        );
+        assert!(sp_rendered.contains("<redacted>"), "{sp_rendered}");
     }
 }

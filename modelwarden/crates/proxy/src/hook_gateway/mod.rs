@@ -111,7 +111,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::allocations_runtime::AllocationFailure;
-use crate::auth::{validate_anthropic_api_key, validate_api_key};
+use crate::auth::validate_hook_client_key;
 use crate::providers::{arguments_from_value, derived_call_id};
 use crate::response::valid_native_session_id;
 use crate::server::AppState;
@@ -1381,7 +1381,9 @@ pub(crate) fn test_body(bytes: &[u8]) -> Value {
 fn ask_time(hook: &HookToolCall, config: &ModelWardenConfig) -> std::time::Duration {
     let budget = if hook.dialog_ask {
         match hook.client.as_str() {
-            PI_CLIENT | OPENCODE_CLIENT => permission_hold::dialog_hold_budget_secs(&hook.client),
+            PI_CLIENT | PI_BOLT_CLIENT | OPENCODE_CLIENT => {
+                permission_hold::dialog_hold_budget_secs(&hook.client)
+            }
             _ => 0,
         }
     } else if crate::hook_deadline::held_ask_waits(config) {
@@ -1420,9 +1422,7 @@ async fn decide_hook_tool_call(
         let _writer = state.config_write_lock.lock().await;
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
-        if !validate_api_key(&headers, &config, &client_key)
-            && !validate_anthropic_api_key(&headers, &config, &client_key)
-        {
+        if !validate_hook_client_key(&headers, &config, &client_key) {
             return error(StatusCode::UNAUTHORIZED, "Invalid API key");
         }
     }
@@ -2841,69 +2841,82 @@ async fn evaluate(
             && !config.audit_only
             && config.heuristics.adr_governance
             && let Some(adr_root) = adr_workspace_root(&hook)
-            && let Some((is_write, target_paths)) =
-                adr_tool_kind_and_paths(&hook.tool_call.name, &hook.tool_call.arguments)
         {
-            if is_write {
-                if let mw_core::adr_governance::AdrWriteDecision::PauseColdEdit { adrs, message } =
-                    state
-                        .adr_tracker
-                        .evaluate_write(&hook.session_id, &adr_root, &target_paths)
-                {
-                    let event = mw_core::types::AuditEvent {
-                        timestamp: chrono::Utc::now().to_rfc3339(),
-                        event_id: Uuid::new_v4(),
-                        trace_id: Some(trace_id),
-                        session_id: hook.session_id.clone(),
-                        provider: hook.tool_call.provider.clone(),
-                        tool_name: hook.tool_call.name.clone(),
-                        call_id: Some(hook.tool_call.call_id.clone()),
-                        tool_args_redacted: json!({
-                            "adr_paths": adrs.iter().map(|a| &a.relative_path).collect::<Vec<_>>(),
-                            "target_paths": target_paths,
-                        }),
-                        wire_format: AUDIT_WIRE_LABEL.to_string(),
-                        client_identity: Some(Box::new(hook.identity.as_ref().clone())),
-                        client_context: hook.client_context.clone(),
-                        heuristic_result: "adr_cold_edit_pause".to_string(),
-                        final_action: "Deny (ADR cold-edit pause)".to_string(),
-                        decision_source: "hook_gateway:adr_cold_edit_pause".to_string(),
-                        risk_level: "low".to_string(),
-                        judge_reasoning: Some(message.clone()),
-                        ..mw_core::types::AuditEvent::default()
-                    };
-                    let details = VerdictDetails {
-                        audit_event_id: Some(event.event_id),
-                        ..VerdictDetails::default()
-                    };
-                    session_stops::record_event_detached(
-                        state,
-                        Some(&config),
-                        event,
-                        "hook_adr_cold_edit_pause",
-                    );
-                    return attach_file_lease_warning_header(
-                        verdict_response(Verdict::Deny(message), Some(&details)),
-                        file_lease_warning.as_deref(),
-                    );
-                }
+            let written_paths = extract_shell_written_paths(&hook.tool_call, &config.redact_keys);
+            let tool_kind_and_paths =
+                adr_tool_kind_and_paths(&hook.tool_call.name, &hook.tool_call.arguments);
+            let (is_write, target_paths) = if !written_paths.is_empty() {
+                (true, written_paths)
+            } else if let Some((is_write, target_paths)) = tool_kind_and_paths {
+                (is_write, target_paths)
             } else {
-                let briefings =
-                    state
-                        .adr_tracker
-                        .record_read(&hook.session_id, &adr_root, &target_paths);
-                if !briefings.is_empty() {
-                    let adr_line = briefings
-                        .iter()
-                        .map(|b| b.one_line.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    final_notice = Some(match final_notice {
-                        Some(existing) => {
-                            std::borrow::Cow::Owned(format!("{existing} | {adr_line}"))
-                        }
-                        None => std::borrow::Cow::Owned(adr_line),
-                    });
+                (false, Vec::new())
+            };
+            if !target_paths.is_empty() {
+                if is_write {
+                    if let mw_core::adr_governance::AdrWriteDecision::PauseColdEdit {
+                        adrs,
+                        message,
+                    } =
+                        state
+                            .adr_tracker
+                            .evaluate_write(&hook.session_id, &adr_root, &target_paths)
+                    {
+                        let event = mw_core::types::AuditEvent {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            event_id: Uuid::new_v4(),
+                            trace_id: Some(trace_id),
+                            session_id: hook.session_id.clone(),
+                            provider: hook.tool_call.provider.clone(),
+                            tool_name: hook.tool_call.name.clone(),
+                            call_id: Some(hook.tool_call.call_id.clone()),
+                            tool_args_redacted: json!({
+                                "adr_paths": adrs.iter().map(|a| &a.relative_path).collect::<Vec<_>>(),
+                                "target_paths": target_paths,
+                            }),
+                            wire_format: AUDIT_WIRE_LABEL.to_string(),
+                            client_identity: Some(Box::new(hook.identity.as_ref().clone())),
+                            client_context: hook.client_context.clone(),
+                            heuristic_result: "adr_cold_edit_pause".to_string(),
+                            final_action: "Deny (ADR cold-edit pause)".to_string(),
+                            decision_source: "hook_gateway:adr_cold_edit_pause".to_string(),
+                            risk_level: "low".to_string(),
+                            judge_reasoning: Some(message.clone()),
+                            ..mw_core::types::AuditEvent::default()
+                        };
+                        let details = VerdictDetails {
+                            audit_event_id: Some(event.event_id),
+                            ..VerdictDetails::default()
+                        };
+                        session_stops::record_event_detached(
+                            state,
+                            Some(&config),
+                            event,
+                            "hook_adr_cold_edit_pause",
+                        );
+                        return attach_file_lease_warning_header(
+                            verdict_response(Verdict::Deny(message), Some(&details)),
+                            file_lease_warning.as_deref(),
+                        );
+                    }
+                } else {
+                    let briefings =
+                        state
+                            .adr_tracker
+                            .record_read(&hook.session_id, &adr_root, &target_paths);
+                    if !briefings.is_empty() {
+                        let adr_line = briefings
+                            .iter()
+                            .map(|b| b.one_line.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        final_notice = Some(match final_notice {
+                            Some(existing) => {
+                                std::borrow::Cow::Owned(format!("{existing} | {adr_line}"))
+                            }
+                            None => std::borrow::Cow::Owned(adr_line),
+                        });
+                    }
                 }
             }
         }
@@ -3723,8 +3736,8 @@ fn verdict_for_with_notice(
     }
 }
 
-/// Resolve the local workspace root directory for path-scoped ADR governance
-/// (`#16b chochin`): prefers validated `project_dir`, then `cwd`, then `hook.root`.
+/// Resolve the local workspace root directory for path-scoped JIT ADR
+/// governance: prefers validated `project_dir`, then `cwd`, then `hook.root`.
 fn adr_workspace_root(hook: &HookToolCall) -> Option<std::path::PathBuf> {
     for candidate in [
         hook.identity.project_dir.as_deref(),
@@ -3746,6 +3759,76 @@ fn adr_workspace_root(hook: &HookToolCall) -> Option<std::path::PathBuf> {
         .boundary()
         .filter(|p| p.is_dir())
         .map(std::path::Path::to_path_buf)
+}
+
+/// Extract written/mutated file paths from shell commands for ADR cold-edit
+/// governance (H31-01) so compound commands such as
+/// `sed -i 's/a/b/' governed.rs && cargo test` still trigger `evaluate_write`
+/// even when the overall ledger category is `Test`, `Shell`, or `Other`.
+fn extract_shell_written_paths(
+    tool_call: &mw_core::types::ToolCall,
+    redact_keys: &[String],
+) -> Vec<String> {
+    let lower = tool_call.name.trim().to_ascii_lowercase();
+    if lower.starts_with("mcp:") || lower.starts_with("mcp__") || tool_call.provider == "mcp" {
+        return Vec::new();
+    }
+    let command_with_dialect = mw_core::command_facts::heuristic_input(tool_call).or_else(|| {
+        if matches!(
+            lower.as_str(),
+            "bash"
+                | "shell"
+                | "exec"
+                | "execute"
+                | "exec_command"
+                | "run_command"
+                | "run_shell_command"
+                | "terminal"
+                | "local_shell_call"
+                | "powershell"
+                | "cmd"
+                | "sh"
+                | "zsh"
+        ) {
+            let cmd = tool_call
+                .arguments
+                .get("command")
+                .or_else(|| tool_call.arguments.get("cmd"))
+                .or_else(|| tool_call.arguments.get("script"))
+                .or_else(|| tool_call.arguments.get("input"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            Some((mw_core::command_facts::Dialect::PosixShell, cmd.to_string()))
+        } else {
+            None
+        }
+    });
+    let Some((dialect, command_text)) = command_with_dialect else {
+        return Vec::new();
+    };
+    let facts = mw_core::command_facts::FactsCache::default();
+    let cmd_facts = facts.get(dialect, &command_text);
+    let mut writes = Vec::new();
+    for effect in mw_core::file_effects::file_effects(&cmd_facts) {
+        let path = effect.path.trim();
+        if !path.is_empty() {
+            writes.push(mw_core::redaction::redact_text_with_keys(path, redact_keys));
+        }
+        if let Some(dest) = effect.destination {
+            let dest = dest.trim();
+            if !dest.is_empty() {
+                writes.push(mw_core::redaction::redact_text_with_keys(dest, redact_keys));
+            }
+        }
+    }
+    let mut deduped = Vec::with_capacity(writes.len());
+    for path in writes {
+        if !deduped.contains(&path) {
+            deduped.push(path);
+        }
+    }
+    deduped
 }
 
 /// Classify a hook tool call into `(is_write, target_paths)` for path-scoped
@@ -4282,5 +4365,107 @@ mod judge_fail_open_hardening_tests {
             .session_denial_tracker
             .record_denial(session, None, 2, true);
         assert!(dedupe_return_blocked_by_denial_stop(&state, &cfg, session));
+    }
+
+    #[tokio::test]
+    async fn h31_01_shell_write_combined_with_test_triggers_adr_cold_edit_pause() {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let adr_dir = dir.path().join("docs/chochin/adr");
+        std::fs::create_dir_all(&adr_dir).unwrap();
+        std::fs::write(
+            adr_dir.join("0001-feature.md"),
+            "---\nid: adr-0001\ntitle: Feature Contract\nstatus: active\nsummary: Keep constant-time verification.\npaths: [\"src/feature/**\"]\n---\nBody.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("src/feature")).unwrap();
+        std::fs::write(dir.path().join("src/feature/mod.rs"), "pub fn check() {}\n").unwrap();
+
+        let cfg_dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+        cfg.enabled = true;
+        cfg.heuristics_only = true;
+        cfg.heuristics.adr_governance = true;
+        cfg.audit.persist_enabled = false;
+        cfg.audit.log_dir = cfg_dir.path().join("audit").display().to_string();
+        cfg.logging.folder = cfg_dir.path().join("logs").display().to_string();
+        cfg.kill_switch.enabled = false;
+        cfg.trusted_directories = vec![dir.path().to_string_lossy().into_owned()];
+        let cfg_path = cfg_dir.path().join("config.json");
+        std::fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let state = crate::server::config_write_state(
+            Arc::new(tokio::sync::RwLock::new(cfg.clone())),
+            cfg_path,
+        );
+        crate::pipeline::template::install_for_test(
+            &state,
+            &cfg,
+            crate::pipeline::template::TemplateParts::test_stores(&state),
+        )
+        .await;
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let compound_cmd = "sed -i 's/check/verify/' src/feature/mod.rs && cargo test";
+
+        // Confirm the ledger categorizes this compound command as `Test` (not `Edit`),
+        // proving `H31-01` catches shell writes even outside `LedgerToolCategory::Edit`.
+        let sample_tc = mw_core::types::ToolCall {
+            provider: "hook".into(),
+            call_id: "h31-01-sample".into(),
+            name: "Bash".into(),
+            arguments: json!({ "command": compound_cmd }),
+            index: None,
+        };
+        let (cat, _, _) = mw_core::session_ledger::classify_tool_for_ledger(&sample_tc, &[]);
+        assert_eq!(cat, mw_core::session_ledger::LedgerToolCategory::Test);
+        assert_eq!(
+            extract_shell_written_paths(&sample_tc, &[]),
+            vec!["src/feature/mod.rs".to_string()]
+        );
+
+        let run_shell = |session: &str| {
+            let state = state.clone();
+            let cwd = cwd.clone();
+            let body = Bytes::from(
+                json!({
+                    "client": "hermes",
+                    "session_id": session,
+                    "cwd": cwd,
+                    "tool_name": "Bash",
+                    "tool_input": { "command": compound_cmd },
+                })
+                .to_string(),
+            );
+            async move {
+                let resp = handle_hook_tool_call(State(state), None, HeaderMap::new(), body).await;
+                let status = resp.status();
+                let raw = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let parsed: Value = serde_json::from_slice(&raw).unwrap();
+                (status, parsed)
+            }
+        };
+
+        // First call on fresh session MUST pause with cold-edit ADR reminder.
+        let (st1, v1) = run_shell("h31-01-cold-shell").await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(
+            v1["decision"], "deny",
+            "compound shell write + cargo test must trigger cold-edit pause: {v1}"
+        );
+        assert!(
+            v1["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("docs/chochin/adr/0001-feature.md"),
+            "cold-edit pause must name governing ADR: {v1}"
+        );
+
+        // Retry after the reminder is allowed.
+        let (st2, v2) = run_shell("h31-01-cold-shell").await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(
+            v2["decision"], "none",
+            "informed retry after cold-edit pause must be allowed: {v2}"
+        );
     }
 }

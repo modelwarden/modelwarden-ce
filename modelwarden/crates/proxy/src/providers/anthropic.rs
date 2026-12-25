@@ -19,22 +19,24 @@ impl ProviderHandler for AnthropicHandler {
                         }
                     }
                     Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
-                        if let Some(name) = block.get("name").and_then(Value::as_str) {
-                            let call_id = block
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                                .unwrap_or_else(|| {
-                                    derived_call_id(&ProviderFormat::Anthropic, index, name)
-                                });
-                            tool_calls.push(ToolCall {
-                                provider: "anthropic".into(),
-                                call_id,
-                                name: name.into(),
-                                arguments: arguments_from_value(block.get("input")),
-                                index: Some(index),
+                        // Fail closed: preserve nameless/malformed-name tool calls so
+                        // downstream safety checks inspect and block them instead of
+                        // silently dropping the call.
+                        let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                        let call_id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| {
+                                derived_call_id(&ProviderFormat::Anthropic, index, name)
                             });
-                        }
+                        tool_calls.push(ToolCall {
+                            provider: "anthropic".into(),
+                            call_id,
+                            name: name.into(),
+                            arguments: arguments_from_value(block.get("input")),
+                            index: Some(index),
+                        });
                     }
                     _ => {}
                 }

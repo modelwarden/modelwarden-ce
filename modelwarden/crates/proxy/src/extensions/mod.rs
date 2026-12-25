@@ -1311,7 +1311,7 @@ impl ExtensionRunner {
     }
 
     /// Run all enabled `stop_evaluate` extension hooks (`mw.extension.stop_evaluate.v1`)
-    /// with unconditionally redacted prompt/response/ledger payloads.
+    /// with unconditionally redacted prompt/response/ledger/edited-snippet payloads.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_stop_evaluate(
         &self,
@@ -1886,6 +1886,7 @@ mod tests {
             completed_tasks: vec![],
             ongoing_owner_stops: vec![],
             context_telemetry: None,
+            recent_edited_snippets: vec![],
         };
         let policy = mw_core::session_ledger::CompletionGatePolicy::default();
         let outcome = runner

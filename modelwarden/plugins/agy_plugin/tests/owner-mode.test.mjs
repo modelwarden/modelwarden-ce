@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,6 +8,7 @@ import {
   allowOfflineNote,
   effectiveOfflineMode,
   offlineMode,
+  sessionModeDir,
   setOwnerMode,
   writeOfflineNote,
 } from "../modelwarden-agy/hooks/common.mjs";
@@ -141,5 +142,29 @@ test("Signed Ed25519 offlineMode and local unreachable Offline note", { skip: SK
     assert.ok(allowOfflineNote("antigravity", "conv-note", env, { now: now + 1000 }));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("H7-01: sessionModeDir rejects world-writable, /tmp, and symlinked dirs while allowing owner 0700/0755", { skip: SKIP_POSIX }, () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "mw-agy-smd-"));
+  try {
+    chmodSync(root, 0o700);
+    const ledger = path.join(root, "ledger");
+    mkdirSync(ledger, { mode: 0o700 });
+    assert.equal(sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: path.join(ledger, "client.json") }), ledger);
+    chmodSync(ledger, 0o755);
+    assert.equal(sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: path.join(ledger, "client.json") }), ledger);
+
+    const worldWritable = path.join(root, "world-writable");
+    mkdirSync(worldWritable, { mode: 0o777 });
+    chmodSync(worldWritable, 0o777);
+    assert.equal(sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: path.join(worldWritable, "client.json") }), "");
+    assert.equal(sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: "/tmp/client.json" }), "");
+
+    const symDir = path.join(root, "ledger-link");
+    symlinkSync(ledger, symDir);
+    assert.equal(sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: path.join(symDir, "client.json") }), "");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

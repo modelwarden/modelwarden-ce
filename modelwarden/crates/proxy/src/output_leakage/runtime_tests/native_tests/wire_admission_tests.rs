@@ -35,10 +35,16 @@ async fn replace_saved_source(world: &World, source: &str) {
     let path = world.temp.path().join("config.json");
     let mut config: ModelWardenConfig =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let bearer = format!(
-        "Bearer {}",
-        crate::operator_auth::legacy_password_hash(&config).unwrap()
-    );
+    const OP_TOKEN: &str = "mwop_wire_admission_test_operator_token_0123456789";
+    world
+        .build
+        .state
+        .authentication
+        .set_operator_token(Some(
+            mw_core::credentials::SecretValue::new(OP_TOKEN.to_owned()).unwrap(),
+        ))
+        .expect("install test operator token");
+    let bearer = format!("Bearer {OP_TOKEN}");
     let provider = &mut config.route.get_mut("fixture").unwrap()[0];
     provider.name = "after-source".into();
     provider.model = format!("after-{}", uuid::Uuid::new_v4());

@@ -488,6 +488,7 @@ pub(crate) fn mcp_policy_revision(config: &ModelWardenConfig) -> String {
         "danger_tiers": &config.danger_tiers,
         "dlp": &config.dlp,
         "mcp_gateway": &config.mcp_gateway,
+        "extensions": &config.extensions,
         "approvals": &config.approvals,
         "allocations": &config.allocations,
     });

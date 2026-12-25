@@ -335,10 +335,15 @@ impl World {
         let path = self._temp.path().join("config.json");
         let mut candidate: ModelWardenConfig =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let bearer = format!(
-            "Bearer {}",
-            crate::operator_auth::legacy_password_hash(&candidate).unwrap()
-        );
+        const OP_TOKEN: &str = "mwop_behavioral_test_operator_token_0123456789";
+        self.build
+            .state
+            .authentication
+            .set_operator_token(Some(
+                mw_core::credentials::SecretValue::new(OP_TOKEN.to_owned()).unwrap(),
+            ))
+            .expect("install test operator token");
+        let bearer = format!("Bearer {OP_TOKEN}");
         candidate.loop_prevention.behavioral.enabled = enabled;
         let request = Request::builder()
             .method("PUT")

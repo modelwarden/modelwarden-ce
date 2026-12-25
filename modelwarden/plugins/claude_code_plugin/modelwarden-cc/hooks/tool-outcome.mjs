@@ -47,6 +47,7 @@ import {
   resolveSettings,
   sanitizeLabel,
   sweepHookBudgets,
+  trustedForAllow,
 } from "./common.mjs";
 
 const OUTCOME_BY_EVENT = {
@@ -208,6 +209,7 @@ async function main() {
       timeoutMs: OUTCOME_HTTP_TIMEOUT_MS,
       cacheOnly: true,
       headers: correlationHeaders(process.env),
+      filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
       shouldContinue: () => !reportOffline("claude-code", sessionId, process.env, { silent: true }),
     });
     return;
@@ -232,6 +234,7 @@ async function main() {
       timeoutMs: OUTCOME_HTTP_TIMEOUT_MS,
       cacheOnly: true,
       headers: correlationHeaders(process.env),
+      filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
       shouldContinue: () => !reportOffline("claude-code", sessionId, process.env, { silent: true }),
     });
     return;
@@ -252,10 +255,15 @@ async function main() {
       maxResponseBytes: MAX_OUTCOME_RESPONSE_BYTES,
       cacheOnly: false,
       headers: correlationHeaders(process.env),
+      filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
       shouldContinue: () => !reportOffline("claude-code", sessionId, process.env, { silent: true }),
     });
   } catch {
     if (failClosed) emitBlock("ModelWarden output redaction failed closed: local proxy could not be reached.");
+    return;
+  }
+  if (!trustedForAllow(result?.endpoint?.baseUrl ?? settings.baseUrl)) {
+    if (failClosed) emitBlock("ModelWarden output redaction failed closed: endpoint refused by transport trust policy.");
     return;
   }
   const response = result?.response;

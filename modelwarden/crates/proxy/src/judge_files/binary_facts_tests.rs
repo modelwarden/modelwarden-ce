@@ -4,6 +4,7 @@
 //! its content. Refused paths get no facts, and a wrapper without the facts
 //! primitive keeps today's `not_text`. All files belong to one disposable
 //! fixture.
+use super::executed::{WriteOverlap, write_overlap};
 use super::written::{FILE_TEXT_MARKER, mark_file_text};
 use super::*;
 use crate::context_sinks::{ContextSinks, NoopContextSinkCollector};
@@ -441,8 +442,6 @@ async fn a_pinned_program_written_through_an_alias_is_not_endorsed() {
     std::os::unix::fs::symlink(&tool, &file_link).unwrap();
     let folder_link = root.join("linked");
     std::os::unix::fs::symlink(&folder, &folder_link).unwrap();
-    let hard = folder.join("hard");
-    std::fs::hard_link(&tool, &hard).unwrap();
 
     let staged = root.join("staging").join("tool");
     std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
@@ -458,7 +457,6 @@ async fn a_pinned_program_written_through_an_alias_is_not_endorsed() {
         (write_to(&folder.join("new-report.txt")), true, false),
         (write_to(&file_link), false, true),
         (write_to(&folder_link.join("tool")), false, true),
-        (write_to(&hard), false, true),
         (write_to(&root.join("not-yet").join("tool")), false, false),
         // Writes the collector sees but cannot name: through `..`, through
         // an unresolved variable, and into a folder (`cp` names no file).
@@ -552,6 +550,27 @@ async fn a_pinned_program_written_through_an_alias_is_not_endorsed() {
             "{at}: {shown}"
         );
     }
+
+    // Hardlink alias: overlap detection still recognizes the same inode, and
+    // H94-01 refuses opening multi-link files at all so a hardlinked pin is
+    // never endorsed.
+    let hard = folder.join("hard");
+    std::fs::hard_link(&tool, &hard).unwrap();
+    assert_eq!(
+        write_overlap(&tool.canonicalize().unwrap(), [hard.as_path()], |_| false),
+        WriteOverlap::Same
+    );
+    let hard_cmd = format!("{} && {} --version", write_to(&hard), tool.display());
+    let hard_guard = f.guard(&f.loopback, &hard_cmd);
+    let hard_err = hard_guard
+        .read_file(&tool.to_string_lossy())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        hard_err.contains("multiple hard links refused"),
+        "H94-01 must refuse opening hardlinked pinned binary: {hard_err}"
+    );
 }
 
 /// worker-1, P1's last round: a pin is endorsed only when the whole call is

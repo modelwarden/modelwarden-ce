@@ -42,10 +42,14 @@ async fn behavioral_free_controls_and_publication_preserve_or_reset_the_correct_
     mw_core::sensitive_file::write_sensitive_file_sync(&path, &serde_json::to_vec(&raw).unwrap())
         .unwrap();
     let state = runtime(&path, &raw);
-    let bearer = format!(
-        "Bearer {}",
-        crate::operator_auth::legacy_password_hash(&raw).unwrap()
-    );
+    const OP_TOKEN: &str = "mwop_behavioral_app_test_operator_token_0123456789";
+    state
+        .authentication
+        .set_operator_token(Some(
+            mw_core::credentials::SecretValue::new(OP_TOKEN.to_owned()).unwrap(),
+        ))
+        .expect("install test operator token");
+    let bearer = format!("Bearer {OP_TOKEN}");
     let app = Router::new()
         .route(
             "/admin/api/v1/config",

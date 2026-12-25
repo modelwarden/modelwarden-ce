@@ -1280,6 +1280,7 @@ fn find_verified_rotated_segment(
             BufReader::new(file.into_file()),
             &public_key,
             None,
+            None,
             false,
         );
         if outcome.report.valid
@@ -1914,6 +1915,7 @@ struct VerifiedStreamOutcome {
     matched_checkpoint: Option<ChainedAuditEntry>,
     collected: Vec<ChainedAuditEntry>,
     verified_tip_anchor: bool,
+    tip_hash_mismatch: bool,
 }
 
 impl ChainVerifier {
@@ -1976,7 +1978,7 @@ impl ChainVerifier {
         public_key: &[u8; 32],
     ) -> (ChainVerificationReport, Option<ChainedAuditEntry>) {
         let mut outcome =
-            Self::verify_reader_streaming(io::Cursor::new(bytes), public_key, None, false);
+            Self::verify_reader_streaming(io::Cursor::new(bytes), public_key, None, None, false);
         if outcome
             .summary
             .as_ref()
@@ -1992,6 +1994,19 @@ impl ChainVerifier {
         (outcome.report, tip)
     }
 
+    /// Verify one immutable snapshot against its companion `.tip` file (when
+    /// present beside `path`) so suffix/prefix truncation or rollback to an
+    /// older valid snapshot fails verification (`H16-02`).
+    pub fn verify_snapshot_at_path(
+        path: &Path,
+        bytes: &[u8],
+        public_key: &[u8; 32],
+    ) -> (ChainVerificationReport, Option<ChainedAuditEntry>) {
+        let outcome = Self::verify_snapshot_with_tip(path, bytes, public_key, false);
+        let tip = outcome.report.valid.then_some(outcome.last_entry).flatten();
+        (outcome.report, tip)
+    }
+
     /// Verify one immutable snapshot and return the entries parsed from that
     /// same read, only when the whole snapshot verifies. Readers that index
     /// retained evidence use these entries; they never parse a second read or
@@ -2001,7 +2016,7 @@ impl ChainVerifier {
         public_key: &[u8; 32],
     ) -> (ChainVerificationReport, Vec<ChainedAuditEntry>) {
         let mut outcome =
-            Self::verify_reader_streaming(io::Cursor::new(bytes), public_key, None, true);
+            Self::verify_reader_streaming(io::Cursor::new(bytes), public_key, None, None, true);
         if outcome
             .summary
             .as_ref()
@@ -2020,11 +2035,139 @@ impl ChainVerifier {
         }
     }
 
+    /// Verify one immutable snapshot against its companion `.tip` file (when
+    /// present beside `path`) and return its parsed entries only when both the
+    /// snapshot and high-water `.tip` check pass (`H16-02`).
+    pub fn verify_snapshot_entries_at_path(
+        path: &Path,
+        bytes: &[u8],
+        public_key: &[u8; 32],
+    ) -> (ChainVerificationReport, Vec<ChainedAuditEntry>) {
+        let outcome = Self::verify_snapshot_with_tip(path, bytes, public_key, true);
+        if outcome.report.valid {
+            (outcome.report, outcome.collected)
+        } else {
+            (outcome.report, Vec::new())
+        }
+    }
+
+    fn verify_snapshot_with_tip(
+        path: &Path,
+        bytes: &[u8],
+        public_key: &[u8; 32],
+        collect_entries: bool,
+    ) -> VerifiedStreamOutcome {
+        let verifying_key = VerifyingKey::from_bytes(public_key).ok();
+        let tip_result = verifying_key.as_ref().map(|vk| read_verified_tip(path, vk));
+        let expected_tip = tip_result
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .and_then(Option::as_ref)
+            .map(|tip| (tip.seq, tip.entry_hash.as_str()));
+        let mut outcome = Self::verify_reader_streaming(
+            io::Cursor::new(bytes),
+            public_key,
+            None,
+            expected_tip,
+            collect_entries,
+        );
+        let Some(verifying_key) = verifying_key else {
+            outcome.report.valid = false;
+            return outcome;
+        };
+        let tip = match tip_result.expect("verifying_key was Some") {
+            Ok(tip) => tip,
+            Err(_) => {
+                outcome.report.valid = false;
+                return outcome;
+            }
+        };
+        Self::apply_tip_verification(path, &verifying_key, tip.as_ref(), false, &mut outcome);
+        outcome
+    }
+
+    fn apply_tip_verification(
+        path: &Path,
+        verifying_key: &VerifyingKey,
+        tip: Option<&ChainHighWaterTip>,
+        path_missing: bool,
+        outcome: &mut VerifiedStreamOutcome,
+    ) -> Option<VerifiedStreamOutcome> {
+        if let Some(summary) = outcome
+            .summary
+            .as_ref()
+            .filter(|summary| summary.records_checked > 0)
+        {
+            if summary.full_event_non_genesis_anchor {
+                let authorized = tip.is_some_and(|t| {
+                    (summary.chain_id.as_deref() == Some(t.chain_id.as_str())
+                        && summary.first_seq == Some(t.min_seq))
+                        || tip_allows_rotated_continuation(path, summary, t, verifying_key)
+                });
+                if !authorized {
+                    outcome.report.valid = false;
+                    if outcome.report.first_invalid_seq.is_none() {
+                        outcome.report.first_invalid_seq = summary.first_seq;
+                    }
+                }
+            }
+            if let Some(tip) = tip {
+                let chain_matches = summary.chain_id.as_deref() == Some(tip.chain_id.as_str());
+                let suffix_intact = !outcome.tip_hash_mismatch
+                    && summary.last_seq.is_some_and(|last| {
+                        last > tip.seq
+                            || (last == tip.seq
+                                && summary.last_entry_hash.as_deref()
+                                    == Some(tip.entry_hash.as_str()))
+                    });
+                let unsigned_past_tip = summary.last_unsigned_seq.filter(|&seq| seq > tip.seq);
+                let prefix_intact = summary.first_seq.is_some_and(|first| first <= tip.min_seq)
+                    || tip_allows_rotated_continuation(path, summary, tip, verifying_key)
+                    || tip_allows_digest_single_step_compaction(summary, tip, None);
+                if !chain_matches || !suffix_intact || !prefix_intact || unsigned_past_tip.is_some()
+                {
+                    outcome.report.valid = false;
+                    if outcome.report.first_invalid_seq.is_none() {
+                        outcome.report.first_invalid_seq = if !prefix_intact {
+                            Some(tip.min_seq)
+                        } else if !chain_matches || !suffix_intact {
+                            Some(tip.seq)
+                        } else {
+                            unsigned_past_tip
+                        };
+                    }
+                } else {
+                    outcome.verified_tip_anchor = true;
+                }
+            }
+        } else if let Some(tip) = tip {
+            if path_missing
+                && let Some(mut rotated_outcome) =
+                    find_verified_rotated_segment(path, tip, verifying_key)
+            {
+                rotated_outcome.verified_tip_anchor = true;
+                return Some(rotated_outcome);
+            }
+            outcome.report.valid = false;
+            if outcome.report.first_invalid_seq.is_none() {
+                outcome.report.first_invalid_seq = Some(tip.seq);
+            }
+        }
+        None
+    }
+
     fn verify_path_streaming(
         path: &Path,
         public_key: &[u8; 32],
         checkpoint: Option<&ChainedAuditEntry>,
     ) -> VerifiedStreamOutcome {
+        let verifying_key = VerifyingKey::from_bytes(public_key).ok();
+        let tip_result = verifying_key.as_ref().map(|vk| read_verified_tip(path, vk));
+        let expected_tip = tip_result
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .and_then(Option::as_ref)
+            .map(|tip| (tip.seq, tip.entry_hash.as_str()));
         let mut path_missing = false;
         let mut outcome = match crate::sensitive_file::open_protected_file(
             path,
@@ -2034,6 +2177,7 @@ impl ChainVerifier {
                 BufReader::new(file.into_file()),
                 public_key,
                 checkpoint,
+                expected_tip,
                 false,
             ),
             Err(error) => {
@@ -2045,66 +2189,29 @@ impl ChainVerifier {
                     matched_checkpoint: None,
                     collected: Vec::new(),
                     verified_tip_anchor: false,
+                    tip_hash_mismatch: false,
                 }
             }
         };
-        let Ok(verifying_key) = VerifyingKey::from_bytes(public_key) else {
+        let Some(verifying_key) = verifying_key else {
             outcome.report.valid = false;
             return outcome;
         };
-        let tip = match read_verified_tip(path, &verifying_key) {
+        let tip = match tip_result.expect("verifying_key was Some") {
             Ok(tip) => tip,
             Err(_) => {
                 outcome.report.valid = false;
                 return outcome;
             }
         };
-        if let Some(summary) = outcome.summary.as_ref() {
-            if summary.full_event_non_genesis_anchor {
-                let authorized = tip.as_ref().is_some_and(|t| {
-                    (summary.chain_id.as_deref() == Some(t.chain_id.as_str())
-                        && summary.first_seq == Some(t.min_seq))
-                        || tip_allows_rotated_continuation(path, summary, t, &verifying_key)
-                });
-                if !authorized {
-                    outcome.report.valid = false;
-                    if outcome.report.first_invalid_seq.is_none() {
-                        outcome.report.first_invalid_seq = summary.first_seq;
-                    }
-                }
-            }
-            if let Some(tip) = tip.as_ref() {
-                let chain_matches = summary.chain_id.as_deref() == Some(tip.chain_id.as_str());
-                let suffix_intact = summary.last_seq.is_some_and(|last| {
-                    last > tip.seq
-                        || (last == tip.seq
-                            && summary.last_entry_hash.as_deref() == Some(tip.entry_hash.as_str()))
-                });
-                let prefix_intact = summary.first_seq.is_some_and(|first| first <= tip.min_seq)
-                    || tip_allows_rotated_continuation(path, summary, tip, &verifying_key)
-                    || tip_allows_digest_single_step_compaction(summary, tip, None);
-                if !chain_matches || !suffix_intact || !prefix_intact {
-                    outcome.report.valid = false;
-                    if outcome.report.first_invalid_seq.is_none() {
-                        outcome.report.first_invalid_seq = if !prefix_intact {
-                            Some(tip.min_seq)
-                        } else {
-                            Some(tip.seq)
-                        };
-                    }
-                } else {
-                    outcome.verified_tip_anchor = true;
-                }
-            }
-        } else if let Some(tip) = tip.as_ref() {
-            if path_missing
-                && let Some(mut rotated_outcome) =
-                    find_verified_rotated_segment(path, tip, &verifying_key)
-            {
-                rotated_outcome.verified_tip_anchor = true;
-                return rotated_outcome;
-            }
-            outcome.report.valid = false;
+        if let Some(rotated) = Self::apply_tip_verification(
+            path,
+            &verifying_key,
+            tip.as_ref(),
+            path_missing,
+            &mut outcome,
+        ) {
+            return rotated;
         }
         outcome
     }
@@ -2124,6 +2231,7 @@ impl ChainVerifier {
         mut reader: impl BufRead,
         public_key: &[u8; 32],
         checkpoint: Option<&ChainedAuditEntry>,
+        expected_tip: Option<(u64, &str)>,
         collect_entries: bool,
     ) -> VerifiedStreamOutcome {
         let verifying_key = VerifyingKey::from_bytes(public_key).ok();
@@ -2136,6 +2244,7 @@ impl ChainVerifier {
         let mut last_entry: Option<ChainedAuditEntry> = None;
         let mut matched_checkpoint: Option<ChainedAuditEntry> = None;
         let mut collected = Vec::new();
+        let mut tip_hash_mismatch = false;
 
         loop {
             match read_bounded_line_with_meta(&mut reader, MAX_CHAIN_LINE_BYTES) {
@@ -2157,6 +2266,12 @@ impl ChainVerifier {
                                 corrupt_before_chain = true;
                             }
                             report.records_checked = report.records_checked.saturating_add(1);
+                            if let Some((tip_seq, tip_hash)) = expected_tip
+                                && entry.seq == tip_seq
+                                && entry.entry_hash != tip_hash
+                            {
+                                tip_hash_mismatch = true;
+                            }
                             if let Some(target) = checkpoint
                                 && entry.chain_id == target.chain_id
                                 && entry.seq == target.seq
@@ -2226,6 +2341,7 @@ impl ChainVerifier {
             matched_checkpoint,
             collected,
             verified_tip_anchor: false,
+            tip_hash_mismatch,
         }
     }
 }
@@ -4207,5 +4323,153 @@ mod chain_key_tests {
             !ChainVerifier::verify(&path, &public).valid,
             "duplicate key inside event must fail chain verification"
         );
+    }
+
+    #[test]
+    fn h16_02_snapshot_verification_at_path_enforces_high_water_tip_and_detects_truncation() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("snapshot-tip.jsonl");
+        let signing = key(48);
+        let public = signing.verifying_key().to_bytes();
+
+        let writer = AuditChainWriter::new_digest_only(&path, signing).unwrap();
+        writer.append(&serde_json::json!({"n": 1})).unwrap();
+        writer.append(&serde_json::json!({"n": 2})).unwrap();
+        let third = writer.append(&serde_json::json!({"n": 3})).unwrap();
+        drop(writer);
+
+        let full_bytes = fs::read(&path).unwrap();
+        let (report, entries) =
+            ChainVerifier::verify_snapshot_entries_at_path(&path, &full_bytes, &public);
+        assert!(report.valid, "{report:?}");
+        assert_eq!(entries.len(), 3);
+        let (tip_report, tip_entry) =
+            ChainVerifier::verify_snapshot_at_path(&path, &full_bytes, &public);
+        assert!(tip_report.valid);
+        assert_eq!(tip_entry.as_ref().map(|e| e.seq), Some(third.seq));
+
+        let lines: Vec<String> = std::str::from_utf8(&full_bytes)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+
+        // Suffix truncation / rollback to [1..=2] while `.tip` records seq 3 MUST fail.
+        let suffix_truncated = format!("{}\n{}\n", lines[0], lines[1]);
+        let (report, entries) = ChainVerifier::verify_snapshot_entries_at_path(
+            &path,
+            suffix_truncated.as_bytes(),
+            &public,
+        );
+        assert!(!report.valid);
+        assert_eq!(report.first_invalid_seq, Some(3));
+        assert!(entries.is_empty());
+        let (tip_report, tip_entry) =
+            ChainVerifier::verify_snapshot_at_path(&path, suffix_truncated.as_bytes(), &public);
+        assert!(!tip_report.valid);
+        assert_eq!(tip_report.first_invalid_seq, Some(3));
+        assert!(tip_entry.is_none());
+
+        // Prefix truncation to [2..=3] while `.tip` records min_seq 1 MUST fail.
+        let prefix_truncated = format!("{}\n{}\n", lines[1], lines[2]);
+        let (report, entries) = ChainVerifier::verify_snapshot_entries_at_path(
+            &path,
+            prefix_truncated.as_bytes(),
+            &public,
+        );
+        assert!(!report.valid);
+        assert_eq!(report.first_invalid_seq, Some(1));
+        assert!(entries.is_empty());
+
+        // Full truncation to empty bytes while `.tip` exists MUST fail with tip seq.
+        let (report, entries) = ChainVerifier::verify_snapshot_entries_at_path(&path, b"", &public);
+        assert!(!report.valid);
+        assert_eq!(report.first_invalid_seq, Some(3));
+        assert!(entries.is_empty());
+
+        // Without a `.tip` file, valid snapshots continue to verify cleanly.
+        fs::remove_file(chain_tip_path(&path)).unwrap();
+        let (report, entries) =
+            ChainVerifier::verify_snapshot_entries_at_path(&path, &full_bytes, &public);
+        assert!(report.valid, "{report:?}");
+        assert_eq!(entries.len(), 3);
+    }
+
+    #[test]
+    fn h16_02_bounded_compaction_updates_tip_and_verifies_snapshot_at_path() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("bounded-snapshot-tip.jsonl");
+        let signing = key(50);
+        let public = signing.verifying_key().to_bytes();
+
+        let writer = AuditChainWriter::new_bounded_digest_only(&path, signing, 2).unwrap();
+        for n in 1..=4 {
+            writer.append(&serde_json::json!({"n": n})).unwrap();
+        }
+        drop(writer);
+
+        let bytes = fs::read(&path).unwrap();
+        let (report, entries) =
+            ChainVerifier::verify_snapshot_entries_at_path(&path, &bytes, &public);
+        assert!(report.valid, "{report:?}");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].seq, 3);
+        assert_eq!(entries[1].seq, 4);
+        let (tip_report, tip_entry) =
+            ChainVerifier::verify_snapshot_at_path(&path, &bytes, &public);
+        assert!(tip_report.valid, "{tip_report:?}");
+        assert_eq!(tip_entry.as_ref().map(|e| e.seq), Some(4));
+    }
+
+    #[test]
+    fn h63_02_chain_verifier_rejects_unsigned_suffix_past_signed_tip() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("signed-tip-unsigned-suffix.jsonl");
+        let signing = key(49);
+        let public = signing.verifying_key().to_bytes();
+
+        let writer = AuditChainWriter::new(&path, 100, signing).unwrap();
+        let e1 = writer.append(&serde_json::json!({"n": 1})).unwrap();
+        let e2 = writer.append(&serde_json::json!({"n": 2})).unwrap();
+        assert!(e1.checkpoint_sig.is_some() && e2.checkpoint_sig.is_some());
+        drop(writer);
+
+        // Append a hash-chained unsigned FullEvent entry beyond tip.seq (2).
+        let forged = ChainedAuditEntry::from_parts(
+            3,
+            e2.chain_id.clone(),
+            e2.entry_hash.clone(),
+            unix_timestamp_string(),
+            serde_json::json!({"n": 3, "forged": true}),
+            None,
+        );
+        let line = format!("{}\n", serde_json::to_string(&forged).unwrap());
+        append_raw_bytes(&path, line.as_bytes()).unwrap();
+
+        let report = ChainVerifier::verify(&path, &public);
+        assert!(
+            !report.valid,
+            "ChainVerifier::verify must reject unsigned FullEvent rows appended past tip.seq: {report:?}"
+        );
+        assert_eq!(report.first_invalid_seq, Some(3));
+
+        let bytes = fs::read(&path).unwrap();
+        let (snap_report, snap_tip) =
+            ChainVerifier::verify_snapshot_at_path(&path, &bytes, &public);
+        assert!(!snap_report.valid, "{snap_report:?}");
+        assert_eq!(snap_report.first_invalid_seq, Some(3));
+        assert!(snap_tip.is_none());
+
+        let (entries_report, entries) =
+            ChainVerifier::verify_snapshot_entries_at_path(&path, &bytes, &public);
+        assert!(!entries_report.valid, "{entries_report:?}");
+        assert_eq!(entries_report.first_invalid_seq, Some(3));
+        assert!(entries.is_empty());
+
+        // Without a signed `.tip` file, a legacy chain with a signed genesis
+        // anchor and unsigned FullEvent tail continues to verify cleanly.
+        fs::remove_file(chain_tip_path(&path)).unwrap();
+        let no_tip_report = ChainVerifier::verify(&path, &public);
+        assert!(no_tip_report.valid, "{no_tip_report:?}");
     }
 }

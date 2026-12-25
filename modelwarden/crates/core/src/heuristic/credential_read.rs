@@ -1105,9 +1105,10 @@ fn special_credential_operand_matches(program: &str, argv: &[String], wd: Option
                     continue;
                 }
                 if !after_sep && word.starts_with('-') && word != "-" {
-                    if word == "--raw-input" || (!word.starts_with("--") && word[1..].contains('R'))
-                    {
+                    if word == "--raw-input" {
                         raw_input = true;
+                        i += 1;
+                        continue;
                     }
                     if matches!(word, "-f" | "--from-file") {
                         has_filter = true;
@@ -1119,15 +1120,64 @@ fn special_credential_operand_matches(program: &str, argv: &[String], wd: Option
                         i += 2;
                         continue;
                     }
-                    if matches!(
-                        word,
-                        "--arg" | "--argjson" | "--slurpfile" | "--rawfile" | "--argfile"
-                    ) {
+                    if let Some(file) = word.strip_prefix("--from-file=") {
+                        has_filter = true;
+                        if candidate_matches_credential(file, wd) {
+                            return true;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(word, "--slurpfile" | "--rawfile" | "--argfile") {
+                        if let Some(file) = argv.get(i + 2)
+                            && candidate_matches_credential(file, wd)
+                        {
+                            return true;
+                        }
+                        i += 3;
+                        continue;
+                    }
+                    if matches!(word, "--arg" | "--argjson") {
                         i += 3;
                         continue;
                     }
                     if matches!(word, "-L" | "--indent") {
                         i += 2;
+                        continue;
+                    }
+                    if !word.starts_with("--") {
+                        let cluster = &word[1..];
+                        let mut consumed_next = false;
+                        for (pos_idx, ch) in cluster.char_indices() {
+                            let tail = &cluster[pos_idx + ch.len_utf8()..];
+                            match ch {
+                                'R' => raw_input = true,
+                                'f' => {
+                                    has_filter = true;
+                                    if !tail.is_empty() {
+                                        if candidate_matches_credential(tail, wd) {
+                                            return true;
+                                        }
+                                    } else {
+                                        if let Some(file) = argv.get(i + 1)
+                                            && candidate_matches_credential(file, wd)
+                                        {
+                                            return true;
+                                        }
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                'L' => {
+                                    if tail.is_empty() {
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        i += if consumed_next { 2 } else { 1 };
                         continue;
                     }
                     i += 1;
@@ -1144,17 +1194,390 @@ fn special_credential_operand_matches(program: &str, argv: &[String], wd: Option
                 .skip(skip)
                 .any(|file| candidate_matches_credential(file, wd))
         }
+        "grep" | "egrep" | "fgrep" | "rg" => grep_reads_credential(program, argv, wd),
+        "git" => git_reads_credential(argv, wd),
+        "gpg" | "gpg2" => argv.iter().any(|word| {
+            let lower = word.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "--export-secret-keys"
+                    | "--export-secret-key"
+                    | "--export-secret-subkeys"
+                    | "--export-secret-subkey"
+            ) || lower.starts_with("--export-secret-keys=")
+                || lower.starts_with("--export-secret-subkeys=")
+        }),
         _ => false,
     }
 }
 
-fn powershell_wd_command_reads_credential(argv: &[String]) -> bool {
-    let mut wd: Option<String> = None;
+/// M4-06: handle attached `-e<PAT>` / `-f<FILE>` (and bundled short flags like
+/// `-re<PAT>` / `-rf<FILE>`) on `grep`/`egrep`/`fgrep`/`rg` so target file
+/// operands are never skipped as regex patterns and `-f<cred>` is caught.
+fn grep_reads_credential(program: &str, argv: &[String], wd: Option<&str>) -> bool {
+    let is_rg = program == "rg";
+    let mut has_explicit_pattern = false;
+    let mut pos: Vec<&str> = Vec::new();
+    let mut after_sep = false;
     let mut i = 0;
     while i < argv.len() {
         let word = argv[i].as_str();
-        let lower = word.to_ascii_lowercase();
-        let (opt, attached_val) = match word.split_once(['=', ':']) {
+        if !after_sep && word == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if !after_sep && word.starts_with('-') && word != "-" {
+            if matches!(word, "-e" | "--regexp") {
+                has_explicit_pattern = true;
+                i += 2;
+                continue;
+            }
+            if word.starts_with("--regexp=") {
+                has_explicit_pattern = true;
+                i += 1;
+                continue;
+            }
+            if matches!(word, "-f" | "--file") {
+                has_explicit_pattern = true;
+                if let Some(file) = argv.get(i + 1)
+                    && candidate_matches_credential(file, wd)
+                {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(file) = word.strip_prefix("--file=") {
+                has_explicit_pattern = true;
+                if candidate_matches_credential(file, wd) {
+                    return true;
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(
+                word,
+                "--max-count"
+                    | "--after-context"
+                    | "--before-context"
+                    | "--context"
+                    | "--label"
+                    | "--devices"
+                    | "--directories"
+                    | "--binary-files"
+                    | "--include"
+                    | "--exclude"
+                    | "--exclude-dir"
+                    | "--exclude-from"
+                    | "--color"
+                    | "--colour"
+                    | "--glob"
+                    | "--iglob"
+                    | "--type"
+                    | "--type-not"
+                    | "--max-depth"
+                    | "--encoding"
+                    | "--replace"
+            ) {
+                i += 2;
+                continue;
+            }
+            if !word.starts_with("--") {
+                let cluster = &word[1..];
+                let mut consumed_next = false;
+                for (pos_idx, ch) in cluster.char_indices() {
+                    let tail = &cluster[pos_idx + ch.len_utf8()..];
+                    match ch {
+                        'e' => {
+                            has_explicit_pattern = true;
+                            if tail.is_empty() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'f' => {
+                            has_explicit_pattern = true;
+                            if !tail.is_empty() {
+                                if candidate_matches_credential(tail, wd) {
+                                    return true;
+                                }
+                            } else {
+                                if let Some(file) = argv.get(i + 1)
+                                    && candidate_matches_credential(file, wd)
+                                {
+                                    return true;
+                                }
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'm' | 'A' | 'B' | 'C' | 'd' | 'D' => {
+                            if tail.is_empty() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'g' | 't' | 'T' | 'j' | 'M' | 'E' if is_rg => {
+                            if tail.is_empty() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                i += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        pos.push(word);
+        i += 1;
+    }
+    let skip = usize::from(!has_explicit_pattern);
+    pos.into_iter()
+        .skip(skip)
+        .any(|file| candidate_matches_credential(file, wd))
+}
+
+/// H13-07: catch `git show`, `git cat-file`, and `git config --file`/`-f`
+/// reading credential paths (including `:path` staged index entries like
+/// `git show :.env`) while keeping benign `git show HEAD:src/lib.rs` clear.
+fn git_reads_credential(argv: &[String], wd: Option<&str>) -> bool {
+    let mut git_wd: Option<String> = wd.map(str::to_string);
+    let mut i = 0;
+    let mut subcmd: Option<&str> = None;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "-C" {
+            if let Some(dir) = argv.get(i + 1) {
+                git_wd = join_tar_chdir(git_wd.as_deref(), dir);
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(
+            word,
+            "-c" | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--exec-path"
+                | "--super-prefix"
+                | "--config-env"
+        ) {
+            i += 2;
+            continue;
+        }
+        if word.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        subcmd = Some(word);
+        i += 1;
+        break;
+    }
+    let Some(cmd) = subcmd else {
+        return false;
+    };
+    let rest = &argv[i..];
+    let matches_git_spec = |spec: &str| {
+        candidate_matches_credential(spec, git_wd.as_deref())
+            || spec
+                .strip_prefix(':')
+                .filter(|s| !s.is_empty())
+                .is_some_and(|staged| candidate_matches_credential(staged, git_wd.as_deref()))
+    };
+    match cmd {
+        "show" | "cat-file" => {
+            let mut after_sep = false;
+            let mut j = 0;
+            while j < rest.len() {
+                let arg = rest[j].as_str();
+                if !after_sep && arg == "--" {
+                    after_sep = true;
+                    j += 1;
+                    continue;
+                }
+                if !after_sep && arg.starts_with('-') && arg != "-" {
+                    if arg == "--path" {
+                        if let Some(p) = rest.get(j + 1)
+                            && matches_git_spec(p)
+                        {
+                            return true;
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if let Some(p) = arg.strip_prefix("--path=") {
+                        if matches_git_spec(p) {
+                            return true;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    if matches!(
+                        arg,
+                        "-S" | "-G"
+                            | "-L"
+                            | "-U"
+                            | "--format"
+                            | "--pretty"
+                            | "--date"
+                            | "--abbrev"
+                            | "--unified"
+                    ) {
+                        j += 2;
+                        continue;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if matches_git_spec(arg) {
+                    return true;
+                }
+                j += 1;
+            }
+            false
+        }
+        "config" => {
+            let mut j = 0;
+            while j < rest.len() {
+                let arg = rest[j].as_str();
+                if arg == "--" {
+                    break;
+                }
+                if matches!(arg, "-f" | "--file") {
+                    if let Some(file) = rest.get(j + 1)
+                        && candidate_matches_credential(file, git_wd.as_deref())
+                    {
+                        return true;
+                    }
+                    j += 2;
+                    continue;
+                }
+                if let Some(file) = arg
+                    .strip_prefix("--file=")
+                    .or_else(|| (arg.starts_with("-f") && arg.len() > 2).then(|| &arg[2..]))
+                {
+                    if candidate_matches_credential(file, git_wd.as_deref()) {
+                        return true;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if arg == "--blob" {
+                    if let Some(spec) = rest.get(j + 1)
+                        && matches_git_spec(spec)
+                    {
+                        return true;
+                    }
+                    j += 2;
+                    continue;
+                }
+                if let Some(spec) = arg.strip_prefix("--blob=")
+                    && matches_git_spec(spec)
+                {
+                    return true;
+                }
+                j += 1;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Bounded base64 UTF-16LE decoder for PowerShell `-EncodedCommand` (`H21-01c`).
+const MAX_ENCODED_COMMAND_B64_LEN: usize = 16 * 1024;
+const MAX_WINDOWS_UNWRAP_DEPTH: usize = 4;
+
+fn decode_powershell_encoded_command(payload: &str) -> Option<String> {
+    let cleaned: Vec<u8> = payload
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() || cleaned.len() > MAX_ENCODED_COMMAND_B64_LEN {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((cleaned.len() / 4 + 1) * 3);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in cleaned {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    if units.first() == Some(&0xfeff) {
+        units.remove(0);
+    }
+    let decoded = String::from_utf16(&units).ok()?;
+    (!decoded.trim().is_empty()).then_some(decoded)
+}
+
+fn powershell_wd_command_reads_credential(
+    argv: &[String],
+    initial_wd: Option<&str>,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_WINDOWS_UNWRAP_DEPTH {
+        return false;
+    }
+    let mut wd: Option<String> = initial_wd.map(str::to_string);
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        let normalized_word = if let Some(stripped) = word.strip_prefix('/') {
+            let lower_slash = word.to_ascii_lowercase();
+            let head = lower_slash.split(['=', ':']).next().unwrap_or(&lower_slash);
+            if matches!(
+                head,
+                "/wd"
+                    | "/wo"
+                    | "/workingdirectory"
+                    | "/command"
+                    | "/c"
+                    | "/commandwithargs"
+                    | "/cwa"
+                    | "/encodedcommand"
+                    | "/enc"
+                    | "/en"
+                    | "/e"
+                    | "/ec"
+                    | "/file"
+                    | "/f"
+            ) {
+                format!("-{stripped}")
+            } else {
+                word.to_string()
+            }
+        } else {
+            word.to_string()
+        };
+        let lower = normalized_word.to_ascii_lowercase();
+        let (opt, attached_val) = match normalized_word.split_once(['=', ':']) {
             Some((name, val)) => (name.to_ascii_lowercase(), Some(val)),
             None => (lower, None),
         };
@@ -1178,32 +1601,56 @@ fn powershell_wd_command_reads_credential(argv: &[String]) -> bool {
             opt.as_str(),
             "-command" | "-c" | "--command" | "-commandwithargs" | "-cwa"
         ) {
-            let Some(rest) = argv.get(i + 1..) else {
-                return false;
+            let inner = if let Some(val) = attached_val {
+                if let Some(rest) = argv.get(i + 1..)
+                    && !rest.is_empty()
+                {
+                    format!("{val} {}", rest.join(" "))
+                } else {
+                    val.to_string()
+                }
+            } else {
+                let Some(rest) = argv.get(i + 1..) else {
+                    return false;
+                };
+                if rest.is_empty() {
+                    return false;
+                }
+                if rest.len() == 1 {
+                    rest[0].clone()
+                } else {
+                    rest.join(" ")
+                }
             };
-            if rest.is_empty() {
+            if inner.trim().is_empty() || inner.trim() == "-" {
                 return false;
             }
-            let inner = if rest.len() == 1 {
-                rest[0].clone()
-            } else {
-                rest.join(" ")
-            };
+            if windows_or_powershell_script_reads_credential(&inner, wd.as_deref(), depth + 1) {
+                return true;
+            }
             let facts = FactsCache::new().get(Dialect::PosixShell, &inner);
             return facts_reads_credential(&facts, wd.as_deref(), false);
         }
         if matches!(
             opt.as_str(),
-            "-file"
-                | "-f"
-                | "--file"
-                | "-encodedcommand"
-                | "--encodedcommand"
-                | "-enc"
-                | "-en"
-                | "-e"
-                | "-ec"
+            "-encodedcommand" | "--encodedcommand" | "-enc" | "-en" | "-e" | "-ec"
         ) {
+            let payload = attached_val.or_else(|| argv.get(i + 1).map(String::as_str));
+            if let Some(raw_b64) = payload
+                && let Some(decoded) = decode_powershell_encoded_command(raw_b64)
+            {
+                if windows_or_powershell_script_reads_credential(&decoded, wd.as_deref(), depth + 1)
+                {
+                    return true;
+                }
+                let facts = FactsCache::new().get(Dialect::PosixShell, &decoded);
+                if facts_reads_credential(&facts, wd.as_deref(), false) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if matches!(opt.as_str(), "-file" | "-f" | "--file") {
             return false;
         }
         if powershell_startup_option_takes_value(&opt) {
@@ -1219,23 +1666,460 @@ fn split_powershell_startup_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
-    for ch in text.chars() {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
         match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => current.push(ch),
-            None if ch == '\'' || ch == '"' => quote = Some(ch),
-            None if ch.is_ascii_whitespace() => {
-                if !current.is_empty() {
-                    words.push(std::mem::take(&mut current));
+            Some('\'') => {
+                if ch == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        current.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                } else {
+                    current.push(ch);
                 }
             }
-            None => current.push(ch),
+            Some('"') => {
+                if ch == '`' && i + 1 < chars.len() {
+                    current.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                } else if (ch == '`' || ch == '^') && i + 1 < chars.len() {
+                    current.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                } else if ch.is_ascii_whitespace() {
+                    if !current.is_empty() {
+                        words.push(std::mem::take(&mut current));
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
         }
+        i += 1;
     }
     if !current.is_empty() {
         words.push(current);
     }
     words
+}
+
+fn split_windows_statements(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        match quote {
+            Some('\'') => {
+                cur.push(ch);
+                if ch == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        cur.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                cur.push(ch);
+                if ch == '`' && i + 1 < chars.len() {
+                    cur.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                    cur.push(ch);
+                } else if (ch == '`' || ch == '^') && i + 1 < chars.len() {
+                    cur.push(ch);
+                    cur.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                } else if matches!(ch, ';' | '\n' | '\r' | '|' | '&' | '(' | ')' | '{' | '}') {
+                    if !cur.trim().is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                    if matches!(ch, '|' | '&') && chars.get(i + 1) == Some(&ch) {
+                        i += 2;
+                        continue;
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn normalize_windows_env_home(path: &str) -> String {
+    let trimmed = path.trim().trim_matches(|c| matches!(c, '"' | '\''));
+    let slash = trimmed.replace('\\', "/");
+    let lower = slash.to_ascii_lowercase();
+    for (prefix, replacement) in [
+        ("${env:userprofile}/", "~/"),
+        ("$env:userprofile/", "~/"),
+        ("%userprofile%/", "~/"),
+        ("${home}/", "~/"),
+        ("$home/", "~/"),
+        ("${env:appdata}/", "~/AppData/Roaming/"),
+        ("$env:appdata/", "~/AppData/Roaming/"),
+        ("%appdata%/", "~/AppData/Roaming/"),
+        ("${env:localappdata}/", "~/AppData/Local/"),
+        ("$env:localappdata/", "~/AppData/Local/"),
+        ("%localappdata%/", "~/AppData/Local/"),
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let tail = &slash[prefix.len()..];
+            if !rest.is_empty() {
+                return format!("{replacement}{tail}");
+            }
+        }
+    }
+    slash
+}
+
+fn normalize_windows_read_command(word: &str) -> (String, Option<&str>) {
+    let has_backslash = word.contains('\\');
+    let base = if has_backslash {
+        word.rsplit('\\').next().unwrap_or(word)
+    } else if word.starts_with('/') || word.starts_with("./") || word.starts_with("../") {
+        word.rsplit('/').next().unwrap_or(word)
+    } else if let Some((head, _)) = word.split_once('/') {
+        let head_lower = head.to_ascii_lowercase();
+        let head_stripped = head_lower.strip_suffix(".exe").unwrap_or(&head_lower);
+        if matches!(
+            head_stripped,
+            "cmd" | "type" | "more" | "copy" | "xcopy" | "findstr" | "find"
+        ) {
+            return (head_stripped.to_string(), Some(&word[head.len()..]));
+        }
+        word.rsplit('/').next().unwrap_or(word)
+    } else {
+        word
+    };
+    let lower = base.to_ascii_lowercase();
+    let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
+    (stripped.to_string(), None)
+}
+
+fn windows_cmd_unwrap_tail(attached_switch: Option<&str>, rest: &[String]) -> Option<String> {
+    let mut tokens: Vec<&str> = Vec::new();
+    if let Some(sw) = attached_switch {
+        tokens.push(sw);
+    }
+    tokens.extend(rest.iter().map(String::as_str));
+    for (idx, tok) in tokens.iter().enumerate() {
+        let lower = tok.to_ascii_lowercase();
+        if matches!(lower.as_str(), "/c" | "/k") {
+            let tail = &tokens[idx + 1..];
+            if tail.is_empty() {
+                return None;
+            }
+            return Some(if tail.len() == 1 {
+                tail[0].to_string()
+            } else {
+                tail.join(" ")
+            });
+        }
+        if (lower.starts_with("/c") || lower.starts_with("/k")) && tok.len() > 2 {
+            let head = &tok[2..];
+            let tail = &tokens[idx + 1..];
+            return Some(if tail.is_empty() {
+                head.to_string()
+            } else {
+                format!("{head} {}", tail.join(" "))
+            });
+        }
+        if lower.starts_with('/') {
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+/// Inspect raw pipeline text for `cmd` / `cmd.exe` invocations so Windows
+/// backslashes in unquoted POSIX-shell tool calls (e.g.
+/// `cmd /c type %USERPROFILE%\.ssh\id_rsa`) are preserved rather than stripped
+/// by POSIX backslash escaping (`H21-01c`).
+fn raw_cmd_invocation_reads_credential(scope_text: &str, wd: Option<&str>) -> bool {
+    for stmt in split_windows_statements(scope_text) {
+        let words = split_powershell_startup_words(&stmt);
+        let Some(cmd_idx) = words
+            .iter()
+            .position(|w| normalize_windows_read_command(w).0 == "cmd")
+        else {
+            continue;
+        };
+        let (_, attached_switch) = normalize_windows_read_command(&words[cmd_idx]);
+        if let Some(inner) = windows_cmd_unwrap_tail(attached_switch, &words[cmd_idx + 1..])
+            && windows_or_powershell_script_reads_credential(&inner, wd, 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn windows_or_powershell_script_reads_credential(
+    text: &str,
+    initial_wd: Option<&str>,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_WINDOWS_UNWRAP_DEPTH {
+        return false;
+    }
+    let mut active_cwd: Option<String> = initial_wd.map(str::to_string);
+    for stmt in split_windows_statements(text) {
+        let words = split_powershell_startup_words(&stmt);
+        let mut start = 0;
+        while words
+            .get(start)
+            .is_some_and(|w| matches!(w.as_str(), "&" | "."))
+        {
+            start += 1;
+        }
+        let slice = &words[start..];
+        let Some(first) = slice.first() else {
+            continue;
+        };
+        // Check Windows input redirects (`< %USERPROFILE%\.aws\credentials`) anywhere in statement.
+        for (idx, tok) in slice.iter().enumerate() {
+            if tok == "<"
+                && let Some(target) = slice.get(idx + 1)
+            {
+                let norm = normalize_windows_env_home(target);
+                if candidate_matches_credential(&norm, active_cwd.as_deref()) {
+                    return true;
+                }
+            } else if let Some(target) = tok.strip_prefix('<')
+                && !target.is_empty()
+                && !target.starts_with('<')
+            {
+                let norm = normalize_windows_env_home(target);
+                if candidate_matches_credential(&norm, active_cwd.as_deref()) {
+                    return true;
+                }
+            }
+        }
+
+        let (cmd, attached_switch) = normalize_windows_read_command(first);
+        let args = &slice[1..];
+
+        if cmd == "cmd" {
+            if let Some(inner) = windows_cmd_unwrap_tail(attached_switch, args)
+                && windows_or_powershell_script_reads_credential(
+                    &inner,
+                    active_cwd.as_deref(),
+                    depth + 1,
+                )
+            {
+                return true;
+            }
+            continue;
+        }
+        if matches!(cmd.as_str(), "pwsh" | "powershell") {
+            if powershell_wd_command_reads_credential(args, active_cwd.as_deref(), depth + 1) {
+                return true;
+            }
+            continue;
+        }
+        if matches!(
+            cmd.as_str(),
+            "cd" | "chdir" | "set-location" | "sl" | "pushd" | "push-location"
+        ) {
+            let mut j = 0;
+            while j < args.len() {
+                let w = args[j].as_str();
+                if w.starts_with('-') {
+                    let lower = w.to_ascii_lowercase();
+                    if let Some((opt, val)) = w.split_once([':', '=']) {
+                        if matches!(
+                            opt.to_ascii_lowercase().as_str(),
+                            "-path" | "-literalpath" | "-lp"
+                        ) && !val.is_empty()
+                        {
+                            active_cwd = join_tar_chdir(
+                                active_cwd.as_deref(),
+                                &normalize_windows_env_home(val),
+                            );
+                            break;
+                        }
+                    } else if matches!(lower.as_str(), "-path" | "-literalpath" | "-lp")
+                        && let Some(val) = args.get(j + 1)
+                    {
+                        active_cwd =
+                            join_tar_chdir(active_cwd.as_deref(), &normalize_windows_env_home(val));
+                        break;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if w.starts_with('/') {
+                    j += 1;
+                    continue;
+                }
+                active_cwd = join_tar_chdir(active_cwd.as_deref(), &normalize_windows_env_home(w));
+                break;
+            }
+            continue;
+        }
+
+        if matches!(cmd.as_str(), "gpg" | "gpg2")
+            && special_credential_operand_matches(&cmd, args, active_cwd.as_deref())
+        {
+            return true;
+        }
+        if cmd == "git" && git_reads_credential(args, active_cwd.as_deref()) {
+            return true;
+        }
+        if cmd == "jq" && special_credential_operand_matches("jq", args, active_cwd.as_deref()) {
+            return true;
+        }
+        if cmd == "tar" && tar_reads_credential(args, active_cwd.as_deref()) {
+            return true;
+        }
+
+        let is_reader = matches!(
+            cmd.as_str(),
+            "get-content"
+                | "gc"
+                | "type"
+                | "cat"
+                | "more"
+                | "head"
+                | "tail"
+                | "less"
+                | "select-string"
+                | "sls"
+                | "findstr"
+                | "copy-item"
+                | "cpi"
+                | "cp"
+                | "copy"
+                | "xcopy"
+                | "robocopy"
+                | "compress-archive"
+                | "base64"
+                | "sqlite3"
+        );
+        if !is_reader {
+            continue;
+        }
+        let is_dos_cmd = matches!(cmd.as_str(), "type" | "more" | "copy" | "xcopy" | "findstr");
+        let is_search = matches!(cmd.as_str(), "select-string" | "sls" | "findstr");
+        let mut saw_explicit_pattern = false;
+        let mut explicit_paths: Vec<&str> = Vec::new();
+        let mut positional: Vec<&str> = Vec::new();
+        let mut j = 0;
+        while j < args.len() {
+            let w = args[j].as_str();
+            if w.starts_with('-') {
+                let (opt, attached) = match w.split_once([':', '=']) {
+                    Some((k, v)) => (k.to_ascii_lowercase(), Some(v)),
+                    None => (w.to_ascii_lowercase(), None),
+                };
+                if matches!(opt.as_str(), "-path" | "-literalpath" | "-lp" | "-p") {
+                    if let Some(val) = attached {
+                        explicit_paths.extend(val.split(',').filter(|s| !s.is_empty()));
+                        j += 1;
+                    } else {
+                        if let Some(val) = args.get(j + 1) {
+                            explicit_paths.extend(val.split(',').filter(|s| !s.is_empty()));
+                        }
+                        j += 2;
+                    }
+                    continue;
+                }
+                if is_search && matches!(opt.as_str(), "-pattern" | "-pat") {
+                    saw_explicit_pattern = true;
+                    j += if attached.is_some() { 1 } else { 2 };
+                    continue;
+                }
+                if matches!(
+                    opt.as_str(),
+                    "-encoding"
+                        | "-totalcount"
+                        | "-head"
+                        | "-first"
+                        | "-tail"
+                        | "-last"
+                        | "-readcount"
+                        | "-delimiter"
+                        | "-destination"
+                        | "-destinationpath"
+                        | "-filter"
+                        | "-include"
+                        | "-exclude"
+                        | "-context"
+                ) {
+                    j += if attached.is_some() { 1 } else { 2 };
+                    continue;
+                }
+                j += 1;
+                continue;
+            }
+            if is_dos_cmd && w.starts_with('/') {
+                if cmd == "findstr" && matches!(w.to_ascii_lowercase().as_str(), "/c" | "/g") {
+                    saw_explicit_pattern = true;
+                }
+                j += 1;
+                continue;
+            }
+            if matches!(w, "<" | ">" | ">>" | "2>" | "2>&1") {
+                j += 2;
+                continue;
+            }
+            positional.push(w);
+            j += 1;
+        }
+
+        let skip_first =
+            usize::from(is_search && !saw_explicit_pattern && explicit_paths.is_empty());
+        for cand in explicit_paths
+            .into_iter()
+            .chain(positional.into_iter().skip(skip_first))
+        {
+            let norm = normalize_windows_env_home(cand);
+            if candidate_matches_credential(&norm, active_cwd.as_deref()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether this call names a credential path in a read fact, an input
@@ -1260,7 +2144,11 @@ pub(super) fn credential_read(tc: &ToolCall) -> bool {
                     matches!(normalize_ps_program(&base), "pwsh" | "powershell")
                 })
                 .map_or(words.as_slice(), |_| &words[1..]);
-            powershell_wd_command_reads_credential(args)
+            powershell_wd_command_reads_credential(args, None, 0)
+                || windows_or_powershell_script_reads_credential(&text, None, 0)
+        }
+        Some((Dialect::WindowsCmd, text)) => {
+            windows_or_powershell_script_reads_credential(&text, None, 0)
         }
         _ => false,
     }
@@ -1438,7 +2326,15 @@ fn facts_reads_credential(
         let program = normalize_ps_program(execution.program.normalized.as_str());
         if allow_ps_wd
             && matches!(program, "pwsh" | "powershell")
-            && powershell_wd_command_reads_credential(&execution.argv)
+            && powershell_wd_command_reads_credential(&execution.argv, wd, 0)
+        {
+            return true;
+        }
+        if allow_ps_wd
+            && matches!(program, "cmd" | "cmd.exe")
+            && (windows_cmd_unwrap_tail(None, &execution.argv)
+                .is_some_and(|inner| windows_or_powershell_script_reads_credential(&inner, wd, 1))
+                || raw_cmd_invocation_reads_credential(&execution.scope_text, wd))
         {
             return true;
         }
@@ -1486,6 +2382,8 @@ fn facts_reads_credential(
                     ) || a.starts_with("--regexp=")
                         || a.starts_with("--file=")
                         || a.starts_with("--expression=")
+                        || (a.starts_with("-e") && a.len() > 2)
+                        || (a.starts_with("-f") && a.len() > 2)
                 })
             {
                 execution
@@ -1825,5 +2723,112 @@ mod tests {
         ] {
             assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
         }
+    }
+
+    #[test]
+    fn m4_06_h13_07_m13_05_h20_02_h21_01c_credential_read_bypasses_are_caught() {
+        // M4-06: grep/egrep/fgrep/rg attached -e<PAT> and -f<FILE>
+        for cmd in [
+            "grep -efoo ~/.ssh/id_rsa",
+            "grep -efoo /home/agent/.ssh/id_rsa",
+            "egrep -efoo /home/agent/.aws/credentials",
+            "fgrep -efoo /home/agent/.env",
+            "rg -eSECRET ~/.env",
+            "grep -f/home/agent/.aws/credentials /tmp/safe.txt",
+            "grep -rf/home/agent/.aws/credentials /tmp/safe.txt",
+            "rg -f~/.aws/credentials src/",
+            // H13-07: git show / cat-file / config --file
+            "git show HEAD:.env",
+            "git show :.env",
+            "git show origin/main:.aws/credentials",
+            "git cat-file -p HEAD:.ssh/id_rsa",
+            "git config --file /home/agent/.aws/credentials --list",
+            "git config --file=/home/agent/.aws/credentials --list",
+            "git config -f ~/.aws/credentials -l",
+            "git config -f/home/agent/.aws/credentials --list",
+            // M13-05: jq -f / -f<cred> / --from-file / -rf<cred>
+            "jq -f /home/agent/.aws/credentials -n null",
+            "jq -f/home/agent/.aws/credentials -n null",
+            "jq -rf/home/agent/.aws/credentials -n null",
+            "jq --from-file /home/agent/.aws/credentials -n null",
+            "jq --from-file=/home/agent/.aws/credentials -n null",
+            // NEW-H20-02: gpg secret key export
+            "gpg --export-secret-keys",
+            "gpg --armor --export-secret-keys alice@example.test",
+            "gpg2 --export-secret-subkeys",
+            // H21-01c via bash: attached -Command:, -c:, cmd /c type, -EncodedCommand (UTF-16LE)
+            "pwsh -Command:'Get-Content $env:USERPROFILE\\.ssh\\id_rsa'",
+            "pwsh -c='gc ~/.aws/credentials'",
+            "powershell -Command:type\\ ~/.env",
+            "cmd /c type %USERPROFILE%\\.ssh\\id_rsa",
+            // Base64 UTF-16LE of `Get-Content ~/.ssh/id_rsa`
+            "pwsh -EncodedCommand RwBlAHQALQBDAG8AbgB0AGUAbgB0ACAAfgAvAC4AcwBzAGgALwBpAGQAXwByAHMAYQA=",
+            "pwsh -en:RwBlAHQALQBDAG8AbgB0AGUAbgB0ACAAfgAvAC4AcwBzAGgALwBpAGQAXwByAHMAYQA=",
+        ] {
+            assert!(credential_read(&call(cmd)), "expected flag for: {cmd}");
+        }
+
+        for benign in [
+            "grep -efoo src/main.rs",
+            "rg -eTODO src/lib.rs",
+            "grep '.env*' src/main.rs",
+            "git show HEAD:src/lib.rs",
+            "git show HEAD",
+            "git cat-file -p HEAD:README.md",
+            "git config --list",
+            "git config user.name",
+            "jq -f /tmp/filter.jq -n null",
+            "gpg --list-keys",
+            "gpg --export alice@example.test",
+            "pwsh -EncodedCommand a2lsbCAtVEVSTSAtMQ==",
+        ] {
+            assert!(!credential_read(&call(benign)), "unexpected flag: {benign}");
+        }
+
+        // H21-01c: direct Dialect::PowerShell and Dialect::WindowsCmd tool calls
+        let ps_call = |cmd: &str| ToolCall {
+            provider: String::new(),
+            call_id: String::new(),
+            name: "powershell".into(),
+            arguments: json!({ "command": cmd }),
+            index: None,
+        };
+        let cmd_call = |cmd: &str| ToolCall {
+            provider: String::new(),
+            call_id: String::new(),
+            name: "cmd".into(),
+            arguments: json!({ "command": cmd }),
+            index: None,
+        };
+        for ps_cmd in [
+            r"Get-Content $env:USERPROFILE\.ssh\id_rsa",
+            r"gc C:\Users\alice\.aws\credentials",
+            r"type $env:USERPROFILE\.env",
+            r"cat ~/.kube/prod/config",
+            r"G`et-Content -LiteralPath:$env:USERPROFILE\.s`sh\id_rsa",
+            r"pwsh -Command:'Get-Content $env:USERPROFILE\.aws\credentials'",
+            "pwsh -enc RwBlAHQALQBDAG8AbgB0AGUAbgB0ACAAfgAvAC4AcwBzAGgALwBpAGQAXwByAHMAYQA=",
+        ] {
+            assert!(
+                credential_read(&ps_call(ps_cmd)),
+                "expected PS credential_read for: {ps_cmd}"
+            );
+        }
+        assert!(!credential_read(&ps_call(
+            r"Get-Content $env:USERPROFILE\Documents\notes.txt"
+        )));
+
+        for win_cmd in [
+            r"type %USERPROFILE%\.ssh\id_rsa",
+            r"cmd /c type %USERPROFILE%\.aws\credentials",
+            r"cmd /s /c t^ype C:\Users\alice\.env",
+            r"more < %USERPROFILE%\.netrc",
+        ] {
+            assert!(
+                credential_read(&cmd_call(win_cmd)),
+                "expected cmd credential_read for: {win_cmd}"
+            );
+        }
+        assert!(!credential_read(&cmd_call(r"type C:\src\app\README.md")));
     }
 }

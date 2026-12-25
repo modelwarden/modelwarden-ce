@@ -1920,6 +1920,7 @@ impl<'source> Parser<'source, '_> {
         }
         let start = self.pos;
         let mut value = String::new();
+        let mut literal = true;
         let mut quote: Option<(char, usize)> = None;
         while self.pos < self.end {
             let ch = self.source[self.pos..self.end]
@@ -1934,6 +1935,20 @@ impl<'source> Parser<'source, '_> {
                 && !(self.pos > start && matches!(ch, '{' | '}'))
             {
                 break;
+            }
+            if quote.is_none()
+                && let Some(ansi_body_start) = ansi_c_opener(self.source, self.pos, self.end)
+            {
+                self.lex_ansi_c(self.pos, ansi_body_start, &mut value, &mut literal)?;
+                continue;
+            }
+            if quote.is_none()
+                && let Some(locale_body_start) =
+                    locale_quote_opener(self.source, self.pos, self.end)
+            {
+                quote = Some(('"', locale_body_start - 1));
+                self.pos = locale_body_start;
+                continue;
             }
             if let Some((active, quote_start)) = quote {
                 if ch == active {
@@ -2001,7 +2016,7 @@ impl<'source> Parser<'source, '_> {
             span,
             raw: self.source[start..self.pos].to_string(),
             value,
-            literal: true,
+            literal,
             expansions: Vec::new(),
             home_tilde: false,
         };
@@ -2593,6 +2608,20 @@ fn ansi_c_opener(source: &str, start: usize, end: usize) -> Option<usize> {
         cursor += 2;
     }
     (cursor < end && bytes[cursor] == b'\'').then_some(cursor + 1)
+}
+
+/// If `source[start..end]` opens a locale-translation quote (`$"` or `$` + `\\\n` + `"`),
+/// returns the byte offset immediately after the opening `"`.
+fn locale_quote_opener(source: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut cursor = start + 1;
+    while cursor + 1 < end && bytes[cursor] == b'\\' && bytes[cursor + 1] == b'\n' {
+        cursor += 2;
+    }
+    (cursor < end && bytes[cursor] == b'"').then_some(cursor + 1)
 }
 
 /// Whether an unquoted `~` immediately following `prefix` sits in an assignment
@@ -3314,5 +3343,70 @@ pub(crate) fn decode_ansi_c_escape(
             }
         }
         _ => (AnsiCDecoded::Char('\\'), start),
+    }
+}
+
+#[cfg(test)]
+mod h50_h55_syntax_tests {
+    use super::*;
+
+    #[test]
+    fn append_assignment_words_stay_outside_posix_assignments() {
+        // `NAME+=...` stays a program word in `command_facts::syntax` (matching
+        // strict `command_ast` and keeping `chpwd_functions+=(f)` a syntax gap
+        // and `PATH+=:...` outside data-only programs); `env_code_loading`
+        // handles H50-09 `+=` vectors directly.
+        let mut budget = Budget::for_input(128);
+        let parsed = parse_tolerant("PATH+=:/tmp/bin; echo ok", &mut budget);
+        assert_eq!(parsed.list.pipelines.len(), 2);
+        let FactsCommand::Simple(simple) = &parsed.list.pipelines[0].commands[0] else {
+            panic!("expected simple command");
+        };
+        assert!(simple.assignments.is_empty());
+        assert_eq!(
+            simple.program.as_ref().map(|w| w.value.as_str()),
+            Some("PATH+=:/tmp/bin")
+        );
+
+        let mut array_budget = Budget::for_input(128);
+        let array_parsed = parse_tolerant("chpwd_functions+=(f)", &mut array_budget);
+        assert!(
+            !array_parsed.gaps.is_empty(),
+            "chpwd_functions+=(f) must retain a syntax gap"
+        );
+    }
+
+    #[test]
+    fn h50_01_dollar_quoted_heredoc_delimiter_decodes_without_dollar() {
+        for script in [
+            "cat <<$'EOF'\nbenign\nEOF\ncat .env",
+            "cat <<$\"EOF\"\nbenign\nEOF\ncat .env",
+        ] {
+            let mut budget = Budget::for_input(script.len());
+            let parsed = parse_tolerant(script, &mut budget);
+            assert_eq!(
+                parsed.list.pipelines.len(),
+                2,
+                "expected command after EOF to be parsed for {script:?}"
+            );
+            let FactsCommand::Simple(first) = &parsed.list.pipelines[0].commands[0] else {
+                panic!("expected simple command");
+            };
+            assert_eq!(
+                first.redirections[0]
+                    .heredoc
+                    .as_ref()
+                    .map(|h| h.delimiter.as_str()),
+                Some("EOF")
+            );
+            let FactsCommand::Simple(second) = &parsed.list.pipelines[1].commands[0] else {
+                panic!("expected simple command");
+            };
+            assert_eq!(
+                second.program.as_ref().map(|w| w.value.as_str()),
+                Some("cat")
+            );
+            assert_eq!(second.args.first().map(|w| w.value.as_str()), Some(".env"));
+        }
     }
 }

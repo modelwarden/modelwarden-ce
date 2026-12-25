@@ -448,9 +448,11 @@ fn is_obfuscated_loopback_ipv4(
     v4: Ipv4Addr,
     in_url: bool,
     in_host_context: bool,
-    has_port: bool,
+    port: Option<u16>,
     idna_obfuscated: bool,
+    had_trailing_dot: bool,
 ) -> bool {
+    let has_port = port.is_some();
     // Unspecified address (`0.0.0.0`, `0`, `0x0`, `0.0`): reaches localhost on
     // Linux/macOS. Flag in URL context, explicit host fields, or host:port.
     if v4.is_unspecified() {
@@ -458,6 +460,11 @@ fn is_obfuscated_loopback_ipv4(
     }
     if !v4.is_loopback() {
         return false;
+    }
+    // H13-04: trailing-dot loopback (`127.0.0.1.`) and ModelWarden local admin
+    // port (`127.0.0.1:3758`) must always be caught on MCP tools.
+    if had_trailing_dot || port == Some(3758) {
+        return in_url || in_host_context || has_port || idna_obfuscated;
     }
     // Never flag canonical ASCII dotted-quad loopback like `127.0.0.1` so local
     // development URLs do not false-positive. IDNA/fullwidth-obfuscated forms
@@ -553,24 +560,32 @@ fn classify_ssrf_host(
     raw_host: &str,
     in_url: bool,
     in_host_context: bool,
-    has_port: bool,
+    port: Option<u16>,
     bracketed: bool,
 ) -> Option<SsrfHitKind> {
+    let has_port = port.is_some();
     let raw_trimmed = raw_host
         .trim()
         .trim_matches(|c| matches!(c, '[' | ']' | '\u{FF3B}' | '\u{FF3D}'));
     let normalized = normalize_idna_host(raw_trimmed);
     let idna_obfuscated = normalized != raw_trimmed;
-    let trimmed = normalized
-        .trim()
-        .trim_matches(|c| matches!(c, '[' | ']'))
-        .trim_end_matches('.');
+    let before_dot_trim = normalized.trim().trim_matches(|c| matches!(c, '[' | ']'));
+    let had_trailing_dot = before_dot_trim.ends_with('.');
+    let trimmed = before_dot_trim.trim_end_matches('.');
     if trimmed.is_empty() {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if crate::egress::is_imds_hostname(&lower) {
+    if crate::egress::is_imds_hostname(&lower)
+        || matches!(lower.as_str(), "metadata.tencentyun.com" | "instance-data")
+    {
         return Some(SsrfHitKind::CloudMetadata);
+    }
+    if (lower == "localhost" && (idna_obfuscated || had_trailing_dot || port == Some(3758))
+        || lower.ends_with(".localhost"))
+        && (in_url || in_host_context || has_port || idna_obfuscated)
+    {
+        return Some(SsrfHitKind::ObfuscatedLoopback);
     }
     let no_zone = lower.split('%').next().unwrap_or(&lower);
     if let Ok(v6) = no_zone.parse::<Ipv6Addr>() {
@@ -582,7 +597,7 @@ fn classify_ssrf_host(
             v6,
             in_url || in_host_context || has_port,
             bracketed,
-        ) || (idna_obfuscated && v6.is_loopback())
+        ) || ((idna_obfuscated || had_trailing_dot || port == Some(3758)) && v6.is_loopback())
         {
             return Some(SsrfHitKind::ObfuscatedLoopback);
         }
@@ -591,7 +606,8 @@ fn classify_ssrf_host(
         // while leaving canonical plain `[::1]` allowed.
         let ip = std::net::IpAddr::V6(v6);
         let canon = crate::egress::canonicalize_ip(ip);
-        let is_plain_canonical_loopback = v6.is_loopback() && no_zone == "::1" && !idna_obfuscated;
+        let is_plain_canonical_loopback =
+            v6.is_loopback() && no_zone == "::1" && !idna_obfuscated && !had_trailing_dot;
         if !is_plain_canonical_loopback
             && (in_url || in_host_context || has_port || bracketed)
             && (crate::egress::is_non_global_ip(ip) || crate::egress::is_non_global_ip(canon))
@@ -609,15 +625,17 @@ fn classify_ssrf_host(
             v4,
             in_url,
             in_host_context,
-            has_port,
+            port,
             idna_obfuscated,
+            had_trailing_dot,
         ) {
             return Some(SsrfHitKind::ObfuscatedLoopback);
         }
         // R15-A3: reuse egress non-global IP classification for CGNAT,
         // benchmark, multicast, loopback /8 beyond .1, and RFC 1918 while
         // keeping canonical plain `127.0.0.1` allowed per existing tests.
-        let is_plain_canonical_loopback = no_zone == "127.0.0.1" && !idna_obfuscated;
+        let is_plain_canonical_loopback =
+            no_zone == "127.0.0.1" && !idna_obfuscated && !had_trailing_dot;
         if !is_plain_canonical_loopback
             && (in_url || in_host_context || has_port)
             && crate::egress::is_non_global_ip(std::net::IpAddr::V4(v4))
@@ -628,11 +646,28 @@ fn classify_ssrf_host(
     None
 }
 
-/// Extract `(raw_host, has_port, bracketed)` from a URL authority
+fn parse_port_digits(raw: &str) -> Option<u16> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut ascii = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c.is_ascii_digit() {
+            ascii.push(c);
+        } else if ('\u{FF10}'..='\u{FF19}').contains(&c) {
+            ascii.push(((c as u32 - 0xFEE0) as u8) as char);
+        } else {
+            return None;
+        }
+    }
+    ascii.parse::<u16>().ok()
+}
+
+/// Extract `(raw_host, port, bracketed)` from a URL authority
 /// (`[userinfo@]host[:port]`) BEFORE IDNA/fullwidth normalization so userinfo
 /// obfuscation never taints a canonical ASCII host, while host-level
 /// IDNA/fullwidth obfuscation is preserved for [`classify_ssrf_host`].
-fn host_from_authority(authority: &str) -> (&str, bool, bool) {
+fn host_from_authority(authority: &str) -> (&str, Option<u16>, bool) {
     // Strip userinfo up to the last '@' or fullwidth '＠' (prevents `http://safe.test@169.254.169.254/`).
     let hostport = authority
         .rsplit_once(['@', '\u{FF20}'])
@@ -642,21 +677,20 @@ fn host_from_authority(authority: &str) -> (&str, bool, bool) {
     {
         let trailing =
             &after_open[close + after_open[close..].chars().next().map_or(1, char::len_utf8)..];
-        let has_port = trailing.starts_with([':', '\u{FF1A}']);
-        return (&after_open[..close], has_port, true);
+        let port = trailing
+            .strip_prefix([':', '\u{FF1A}'])
+            .and_then(parse_port_digits);
+        return (&after_open[..close], port, true);
     }
     // If there is exactly one ':' (or fullwidth '：') followed by ASCII/fullwidth digits,
     // treat as host:port.
-    if let Some((host, port)) = hostport.rsplit_once([':', '\u{FF1A}'])
+    if let Some((host, port_str)) = hostport.rsplit_once([':', '\u{FF1A}'])
         && !host.contains([':', '\u{FF1A}'])
-        && !port.is_empty()
-        && port
-            .chars()
-            .all(|c| c.is_ascii_digit() || ('\u{FF10}'..='\u{FF19}').contains(&c))
+        && let Some(port) = parse_port_digits(port_str)
     {
-        return (host, true, false);
+        return (host, Some(port), false);
     }
-    (hostport, false, false)
+    (hostport, None, false)
 }
 
 fn is_authority_delimiter(ch: char) -> bool {
@@ -2449,9 +2483,11 @@ mod tests {
             );
         }
 
-        // Negative controls: canonical `[::1]` and benign HTTPS/metrics strings must not false-positive.
+        // Negative controls: canonical `[::1]` on a non-ModelWarden dev port (port 3758 is
+        // ModelWarden's admin port, intentionally caught by H13-04) and benign HTTPS/metrics
+        // strings must not false-positive.
         for benign in [
-            json!({ "url": "http://[::1]:3758/health" }),
+            json!({ "url": "http://[::1]:8080/health" }),
             json!({ "url": "https://example.test/docs/http:/not-metadata" }),
             json!({ "note": "metrics http:0 https:0" }),
         ] {
@@ -2506,6 +2542,42 @@ mod tests {
                 lf.iter()
                     .any(|f| f.rule_id == "mcp_arg_obfuscated_loopback_ssrf"),
                 "seed={SEED:#x} case={case_idx} missed loopback URL `{loop_url}`: {lf:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn h13_04_mcp_ssrf_admin_port_trailing_dot_userinfo_and_tencent_imds() {
+        for payload in [
+            json!({"url": "http://metadata.tencentyun.com/latest/meta-data/"}),
+            json!({"url": "http://metadata.tencentyun.com./latest/meta-data/"}),
+            json!({"url": "http://user@169.254.169.254/latest/meta-data/"}),
+            json!({"url": "http://169.254.169.254./latest/meta-data/"}),
+        ] {
+            let (hits, hard_block) = inspect_mcp_arguments_detailed(&payload, None);
+            assert!(
+                hits.iter()
+                    .any(|h| h.rule_id == "mcp_arg_cloud_metadata_ssrf")
+                    && hard_block,
+                "H13-04 expected hard-block CloudMetadata hit for {payload}, got {hits:?}"
+            );
+        }
+
+        for payload in [
+            json!({"url": "http://localhost:3758/admin"}),
+            json!({"url": "http://127.0.0.1:3758/admin"}),
+            json!({"url": "http://[::1]:3758/admin"}),
+            json!({"url": "http://evil@127.0.0.1:3758/admin"}),
+            json!({"url": "http://127.0.0.1.:3758/admin"}),
+            json!({"url": "http://127.0.0.1./"}),
+            json!({"url": "http://localhost./"}),
+            json!({"url": "http://app.localhost/admin"}),
+        ] {
+            let hits = inspect_mcp_arguments(&payload);
+            assert!(
+                hits.iter()
+                    .any(|h| h.rule_id == "mcp_arg_obfuscated_loopback_ssrf"),
+                "H13-04 expected loopback SSRF hit for {payload}, got {hits:?}"
             );
         }
     }

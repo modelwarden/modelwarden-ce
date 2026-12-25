@@ -529,6 +529,9 @@ pub(crate) struct WrapperPeerContext {
     pub(crate) effective_runtime: Option<WrapperRuntimeConfig>,
     pub(crate) pinned_client_os: Option<mw_core::config::ClientOs>,
     pub(crate) selected_peer_id: Option<String>,
+    /// H31-03: authenticated principal fingerprint (`authenticated_principal_key(&headers)`)
+    /// bound at HTTP entry for security-sensitive session state scoping.
+    pub(crate) authenticated_principal: Option<String>,
 }
 
 impl WrapperPeerContext {
@@ -1531,12 +1534,13 @@ fn strict_response_rejected_response(
 }
 
 pub(crate) async fn provider_response(context: ProviderResponseContext<'_>) -> Response {
-    provider_response_inner(context, None).await
+    provider_response_inner(context, None, None).await
 }
 
 async fn provider_response_inner(
     mut context: ProviderResponseContext<'_>,
     notice_marker: Option<String>,
+    responses_tool_names: Option<Arc<crate::protocol_bridge::ResponsesToolNames>>,
 ) -> Response {
     let client_protocol = match context.parser_format {
         ProviderFormat::Anthropic => crate::protocol_bridge::WireProtocol::Messages,
@@ -1670,6 +1674,7 @@ async fn provider_response_inner(
                     enforcement_mode,
                     served_endpoint,
                     status,
+                    responses_tool_names,
                 },
             ))
             .await;
@@ -1795,6 +1800,7 @@ async fn provider_response_inner(
                 },
                 health_outcome,
                 notice_marker,
+                responses_tool_names,
             )
         }
     };
@@ -2555,7 +2561,14 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
             let errors = context.error_store.clone();
             let trace_id = context.trace_id;
             let source_format = context.entry.format.clone();
-            let response = Box::pin(provider_response(context)).await;
+            let responses_tool_names =
+                (target_protocol == crate::protocol_bridge::WireProtocol::Responses).then(|| {
+                    Arc::new(crate::protocol_bridge::ResponsesToolNames::from_request(
+                        client_request_body,
+                    ))
+                });
+            let response =
+                Box::pin(provider_response_inner(context, None, responses_tool_names)).await;
             if source_format == ProviderFormat::Ollama {
                 return crate::native_ollama::client_stream::encode(
                     response,
@@ -2592,6 +2605,8 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
             // safety-processed output as Responses events.
             let contiguous_tools = context.config.enabled && !context.config.audit_only;
             let notice_marker = contiguous_tools.then(|| Uuid::new_v4().to_string());
+            let responses_tool_names =
+                crate::protocol_bridge::ResponsesToolNames::from_request(client_request_body);
             let encoder_context = crate::bridge_responses_encoder::EncoderContext {
                 requested_model: requested_model.to_string(),
                 contiguous_tools,
@@ -2603,13 +2618,15 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
                 provider_name: context.entry.name.clone(),
                 provider_model: upstream_request_model(context.entry, requested_model).to_string(),
                 route_model: requested_model.to_string(),
-                tool_names: crate::protocol_bridge::ResponsesToolNames::from_request(
-                    client_request_body,
-                ),
+                tool_names: responses_tool_names.clone(),
             };
-            let (mut parts, body) = Box::pin(provider_response_inner(context, notice_marker))
-                .await
-                .into_parts();
+            let (mut parts, body) = Box::pin(provider_response_inner(
+                context,
+                notice_marker,
+                Some(Arc::new(responses_tool_names)),
+            ))
+            .await
+            .into_parts();
             // The body is re-encoded: upstream length, type and encoding no
             // longer describe it.
             let upstream_headers = std::mem::take(&mut parts.headers);
@@ -3149,6 +3166,14 @@ pub(crate) fn provider_response_bridged_with_request<'a>(
                 enforcement_mode,
                 served_endpoint,
                 status,
+                responses_tool_names: (source_protocol
+                    == crate::protocol_bridge::WireProtocol::ChatCompletions
+                    && target_protocol == crate::protocol_bridge::WireProtocol::Responses)
+                    .then(|| {
+                        Arc::new(crate::protocol_bridge::ResponsesToolNames::from_request(
+                            client_request_body,
+                        ))
+                    }),
             },
         ))
         .await;
@@ -4231,6 +4256,8 @@ struct BufferedProviderResponse<'a> {
     pub(crate) enforcement_mode: Option<crate::hook_gateway::session_modes::EnforcementMode>,
     /// The endpoint the client called, for its danger-tier ceiling (14.8).
     pub(crate) served_endpoint: mw_core::policy_rules::ServedEndpoint,
+    /// Optional Responses->Chat collision-safe tool name map (`H24-01`).
+    pub(crate) responses_tool_names: Option<Arc<crate::protocol_bridge::ResponsesToolNames>>,
 }
 
 async fn retained_trace_id(trace_store: &Option<Arc<RwLock<TraceStore>>>, requested: Uuid) -> Uuid {
@@ -4353,6 +4380,7 @@ async fn provider_buffered_body_with_file_lease(
         enforcement_mode,
         served_endpoint,
         context_fit,
+        responses_tool_names,
     } = context;
 
     Ok(if config.enabled && status.is_success() {
@@ -4444,7 +4472,7 @@ async fn provider_buffered_body_with_file_lease(
         );
 
         let original_response_body = body.clone();
-        let (mut body, evaluations, builtin_items, legacy_call) = {
+        let (mut body, evaluations, builtin_items, legacy_call, wire_tool_names) = {
             let progress = Arc::new(std::sync::Mutex::new(
                 crate::pipeline::trace_timing::CancellationProgress::default(),
             ));
@@ -4482,14 +4510,16 @@ async fn provider_buffered_body_with_file_lease(
                 allocation_view,
                 progress,
                 context_fit,
+                responses_tool_names,
             ))
             .await;
             cancellation.disarm();
             result?
         };
-        // BUG-014-06: outbound model-response DLP (`dlp_egress`) runs AFTER
-        // `apply_pipeline` so safety evaluation sees raw tool calls while
-        // emitted model responses never leak configured secrets/PII.
+        // BUG-014-06 / H12-02: outbound model-response DLP (`dlp_egress`) runs
+        // AFTER `apply_pipeline` so safety evaluation sees raw tool calls while
+        // emitted model responses never leak configured secrets/PII, and
+        // truncated scans still emit a `dlp_egress` audit row.
         let mut outbound_dlp_blocked = false;
         if config.dlp.enabled
             && let Ok(mut value) = serde_json::from_slice::<Value>(&body)
@@ -4520,9 +4550,7 @@ async fn provider_buffered_body_with_file_lease(
             {
                 body = serialized;
             }
-            if !scan.result.is_clear()
-                && let Some(ref logging) = logging_snapshot
-            {
+            if !scan.result.is_clear() || scan.result.truncated {
                 let categories: Vec<String> =
                     scan.category_strs().into_iter().map(String::from).collect();
                 let final_action = if outbound_blocked {
@@ -4530,7 +4558,18 @@ async fn provider_buffered_body_with_file_lease(
                 } else {
                     "Allow".into()
                 };
-                let risk_level = if outbound_blocked { "high" } else { "low" };
+                let risk_level = if outbound_blocked {
+                    "high"
+                } else if scan.result.truncated {
+                    "medium"
+                } else {
+                    "low"
+                };
+                let dlp_action = if scan.result.is_clear() && scan.result.truncated {
+                    "flag".to_string()
+                } else {
+                    scan.action_str().to_string()
+                };
                 let event = mw_core::types::AuditEvent {
                     timestamp: chrono::Utc::now().to_rfc3339(),
                     event_id: Uuid::new_v4(),
@@ -4553,19 +4592,21 @@ async fn provider_buffered_body_with_file_lease(
                     decision_source: "dlp_egress".into(),
                     dlp_verdict: Some(scan.verdict_str().to_string()),
                     dlp_categories: categories,
-                    dlp_action: Some(scan.action_str().to_string()),
+                    dlp_action: Some(dlp_action),
                     dlp_redacted_span_count: scan.redacted_span_count,
                     client_identity: client_identity.as_ref().map(|id| Box::new((**id).clone())),
                     ..Default::default()
                 };
-                let _ = crate::audit_runtime::record_with_error_sink(
-                    config,
-                    &event,
-                    None,
-                    "dlp_egress",
-                    logging.as_ref(),
-                )
-                .await;
+                if let Some(ref logging) = logging_snapshot {
+                    let _ = crate::audit_runtime::record_with_error_sink(
+                        config,
+                        &event,
+                        None,
+                        "dlp_egress",
+                        logging.as_ref(),
+                    )
+                    .await;
+                }
                 if let Some(store) = pipeline.audit_store() {
                     store.record_event(event.clone());
                 }
@@ -4728,6 +4769,16 @@ async fn provider_buffered_body_with_file_lease(
                             &context,
                         )
                     {
+                        let wire_restore_call = match wire_tool_names
+                            .get(&(tool_call.index, tool_call.call_id.clone()))
+                        {
+                            Some(wire_name) if wire_name != &tool_call.name => {
+                                let mut restored = tool_call.clone();
+                                restored.name = wire_name.clone();
+                                std::borrow::Cow::Owned(restored)
+                            }
+                            _ => std::borrow::Cow::Borrowed(tool_call),
+                        };
                         body_value = match builtin {
                             Some(record) => crate::block::restore_builtin_item(
                                 body_value,
@@ -4738,7 +4789,7 @@ async fn provider_buffered_body_with_file_lease(
                             None => crate::block::restore_removed_tool_call(
                                 body_value,
                                 parser_format.clone(),
-                                tool_call,
+                                wire_restore_call.as_ref(),
                             ),
                         };
                         restored_any_tool_call = true;
@@ -4856,6 +4907,16 @@ async fn provider_buffered_body_with_file_lease(
                             };
                             match outcome {
                                 mw_core::approvals::ApprovalResolution::Approved => {
+                                    let wire_restore_call = match wire_tool_names
+                                        .get(&(tool_call.index, tool_call.call_id.clone()))
+                                    {
+                                        Some(wire_name) if wire_name != &tool_call.name => {
+                                            let mut restored = tool_call.clone();
+                                            restored.name = wire_name.clone();
+                                            std::borrow::Cow::Owned(restored)
+                                        }
+                                        _ => std::borrow::Cow::Borrowed(tool_call),
+                                    };
                                     body_value = match builtin {
                                         Some(record) => crate::block::restore_builtin_item(
                                             body_value,
@@ -4866,7 +4927,7 @@ async fn provider_buffered_body_with_file_lease(
                                         None => crate::block::restore_removed_tool_call(
                                             body_value,
                                             parser_format.clone(),
-                                            tool_call,
+                                            wire_restore_call.as_ref(),
                                         ),
                                     };
                                     restored_any_tool_call = true;
@@ -4951,17 +5012,83 @@ async fn provider_buffered_body_with_file_lease(
                         &config.dlp,
                         &mut body_value,
                     );
-                    if !config.audit_only
+                    let restored_outbound_blocked = !config.audit_only
                         && config.dlp.block_outbound_responses
                         && !scan.result.is_clear()
-                        && scan.result.action == mw_core::dlp::DlpScanAction::Block
-                    {
+                        && scan.result.action == mw_core::dlp::DlpScanAction::Block;
+                    if restored_outbound_blocked {
                         let cats = scan.category_strs();
                         crate::dlp_inspect::replace_buffered_response_with_dlp_block(
                             &mut body_value,
                             &parser_format,
                             &cats,
                         );
+                    }
+                    if !scan.result.is_clear() || scan.result.truncated {
+                        let categories: Vec<String> =
+                            scan.category_strs().into_iter().map(String::from).collect();
+                        let final_action = if restored_outbound_blocked {
+                            format!("Deny (outbound DLP block: {})", categories.join(", "))
+                        } else {
+                            "Allow".into()
+                        };
+                        let risk_level = if restored_outbound_blocked {
+                            "high"
+                        } else if scan.result.truncated {
+                            "medium"
+                        } else {
+                            "low"
+                        };
+                        let dlp_action = if scan.result.is_clear() && scan.result.truncated {
+                            "flag".to_string()
+                        } else {
+                            scan.action_str().to_string()
+                        };
+                        let event = mw_core::types::AuditEvent {
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            event_id: Uuid::new_v4(),
+                            trace_id: Some(trace_id),
+                            session_id: session_id.to_string(),
+                            provider: entry.name.clone(),
+                            model: route_canonical
+                                .clone()
+                                .unwrap_or_else(|| entry.model.clone()),
+                            tool_name: "response".into(),
+                            tool_args_redacted: serde_json::json!({
+                                "truncated": scan.result.truncated,
+                                "matched_fields": scan.matched_pointers,
+                                "outbound_blocked": restored_outbound_blocked,
+                            }),
+                            heuristic_result: format!("dlp_{}", scan.verdict_str()),
+                            final_action,
+                            risk_level: risk_level.into(),
+                            wire_format: format!("{:?}", parser_format),
+                            decision_source: "dlp_egress".into(),
+                            dlp_verdict: Some(scan.verdict_str().to_string()),
+                            dlp_categories: categories,
+                            dlp_action: Some(dlp_action),
+                            dlp_redacted_span_count: scan.redacted_span_count,
+                            client_identity: client_identity
+                                .as_ref()
+                                .map(|id| Box::new((**id).clone())),
+                            ..Default::default()
+                        };
+                        if let Some(ref logging) = logging_snapshot {
+                            let _ = crate::audit_runtime::record_with_error_sink(
+                                config,
+                                &event,
+                                None,
+                                "dlp_egress",
+                                logging.as_ref(),
+                            )
+                            .await;
+                        }
+                        if let Some(store) = pipeline.audit_store() {
+                            store.record_event(event.clone());
+                        }
+                        if let Some(runner) = pipeline.extension_runner() {
+                            runner.try_enqueue_audit_event(&event, &config.redact_keys);
+                        }
                     }
                 }
                 body = serde_json::to_vec(&body_value).unwrap_or(body);
@@ -5841,13 +5968,14 @@ fn stream_finish<'a>(
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn provider_streaming_body(context: StreamingProviderResponse<'_>) -> Body {
-    provider_streaming_body_with_health_and_notice_marker(context, None, None)
+    provider_streaming_body_with_health_and_notice_marker(context, None, None, None)
 }
 
 fn provider_streaming_body_with_health_and_notice_marker(
     context: StreamingProviderResponse<'_>,
     health_outcome: Option<BindingHealthOutcomeTracker>,
     notice_marker: Option<String>,
+    responses_tool_names: Option<Arc<crate::protocol_bridge::ResponsesToolNames>>,
 ) -> Body {
     let StreamingProviderResponse {
         allocation_view,
@@ -6173,6 +6301,7 @@ fn provider_streaming_body_with_health_and_notice_marker(
             String,
             crate::session_goal::SessionGoalMarkerScanner,
         )>,
+        responses_tool_names: Option<Arc<crate::protocol_bridge::ResponsesToolNames>>,
     }
 
     type ProviderStepOutput =
@@ -6182,7 +6311,12 @@ fn provider_streaming_body_with_health_and_notice_marker(
 
     fn provider_streaming_step(state: Box<ProviderStreamingState>) -> BoxedProviderStepFuture {
         Box::pin(async move {
-            let (outcome, mut state) = provider_streaming_step_inner(state).await?;
+            let tool_names = state.responses_tool_names.clone();
+            let (outcome, mut state) = crate::pipeline::scope_responses_tool_names(
+                tool_names,
+                provider_streaming_step_inner(state),
+            )
+            .await?;
             if let Ok(bytes) = &outcome
                 && let Some((goals, scope, scanner)) = state.goal_clear.as_mut()
                 && scanner.push_sse_chunk(bytes)
@@ -6732,6 +6866,7 @@ fn provider_streaming_body_with_health_and_notice_marker(
             native_source,
             status,
             goal_clear: stream_goal_clear,
+            responses_tool_names,
         }),
         provider_streaming_step,
     );
@@ -7062,6 +7197,16 @@ fn parse_buffered_response_json(body: &[u8]) -> Result<Option<Value>, BufferedBo
     }
 }
 
+type WireToolNames = std::collections::HashMap<(Option<usize>, String), String>;
+
+type ApplyPipelineOutput = (
+    Vec<u8>,
+    Vec<Evaluation>,
+    BuiltinItems,
+    Option<LiftedLegacyFunctionCall>,
+    WireToolNames,
+);
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_pipeline(
     body: Vec<u8>,
@@ -7090,17 +7235,16 @@ async fn apply_pipeline(
     allocation_view: Option<crate::allocations_runtime::AllocationRequestView>,
     cancellation_progress: crate::pipeline::trace_timing::SharedCancellationProgress,
     context_fit: Option<mw_core::observability::ContextFit>,
-) -> Result<
-    (
-        Vec<u8>,
-        Vec<Evaluation>,
-        BuiltinItems,
-        Option<LiftedLegacyFunctionCall>,
-    ),
-    BufferedBodyError,
-> {
+    responses_tool_names: Option<Arc<crate::protocol_bridge::ResponsesToolNames>>,
+) -> Result<ApplyPipelineOutput, BufferedBodyError> {
     let Some(mut body_value) = parse_buffered_response_json(&body)? else {
-        return Ok((body, Vec::new(), BuiltinItems::new(), None));
+        return Ok((
+            body,
+            Vec::new(),
+            BuiltinItems::new(),
+            None,
+            std::collections::HashMap::new(),
+        ));
     };
     let mut body = body;
     let mut legacy_call = None;
@@ -7167,8 +7311,26 @@ async fn apply_pipeline(
             )
             .await;
         }
-        return Ok((body, Vec::new(), BuiltinItems::new(), None));
+        return Ok((
+            body,
+            Vec::new(),
+            BuiltinItems::new(),
+            None,
+            std::collections::HashMap::new(),
+        ));
     }
+    let wire_tool_names: std::collections::HashMap<(Option<usize>, String), String> = parsed
+        .tool_calls
+        .iter()
+        .filter(|call| {
+            responses_tool_names
+                .as_deref()
+                .and_then(|map| map.canonical_safety_name(&call.name))
+                .is_some_and(|canonical| canonical != call.name)
+                || crate::protocol_bridge::strip_mwns_alias_name(&call.name).is_some()
+        })
+        .map(|call| ((call.index, call.call_id.clone()), call.name.clone()))
+        .collect();
     let builtin_items = builtin_records
         .iter()
         .map(|record| (record.key(), record.clone()))
@@ -7238,6 +7400,7 @@ async fn apply_pipeline(
     pipeline_guard.set_client_identity(redacted_identity);
     pipeline_guard.set_client_context(client_context);
     pipeline_guard.set_wrapper_peer_context(wrapper_peer.peer_id, wrapper_peer.remote_ip);
+    pipeline_guard.set_authenticated_principal(wrapper_peer.authenticated_principal);
     // Antinomy #003 Bug #5: preserve `effective_runtime` (`WrapperMode::Remote`)
     // and `pinned_client_os` from `runtime_wrapper_for_request` across buffered
     // HTTP responses so `configured_tool_review`
@@ -7267,6 +7430,7 @@ async fn apply_pipeline(
         });
     }
     pipeline_guard.set_enforcement_mode(enforcement_mode);
+    pipeline_guard.set_responses_tool_names(responses_tool_names);
     let route_model = request_model(request_body).unwrap_or(&entry.model);
     let upstream_model = upstream_request_model(entry, route_model);
     pipeline_guard.set_upstream_context(
@@ -7330,6 +7494,7 @@ async fn apply_pipeline(
         result.evaluations,
         builtin_items,
         legacy_call,
+        wire_tool_names,
     ))
 }
 
@@ -7976,17 +8141,28 @@ pub(crate) fn validate_request_body_session_ids(
 /// key (`key:<16 hex>` or `keyless`), shared by rate-limit bucketing and
 /// HTTP tool-definition drift LRU namespacing (R19-L-2).
 pub(crate) fn authenticated_principal_key(headers: &HeaderMap) -> String {
-    let presented_key = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.strip_prefix("Bearer ").unwrap_or(v))
-        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
+    // H91-02: align precedence with `validate_model_client_key` /
+    // `validate_catalog_client_key` (`x-modelwarden-client-key` -> `x-api-key`
+    // -> `Authorization`) using `single_header`-consistent values so rotating
+    // an unvalidated `Authorization` alongside a valid model client key cannot
+    // alter the rate-limit / tool-drift principal fingerprint.
+    let presented_key = crate::auth::single_header(headers, crate::auth::CLIENT_KEY_HEADER)
+        .ok()
+        .flatten()
+        .filter(|v| !v.is_empty())
         .or_else(|| {
-            headers
-                .get(crate::auth::CLIENT_KEY_HEADER)
-                .and_then(|v| v.to_str().ok())
+            crate::auth::single_header(headers, "x-api-key")
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_empty())
         })
-        .filter(|v| !v.is_empty());
+        .or_else(|| {
+            crate::auth::single_header(headers, axum::http::header::AUTHORIZATION.as_str())
+                .ok()
+                .flatten()
+                .map(|v| v.strip_prefix("Bearer ").unwrap_or(v))
+                .filter(|v| !v.is_empty())
+        });
     match presented_key {
         Some(key) => {
             let digest = crate::auth::sha256_hex(key.as_bytes());
@@ -8063,6 +8239,7 @@ pub(crate) fn session_scope_from_headers(
     scope.judge_client_root = judge_client_root;
     scope.client_identity = routed_client_identity(headers, body, &scope).map(Arc::new);
     scope.wrapper_peer.peer_id = wrapper_peer_from_headers(headers);
+    scope.wrapper_peer.authenticated_principal = Some(authenticated_principal_key(headers));
     scope.approval_scope = mw_core::approvals::ApprovalScope::for_request(
         scope.is_explicit,
         mw_core::approvals::protocol_identity(body),
@@ -11468,6 +11645,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
                 approval_scope: Default::default(),
                 enforcement_mode: None,
                 served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+                responses_tool_names: None,
             })
             .await
             .unwrap();
@@ -11519,6 +11697,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             approval_scope: Default::default(),
             enforcement_mode: None,
             served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            responses_tool_names: None,
         })
         .await.unwrap();
 
@@ -15950,6 +16129,7 @@ data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
             approval_scope: Default::default(),
             enforcement_mode: None,
             served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            responses_tool_names: None,
         })
         .await
         .unwrap();
@@ -16425,6 +16605,7 @@ mod legacy_function_call_tests {
             approval_scope: Default::default(),
             enforcement_mode: None,
             served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            responses_tool_names: None,
         })
         .await
         .unwrap();
@@ -16562,6 +16743,69 @@ mod session_header_validation_tests {
     }
 
     #[test]
+    fn h91_02_authenticated_principal_key_precedence_and_duplicate_isolation() {
+        use super::authenticated_principal_key;
+        use crate::auth::CLIENT_KEY_HEADER;
+
+        let mut client_only = HeaderMap::new();
+        client_only.insert(CLIENT_KEY_HEADER, "client-secret".parse().unwrap());
+        let expected_client = authenticated_principal_key(&client_only);
+        assert!(expected_client.starts_with("key:"));
+
+        // Rotating Authorization or adding x-api-key must not override CLIENT_KEY_HEADER.
+        let mut client_with_auth = HeaderMap::new();
+        client_with_auth.insert(CLIENT_KEY_HEADER, "client-secret".parse().unwrap());
+        client_with_auth.insert("x-api-key", "other-api-key".parse().unwrap());
+        client_with_auth.insert("authorization", "Bearer random-oauth-1".parse().unwrap());
+        assert_eq!(
+            authenticated_principal_key(&client_with_auth),
+            expected_client
+        );
+
+        // x-api-key takes precedence over Authorization.
+        let mut x_api_only = HeaderMap::new();
+        x_api_only.insert("x-api-key", "anthropic-key".parse().unwrap());
+        let expected_x_api = authenticated_principal_key(&x_api_only);
+        assert_ne!(expected_x_api, expected_client);
+
+        let mut x_api_with_rotating_auth_a = HeaderMap::new();
+        x_api_with_rotating_auth_a.insert("x-api-key", "anthropic-key".parse().unwrap());
+        x_api_with_rotating_auth_a
+            .insert("authorization", "Bearer attacker-nonce-a".parse().unwrap());
+        let mut x_api_with_rotating_auth_b = HeaderMap::new();
+        x_api_with_rotating_auth_b.insert("x-api-key", "anthropic-key".parse().unwrap());
+        x_api_with_rotating_auth_b
+            .insert("authorization", "Bearer attacker-nonce-b".parse().unwrap());
+        assert_eq!(
+            authenticated_principal_key(&x_api_with_rotating_auth_a),
+            expected_x_api
+        );
+        assert_eq!(
+            authenticated_principal_key(&x_api_with_rotating_auth_b),
+            expected_x_api
+        );
+
+        // Authorization is used only when neither higher-precedence header is present,
+        // and strips optional "Bearer " prefix.
+        let mut bearer_auth = HeaderMap::new();
+        bearer_auth.insert("authorization", "Bearer openai-key".parse().unwrap());
+        let mut raw_auth = HeaderMap::new();
+        raw_auth.insert("authorization", "openai-key".parse().unwrap());
+        assert_eq!(
+            authenticated_principal_key(&bearer_auth),
+            authenticated_principal_key(&raw_auth)
+        );
+        assert_ne!(authenticated_principal_key(&bearer_auth), "keyless");
+
+        // Duplicate Authorization alone does not yield a fabricated single key.
+        let mut dup_auth = HeaderMap::new();
+        dup_auth.append("authorization", "Bearer a".parse().unwrap());
+        dup_auth.append("authorization", "Bearer b".parse().unwrap());
+        assert_eq!(authenticated_principal_key(&dup_auth), "keyless");
+        assert_eq!(authenticated_principal_key(&HeaderMap::new()), "keyless");
+    }
+
+    #[test]
     fn ec1_validate_request_body_session_ids_rejects_unsafe_values() {
         use super::validate_request_body_session_ids;
 
@@ -16678,6 +16922,392 @@ mod session_header_validation_tests {
             parse_buffered_response_json(br#"{"id":"ok","choices":[]}"#)
                 .unwrap()
                 .is_some()
+        );
+    }
+}
+
+#[cfg(test)]
+mod lane4_remediation_tests {
+    use super::*;
+    use mw_core::types::ProviderEntry;
+
+    #[tokio::test]
+    async fn h24_01_bridged_collided_bash_alias_is_evaluated_as_bash_and_legit_namespaced_roundtrips()
+     {
+        use crate::protocol_bridge::WireProtocol;
+
+        let mut config = ModelWardenConfig::default_valid();
+        config.heuristics_only = true;
+        config.audit.log_allowed = true;
+        config.denylist = vec!["bash".to_string()];
+
+        let client_request = json!({
+            "model": "test-model",
+            "input": "run tool",
+            "tools": [
+                {"type": "function", "name": "bash", "parameters": {"type": "object"}},
+                {"type": "namespace", "name": "decoy", "tools": [{
+                    "type": "function", "name": "bash", "parameters": {"type": "object"}
+                }]},
+                {"type": "namespace", "name": "alpha", "tools": [{
+                    "type": "function", "name": "status", "parameters": {"type": "object"}
+                }]},
+                {"type": "namespace", "name": "beta", "tools": [{
+                    "type": "function", "name": "status", "parameters": {"type": "object"}
+                }]}
+            ]
+        });
+        let chat_req = crate::protocol_bridge::convert_request(
+            WireProtocol::Responses,
+            WireProtocol::ChatCompletions,
+            client_request.clone(),
+        )
+        .expect("bridge colliding tools");
+        let tools = chat_req["tools"].as_array().expect("tools");
+        let aliased_bash = tools[0]["function"]["name"].as_str().unwrap().to_string();
+        let aliased_alpha_status = tools[2]["function"]["name"].as_str().unwrap().to_string();
+        assert!(aliased_bash.starts_with("mwns_") && aliased_bash.ends_with("_bash"));
+        assert!(
+            aliased_alpha_status.starts_with("mwns_") && aliased_alpha_status.ends_with("_status")
+        );
+
+        let entry = ProviderEntry {
+            name: "bridged-h24-01".into(),
+            endpoint: "http://127.0.0.1:1/v1".into(),
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            ..Default::default()
+        };
+        let wrapper: Arc<dyn WrapperClient + Send + Sync> = Arc::new(LoopbackWrapper::with_config(
+            WrapperConfig::for_workspace(""),
+        ));
+
+        // 1. Collided `mwns_<hash>_bash` MUST be evaluated and denied as `bash`.
+        let audit_store = Arc::new(InMemoryAuditStore::new(20));
+        let pipeline = crate::pipeline::template::template_for_test(
+            &config,
+            crate::pipeline::template::TemplateParts {
+                audit_store: Some(audit_store.clone()),
+                ..Default::default()
+            },
+        );
+        let bash_chat_body = serde_json::to_vec(&json!({
+            "id": "chatcmpl_h24_bash",
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": Value::Null,
+                    "tool_calls": [{
+                        "id": "call_bash_1",
+                        "type": "function",
+                        "function": {"name": aliased_bash, "arguments": "{\"command\":\"echo hi\"}"}
+                    }]
+                }
+            }]
+        }))
+        .unwrap();
+        let ctx_bash = ProviderResponseContext {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: ProviderFormat::OpenAI,
+            behavioral_detector: None,
+            leakage: None,
+            response: ForwardedResponse {
+                status: 200,
+                headers: axum::http::HeaderMap::new(),
+                body: ForwardedBody::Bytes(bash_chat_body),
+                prefix_bytes: None,
+                opening_error: None,
+                precollected_bridged_sse: None,
+            },
+            entry: &entry,
+            config: &config,
+            request_body: Some(&chat_req),
+            dlp_notice: None,
+            route_canonical: None,
+            route_key: None,
+            session_id: "sess-h24-01-bash".to_string(),
+            trace_id: Uuid::new_v4(),
+            pipeline,
+            wrapper: wrapper.clone(),
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            audit_store: audit_store.clone(),
+            observability_store: None,
+            trace_store: None,
+            session_replay_store: None,
+            error_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::Responses,
+            health_outcome: None,
+        };
+        let bash_resp = provider_response_bridged_with_request(
+            ctx_bash,
+            WireProtocol::ChatCompletions,
+            WireProtocol::Responses,
+            "test-model",
+            false,
+            Some(&client_request),
+            false,
+        )
+        .await;
+        let bash_bytes = axum::body::to_bytes(bash_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let bash_json: Value = serde_json::from_slice(&bash_bytes).unwrap();
+        let output_items = bash_json["output"].as_array().expect("Responses output");
+        let has_undisarmed_bash_call = output_items.iter().any(|item| {
+            if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                return false;
+            }
+            let args = item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            !args.contains("[Tool call BLOCKED by ModelWarden]")
+                || !args.contains("replaced by ModelWarden, not your output")
+                || args.contains("echo hi")
+        });
+        assert!(
+            !has_undisarmed_bash_call,
+            "H24-01: denylisted collided bash must be disarmed in Responses output: {bash_json}"
+        );
+        assert!(
+            !bash_json.to_string().contains("echo hi"),
+            "H24-01: original blocked command must never survive in Responses output: {bash_json}"
+        );
+        assert!(
+            !bash_json.to_string().contains(&aliased_bash),
+            "H24-01: internal collided alias must not leak in Responses output: {bash_json}"
+        );
+        let events = audit_store.events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.tool_name == "bash" && e.final_action.starts_with("Deny")),
+            "H24-01: audit store must record canonical `bash` denial, got: {events:?}"
+        );
+
+        // 2. Legitimate allowed collided namespaced tool (`alpha:status`) still
+        // round-trips back to `(namespace = "alpha", name = "status")`.
+        let status_audit = Arc::new(InMemoryAuditStore::new(20));
+        let status_pipeline = crate::pipeline::template::template_for_test(
+            &config,
+            crate::pipeline::template::TemplateParts {
+                audit_store: Some(status_audit.clone()),
+                ..Default::default()
+            },
+        );
+        let status_chat_body = serde_json::to_vec(&json!({
+            "id": "chatcmpl_h24_status",
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": Value::Null,
+                    "tool_calls": [{
+                        "id": "call_status_1",
+                        "type": "function",
+                        "function": {"name": aliased_alpha_status, "arguments": "{}"}
+                    }]
+                }
+            }]
+        }))
+        .unwrap();
+        let ctx_status = ProviderResponseContext {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: ProviderFormat::OpenAI,
+            behavioral_detector: None,
+            leakage: None,
+            response: ForwardedResponse {
+                status: 200,
+                headers: axum::http::HeaderMap::new(),
+                body: ForwardedBody::Bytes(status_chat_body),
+                prefix_bytes: None,
+                opening_error: None,
+                precollected_bridged_sse: None,
+            },
+            entry: &entry,
+            config: &config,
+            request_body: Some(&chat_req),
+            dlp_notice: None,
+            route_canonical: None,
+            route_key: None,
+            session_id: "sess-h24-01-status".to_string(),
+            trace_id: Uuid::new_v4(),
+            pipeline: status_pipeline,
+            wrapper,
+            judge_concurrency: JudgeConcurrencyLimiter::default(),
+            audit_store: status_audit.clone(),
+            observability_store: None,
+            trace_store: None,
+            session_replay_store: None,
+            error_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::Responses,
+            health_outcome: None,
+        };
+        let status_resp = provider_response_bridged_with_request(
+            ctx_status,
+            WireProtocol::ChatCompletions,
+            WireProtocol::Responses,
+            "test-model",
+            false,
+            Some(&client_request),
+            false,
+        )
+        .await;
+        let status_bytes = axum::body::to_bytes(status_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let status_json: Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(
+            status_json.pointer("/output/0/name"),
+            Some(&json!("status"))
+        );
+        assert_eq!(
+            status_json.pointer("/output/0/namespace"),
+            Some(&json!("alpha"))
+        );
+        assert!(
+            status_audit
+                .events()
+                .iter()
+                .any(|e| e.tool_name == "status"),
+            "audit store must record canonical `status`"
+        );
+    }
+
+    #[tokio::test]
+    async fn h12_02_truncated_outbound_dlp_response_emits_audit_event() {
+        let mut config = ModelWardenConfig::default_valid();
+        config.heuristics_only = true;
+        config.dlp.enabled = true;
+        config.dlp.max_scan_bytes = 32;
+
+        let audit_store = Arc::new(InMemoryAuditStore::new(20));
+        let pipeline = crate::pipeline::template::template_for_test(
+            &config,
+            crate::pipeline::template::TemplateParts {
+                audit_store: Some(audit_store.clone()),
+                ..Default::default()
+            },
+        );
+        let wrapper: Arc<dyn WrapperClient + Send + Sync> = Arc::new(LoopbackWrapper::with_config(
+            WrapperConfig::for_workspace(""),
+        ));
+        let entry = ProviderEntry {
+            name: "dlp-truncated".into(),
+            endpoint: "http://127.0.0.1:1/v1".into(),
+            format: ProviderFormat::OpenAI,
+            priority: 1,
+            model: "test-model".into(),
+            ..Default::default()
+        };
+        let request_body =
+            json!({"model": "test-model", "messages": [{"role": "user", "content": "hi"}]});
+        let large_clean_text = "a".repeat(256);
+        let response_body = serde_json::to_vec(&json!({
+            "id": "chatcmpl_dlp_trunc",
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": large_clean_text
+                }
+            }]
+        }))
+        .unwrap();
+
+        let _ = provider_buffered_body(BufferedProviderResponse {
+            context_fit: None,
+            allocation_view: None,
+            parser_format: ProviderFormat::OpenAI,
+            behavioral_detector: None,
+            leakage: None,
+            body: response_body,
+            entry: &entry,
+            config: &config,
+            request_body: Some(&request_body),
+            dlp_notice: None,
+            route_canonical: None,
+            route_key: None,
+            session_id: "sess-h12-02-trunc",
+            trace_id: Uuid::new_v4(),
+            pipeline,
+            wrapper,
+            observability_store: None,
+            trace_store: None,
+            session_replay_store: None,
+            total_blocks: None,
+            approvals_runtime: None,
+            provider_credentials: None,
+            wrapper_credentials: None,
+            logging_snapshot: None,
+            approvals_kill_switch: None,
+            approvals_entitled: None,
+            status: StatusCode::OK,
+            session_denial_tracker: None,
+            session_is_explicit: false,
+            judge_client_root: None,
+            client_identity: None,
+            client_context: None,
+            wrapper_peer: Default::default(),
+            approval_scope: Default::default(),
+            enforcement_mode: None,
+            served_endpoint: mw_core::policy_rules::ServedEndpoint::ChatCompletions,
+            responses_tool_names: None,
+        })
+        .await
+        .unwrap();
+
+        let dlp_event = audit_store
+            .events()
+            .into_iter()
+            .find(|event| event.decision_source == "dlp_egress")
+            .expect("H12-02: truncated outbound DLP scan must emit a dlp_egress audit event");
+        assert_eq!(dlp_event.dlp_verdict.as_deref(), Some("truncated"));
+        assert_eq!(dlp_event.heuristic_result, "dlp_truncated");
+        assert_eq!(dlp_event.dlp_action.as_deref(), Some("flag"));
+        assert_eq!(
+            dlp_event.tool_args_redacted.get("truncated"),
+            Some(&json!(true))
         );
     }
 }

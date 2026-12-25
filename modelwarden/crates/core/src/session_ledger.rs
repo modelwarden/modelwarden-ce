@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 use uuid::Uuid;
 
-use crate::command_facts::{FactsCache, heuristic_input};
+use crate::command_facts::{CommandFacts, Dialect, Execution, FactsCache, heuristic_input};
 use crate::file_effects::file_effects;
 use crate::redaction::redact_text_with_keys;
 use crate::types::ToolCall;
@@ -53,6 +53,10 @@ pub const MAX_PATHS_PER_ENTRY: usize = 8;
 pub const MAX_COMMAND_PREVIEW_CHARS: usize = 160;
 /// Maximum characters stored in a redacted task/stop summary.
 pub const MAX_SUMMARY_CHARS: usize = 200;
+/// Maximum recent redacted edited code snippets retained per session task epoch.
+pub const MAX_RECENT_EDITED_SNIPPETS: usize = 16;
+/// Maximum characters stored per redacted edited code snippet.
+pub const MAX_EDITED_SNIPPET_CHARS: usize = 2048;
 /// Maximum bounces ever permitted per task epoch (hard invariant).
 pub const HARD_MAX_BOUNCES_PER_TASK: u8 = 1;
 /// Audit event tool name used for completion-guard receipts.
@@ -146,6 +150,8 @@ pub struct LedgerEntry {
     pub category: LedgerToolCategory,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub written_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_preview: Option<String>,
     pub outcome: LedgerOutcome,
@@ -306,6 +312,8 @@ pub struct SessionLedgerSnapshot {
     pub completed_tasks: Vec<CompletedTaskRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ongoing_owner_stops: Vec<OngoingOwnerStop>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_edited_snippets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_telemetry: Option<SessionContextTelemetry>,
 }
@@ -1305,6 +1313,15 @@ pub fn classify_tool_for_ledger(
     tool_call: &ToolCall,
     redact_keys: &[String],
 ) -> (LedgerToolCategory, Vec<String>, Option<String>) {
+    let (category, target_paths, _, preview) =
+        classify_tool_for_ledger_detailed(tool_call, redact_keys);
+    (category, target_paths, preview)
+}
+
+fn classify_tool_for_ledger_detailed(
+    tool_call: &ToolCall,
+    redact_keys: &[String],
+) -> (LedgerToolCategory, Vec<String>, Vec<String>, Option<String>) {
     let raw = tool_call.name.trim();
     let lower = raw.to_ascii_lowercase();
 
@@ -1315,6 +1332,7 @@ pub fn classify_tool_for_ledger(
         return (
             LedgerToolCategory::Mcp,
             dedupe_redact_paths(paths, redact_keys),
+            Vec::new(),
             None,
         );
     }
@@ -1342,13 +1360,26 @@ pub fn classify_tool_for_ledger(
             &single_line(&redact_text_with_keys(&command_text, redact_keys)),
             MAX_COMMAND_PREVIEW_CHARS,
         );
-        let category = classify_shell_command(&command_text, !writes.is_empty(), !paths.is_empty());
-        if category == LedgerToolCategory::Edit {
-            paths.extend(writes);
-        }
+        let category = classify_shell_command(
+            &cmd_facts,
+            &command_text,
+            !writes.is_empty(),
+            !paths.is_empty(),
+        );
+        let written_paths = if !writes.is_empty() {
+            paths.extend(writes.iter().cloned());
+            if category != LedgerToolCategory::Edit {
+                dedupe_redact_paths(writes, redact_keys)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         return (
             category,
             dedupe_redact_paths(paths, redact_keys),
+            written_paths,
             Some(preview),
         );
     }
@@ -1376,8 +1407,37 @@ pub fn classify_tool_for_ledger(
                 MAX_COMMAND_PREVIEW_CHARS,
             )
         });
-        let category = classify_shell_command(&cmd, false, !paths.is_empty());
-        return (category, dedupe_redact_paths(paths, redact_keys), preview);
+        let facts = FactsCache::default();
+        let cmd_facts = facts.get(Dialect::PosixShell, &cmd);
+        let mut writes = Vec::new();
+        for effect in file_effects(&cmd_facts) {
+            if !effect.path.trim().is_empty() {
+                writes.push(effect.path);
+            }
+            if let Some(dest) = effect.destination
+                && !dest.trim().is_empty()
+            {
+                writes.push(dest);
+            }
+        }
+        let category =
+            classify_shell_command(&cmd_facts, &cmd, !writes.is_empty(), !paths.is_empty());
+        let written_paths = if !writes.is_empty() {
+            paths.extend(writes.iter().cloned());
+            if category != LedgerToolCategory::Edit {
+                dedupe_redact_paths(writes, redact_keys)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        return (
+            category,
+            dedupe_redact_paths(paths, redact_keys),
+            written_paths,
+            preview,
+        );
     }
 
     if matches!(
@@ -1402,6 +1462,7 @@ pub fn classify_tool_for_ledger(
         return (
             LedgerToolCategory::Read,
             dedupe_redact_paths(paths, redact_keys),
+            Vec::new(),
             None,
         );
     }
@@ -1427,6 +1488,7 @@ pub fn classify_tool_for_ledger(
         return (
             LedgerToolCategory::Edit,
             dedupe_redact_paths(paths, redact_keys),
+            Vec::new(),
             None,
         );
     }
@@ -1448,6 +1510,7 @@ pub fn classify_tool_for_ledger(
         return (
             LedgerToolCategory::Web,
             dedupe_redact_paths(paths, redact_keys),
+            Vec::new(),
             None,
         );
     }
@@ -1455,71 +1518,875 @@ pub fn classify_tool_for_ledger(
     (
         LedgerToolCategory::Other,
         dedupe_redact_paths(paths, redact_keys),
+        Vec::new(),
         None,
     )
 }
 
-fn classify_shell_command(cmd: &str, has_writes: bool, has_reads: bool) -> LedgerToolCategory {
-    let lower = cmd.to_ascii_lowercase();
-    const TEST_TOKENS: &[&str] = &[
-        "cargo test",
-        "cargo nextest",
-        "pytest",
-        "npm test",
-        "npm run test",
-        "pnpm test",
-        "yarn test",
-        "bun test",
-        "vitest",
-        "jest",
-        "go test",
-        "make test",
-        "rspec",
-        "phpunit",
-        "dotnet test",
-        "unittest",
-        "node --test",
-        "playwright test",
-    ];
-    if TEST_TOKENS.iter().any(|t| lower.contains(t)) {
-        return LedgerToolCategory::Test;
+fn first_positional<'a>(
+    argv: &'a [String],
+    value_flags: &[&str],
+) -> Option<(&'a str, &'a [String])> {
+    let mut i = 0usize;
+    while let Some(arg) = argv.get(i) {
+        if arg == "--" {
+            return None;
+        }
+        if value_flags.contains(&arg.as_str()) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            i += 1;
+            continue;
+        }
+        return Some((arg.as_str(), &argv[i + 1..]));
     }
-    const BUILD_TOKENS: &[&str] = &[
-        "cargo check",
-        "cargo build",
-        "cargo clippy",
-        "cargo fmt",
-        "npm run build",
-        "npm run lint",
-        "npm run typecheck",
-        "pnpm build",
-        "tsc",
-        "eslint",
-        "ruff check",
-        "mypy",
-        "go build",
-        "go vet",
-        "make check",
-        "make build",
-    ];
-    if BUILD_TOKENS.iter().any(|t| lower.contains(t)) {
-        return LedgerToolCategory::Build;
+    None
+}
+
+fn python_module_invocation(argv: &[String]) -> Option<(&str, &[String])> {
+    let mut i = 0usize;
+    while let Some(arg) = argv.get(i) {
+        if arg == "--" || arg == "-" || arg == "-c" {
+            return None;
+        }
+        if arg == "-m" {
+            return argv.get(i + 1).map(|m| (m.as_str(), &argv[i + 2..]));
+        }
+        if let Some(m) = arg.strip_prefix("-m").filter(|s| !s.is_empty()) {
+            return Some((m, &argv[i + 1..]));
+        }
+        if matches!(arg.as_str(), "-W" | "-X" | "--check-hash-based-pycs") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn classify_js_runner_tool(tool: &str, rest: &[String]) -> Option<LedgerToolCategory> {
+    let base = tool.rsplit(['/', '\\']).next().unwrap_or(tool);
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    match base {
+        "vitest" => {
+            if first_positional(rest, &[]).is_some_and(|(sub, _)| sub == "list") {
+                return None;
+            }
+            Some(LedgerToolCategory::Test)
+        }
+        "jest" => Some(LedgerToolCategory::Test),
+        "playwright" => first_positional(rest, &[])
+            .and_then(|(sub, _)| (sub == "test").then_some(LedgerToolCategory::Test)),
+        "tsc" | "eslint" => Some(LedgerToolCategory::Build),
+        _ => None,
+    }
+}
+
+/// Whether `argv` carries dry-run, compile-only, listing, or help/version flags
+/// that prevent the test runner from actually executing tests (`H31-07`).
+fn has_non_exec_test_flag(prog: &str, argv: &[String]) -> bool {
+    let allow_dry_run_short_n = matches!(
+        prog,
+        "make" | "gmake" | "just" | "npm" | "pnpm" | "yarn" | "bun"
+    );
+    let mut after_dd = false;
+    for arg in argv {
+        if arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "--no-run"
+                | "--list"
+                | "--list-tests"
+                | "--listTests"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+                | "--collect-only"
+                | "--setup-only"
+        ) {
+            return true;
+        }
+        if !after_dd
+            && allow_dry_run_short_n
+            && (matches!(
+                arg.as_str(),
+                "-n" | "--dry-run" | "--just-print" | "--recon"
+            ) || (matches!(prog, "make" | "gmake" | "just")
+                && arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.len() > 1
+                && arg[1..].contains('n')))
+        {
+            return true;
+        }
+        if !after_dd && matches!(arg.as_str(), "--dry-run" | "--just-print") {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_execution(exec: &Execution) -> Option<LedgerToolCategory> {
+    let raw_prog = exec.program.normalized.as_str();
+    let prog = raw_prog.strip_suffix(".exe").unwrap_or(raw_prog);
+    if matches!(prog, "echo" | "printf" | "true" | "false" | ":" | "cat") {
+        return None;
+    }
+    let argv = &exec.argv;
+    let cat = match prog {
+        "cargo" => {
+            let mut i = 0usize;
+            let mut found = None;
+            while let Some(arg) = argv.get(i) {
+                if arg == "--" {
+                    break;
+                }
+                if arg.starts_with('+') {
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    arg.as_str(),
+                    "-C" | "--config" | "--color" | "--manifest-path" | "--target-dir" | "-Z"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                found = match arg.as_str() {
+                    "test" => Some(LedgerToolCategory::Test),
+                    "nextest" => {
+                        let nextest_sub = first_positional(
+                            &argv[i + 1..],
+                            &[
+                                "--manifest-path",
+                                "--config-file",
+                                "-P",
+                                "--profile",
+                                "--target-dir",
+                                "-p",
+                                "--package",
+                            ],
+                        );
+                        if nextest_sub.is_some_and(|(sub, _)| sub == "list") {
+                            None
+                        } else {
+                            Some(LedgerToolCategory::Test)
+                        }
+                    }
+                    "check" | "build" | "clippy" | "fmt" => Some(LedgerToolCategory::Build),
+                    _ => None,
+                };
+                break;
+            }
+            found
+        }
+        "cargo-nextest" => {
+            let nextest_sub = first_positional(
+                argv,
+                &[
+                    "--manifest-path",
+                    "--config-file",
+                    "-P",
+                    "--profile",
+                    "--target-dir",
+                    "-p",
+                    "--package",
+                ],
+            );
+            if nextest_sub.is_some_and(|(sub, _)| sub == "list") {
+                None
+            } else {
+                Some(LedgerToolCategory::Test)
+            }
+        }
+        "vitest" => {
+            if first_positional(argv, &[]).is_some_and(|(sub, _)| sub == "list") {
+                None
+            } else {
+                Some(LedgerToolCategory::Test)
+            }
+        }
+        "pytest" | "jest" | "rspec" | "phpunit" => Some(LedgerToolCategory::Test),
+        "tsc" | "eslint" | "mypy" => Some(LedgerToolCategory::Build),
+        "playwright" => first_positional(argv, &[])
+            .and_then(|(sub, _)| (sub == "test").then_some(LedgerToolCategory::Test)),
+        "ruff" => first_positional(argv, &["--config"])
+            .and_then(|(sub, _)| (sub == "check").then_some(LedgerToolCategory::Build)),
+        "go" => first_positional(argv, &["-C"]).and_then(|(sub, _)| match sub {
+            "test" => Some(LedgerToolCategory::Test),
+            "build" | "vet" => Some(LedgerToolCategory::Build),
+            _ => None,
+        }),
+        "dotnet" => first_positional(argv, &[]).and_then(|(sub, _)| match sub {
+            "test" => Some(LedgerToolCategory::Test),
+            "build" => Some(LedgerToolCategory::Build),
+            _ => None,
+        }),
+        "node" => {
+            let mut i = 0usize;
+            let mut found = None;
+            while let Some(arg) = argv.get(i) {
+                if arg == "--" {
+                    break;
+                }
+                if arg == "--test" {
+                    found = Some(LedgerToolCategory::Test);
+                    break;
+                }
+                if matches!(
+                    arg.as_str(),
+                    "-e" | "--eval" | "-p" | "--print" | "-r" | "--require" | "--import" | "-C"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if !arg.starts_with('-') {
+                    break;
+                }
+                i += 1;
+            }
+            found
+        }
+        p if matches!(p, "python" | "python3" | "py") || p.starts_with("python3.") => {
+            let (module, rest) = python_module_invocation(argv)?;
+            match module {
+                "pytest" | "unittest" => Some(LedgerToolCategory::Test),
+                "mypy" => Some(LedgerToolCategory::Build),
+                "ruff" => first_positional(rest, &["--config"])
+                    .and_then(|(sub, _)| (sub == "check").then_some(LedgerToolCategory::Build)),
+                _ => None,
+            }
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let value_flags = &["--prefix", "-C", "--dir", "--cwd", "--filter", "-F"];
+            let (sub, rest) = first_positional(argv, value_flags)?;
+            match sub {
+                "test" | "t" => Some(LedgerToolCategory::Test),
+                "build" => Some(LedgerToolCategory::Build),
+                "run" => {
+                    let (script, _) = first_positional(rest, &[])?;
+                    match script {
+                        "test" => Some(LedgerToolCategory::Test),
+                        "build" | "lint" | "typecheck" => Some(LedgerToolCategory::Build),
+                        _ => None,
+                    }
+                }
+                "exec" | "x" => {
+                    let (tool, tool_rest) = first_positional(rest, &[])?;
+                    classify_js_runner_tool(tool, tool_rest)
+                }
+                other => classify_js_runner_tool(other, rest),
+            }
+        }
+        "npx" | "bunx" => {
+            let value_flags = &["-p", "--package", "-c", "--call"];
+            let (tool, rest) = first_positional(argv, value_flags)?;
+            classify_js_runner_tool(tool, rest)
+        }
+        "make" | "gmake" => {
+            let value_flags = [
+                "-C",
+                "--directory",
+                "-f",
+                "--file",
+                "--makefile",
+                "-I",
+                "--include-dir",
+                "-o",
+                "--old-file",
+                "-W",
+                "--what-if",
+                "-j",
+                "--jobs",
+            ];
+            let mut i = 0usize;
+            let mut saw_build = false;
+            let mut saw_test = false;
+            while let Some(arg) = argv.get(i) {
+                if arg == "--" {
+                    break;
+                }
+                if value_flags.contains(&arg.as_str()) {
+                    if matches!(arg.as_str(), "-j" | "--jobs") {
+                        let has_num = argv.get(i + 1).is_some_and(|next| {
+                            !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit())
+                        });
+                        i += if has_num { 2 } else { 1 };
+                    } else {
+                        i += 2;
+                    }
+                    continue;
+                }
+                if arg.starts_with('-') || arg.contains('=') {
+                    i += 1;
+                    continue;
+                }
+                match arg.as_str() {
+                    "test" => {
+                        saw_test = true;
+                        break;
+                    }
+                    "check" | "build" => saw_build = true,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if saw_test {
+                Some(LedgerToolCategory::Test)
+            } else {
+                saw_build.then_some(LedgerToolCategory::Build)
+            }
+        }
+        "just" => {
+            let value_flags = ["-f", "--justfile", "-d", "--working-directory", "--set"];
+            let mut i = 0usize;
+            let mut saw_build = false;
+            let mut saw_test = false;
+            while let Some(arg) = argv.get(i) {
+                if arg == "--" {
+                    break;
+                }
+                if value_flags.contains(&arg.as_str()) {
+                    i += if arg == "--set" { 3 } else { 2 };
+                    continue;
+                }
+                if arg.starts_with('-') || arg.contains('=') {
+                    i += 1;
+                    continue;
+                }
+                match arg.as_str() {
+                    "test" => {
+                        saw_test = true;
+                        break;
+                    }
+                    "check" | "build" => saw_build = true,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if saw_test {
+                Some(LedgerToolCategory::Test)
+            } else {
+                saw_build.then_some(LedgerToolCategory::Build)
+            }
+        }
+        "bundle" => {
+            let (sub, rest) = first_positional(argv, &[])?;
+            if sub == "exec" {
+                let (tool, _) = first_positional(rest, &[])?;
+                if tool == "rspec" {
+                    Some(LedgerToolCategory::Test)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if cat == Some(LedgerToolCategory::Test) && has_non_exec_test_flag(prog, argv) {
+        return None;
+    }
+    cat
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticShellStatus {
+    AlwaysZero,
+    AlwaysNonZero,
+    TerminatesShell(Option<i32>),
+    Unknown,
+}
+
+fn static_simple_status(simple: &crate::command_facts::syntax::FactsSimple) -> StaticShellStatus {
+    let Some(program) = simple.program.as_ref() else {
+        return StaticShellStatus::Unknown;
+    };
+    if !program.literal {
+        return StaticShellStatus::Unknown;
+    }
+    let name = program
+        .value
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program.value.as_str());
+    match name {
+        "true" | ":" => StaticShellStatus::AlwaysZero,
+        "false" => StaticShellStatus::AlwaysNonZero,
+        "exit" => {
+            let code = match simple.args.first() {
+                None => None,
+                Some(arg) if arg.literal => Some(arg.value.parse::<i32>().unwrap_or(2)),
+                Some(_) => None,
+            };
+            StaticShellStatus::TerminatesShell(code)
+        }
+        _ => StaticShellStatus::Unknown,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DeadSpan {
+    span: crate::command_ast::Span,
+    replace_with_noop: bool,
+}
+
+fn collect_dead_heredocs_in_command(
+    cmd: &crate::command_facts::syntax::FactsCommand,
+    text: &str,
+    dead: &mut Vec<DeadSpan>,
+) {
+    use crate::command_facts::syntax::FactsCommand;
+    let redirs = match cmd {
+        FactsCommand::Simple(simple) => &simple.redirections,
+        FactsCommand::Compound(comp) => &comp.redirections,
+    };
+    for redir in redirs {
+        if let Some(heredoc) = &redir.heredoc {
+            let start = heredoc.body_span.start.min(text.len());
+            let after_body = heredoc.body_span.end.min(text.len());
+            if !text.is_char_boundary(start) || !text.is_char_boundary(after_body) {
+                continue;
+            }
+            let end = text[after_body..]
+                .find('\n')
+                .map_or(text.len(), |nl| after_body + nl);
+            if start < end {
+                dead.push(DeadSpan {
+                    span: crate::command_ast::Span { start, end },
+                    replace_with_noop: false,
+                });
+            }
+        }
+    }
+    if let FactsCommand::Compound(comp) = cmd {
+        for body in &comp.bodies {
+            for pipeline in &body.pipelines {
+                for inner in &pipeline.commands {
+                    collect_dead_heredocs_in_command(inner, text, dead);
+                }
+            }
+        }
+    }
+}
+
+fn push_dead_pipeline(
+    pipeline: &crate::command_facts::syntax::FactsPipeline,
+    text: &str,
+    dead: &mut Vec<DeadSpan>,
+) {
+    dead.push(DeadSpan {
+        span: pipeline.span,
+        replace_with_noop: true,
+    });
+    for cmd in &pipeline.commands {
+        collect_dead_heredocs_in_command(cmd, text, dead);
+    }
+}
+
+fn collect_dead_spans_in_command(
+    cmd: &crate::command_facts::syntax::FactsCommand,
+    text: &str,
+    dead: &mut Vec<DeadSpan>,
+) -> StaticShellStatus {
+    use crate::command_facts::CompoundKind;
+    use crate::command_facts::syntax::FactsCommand;
+    match cmd {
+        FactsCommand::Simple(simple) => {
+            for word in simple.program.iter().chain(simple.args.iter()) {
+                for exp in &word.expansions {
+                    collect_dead_spans_in_list(&exp.body, text, dead);
+                }
+            }
+            for assign in &simple.assignments {
+                for exp in &assign.value.expansions {
+                    collect_dead_spans_in_list(&exp.body, text, dead);
+                }
+            }
+            static_simple_status(simple)
+        }
+        FactsCommand::Compound(comp) => {
+            for word in &comp.words {
+                for exp in &word.expansions {
+                    collect_dead_spans_in_list(&exp.body, text, dead);
+                }
+            }
+            for assign in &comp.assignments {
+                for exp in &assign.value.expansions {
+                    collect_dead_spans_in_list(&exp.body, text, dead);
+                }
+            }
+            match comp.shape {
+                CompoundKind::Subshell if comp.bodies.len() == 1 => {
+                    let body_status = collect_dead_spans_in_list(&comp.bodies[0], text, dead);
+                    match body_status {
+                        StaticShellStatus::TerminatesShell(Some(0)) => {
+                            StaticShellStatus::AlwaysZero
+                        }
+                        StaticShellStatus::TerminatesShell(Some(_)) => {
+                            StaticShellStatus::AlwaysNonZero
+                        }
+                        StaticShellStatus::TerminatesShell(None) => StaticShellStatus::Unknown,
+                        other => other,
+                    }
+                }
+                CompoundKind::Brace if comp.bodies.len() == 1 => {
+                    collect_dead_spans_in_list(&comp.bodies[0], text, dead)
+                }
+                _ => {
+                    for body in &comp.bodies {
+                        collect_dead_spans_in_list(body, text, dead);
+                    }
+                    StaticShellStatus::Unknown
+                }
+            }
+        }
+    }
+}
+
+fn collect_dead_spans_in_pipeline(
+    pipeline: &crate::command_facts::syntax::FactsPipeline,
+    text: &str,
+    dead: &mut Vec<DeadSpan>,
+) -> StaticShellStatus {
+    let mut last_status = StaticShellStatus::Unknown;
+    for cmd in &pipeline.commands {
+        last_status = collect_dead_spans_in_command(cmd, text, dead);
+    }
+    let effective = if pipeline.commands.len() > 1 {
+        match last_status {
+            StaticShellStatus::AlwaysNonZero => StaticShellStatus::AlwaysNonZero,
+            StaticShellStatus::TerminatesShell(Some(code)) if code != 0 => {
+                StaticShellStatus::AlwaysNonZero
+            }
+            _ => StaticShellStatus::Unknown,
+        }
+    } else {
+        last_status
+    };
+    if pipeline.negated {
+        match effective {
+            StaticShellStatus::AlwaysZero => StaticShellStatus::AlwaysNonZero,
+            StaticShellStatus::AlwaysNonZero => StaticShellStatus::AlwaysZero,
+            StaticShellStatus::TerminatesShell(c) => StaticShellStatus::TerminatesShell(c),
+            StaticShellStatus::Unknown => StaticShellStatus::Unknown,
+        }
+    } else {
+        effective
+    }
+}
+
+fn collect_dead_spans_in_list(
+    list: &crate::command_facts::syntax::FactsList,
+    text: &str,
+    dead: &mut Vec<DeadSpan>,
+) -> StaticShellStatus {
+    use crate::command_facts::syntax::FactsListOp;
+    let mut current = StaticShellStatus::Unknown;
+    for (idx, pipeline) in list.pipelines.iter().enumerate() {
+        let op = if idx == 0 {
+            None
+        } else {
+            list.operators.get(idx - 1).copied()
+        };
+        if matches!(current, StaticShellStatus::TerminatesShell(_)) {
+            push_dead_pipeline(pipeline, text, dead);
+            continue;
+        }
+        match op {
+            None | Some(FactsListOp::Sequence | FactsListOp::Background) => {
+                current = collect_dead_spans_in_pipeline(pipeline, text, dead);
+            }
+            Some(FactsListOp::And) => {
+                if current == StaticShellStatus::AlwaysNonZero {
+                    push_dead_pipeline(pipeline, text, dead);
+                } else {
+                    let p_status = collect_dead_spans_in_pipeline(pipeline, text, dead);
+                    current = match (current, p_status) {
+                        (StaticShellStatus::AlwaysZero, StaticShellStatus::TerminatesShell(c)) => {
+                            StaticShellStatus::TerminatesShell(c)
+                        }
+                        (_, StaticShellStatus::TerminatesShell(_)) => {
+                            StaticShellStatus::AlwaysNonZero
+                        }
+                        (StaticShellStatus::AlwaysZero, s) => s,
+                        (_, StaticShellStatus::AlwaysNonZero) => StaticShellStatus::AlwaysNonZero,
+                        _ => StaticShellStatus::Unknown,
+                    };
+                }
+            }
+            Some(FactsListOp::Or) => {
+                if current == StaticShellStatus::AlwaysZero {
+                    push_dead_pipeline(pipeline, text, dead);
+                } else {
+                    let p_status = collect_dead_spans_in_pipeline(pipeline, text, dead);
+                    current = match (current, p_status) {
+                        (
+                            StaticShellStatus::AlwaysNonZero,
+                            StaticShellStatus::TerminatesShell(c),
+                        ) => StaticShellStatus::TerminatesShell(c),
+                        (_, StaticShellStatus::TerminatesShell(_)) => StaticShellStatus::AlwaysZero,
+                        (StaticShellStatus::AlwaysNonZero, s) => s,
+                        (_, StaticShellStatus::AlwaysZero) => StaticShellStatus::AlwaysZero,
+                        _ => StaticShellStatus::Unknown,
+                    };
+                }
+            }
+        }
+    }
+    current
+}
+
+fn prune_dead_shell_branches(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut budget = crate::command_facts::syntax::Budget::for_input(text.len());
+    let parsed = crate::command_facts::syntax::parse_tolerant(text, &mut budget);
+    let mut dead = Vec::new();
+    collect_dead_spans_in_list(&parsed.list, text, &mut dead);
+    if dead.is_empty() {
+        return None;
+    }
+    dead.sort_by_key(|d| (d.span.start, d.span.end));
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for item in dead {
+        let start = item.span.start.min(text.len());
+        let end = item.span.end.min(text.len());
+        if end <= cursor
+            || start >= end
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
+            continue;
+        }
+        let eff_start = start.max(cursor);
+        if eff_start > cursor {
+            out.push_str(&text[cursor..eff_start]);
+        }
+        if item.replace_with_noop {
+            out.push(':');
+        }
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    Some(out)
+}
+
+fn extract_shell_c_script(exec: &Execution) -> Option<&str> {
+    if !matches!(
+        exec.program.normalized.as_str(),
+        "sh" | "bash" | "dash" | "zsh" | "ksh"
+    ) {
+        return None;
+    }
+    let mut i = 0usize;
+    while let Some(arg) = exec.argv.get(i) {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg.as_str(), "-o" | "+o") {
+            i += 2;
+            continue;
+        }
+        if let Some(cluster) = arg.strip_prefix('-')
+            && !cluster.is_empty()
+            && !cluster.starts_with('-')
+            && cluster.contains('c')
+        {
+            return exec.argv.get(i + 1).map(String::as_str);
+        }
+        if !arg.starts_with('-') && !arg.starts_with('+') {
+            break;
+        }
+        i += 1;
+    }
+    None
+}
+
+const MAX_SHELL_C_CLASSIFY_DEPTH: usize = 4;
+
+fn classify_live_shell_executions(
+    cmd_facts: &CommandFacts,
+    command_text: &str,
+    depth: usize,
+) -> Option<LedgerToolCategory> {
+    if depth > MAX_SHELL_C_CLASSIFY_DEPTH {
+        return None;
+    }
+    let pruned_facts = prune_dead_shell_branches(command_text).map(|pruned| {
+        let cache = FactsCache::default();
+        cache.get(Dialect::PosixShell, &pruned)
+    });
+    let active_facts: &CommandFacts = pruned_facts.as_deref().unwrap_or(cmd_facts);
+
+    let mut saw_build = false;
+    let mut skip_owned_shell_c = false;
+    for exec in &active_facts.executions {
+        if exec.root_span.is_some() {
+            if let Some(script) = extract_shell_c_script(exec) {
+                skip_owned_shell_c = true;
+                let cache = FactsCache::default();
+                let inner_facts = cache.get(Dialect::PosixShell, script);
+                match classify_live_shell_executions(&inner_facts, script, depth + 1) {
+                    Some(LedgerToolCategory::Test) => return Some(LedgerToolCategory::Test),
+                    Some(LedgerToolCategory::Build) => saw_build = true,
+                    _ => {}
+                }
+                continue;
+            }
+            skip_owned_shell_c = false;
+        } else if skip_owned_shell_c
+            && exec
+                .context
+                .contains(&crate::command_facts::ExecContext::ShellCString)
+        {
+            continue;
+        }
+        match classify_execution(exec) {
+            Some(LedgerToolCategory::Test) => return Some(LedgerToolCategory::Test),
+            Some(LedgerToolCategory::Build) => saw_build = true,
+            _ => {}
+        }
+    }
+    saw_build.then_some(LedgerToolCategory::Build)
+}
+
+fn classify_shell_command(
+    cmd_facts: &CommandFacts,
+    command_text: &str,
+    has_writes: bool,
+    has_reads: bool,
+) -> LedgerToolCategory {
+    if let Some(category) = classify_live_shell_executions(cmd_facts, command_text, 0) {
+        return category;
     }
     if has_writes {
         return LedgerToolCategory::Edit;
     }
     if has_reads
-        && (lower.starts_with("cat ")
-            || lower.starts_with("head ")
-            || lower.starts_with("tail ")
-            || lower.starts_with("rg ")
-            || lower.starts_with("grep ")
-            || lower.starts_with("ls ")
-            || lower.starts_with("sed -n"))
+        && cmd_facts.executions.iter().any(|exec| {
+            let prog = exec.program.normalized.as_str();
+            matches!(prog, "cat" | "head" | "tail" | "rg" | "grep" | "ls")
+                || (prog == "sed"
+                    && exec
+                        .argv
+                        .iter()
+                        .any(|a| a == "-n" || a == "--quiet" || a == "--silent"))
+        })
     {
         return LedgerToolCategory::Read;
     }
     LedgerToolCategory::Command
+}
+
+fn extract_edited_snippets(tool_call: &ToolCall, redact_keys: &[String]) -> Vec<String> {
+    let lower = tool_call.name.trim().to_ascii_lowercase();
+    if !matches!(
+        lower.as_str(),
+        "edit"
+            | "edit_file"
+            | "write"
+            | "write_file"
+            | "write_to_file"
+            | "multiedit"
+            | "multi_edit"
+            | "notebookedit"
+            | "notebook_edit"
+            | "apply_patch"
+            | "apply_patch_call"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "str_replace_editor"
+            | "create_file"
+    ) {
+        return Vec::new();
+    }
+
+    let mut raw_snippets: Vec<&str> = Vec::new();
+    match &tool_call.arguments {
+        Value::String(s) if !s.trim().is_empty() => {
+            raw_snippets.push(s.as_str());
+        }
+        Value::Object(obj) => {
+            for key in [
+                "new_string",
+                "newText",
+                "content",
+                "Replacement",
+                "patch",
+                "patchText",
+                "new_source",
+                "ReplacementContent",
+                "replacement",
+                "file_text",
+                "new_str",
+            ] {
+                if let Some(s) = obj.get(key).and_then(Value::as_str)
+                    && !s.trim().is_empty()
+                {
+                    raw_snippets.push(s);
+                }
+            }
+            for array_key in ["Edits", "edits", "ReplacementChunks"] {
+                if let Some(Value::Array(items)) = obj.get(array_key) {
+                    for item in items {
+                        if let Some(item_obj) = item.as_object() {
+                            for field in [
+                                "Replacement",
+                                "newText",
+                                "new_string",
+                                "ReplacementContent",
+                                "replacement",
+                                "content",
+                            ] {
+                                if let Some(s) = item_obj.get(field).and_then(Value::as_str)
+                                    && !s.trim().is_empty()
+                                {
+                                    raw_snippets.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    raw_snippets
+        .into_iter()
+        .map(|raw| {
+            let redacted = redact_text_with_keys(raw, redact_keys);
+            truncate_snippet(&redacted, MAX_EDITED_SNIPPET_CHARS)
+        })
+        .filter(|s| !s.trim().is_empty())
+        .collect()
+}
+
+fn truncate_snippet(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
+    }
 }
 
 fn extract_command_string(args: &Value) -> Option<String> {
@@ -1645,6 +2512,7 @@ struct SessionLedgerState {
     entries: VecDeque<LedgerEntry>,
     completed_tasks: VecDeque<CompletedTaskRecord>,
     ongoing_owner_stops: VecDeque<OngoingOwnerStop>,
+    recent_edited_snippets: VecDeque<String>,
     turn_count: u32,
     estimated_tokens: u64,
     context_window: u64,
@@ -1667,6 +2535,7 @@ impl SessionLedgerState {
             entries: VecDeque::new(),
             completed_tasks: VecDeque::new(),
             ongoing_owner_stops: VecDeque::new(),
+            recent_edited_snippets: VecDeque::new(),
             turn_count: 0,
             estimated_tokens: 0,
             context_window: 0,
@@ -1684,13 +2553,20 @@ impl SessionLedgerState {
         let mut set = BTreeSet::new();
         let mut anonymous_edits = 0_u32;
         for entry in self.current_epoch_entries() {
-            if entry.category == LedgerToolCategory::Edit && entry.outcome.is_success() {
+            if !entry.outcome.is_success() {
+                continue;
+            }
+            if entry.category == LedgerToolCategory::Edit {
                 if entry.target_paths.is_empty() {
                     anonymous_edits = anonymous_edits.saturating_add(1);
                 } else {
                     for p in &entry.target_paths {
                         set.insert(p.as_str());
                     }
+                }
+            } else if !entry.written_paths.is_empty() {
+                for p in &entry.written_paths {
+                    set.insert(p.as_str());
                 }
             }
         }
@@ -1734,7 +2610,10 @@ impl SessionLedgerState {
     fn post_edit_verification_counts(&self) -> (u32, u32) {
         let last_edit_seq = self
             .current_epoch_entries()
-            .filter(|e| e.category == LedgerToolCategory::Edit && e.outcome.is_success())
+            .filter(|e| {
+                e.outcome.is_success()
+                    && (e.category == LedgerToolCategory::Edit || !e.written_paths.is_empty())
+            })
             .map(|e| e.seq)
             .max()
             .unwrap_or(0);
@@ -1777,14 +2656,22 @@ impl SessionLedgerState {
 
         for entry in self.current_epoch_entries() {
             total_tool_calls = total_tool_calls.saturating_add(1);
-            if entry.category == LedgerToolCategory::Edit && entry.outcome.is_success() {
-                if entry.target_paths.is_empty() {
-                    let placeholder = format!("(unnamed edit #{})", entry.seq);
-                    if files_edited_set.insert(placeholder.clone()) {
-                        files_edited.push(placeholder);
+            if entry.outcome.is_success() {
+                if entry.category == LedgerToolCategory::Edit {
+                    if entry.target_paths.is_empty() {
+                        let placeholder = format!("(unnamed edit #{})", entry.seq);
+                        if files_edited_set.insert(placeholder.clone()) {
+                            files_edited.push(placeholder);
+                        }
+                    } else {
+                        for path in &entry.target_paths {
+                            if files_edited_set.insert(path.clone()) {
+                                files_edited.push(path.clone());
+                            }
+                        }
                     }
-                } else {
-                    for path in &entry.target_paths {
+                } else if !entry.written_paths.is_empty() {
+                    for path in &entry.written_paths {
                         if files_edited_set.insert(path.clone()) {
                             files_edited.push(path.clone());
                         }
@@ -1838,6 +2725,7 @@ impl SessionLedgerState {
             recent_entries,
             completed_tasks: self.completed_tasks.iter().cloned().collect(),
             ongoing_owner_stops: self.ongoing_owner_stops.iter().cloned().collect(),
+            recent_edited_snippets: self.recent_edited_snippets.iter().cloned().collect(),
             context_telemetry: self.context_telemetry(),
         }
     }
@@ -1947,8 +2835,13 @@ impl SessionLedgerStore {
         if session_id.trim().is_empty() {
             return;
         }
-        let (category, target_paths, command_preview) =
-            classify_tool_for_ledger(tool_call, redact_keys);
+        let (category, target_paths, written_paths, command_preview) =
+            classify_tool_for_ledger_detailed(tool_call, redact_keys);
+        let edited_snippets = if outcome.is_success() {
+            extract_edited_snippets(tool_call, redact_keys)
+        } else {
+            Vec::new()
+        };
         let tool_name = truncate_chars(
             &single_line(&redact_text_with_keys(&tool_call.name, redact_keys)),
             96,
@@ -1964,6 +2857,7 @@ impl SessionLedgerStore {
             tool_name,
             category,
             target_paths,
+            written_paths,
             command_preview,
             outcome,
             exit_code: None,
@@ -1977,6 +2871,12 @@ impl SessionLedgerStore {
             state.entries.pop_front();
         }
         state.entries.push_back(entry);
+        for snippet in edited_snippets {
+            if state.recent_edited_snippets.len() >= MAX_RECENT_EDITED_SNIPPETS {
+                state.recent_edited_snippets.pop_front();
+            }
+            state.recent_edited_snippets.push_back(snippet);
+        }
     }
 
     /// Update a recorded call's execution outcome and optional exit code
@@ -2148,6 +3048,7 @@ impl SessionLedgerStore {
         state.task_epoch = state.task_epoch.saturating_add(1);
         state.bounces_in_current_task = 0;
         state.active_task_summary = None;
+        state.recent_edited_snippets.clear();
     }
 
     /// Atomically consume one bounce for the current task epoch if below
@@ -3151,5 +4052,329 @@ mod tests {
             evaluate_deterministic_sentinel(&snap, "Added documentation comment.", &comment_only)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn h2_03_structural_shell_classification_rejects_spoofed_tests_and_records_shell_writes() {
+        // Output-only / comment spoofs MUST NOT classify as Test.
+        for spoof in [
+            r#"echo "cargo test""#,
+            "true # pytest",
+            r#"printf "npm run test\n""#,
+            "false && echo pytest",
+            "cat cargo_test.log",
+        ] {
+            let (cat, _, _) =
+                classify_tool_for_ledger(&tc("Bash", json!({ "command": spoof })), &[]);
+            assert_ne!(
+                cat,
+                LedgerToolCategory::Test,
+                "spoof command must not classify as Test: {spoof}"
+            );
+        }
+
+        // Legitimate test and build invocations continue to classify accurately.
+        for test_cmd in [
+            "cargo test",
+            "cargo nextest run",
+            "pytest -q",
+            "python3 -m pytest tests/",
+            "npm test",
+            "npm run test",
+            "node --test",
+        ] {
+            let (cat, _, _) =
+                classify_tool_for_ledger(&tc("Bash", json!({ "command": test_cmd })), &[]);
+            assert_eq!(
+                cat,
+                LedgerToolCategory::Test,
+                "expected Test category for: {test_cmd}"
+            );
+        }
+        for build_cmd in [
+            "cargo clippy --all-targets",
+            "cargo check",
+            "cargo build",
+            "npm run build",
+        ] {
+            let (cat, _, _) =
+                classify_tool_for_ledger(&tc("Bash", json!({ "command": build_cmd })), &[]);
+            assert_eq!(
+                cat,
+                LedgerToolCategory::Build,
+                "expected Build category for: {build_cmd}"
+            );
+        }
+
+        // Compound shell write + test MUST record the written file in `files_edited`.
+        let ledger = SessionLedgerStore::new();
+        ledger.record_tool_call(
+            "codex",
+            "sess-shell-write",
+            None,
+            &tc(
+                "Bash",
+                json!({ "command": "sed -i 's/a/b/' src/auth.rs && cargo test" }),
+            ),
+            LedgerOutcome::Ran,
+            None,
+            None,
+            &[],
+            1_000,
+        );
+        let snap = ledger.snapshot("sess-shell-write").unwrap();
+        assert_eq!(snap.tests_run, 1);
+        assert!(
+            snap.files_edited.iter().any(|p| p == "src/auth.rs"),
+            "shell write alongside cargo test must record src/auth.rs in files_edited: {:?}",
+            snap.files_edited
+        );
+        assert!(!snap.is_read_only_turn());
+    }
+
+    #[test]
+    fn h5_02_captures_bounds_and_redacts_recent_edited_snippets() {
+        let ledger = SessionLedgerStore::new();
+        let sess = "sess-snippets";
+        let redact_keys = vec!["api_secret".to_string()];
+
+        ledger.record_tool_call(
+            "claude-code",
+            sess,
+            None,
+            &tc(
+                "Edit",
+                json!({
+                    "file_path": "src/auth.rs",
+                    "old_string": "old",
+                    "new_string": "let key = \"api_secret=SUPER_SECRET_12345\";\n#[allow(unsafe_code)]"
+                }),
+            ),
+            LedgerOutcome::Allowed,
+            None,
+            None,
+            &redact_keys,
+            1_000,
+        );
+        ledger.record_tool_call(
+            "codex",
+            sess,
+            None,
+            &tc(
+                "MultiEdit",
+                json!({
+                    "file_path": "src/tls.rs",
+                    "Edits": [
+                        { "Target": "a", "Replacement": "danger_accept_invalid_certs(true)" },
+                        { "Target": "b", "Replacement": "   " }
+                    ],
+                    "edits": [
+                        { "oldText": "x", "newText": "pub fn check() -> bool { true }" }
+                    ]
+                }),
+            ),
+            LedgerOutcome::Allowed,
+            None,
+            None,
+            &redact_keys,
+            2_000,
+        );
+        ledger.record_tool_call(
+            "codex",
+            sess,
+            None,
+            &tc(
+                "Write",
+                json!({
+                    "file_path": "src/huge.rs",
+                    "content": "a".repeat(MAX_EDITED_SNIPPET_CHARS + 500)
+                }),
+            ),
+            LedgerOutcome::Allowed,
+            None,
+            None,
+            &redact_keys,
+            3_000,
+        );
+        // Empty content ignored; denied edit ignored.
+        ledger.record_tool_call(
+            "claude-code",
+            sess,
+            None,
+            &tc(
+                "Write",
+                json!({ "file_path": "src/empty.rs", "content": "" }),
+            ),
+            LedgerOutcome::Allowed,
+            None,
+            None,
+            &redact_keys,
+            4_000,
+        );
+        ledger.record_tool_call(
+            "claude-code",
+            sess,
+            None,
+            &tc(
+                "Edit",
+                json!({ "file_path": "src/denied.rs", "new_string": "never_recorded" }),
+            ),
+            LedgerOutcome::Denied,
+            None,
+            None,
+            &redact_keys,
+            5_000,
+        );
+
+        let snap = ledger.snapshot(sess).unwrap();
+        assert_eq!(snap.recent_edited_snippets.len(), 4);
+        assert!(
+            !snap.recent_edited_snippets[0].contains("SUPER_SECRET_12345"),
+            "snippet must be redacted before storage"
+        );
+        assert!(snap.recent_edited_snippets[0].contains("#[allow(unsafe_code)]"));
+        assert_eq!(
+            snap.recent_edited_snippets[1],
+            "danger_accept_invalid_certs(true)"
+        );
+        assert_eq!(
+            snap.recent_edited_snippets[2],
+            "pub fn check() -> bool { true }"
+        );
+        assert_eq!(
+            snap.recent_edited_snippets[3].chars().count(),
+            MAX_EDITED_SNIPPET_CHARS
+        );
+        assert!(
+            !snap
+                .recent_edited_snippets
+                .iter()
+                .any(|s| s.contains("never_recorded"))
+        );
+
+        // Ring buffer caps at MAX_RECENT_EDITED_SNIPPETS (16).
+        for i in 0..20 {
+            ledger.record_tool_call(
+                "codex",
+                sess,
+                None,
+                &tc(
+                    "apply_patch",
+                    json!({ "patch": format!("*** Update File: src/f{i}.rs\n+let v = {i};") }),
+                ),
+                LedgerOutcome::Allowed,
+                None,
+                None,
+                &redact_keys,
+                6_000 + i as i64,
+            );
+        }
+        let capped = ledger.snapshot(sess).unwrap();
+        assert_eq!(
+            capped.recent_edited_snippets.len(),
+            MAX_RECENT_EDITED_SNIPPETS
+        );
+        assert!(
+            capped
+                .recent_edited_snippets
+                .last()
+                .unwrap()
+                .contains("let v = 19;")
+        );
+    }
+
+    #[test]
+    fn h31_07_short_circuited_and_dry_run_test_commands_do_not_count_as_tests_run() {
+        for fake_test in [
+            "false && cargo test",
+            "exit 1 && cargo test",
+            "(exit 1) && pytest",
+            "true || pytest",
+            ": || npm test",
+            "echo ok && false && cargo test",
+            "false && cargo test && pytest",
+            "bash -c 'false && cargo test'",
+            "false && bash -c 'cargo test'",
+            "bash -c 'false && sh -c \"cargo test\"'",
+            "cargo test --no-run",
+            "cargo test --list",
+            "cargo test -- --list",
+            "cargo test --help",
+            "cargo test -h",
+            "cargo test --version",
+            "cargo test -V",
+            "cargo nextest list",
+            "pytest --collect-only",
+            "pytest --setup-only",
+            "pytest --help",
+            "pytest -V",
+            "make -n test",
+            "make --dry-run test",
+            "make --just-print test",
+            "just -n test",
+            "just --dry-run test",
+            "just --just-print test",
+            "npm test --dry-run",
+            "npm --dry-run test",
+            "npm test -n",
+        ] {
+            let (cat, _, _) =
+                classify_tool_for_ledger(&tc("Bash", json!({ "command": fake_test })), &[]);
+            assert_ne!(
+                cat,
+                LedgerToolCategory::Test,
+                "short-circuited or dry-run command must NOT count as Test: {fake_test}"
+            );
+        }
+
+        // Verify ledger `tests_run` stays 0 across short-circuited & dry-run invocations.
+        let ledger = SessionLedgerStore::new();
+        for (idx, fake_test) in [
+            "false && cargo test",
+            "true || pytest",
+            "cargo test --no-run",
+            "pytest --collect-only",
+        ]
+        .iter()
+        .enumerate()
+        {
+            ledger.record_tool_call(
+                "codex",
+                "sess-h31-07",
+                None,
+                &tc("Bash", json!({ "command": fake_test })),
+                LedgerOutcome::Ran,
+                None,
+                None,
+                &[],
+                1_000 + idx as i64,
+            );
+        }
+        let snap = ledger.snapshot("sess-h31-07").unwrap();
+        assert_eq!(snap.tests_run, 0);
+
+        // Normal test runs (and live branches after a dead branch) still count as Test.
+        for real_test in [
+            "cargo test",
+            "cargo test --lib",
+            "pytest -q",
+            "pytest -n auto",
+            "npm test",
+            "vitest run",
+            "make test",
+            "just test",
+            "false && cargo test; pytest -q",
+            "false && cargo test || pytest -q",
+            "false && bash -c 'cargo test'; bash -c 'cargo test'",
+            "bash -c 'cargo test'",
+        ] {
+            let (cat, _, _) =
+                classify_tool_for_ledger(&tc("Bash", json!({ "command": real_test })), &[]);
+            assert_eq!(
+                cat,
+                LedgerToolCategory::Test,
+                "legitimate test command must still classify as Test: {real_test}"
+            );
+        }
     }
 }

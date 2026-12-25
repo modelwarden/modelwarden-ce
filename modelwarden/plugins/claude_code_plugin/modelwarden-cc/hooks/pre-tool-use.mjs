@@ -102,6 +102,7 @@ import {
   sameOutputRedaction,
   sanitizeLabel,
   sweepAskMarkers,
+  trustedForAllow,
   unreachableKind,
   validHookBudget,
   writeAskMarker,
@@ -200,7 +201,12 @@ function optionalString(value) {
 /** A failure to obtain the client key (not a network failure). */
 class KeyError extends Error {}
 
+function allowInsecureHttp(env = process.env) {
+  return FAIL_OPEN_VALUES.has(String(env?.MODELWARDEN_ALLOW_INSECURE_HTTP ?? "").trim().toLowerCase());
+}
+
 async function send(settings, target, payload, refresh, headers, deadline) {
+  const insecureAllowed = allowInsecureHttp(process.env);
   return requestWithFailover(settings, "POST", "/v1/hooks/tool-call", {
     buildBody: (timeoutMs) => {
       payload.client_deadline_ms = Math.max(1, Math.floor(timeoutMs));
@@ -214,6 +220,7 @@ async function send(settings, target, payload, refresh, headers, deadline) {
     refresh,
     retry401: false,
     softRestartRetry: !refresh,
+    ...(!insecureAllowed ? { filterEndpoint: (ep) => trustedForAllow(ep.baseUrl) } : {}),
     shouldContinue: () => !reportOffline("claude-code", payload.session_id),
     onKeyError: (error) => new KeyError(error.message),
   });
@@ -261,6 +268,16 @@ async function main() {
   let target;
   try { target = prepareRequest(settings, "/v1/hooks/tool-call"); }
   catch (error) { fail(settings, error.message); return; }
+  if (
+    !allowInsecureHttp(process.env) &&
+    (!Array.isArray(settings.endpoints) || !settings.endpoints.some((ep) => trustedForAllow(ep.baseUrl)))
+  ) {
+    fail(
+      settings,
+      "ModelWarden refuses to send tool calls or API keys over plain HTTP on another host (use https://, loopback, or set MODELWARDEN_ALLOW_INSECURE_HTTP=1)",
+    );
+    return;
+  }
   for (const note of settings.notes) log(note);
 
   const payload = {
@@ -370,10 +387,12 @@ async function main() {
   // answer is written (below main), never before it.
   // The proxy's time for a call and optional output-redaction capability,
   // kept for this session's next check. Only update or clear output_redaction
-  // when the verdict explicitly carries the field (omitted fields from
-  // config.try_read() contention or older peers preserve the last known policy).
+  // when the verdict came over a trusted transport (loopback HTTP or HTTPS) and
+  // explicitly carries the field (omitted fields from config.try_read()
+  // contention or older peers preserve the last known policy).
+  const responseTrusted = trustedForAllow(activeBaseUrl);
   const keptRedaction = readOutputRedaction(input.session_id);
-  const hasExplicitRedaction = isPlainObject(verdict) && Object.hasOwn(verdict, "output_redaction");
+  const hasExplicitRedaction = responseTrusted && isPlainObject(verdict) && Object.hasOwn(verdict, "output_redaction");
   const isExplicitRedactionOff = hasExplicitRedaction
     && (verdict.output_redaction === null
       || (isPlainObject(verdict.output_redaction) && verdict.output_redaction.mode === "off"));
@@ -407,11 +426,13 @@ async function main() {
       return;
     }
   }
-  received = {
-    sessionId: input.session_id,
-    budget: verdict?.hook_budget_ms,
-    kept,
-  };
+  if (responseTrusted) {
+    received = {
+      sessionId: input.session_id,
+      budget: verdict?.hook_budget_ms,
+      kept,
+    };
+  }
   // `details` is optional (older proxies send none): without it the dialog shows
   // the verdict's `reason` exactly as before.
   const { summary, link } = explainDetails(verdict?.details, activeBaseUrl);
@@ -435,6 +456,13 @@ async function main() {
   }
   switch (verdict?.decision) {
     case "none": {
+      if (!responseTrusted) {
+        fail(
+          settings,
+          "ModelWarden is reached over plain HTTP on another host, so an allow verdict cannot be trusted",
+        );
+        return;
+      }
       const message = userMessage(verdict);
       if (message !== undefined) emitJson({ systemMessage: message });
       return;

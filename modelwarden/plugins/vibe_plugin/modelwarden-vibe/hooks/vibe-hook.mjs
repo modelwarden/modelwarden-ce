@@ -944,14 +944,60 @@ function sameDirectoryPath(a, b, platform) {
   }
 }
 
-/** R8-1: refuse ambient MODELWARDEN_DISCOVERY_FILE outside canonical discovery dir. */
+/** R8-1 / H7-01: refuse untrusted MODELWARDEN_DISCOVERY_FILE directories on POSIX. */
 export function sessionModeDir(env, platform = process.platform) {
   const canonical = canonicalDiscoveryDir(env, platform);
   const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
   if (!explicit) return canonical;
   const pathImpl = platform === "win32" ? path.win32 : path.posix;
   if (!pathImpl.isAbsolute(explicit) || explicit.split(/[\\/]+/).includes("..")) return "";
-  return pathImpl.dirname(explicit);
+  const explicitDir = pathImpl.dirname(explicit);
+  if (platform !== "win32") {
+    let cur = pathImpl.resolve(explicitDir);
+    let existing = "";
+    while (true) {
+      let st;
+      try {
+        st = lstatSync(cur);
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          const parent = pathImpl.dirname(cur);
+          if (parent === cur) return "";
+          cur = parent;
+          continue;
+        }
+        return "";
+      }
+      if (
+        st.isSymbolicLink()
+        || !st.isDirectory()
+        || (typeof process.getuid === "function" && st.uid !== process.getuid())
+        || (st.mode & 0o022) !== 0
+      ) {
+        return "";
+      }
+      existing = cur;
+      break;
+    }
+    let anc = pathImpl.dirname(existing);
+    while (anc && anc !== pathImpl.dirname(anc)) {
+      let st;
+      try {
+        st = lstatSync(anc);
+      } catch {
+        return "";
+      }
+      if (
+        (st.isSymbolicLink() && st.uid !== 0)
+        || (!st.isSymbolicLink() && !st.isDirectory())
+        || ((st.mode & 0o002) !== 0 && (st.mode & 0o1000) === 0)
+      ) {
+        return "";
+      }
+      anc = pathImpl.dirname(anc);
+    }
+  }
+  return explicitDir;
 }
 
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
@@ -2715,6 +2761,7 @@ async function postTool(env) {
         sessionId: attribution.sessionId,
         timeoutMs: OUTCOME_HTTP_TIMEOUT_MS,
         headers: correlationHeaders(env),
+        filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
         env,
       });
       return;
@@ -2730,6 +2777,7 @@ async function postTool(env) {
         sessionId: attribution.sessionId,
         timeoutMs: OUTCOME_HTTP_TIMEOUT_MS,
         headers: correlationHeaders(env),
+        filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
         env,
       });
       return;
@@ -2750,9 +2798,8 @@ async function postTool(env) {
         timeoutMs: OUTPUT_REDACTION_TIMEOUT_MS,
         maxResponseBytes: MAX_OUTCOME_RESPONSE_BYTES,
         headers: correlationHeaders(env),
-        ...(boundOrigin
-          ? { filterEndpoint: (ep) => canonicalRedactionOrigin(ep.baseUrl) === boundOrigin }
-          : {}),
+        filterEndpoint: (ep) => trustedForAllow(ep.baseUrl)
+          && (!boundOrigin || canonicalRedactionOrigin(ep.baseUrl) === boundOrigin),
         env,
       });
     } catch (error) {
@@ -2760,6 +2807,10 @@ async function postTool(env) {
         const reason = postToolRedactionFailureReason(error);
         emitAndExit(`ModelWarden post-tool output redaction failed closed (tool already executed): ${reason}.`);
       }
+      return;
+    }
+    if (!trustedForAllow(res?.endpoint?.baseUrl ?? settings.baseUrl)) {
+      if (failClosed) emitAndExit("ModelWarden output redaction failed closed: endpoint refused by transport trust policy.");
       return;
     }
     const response = res?.response;
@@ -2924,13 +2975,18 @@ async function postAgent(env) {
     if (terminalKey) body.terminal_key = terminalKey;
 
     const settings = resolveSettings(env);
-    const { response } = await requestWithFailover(settings, "POST", "/v1/hooks/stop", {
+    const { response, endpoint } = await requestWithFailover(settings, "POST", "/v1/hooks/stop", {
       body,
       sessionId: attribution.sessionId,
       timeoutMs,
       headers,
+      filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
       env,
     });
+    if (!trustedForAllow(endpoint?.baseUrl ?? settings.baseUrl)) {
+      stopFail("endpoint refused by transport trust policy");
+      return;
+    }
     if (response.status !== 200) {
       stopFail(`proxy returned HTTP ${response.status}`);
       return;

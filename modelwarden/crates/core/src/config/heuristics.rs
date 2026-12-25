@@ -101,7 +101,7 @@ pub struct HeuristicsConfig {
     #[serde(default, skip_serializing_if = "AstBreakdownConfig::is_default")]
     pub ast_breakdown: AstBreakdownConfig,
     /// Enable path-scoped JIT ADR briefings on reads and one-time cold-edit
-    /// pauses on writes when workspace ADR/rule files exist (`#16b chochin`).
+    /// pauses on writes when workspace ADR/rule files exist (JIT ADR governance).
     /// Default `true`.
     #[serde(default = "default_adr_governance", skip_serializing_if = "is_true")]
     pub adr_governance: bool,

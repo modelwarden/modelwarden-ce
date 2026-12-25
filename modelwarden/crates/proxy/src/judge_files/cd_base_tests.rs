@@ -545,11 +545,24 @@ async fn an_assumed_cd_goes_through_w02s_checks() {
     let (seen, _) = read_as(&tree, true, relative, JudgeUnavailableKind::File, "x.txt").await;
     assert!(shown(&seen, OTHER_X), "{seen:?}");
 
-    std::fs::hard_link(tree.other.join("x.txt"), tree.cwd.join("x.txt")).unwrap();
+    std::os::unix::fs::symlink(tree.other.join("x.txt"), tree.cwd.join("x.txt")).unwrap();
     let (same, causes) = read_as(&tree, true, &command, JudgeUnavailableKind::File, "x.txt").await;
     assert!(shown(&same, OTHER_X), "{same:?} {causes:?}");
     // One file under both names: nothing to warn about.
     assert!(!shown(&same, "[after the command's cd"), "{same:?}");
+    std::fs::remove_file(tree.cwd.join("x.txt")).unwrap();
+
+    // H94-01: a hardlink raises nlink > 1 and is refused closed rather than opened.
+    std::fs::hard_link(tree.other.join("x.txt"), tree.cwd.join("x.txt")).unwrap();
+    let (hardlinked, _) = read_as(&tree, true, &command, JudgeUnavailableKind::File, "x.txt").await;
+    assert!(!leaks(&hardlinked), "{hardlinked:?}");
+    assert!(
+        hardlinked
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.contains("multiple hard links refused")),
+        "H94-01 must refuse hardlinked workspace reads: {hardlinked:?}"
+    );
     std::fs::remove_file(tree.cwd.join("x.txt")).unwrap();
 
     tree.cwd_x();

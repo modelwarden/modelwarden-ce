@@ -1458,6 +1458,8 @@ fn mask_judged_text_at(
     dlp: &DlpEngine,
     depth: usize,
 ) -> String {
+    // `mask_private_key_blocks` normalizes via `CleanScanView` and maps spans
+    // back to original byte offsets before structural PEM masking.
     let text = mask_private_key_blocks(text, PemMaskStyle::TypedJudge);
     let text = mask_canonical_tokens_and_hashes(&text);
     let text = mask_authorization(&text);
@@ -2557,5 +2559,31 @@ mod tests {
         assert!(!text.contains("mw-fake"), "{text}");
         let json = mask_judged_arguments(&json!({"internal_codename": "mw-fake-c"}), &keys, &dlp());
         assert_eq!(json["internal_codename"], MASK);
+    }
+
+    #[test]
+    fn h21_03_obfuscated_tokens_and_pem_headers_are_masked_in_judge_text() {
+        for sample in [
+            "echo sk\u{3164}-proj-ABCDEFGHIJKLMNOPQRST",
+            "echo sk\u{2800}-proj-ABCDEFGHIJKLMNOPQRST",
+            "echo sk-\u{009B}0Kproj-ABCDEFGHIJKLMNOPQRST",
+            "echo \u{0455}k-proj-ABCDEFGHIJKLMNOPQRST",
+            "echo pdl_ntfset_0123456789abcdefghijkl",
+            "echo sk-\x1b[0Kproj-\x08ABCDEFGHIJKLMNOPQRST",
+        ] {
+            let masked = mask(sample);
+            assert_eq!(masked, "echo <redacted>", "failed to mask {sample:?}");
+        }
+
+        let dash = "-----";
+        let obf_pem = format!(
+            "cat <<EOF\n{dash}BEGIN \u{3164}PRIVATE\u{200B} KEY\x1b[0K{dash}\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\nAT8wggE7AgEAAkEAq7BFUpkGp3XQ\n{dash}END PRIVATE KEY{dash}\nEOF"
+        );
+        let masked_pem = mask(&obf_pem);
+        assert!(
+            masked_pem.contains("<redacted:pem-block lines=2>"),
+            "obfuscated PEM not masked in Judge view: {masked_pem}"
+        );
+        assert!(!masked_pem.contains("MIIBVQIBADANBgkqhkiG9w0BAQEFAASC"));
     }
 }

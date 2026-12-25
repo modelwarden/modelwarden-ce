@@ -205,7 +205,10 @@ fn is_mw_proxy_binary_word(word: &str) -> bool {
         .filter(|ch| *ch != '\\')
         .flat_map(char::to_lowercase)
         .collect();
-    matches!(cleaned.as_str(), "mw-proxy" | "mw-proxy.exe")
+    matches!(
+        cleaned.as_str(),
+        "mw-proxy" | "mw-proxy.exe" | "modelwarden" | "modelwarden.exe"
+    )
 }
 
 fn is_cli_flag_with_value(word: &str) -> bool {
@@ -219,8 +222,7 @@ fn is_cli_flag_with_value(word: &str) -> bool {
 fn is_non_approval_mw_proxy_subcommand(word: &str) -> bool {
     matches!(
         word,
-        "mcp"
-            | "doctor"
+        "doctor"
             | "auth"
             | "background"
             | "models-dev"
@@ -231,6 +233,14 @@ fn is_non_approval_mw_proxy_subcommand(word: &str) -> bool {
             | "installer-restart"
             | "package-path-check"
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalCliState {
+    Root,
+    Approvals,
+    Mcp,
+    McpPins,
 }
 
 fn approval_cli_occurrences(text: &str) -> usize {
@@ -250,7 +260,7 @@ fn approval_cli_occurrences(text: &str) -> usize {
         let mut steps = 0usize;
         let mut in_known_flag_value = false;
         let mut after_unknown_flag = false;
-        let mut in_approvals_subcommand = false;
+        let mut state = ApprovalCliState::Root;
         while cursor < tokens.len() && steps < 128 {
             steps += 1;
             let CliGuardToken::Word(next) = &tokens[cursor] else {
@@ -279,21 +289,65 @@ fn approval_cli_occurrences(text: &str) -> usize {
                 cursor += 1;
                 continue;
             }
-            if matches!(normalized.as_str(), "approve" | "deny") {
-                count += 1;
-                break;
-            }
-            if !in_approvals_subcommand && normalized == "approvals" {
-                // `mw-proxy approvals` / `mw-proxy approvals list` is read-only;
-                // only `mw-proxy approvals [flags...] approve|deny` is blocked.
-                in_approvals_subcommand = true;
-                in_known_flag_value = false;
-                after_unknown_flag = false;
-                cursor += 1;
-                continue;
-            }
-            if is_non_approval_mw_proxy_subcommand(&normalized) {
-                break;
+            match state {
+                ApprovalCliState::Root => {
+                    if matches!(normalized.as_str(), "approve" | "deny") {
+                        count += 1;
+                        break;
+                    }
+                    if normalized == "approvals" {
+                        // `mw-proxy approvals` / `mw-proxy approvals list` is read-only;
+                        // only `mw-proxy approvals [flags...] approve|deny` is blocked.
+                        state = ApprovalCliState::Approvals;
+                        in_known_flag_value = false;
+                        after_unknown_flag = false;
+                        cursor += 1;
+                        continue;
+                    }
+                    if normalized == "mcp" {
+                        // `mw-proxy mcp --server foo` and `mw-proxy mcp pins list` are
+                        // read-only/gateway invocations; only `mcp [flags...] pins
+                        // [flags...] approve|reset` mutates owner pin state (H41-30).
+                        state = ApprovalCliState::Mcp;
+                        in_known_flag_value = false;
+                        after_unknown_flag = false;
+                        cursor += 1;
+                        continue;
+                    }
+                    if is_non_approval_mw_proxy_subcommand(&normalized) {
+                        break;
+                    }
+                }
+                ApprovalCliState::Approvals => {
+                    if matches!(normalized.as_str(), "approve" | "deny") {
+                        count += 1;
+                        break;
+                    }
+                    if is_non_approval_mw_proxy_subcommand(&normalized) {
+                        break;
+                    }
+                }
+                ApprovalCliState::Mcp => {
+                    if normalized == "pins" {
+                        state = ApprovalCliState::McpPins;
+                        in_known_flag_value = false;
+                        after_unknown_flag = false;
+                        cursor += 1;
+                        continue;
+                    }
+                    if is_non_approval_mw_proxy_subcommand(&normalized) {
+                        break;
+                    }
+                }
+                ApprovalCliState::McpPins => {
+                    if matches!(normalized.as_str(), "approve" | "reset") {
+                        count += 1;
+                        break;
+                    }
+                    if is_non_approval_mw_proxy_subcommand(&normalized) {
+                        break;
+                    }
+                }
             }
             if in_known_flag_value {
                 // Quoted path/reason values containing spaces (e.g.
@@ -1040,4 +1094,72 @@ fn wrapper_folder_matches(
     }
     !analysed_child
         && unknown_option.is_some_and(|start| args[start..].iter().any(|word| names_state(word)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn bash(command: &str) -> ToolCall {
+        ToolCall {
+            provider: "anthropic".into(),
+            call_id: "owner-mode-state-unit".into(),
+            name: "Bash".into(),
+            arguments: json!({ "command": command }),
+            index: None,
+        }
+    }
+
+    #[test]
+    fn h41_30_blocks_mcp_pins_approve_and_reset_while_allowing_mcp_gateway_and_list() {
+        let facts = FactsCache::default();
+        for blocked in [
+            "mw-proxy mcp pins approve --all",
+            "mw-proxy mcp pins approve github create_issue",
+            "mw-proxy mcp pins reset --all",
+            "mw-proxy mcp pins reset github",
+            "modelwarden mcp pins approve --all",
+            "modelwarden.exe mcp pins reset --all",
+            "mw-proxy --config /tmp/mw.json mcp pins approve --all",
+            "mw-proxy -c /tmp/mw.json mcp --json pins --json approve --all",
+            "mw-proxy mcp --config \"/tmp/my config.json\" pins -c /tmp/other.json reset srv",
+            "mw-proxy mcp --server github pins approve create_issue",
+            "modelwarden --config \"\" mcp pins reset srv",
+            "sh -c 'modelwarden mcp pins approve --all'",
+        ] {
+            assert!(
+                approval_cli_occurrences(blocked) >= 1,
+                "expected approval_cli_occurrences >= 1 for: {blocked}"
+            );
+            assert_eq!(
+                owner_only_command(&bash(blocked), &facts),
+                OwnerOnlyCommand::Runs,
+                "expected OwnerOnlyCommand::Runs for: {blocked}"
+            );
+        }
+
+        for allowed in [
+            "mw-proxy mcp --server foo",
+            "modelwarden mcp --server foo",
+            "mw-proxy mcp pins list",
+            "mw-proxy mcp pins --json list",
+            "modelwarden mcp pins list --json",
+            "mw-proxy --config /tmp/approve mcp -- echo ok",
+            "mw-proxy --config=/tmp/a=b.json mcp -- echo approve",
+            "mw-proxy mcp -- echo pins approve",
+            "mw-proxy approvals list --json",
+        ] {
+            assert_eq!(
+                approval_cli_occurrences(allowed),
+                0,
+                "expected approval_cli_occurrences == 0 for: {allowed}"
+            );
+            assert_eq!(
+                owner_only_command(&bash(allowed), &facts),
+                OwnerOnlyCommand::Absent,
+                "expected OwnerOnlyCommand::Absent for: {allowed}"
+            );
+        }
+    }
 }

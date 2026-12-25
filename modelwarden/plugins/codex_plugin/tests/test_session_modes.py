@@ -479,6 +479,75 @@ class JudgeInstructionsTests(unittest.TestCase):
         self.assertEqual(proxy.requests[-1]["path"], "/v1/hooks/session-mode")
         self.assertEqual(proxy.requests[-1]["body"]["mode"], "on")
 
+    @unittest.skipIf(os.name != "posix", "POSIX lstat/mode checks")
+    def test_h38_01_session_mode_dir_rejects_symlink_and_writable_discovery_paths(self):
+        with tempfile.TemporaryDirectory(prefix="mw-h38-01-") as td:
+            root = Path(td)
+            os.chmod(root, 0o700)
+
+            # 1. Owner-private 0700 directory succeeds.
+            priv_dir = root / "priv"
+            priv_dir.mkdir(mode=0o700)
+            os.chmod(priv_dir, 0o700)
+            priv_client = priv_dir / "client.json"
+            write_private(priv_client, "{}")
+            self.assertEqual(
+                hook.session_mode_dir({"MODELWARDEN_DISCOVERY_FILE": str(priv_client)}),
+                priv_dir,
+            )
+            self.assertEqual(
+                hook.discovery_file_path({"MODELWARDEN_DISCOVERY_FILE": str(priv_client)}),
+                priv_client,
+            )
+
+            # 2. Group/world-writable parent directory is rejected.
+            world_dir = root / "world"
+            world_dir.mkdir(mode=0o777)
+            os.chmod(world_dir, 0o777)
+            world_client = world_dir / "client.json"
+            write_private(world_client, "{}")
+            self.assertIsNone(
+                hook.session_mode_dir({"MODELWARDEN_DISCOVERY_FILE": str(world_client)})
+            )
+            self.assertIsNone(
+                hook.discovery_file_path({"MODELWARDEN_DISCOVERY_FILE": str(world_client)})
+            )
+
+            # 3. Group-writable parent directory (0770) is rejected.
+            group_dir = root / "group"
+            group_dir.mkdir(mode=0o770)
+            os.chmod(group_dir, 0o770)
+            self.assertIsNone(
+                hook.session_mode_dir({"MODELWARDEN_DISCOVERY_FILE": str(group_dir / "client.json")})
+            )
+
+            # 4. Symlinked parent directory is rejected.
+            sym_dir = root / "sym-dir"
+            os.symlink(priv_dir, sym_dir)
+            self.assertIsNone(
+                hook.session_mode_dir({"MODELWARDEN_DISCOVERY_FILE": str(sym_dir / "client.json")})
+            )
+
+            # 5. Symlinked discovery file is rejected.
+            sym_file = priv_dir / "sym-client.json"
+            os.symlink(priv_client, sym_file)
+            self.assertIsNone(
+                hook.session_mode_dir({"MODELWARDEN_DISCOVERY_FILE": str(sym_file)})
+            )
+
+            # 6. Unsafe non-sticky world-writable ancestor is rejected even if leaf dir is 0700.
+            nested_priv = world_dir / "nested-priv"
+            nested_priv.mkdir(mode=0o700)
+            os.chmod(nested_priv, 0o700)
+            self.assertIsNone(
+                hook.session_mode_dir({"MODELWARDEN_DISCOVERY_FILE": str(nested_priv / "client.json")})
+            )
+
+            # 7. World-writable /tmp directly is rejected.
+            self.assertIsNone(
+                hook.session_mode_dir({"MODELWARDEN_DISCOVERY_FILE": "/tmp/mw-h38-01-client.json"})
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

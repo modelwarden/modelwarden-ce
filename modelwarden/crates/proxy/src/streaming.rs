@@ -1272,6 +1272,7 @@ impl StreamPipeline {
     ) -> Self {
         if let Some(safety) = self.safety.as_mut() {
             safety.set_wrapper_peer_context(wrapper_peer.peer_id, wrapper_peer.remote_ip);
+            safety.set_authenticated_principal(wrapper_peer.authenticated_principal);
         }
         self
     }

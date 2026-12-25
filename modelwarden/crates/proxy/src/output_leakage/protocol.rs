@@ -304,21 +304,11 @@ impl OutputLeakageScan {
             ProviderFormat::Bedrock => {
                 let index = value["contentBlockIndex"].as_u64().unwrap_or(0);
                 let mut detected = false;
-                detected |= self.text(
-                    tagged(0, CHANNEL_TEXT, index),
-                    &value["delta"]["text"],
-                    true,
-                );
-                detected |= self.text(
-                    tagged(0, CHANNEL_TOOL_ARGS, index),
-                    &value["delta"]["toolUse"]["input"],
-                    true,
-                );
-                detected |= self.text(
-                    tagged(0, CHANNEL_REASONING, index),
-                    &value["delta"]["reasoningContent"]["reasoningText"]["text"],
-                    true,
-                );
+                detected |= self.observe_bedrock_delta(index, &value["delta"]);
+                if let Some(cbd) = value.get("contentBlockDelta") {
+                    let cbd_index = cbd["contentBlockIndex"].as_u64().unwrap_or(index);
+                    detected |= self.observe_bedrock_delta(cbd_index, &cbd["delta"]);
+                }
                 detected |= self.content(&value["output"]["message"]["content"], 0, false);
                 detected
             }
@@ -332,6 +322,13 @@ impl OutputLeakageScan {
                 detected |= self.text(
                     tagged(0, CHANNEL_REASONING, 0),
                     &value["message"]["thinking"],
+                    streaming,
+                );
+                // Ollama `/api/generate` top-level streaming/buffered fields (H12-04).
+                detected |= self.text(tagged(0, CHANNEL_TEXT, 1), &value["response"], streaming);
+                detected |= self.text(
+                    tagged(0, CHANNEL_REASONING, 1),
+                    &value["thinking"],
                     streaming,
                 );
                 if let Some(tool_calls) = value["message"]["tool_calls"].as_array() {
@@ -374,13 +371,38 @@ impl OutputLeakageScan {
         detected
     }
 
+    fn observe_bedrock_delta(&mut self, index: u64, delta: &Value) -> bool {
+        let mut detected = false;
+        detected |= self.text(tagged(0, CHANNEL_TEXT, index), &delta["text"], true);
+        detected |= self.text(
+            tagged(0, CHANNEL_TOOL_ARGS, index),
+            &delta["toolUse"]["input"],
+            true,
+        );
+        detected |= self.text(
+            tagged(0, CHANNEL_REASONING, index),
+            &delta["reasoningContent"]["text"],
+            true,
+        );
+        detected |= self.text(
+            tagged(0, CHANNEL_REASONING, index),
+            &delta["reasoningContent"]["reasoningText"]["text"],
+            true,
+        );
+        detected
+    }
+
     fn responses(&mut self, value: &Value) -> bool {
         let output_index = value["output_index"].as_u64().unwrap_or(0);
         let content_index = value["content_index"].as_u64().unwrap_or(0);
+        let summary_index = value["summary_index"].as_u64().unwrap_or(content_index);
         let text_ch = tagged(output_index, CHANNEL_TEXT, content_index);
         let refusal_ch = tagged(output_index, CHANNEL_REFUSAL, content_index);
         let reasoning_ch = tagged(output_index, CHANNEL_REASONING, content_index);
+        let reasoning_summary_ch =
+            tagged(output_index, CHANNEL_REASONING, summary_index | (1 << 59));
         let tool_ch = tagged(output_index, CHANNEL_TOOL_ARGS, content_index);
+        let custom_tool_ch = tagged(output_index, CHANNEL_TOOL_ARGS, 1 << 59);
         match value["type"].as_str() {
             Some("response.output_text.delta") => self.text(text_ch, &value["delta"], true),
             Some("response.output_text.done") => self.text(text_ch, &value["text"], false),
@@ -392,11 +414,29 @@ impl OutputLeakageScan {
             Some("response.function_call_arguments.done") => {
                 self.text(tool_ch, &value["arguments"], false)
             }
-            Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
-                self.text(reasoning_ch, &value["delta"], true)
+            Some("response.custom_tool_call_input.delta") => {
+                self.text(custom_tool_ch, &value["delta"], true)
             }
-            Some("response.reasoning_summary_text.done" | "response.reasoning_text.done") => {
-                self.text(reasoning_ch, &value["text"], false)
+            Some("response.custom_tool_call_input.done") => {
+                if value["input"].is_string() {
+                    self.text(custom_tool_ch, &value["input"], false)
+                } else {
+                    self.observe_json_leaves(custom_tool_ch, &value["input"])
+                }
+            }
+            Some("response.reasoning_summary_text.delta") => {
+                self.text(reasoning_summary_ch, &value["delta"], true)
+            }
+            Some("response.reasoning_summary_text.done") => {
+                self.text(reasoning_summary_ch, &value["text"], false)
+            }
+            Some("response.reasoning_text.delta") => self.text(reasoning_ch, &value["delta"], true),
+            Some("response.reasoning_text.done") => self.text(reasoning_ch, &value["text"], false),
+            Some("response.reasoning_summary_part.added") => {
+                self.text(reasoning_summary_ch, &value["part"]["text"], true)
+            }
+            Some("response.reasoning_summary_part.done") => {
+                self.text(reasoning_summary_ch, &value["part"]["text"], false)
             }
             Some("response.content_part.added") => match value["part"]["type"].as_str() {
                 Some("output_text") => self.text(text_ch, &value["part"]["text"], true),
@@ -442,7 +482,7 @@ impl OutputLeakageScan {
                     delta,
                 );
                 detected |= self.observe_json_leaves(
-                    tagged(output_index, CHANNEL_TOOL_ARGS, 1),
+                    tagged(output_index, CHANNEL_TOOL_ARGS, 1 << 59),
                     &item["input"],
                 );
             }
@@ -525,6 +565,11 @@ impl OutputLeakageScan {
                     );
                     detected |= self.text(
                         tagged(choice, CHANNEL_REASONING, idx),
+                        &block["reasoningContent"]["text"],
+                        delta,
+                    );
+                    detected |= self.text(
+                        tagged(choice, CHANNEL_REASONING, idx),
                         &block["reasoningContent"]["reasoningText"]["text"],
                         delta,
                     );
@@ -567,5 +612,258 @@ impl OutputLeakageScan {
             }
         }
         detected
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use crate::output_leakage::OutputLeakageDetector;
+    use mw_core::config::output_leakage::OutputLeakageConfig;
+    use std::sync::Arc;
+
+    #[test]
+    fn h12_04_bedrock_content_block_delta_extracts_text_tool_use_and_reasoning() {
+        let detector = OutputLeakageDetector::new(&OutputLeakageConfig {
+            enabled: true,
+            ring_buffer_size: 10,
+            ..Default::default()
+        })
+        .unwrap();
+        let tok = detector.session_token("bedrock-cbd");
+        let (p1, p2) = tok.split_at(tok.len() / 2);
+
+        let mut s_text = detector.scan(Arc::from(tok.as_str()));
+        assert!(!s_text.observe_json(
+            &ProviderFormat::Bedrock,
+            &json!({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": p1}}}),
+            true
+        ));
+        assert!(s_text.observe_json(
+            &ProviderFormat::Bedrock,
+            &json!({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": p2}}}),
+            true
+        ));
+
+        // 2. Wrapped `contentBlockDelta.delta.toolUse.input` split across chunks.
+        let mut s_tool = detector.scan(Arc::from(tok.as_str()));
+        assert!(!s_tool.observe_json(
+            &ProviderFormat::Bedrock,
+            &json!({"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"toolUse": {"input": p1}}}}),
+            true
+        ));
+        assert!(s_tool.observe_json(
+            &ProviderFormat::Bedrock,
+            &json!({"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"toolUse": {"input": p2}}}}),
+            true
+        ));
+
+        // 3. Wrapped `contentBlockDelta.delta.reasoningContent.text` split across chunks.
+        let mut s_reason = detector.scan(Arc::from(tok.as_str()));
+        assert!(!s_reason.observe_json(
+            &ProviderFormat::Bedrock,
+            &json!({"contentBlockDelta": {"contentBlockIndex": 2, "delta": {"reasoningContent": {"text": p1}}}}),
+            true
+        ));
+        assert!(s_reason.observe_json(
+            &ProviderFormat::Bedrock,
+            &json!({"contentBlockDelta": {"contentBlockIndex": 2, "delta": {"reasoningContent": {"text": p2}}}}),
+            true
+        ));
+    }
+
+    #[test]
+    fn h12_04_ollama_generate_extracts_top_level_response_and_thinking() {
+        let detector = OutputLeakageDetector::new(&OutputLeakageConfig {
+            enabled: true,
+            ring_buffer_size: 10,
+            ..Default::default()
+        })
+        .unwrap();
+        let tok = detector.session_token("ollama-gen");
+        let (p1, p2) = tok.split_at(tok.len() / 2);
+
+        // Streaming `/api/generate` `response` split across chunks.
+        let mut s_resp = detector.scan(Arc::from(tok.as_str()));
+        assert!(!s_resp.observe_json(&ProviderFormat::Ollama, &json!({"response": p1}), true));
+        assert!(s_resp.observe_json(&ProviderFormat::Ollama, &json!({"response": p2}), true));
+
+        // Streaming `/api/generate` `thinking` split across chunks.
+        let mut s_think = detector.scan(Arc::from(tok.as_str()));
+        assert!(!s_think.observe_json(&ProviderFormat::Ollama, &json!({"thinking": p1}), true));
+        assert!(s_think.observe_json(&ProviderFormat::Ollama, &json!({"thinking": p2}), true));
+
+        // Buffered `/api/generate` snapshot.
+        let mut s_buf = detector.scan(Arc::from(tok.as_str()));
+        assert!(s_buf.observe_json(
+            &ProviderFormat::Ollama,
+            &json!({"response": format!("answer: {tok}"), "done": true}),
+            false
+        ));
+    }
+
+    #[test]
+    fn h12_04_responses_custom_tool_call_input_and_summary_index_channels() {
+        let detector = OutputLeakageDetector::new(&OutputLeakageConfig {
+            enabled: true,
+            ring_buffer_size: 10,
+            ..Default::default()
+        })
+        .unwrap();
+        let tok = detector.session_token("responses-custom");
+        let (p1, p2) = tok.split_at(tok.len() / 2);
+
+        // 1. `response.custom_tool_call_input.delta` split across chunks.
+        let mut s_delta = detector.scan(Arc::from(tok.as_str()));
+        assert!(!s_delta.observe_json(
+            &ProviderFormat::OpenAIResponses,
+            &json!({
+                "type": "response.custom_tool_call_input.delta",
+                "output_index": 0,
+                "delta": p1
+            }),
+            true
+        ));
+        assert!(s_delta.observe_json(
+            &ProviderFormat::OpenAIResponses,
+            &json!({
+                "type": "response.custom_tool_call_input.delta",
+                "output_index": 0,
+                "delta": p2
+            }),
+            true
+        ));
+
+        // 2. `response.custom_tool_call_input.done` with string `input`.
+        let mut s_done = detector.scan(Arc::from(tok.as_str()));
+        assert!(s_done.observe_json(
+            &ProviderFormat::OpenAIResponses,
+            &json!({
+                "type": "response.custom_tool_call_input.done",
+                "output_index": 0,
+                "input": format!("echo {tok}")
+            }),
+            true
+        ));
+
+        // 3. `response.reasoning_summary_text.delta` keyed on `summary_index`
+        //    so interleaved summaries do not clobber each other's tail buffer.
+        let mut s_sum = detector.scan(Arc::from(tok.as_str()));
+        assert!(!s_sum.observe_json(
+            &ProviderFormat::OpenAIResponses,
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": p1
+            }),
+            true
+        ));
+        assert!(!s_sum.observe_json(
+            &ProviderFormat::OpenAIResponses,
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "summary_index": 1,
+                "delta": "unrelated summary noise"
+            }),
+            true
+        ));
+        assert!(s_sum.observe_json(
+            &ProviderFormat::OpenAIResponses,
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": p2
+            }),
+            true
+        ));
+    }
+
+    #[test]
+    fn h56_09_custom_tool_channel_disjoint_from_tool_args_at_content_index_1() {
+        let tool_ch_idx1 = tagged(0, CHANNEL_TOOL_ARGS, 1);
+        let custom_tool_ch = tagged(0, CHANNEL_TOOL_ARGS, 1 << 59);
+        let reasoning_summary_ch = tagged(0, CHANNEL_REASONING, 1 << 59);
+        assert_ne!(custom_tool_ch, tool_ch_idx1);
+        assert_ne!(custom_tool_ch, reasoning_summary_ch);
+
+        let detector = OutputLeakageDetector::new(&OutputLeakageConfig {
+            enabled: true,
+            ring_buffer_size: 10,
+            ..Default::default()
+        })
+        .unwrap();
+        let tok = detector.session_token("responses-h56-09");
+        let (p1, p2) = tok.split_at(tok.len() / 2);
+
+        // Interleaving custom_tool_call_input.delta must not clobber
+        // function_call_arguments.delta at content_index == 1.
+        let mut s_fn = detector.scan(Arc::from(tok.as_str()));
+        assert!(!s_fn.observe_json(
+            &ProviderFormat::OpenAIResponses,
+            &json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "content_index": 1,
+                "delta": p1
+            }),
+            true
+        ));
+        assert!(!s_fn.observe_json(
+            &ProviderFormat::OpenAIResponses,
+            &json!({
+                "type": "response.custom_tool_call_input.delta",
+                "output_index": 0,
+                "content_index": 1,
+                "delta": "unrelated custom tool payload noise"
+            }),
+            true
+        ));
+        assert!(s_fn.observe_json(
+            &ProviderFormat::OpenAIResponses,
+            &json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "content_index": 1,
+                "delta": p2
+            }),
+            true
+        ));
+
+        // Conversely, interleaving function_call_arguments.delta at
+        // content_index == 1 must not clobber custom_tool_call_input.delta.
+        let mut s_custom = detector.scan(Arc::from(tok.as_str()));
+        assert!(!s_custom.observe_json(
+            &ProviderFormat::OpenAIResponses,
+            &json!({
+                "type": "response.custom_tool_call_input.delta",
+                "output_index": 0,
+                "content_index": 1,
+                "delta": p1
+            }),
+            true
+        ));
+        assert!(!s_custom.observe_json(
+            &ProviderFormat::OpenAIResponses,
+            &json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "content_index": 1,
+                "delta": "unrelated function args payload noise"
+            }),
+            true
+        ));
+        assert!(s_custom.observe_json(
+            &ProviderFormat::OpenAIResponses,
+            &json!({
+                "type": "response.custom_tool_call_input.delta",
+                "output_index": 0,
+                "content_index": 1,
+                "delta": p2
+            }),
+            true
+        ));
     }
 }

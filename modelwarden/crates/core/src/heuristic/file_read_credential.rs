@@ -464,15 +464,18 @@ fn contains_home_store_dir(
     folded_parts: &[String],
     fold: crate::credential_paths::DenyFold,
 ) -> bool {
-    HOME_STORE_DIRS.iter().any(|store| {
-        let wanted: Vec<String> = store
-            .split('/')
-            .map(|part| deny_fold_name_with(&part.to_ascii_lowercase(), fold))
-            .collect();
-        folded_parts
-            .windows(wanted.len())
-            .any(|window| window == wanted.as_slice())
-    })
+    HOME_STORE_DIRS
+        .iter()
+        .chain(std::iter::once(&".config/modelwarden"))
+        .any(|store| {
+            let wanted: Vec<String> = store
+                .split('/')
+                .map(|part| deny_fold_name_with(&part.to_ascii_lowercase(), fold))
+                .collect();
+            folded_parts
+                .windows(wanted.len())
+                .any(|window| window == wanted.as_slice())
+        })
 }
 
 #[cfg(test)]
@@ -778,5 +781,63 @@ mod tests {
             "file:///work/sub/%252e%252e/%252eenv"
         ));
         assert!(is_native_credential_read_path("/work/%25252eenv"));
+    }
+
+    #[test]
+    fn h29_01_native_read_flags_system_auth_proc_modelwarden_and_nested_stores() {
+        let engine = HeuristicEngine::new();
+        for path in [
+            "/etc/shadow",
+            "/etc/shadow-",
+            "/etc/gshadow",
+            "/etc/sudoers",
+            "/etc/sudoers.d/wheel",
+            "/etc/ssh/sshd_config",
+            "/etc/ssh/ssh_host_ed25519_key",
+            "/proc/self/environ",
+            "/proc/1/maps",
+            "/proc/42/mem",
+            "~/.config/modelwarden/config.json",
+            "~/.bash_history",
+            "~/.zsh_history",
+            "~/.my.cnf",
+            "~/.pg_service.conf",
+            "/var/www/.htpasswd",
+            "~/.config/rclone/rclone.conf",
+            "~/.config/google-chrome/Default/Login Data",
+            "~/.kube/prod/config",
+            "~/.kube/config.yaml",
+            "~/.config/gh/config.yml",
+            "/etc/ssl/private/server.key",
+        ] {
+            let verdict = engine.evaluate(&make_call(
+                "hook:claude_code",
+                "Read",
+                json!({"file_path": path}),
+            ));
+            assert_eq!(
+                verdict,
+                HeuristicVerdict::Flag("file_read_credential".into()),
+                "H29-01 expected Flag(file_read_credential) for Read {path}, got {verdict:?}"
+            );
+        }
+        for benign in [
+            "/etc/hosts",
+            "/etc/passwd",
+            "/etc/ssh/ssh_host_ed25519_key.pub",
+            "/proc/self/status",
+            "src/main.rs",
+            "notes/login data",
+        ] {
+            let verdict = engine.evaluate(&make_call(
+                "hook:claude_code",
+                "Read",
+                json!({"file_path": benign}),
+            ));
+            assert!(
+                !matches!(verdict, HeuristicVerdict::Flag(ref r) | HeuristicVerdict::Block(ref r) if r.contains("file_read_credential")),
+                "H29-01 unexpected file_read_credential for Read {benign}, got {verdict:?}"
+            );
+        }
     }
 }

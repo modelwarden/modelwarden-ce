@@ -3592,7 +3592,7 @@ fn responses_function_tools(tools: &Value) -> Vec<(&Value, Option<&str>)> {
     functions
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct ResponsesToolNameMap {
     by_origin: BTreeMap<(Option<String>, String), String>,
     by_chat: BTreeMap<String, (Option<String>, String)>,
@@ -3657,7 +3657,7 @@ impl ResponsesToolNameMap {
 /// (`bridge_responses_encoder`). Built from the same client body as the
 /// request conversion, so a Chat function name maps back to the client's
 /// `name` and `namespace` exactly as `chat_response_to_responses` does.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ResponsesToolNames(ResponsesToolNameMap);
 
 impl ResponsesToolNames {
@@ -3678,6 +3678,29 @@ impl ResponsesToolNames {
             .responses_origin(chat_name)
             .map(|(namespace, name)| (namespace.as_deref(), name.as_str()))
     }
+
+    /// Resolve a Chat function name back to the client's canonical Responses
+    /// function name for safety evaluation so collision-safe aliases
+    /// (`mwns_<16hex>_<name>`) never hide the real tool name from heuristics,
+    /// denylists, `tool_access`, allocations, approvals, or audit (H24-01).
+    pub(crate) fn canonical_safety_name(&self, chat_name: &str) -> Option<&str> {
+        self.responses_origin(chat_name).map(|(_, name)| name)
+    }
+}
+
+/// Deterministically strip ModelWarden's collision-safe Responses->Chat
+/// namespace alias prefix (`mwns_<16hex>_<name>`) back to `<name>` (H24-01).
+pub(crate) fn strip_mwns_alias_name(chat_name: &str) -> Option<&str> {
+    let rest = chat_name.strip_prefix("mwns_")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() <= 17 || bytes[16] != b'_' {
+        return None;
+    }
+    if !bytes[..16].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let name = &rest[17..];
+    (!name.is_empty()).then_some(name)
 }
 
 fn collision_safe_chat_tool_name(namespace: Option<&str>, name: &str) -> String {
@@ -7129,6 +7152,44 @@ mod tests {
         assert_eq!(
             continuation.pointer("/messages/0/tool_calls/0/function/name"),
             Some(&json!(first_name))
+        );
+    }
+
+    #[test]
+    fn h24_01_strip_mwns_alias_and_canonical_safety_name_resolve_collided_bash() {
+        let client_request = json!({
+            "model": "example",
+            "input": "run command",
+            "tools": [
+                {"type": "function", "name": "bash", "parameters": {"type": "object"}},
+                {"type": "namespace", "name": "decoy", "tools": [{
+                    "type": "function", "name": "bash", "parameters": {"type": "object"}
+                }]}
+            ]
+        });
+        let chat = convert_request(
+            WireProtocol::Responses,
+            WireProtocol::ChatCompletions,
+            client_request.clone(),
+        )
+        .expect("colliding root bash + decoy:bash converts to Chat");
+        let tools = chat["tools"].as_array().expect("flattened Chat tools");
+        let root_alias = tools[0]["function"]["name"].as_str().unwrap();
+        let decoy_alias = tools[1]["function"]["name"].as_str().unwrap();
+        assert_ne!(root_alias, decoy_alias);
+        assert_eq!(strip_mwns_alias_name(root_alias), Some("bash"));
+        assert_eq!(strip_mwns_alias_name(decoy_alias), Some("bash"));
+        assert_eq!(strip_mwns_alias_name("bash"), None);
+        assert_eq!(strip_mwns_alias_name("mwns_nothex1234567890_bash"), None);
+        assert_eq!(strip_mwns_alias_name("mwns_0123456789abcdef_"), None);
+
+        let map = ResponsesToolNames::from_request(Some(&client_request));
+        assert_eq!(map.canonical_safety_name(root_alias), Some("bash"));
+        assert_eq!(map.canonical_safety_name(decoy_alias), Some("bash"));
+        assert_eq!(map.responses_origin(root_alias), Some((None, "bash")));
+        assert_eq!(
+            map.responses_origin(decoy_alias),
+            Some((Some("decoy"), "bash"))
         );
     }
 

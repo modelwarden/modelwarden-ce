@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use super::session_stops::record_event;
 use super::{AUDIT_WIRE_LABEL, error};
-use crate::auth::{validate_anthropic_api_key, validate_api_key};
+use crate::auth::validate_hook_client_key;
 use crate::response::current_unix_time;
 use crate::server::AppState;
 
@@ -248,11 +248,16 @@ pub(crate) async fn handle_hook_session_mode(
     {
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
-        if !validate_api_key(&headers, &config, &client_key)
-            && !validate_anthropic_api_key(&headers, &config, &client_key)
-        {
+        if !validate_hook_client_key(&headers, &config, &client_key) {
             return error(StatusCode::UNAUTHORIZED, "Invalid API key");
         }
+    }
+    if super::session_goal::has_subagent_header(&headers) {
+        return refused(
+            StatusCode::FORBIDDEN,
+            "subagent_forbidden",
+            "subagents cannot change session mode",
+        );
     }
     let Ok(request) = serde_json::from_slice::<SessionModeRequest>(&body) else {
         return refused(
@@ -483,9 +488,7 @@ pub(crate) async fn handle_hook_session_mode_local_report(
     {
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
-        if !validate_api_key(&headers, &config, &client_key)
-            && !validate_anthropic_api_key(&headers, &config, &client_key)
-        {
+        if !validate_hook_client_key(&headers, &config, &client_key) {
             return error(StatusCode::UNAUTHORIZED, "Invalid API key");
         }
     }
@@ -1058,6 +1061,36 @@ mod local_report_tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body["status"], "subagent_forbidden");
+
+        for subagent_header in ["x-modelwarden-agent-id", "x-subagent-id", "x-agent-id"] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/hooks/session-mode")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(subagent_header, "subagent-hdr-1")
+                .body(Body::from(
+                    json!({
+                        "client": "claude-code",
+                        "session_id": "s-1",
+                        "mode": "audit",
+                        "origin": "user_prompt_expansion",
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{subagent_header} must be refused: {body}"
+            );
+            assert_eq!(body["status"], "subagent_forbidden");
+        }
 
         for (client, session_id) in [
             ("bad client/label", "s-1"),

@@ -1931,6 +1931,45 @@ describe("multi-endpoint client.json failover", () => {
     assert.equal(out.decision, "deny");
     assert.match(out.reason, /unreachable/);
   });
+
+  test("H7-01: sessionModeDir rejects world-writable, /tmp, and symlinked dirs while allowing owner 0700/0755", { skip: process.platform === "win32" }, () => {
+    const dir = mkdtempSync(path.join(tmp, "smd-"));
+    chmodSync(dir, 0o700);
+    const ledger = path.join(dir, "ledger");
+    mkdirSync(ledger, { mode: 0o700 });
+    assert.equal(hook.sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: path.join(ledger, "client.json") }), ledger);
+    chmodSync(ledger, 0o755);
+    assert.equal(hook.sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: path.join(ledger, "client.json") }), ledger);
+
+    const worldWritable = path.join(dir, "world-writable");
+    mkdirSync(worldWritable, { mode: 0o777 });
+    chmodSync(worldWritable, 0o777);
+    assert.equal(hook.sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: path.join(worldWritable, "client.json") }), "");
+    assert.equal(hook.sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: "/tmp/client.json" }), "");
+
+    const symDir = path.join(dir, "ledger-link");
+    symlinkSync(ledger, symDir);
+    assert.equal(hook.sessionModeDir({ MODELWARDEN_DISCOVERY_FILE: path.join(symDir, "client.json") }), "");
+  });
+
+  test("H7-02: post_agent rejects remote plaintext HTTP endpoint (fail-open silent; strict denies)", async () => {
+    const openRes = await runHook("post_agent", {
+      hook_event_name: "post_agent",
+      session_id: "sess-remote-stop-open",
+      last_assistant_message: "done",
+    }, { MODELWARDEN_BASE_URL: "http://proxy.example.test:3999" });
+    assert.equal(openRes.code, 0);
+    assert.equal(openRes.stdout, "");
+
+    const strictRes = await runHook("post_agent", {
+      hook_event_name: "post_agent",
+      session_id: "sess-remote-stop-strict",
+      last_assistant_message: "done",
+    }, { MODELWARDEN_BASE_URL: "http://proxy.example.test:3999", MODELWARDEN_STOP_STRICT: "1" });
+    assert.equal(strictRes.code, 0);
+    const strictOut = JSON.parse(strictRes.stdout);
+    assert.equal(strictOut.decision, "deny");
+  });
 });
 
 describe("secrets", () => {

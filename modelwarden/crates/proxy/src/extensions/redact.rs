@@ -538,11 +538,20 @@ pub fn build_stop_evaluate_payload(
     let redacted_prompt = user_prompt.map(|p| redact_ipc_text(p, redact_keys, dlp));
     let redacted_response = redact_ipc_text(final_response, redact_keys, dlp);
     let redacted_client_context = redact_client_context(client_context, redact_keys, dlp);
-    let redacted_snippets: Vec<String> = edited_snippets
+    let mut redacted_snippets: Vec<String> = Vec::new();
+    for s in ledger
+        .recent_edited_snippets
         .iter()
-        .take(8)
-        .map(|s| redact_ipc_text(s, redact_keys, dlp))
-        .collect();
+        .chain(edited_snippets.iter())
+    {
+        let redacted = redact_ipc_text(s, redact_keys, dlp);
+        if !redacted.trim().is_empty() && !redacted_snippets.contains(&redacted) {
+            redacted_snippets.push(redacted);
+            if redacted_snippets.len() >= mw_core::session_ledger::MAX_RECENT_EDITED_SNIPPETS {
+                break;
+            }
+        }
+    }
     let mut payload = json!({
         "client": redact_ipc_text(client, redact_keys, dlp),
         "session_id": redact_ipc_text(session_id, redact_keys, dlp),
@@ -551,18 +560,15 @@ pub fn build_stop_evaluate_payload(
         "ledger": redacted_ledger,
         "policy": policy,
         "client_context": redacted_client_context,
+        "edited_snippets": redacted_snippets,
     });
-    if let Some(obj) = payload.as_object_mut() {
-        if let Some(cfg) = sentinel_config
-            && cfg.enabled
-            && cfg.mode != mw_core::session_ledger::SentinelAuditMode::Off
-            && let Ok(val) = serde_json::to_value(cfg)
-        {
-            obj.insert("sentinel_config".to_string(), val);
-        }
-        if !redacted_snippets.is_empty() {
-            obj.insert("edited_snippets".to_string(), json!(redacted_snippets));
-        }
+    if let Some(obj) = payload.as_object_mut()
+        && let Some(cfg) = sentinel_config
+        && cfg.enabled
+        && cfg.mode != mw_core::session_ledger::SentinelAuditMode::Off
+        && let Ok(val) = serde_json::to_value(cfg)
+    {
+        obj.insert("sentinel_config".to_string(), val);
     }
     payload
 }
@@ -650,5 +656,59 @@ mod tests {
             let sample = format!("{benign}=harmless_val");
             assert_eq!(redact_ipc_text(&sample, &[], &dlp), sample, "{benign}");
         }
+    }
+
+    #[test]
+    fn h5_02_stop_evaluate_payload_includes_redacted_edited_snippets() {
+        let dlp = DlpEngine::from_config(&mw_core::config::DlpConfig::default());
+        let secret = format!("sk-proj-{}", "aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV");
+        let ledger = mw_core::session_ledger::SessionLedgerSnapshot {
+            client: "codex".into(),
+            session_id: "sess-h5-02".into(),
+            task_epoch: 1,
+            active_task_summary: None,
+            files_read: vec![],
+            files_edited: vec!["src/lib.rs".into()],
+            tests_run: 0,
+            tests_after_last_edit: 0,
+            builds_after_last_edit: 0,
+            failed_commands: 0,
+            unresolved_failed_commands: 0,
+            blocked_calls: 0,
+            total_tool_calls: 1,
+            bounces_used_in_task: 0,
+            recent_entries: vec![],
+            completed_tasks: vec![],
+            ongoing_owner_stops: vec![],
+            recent_edited_snippets: vec![
+                "fn check() { todo!() }".into(),
+                format!("const API_KEY: &str = \"{secret}\";"),
+            ],
+            context_telemetry: None,
+        };
+        let policy = mw_core::session_ledger::CompletionGatePolicy::default();
+        let payload = build_stop_evaluate_payload(
+            "codex",
+            "sess-h5-02",
+            None,
+            "done",
+            &ledger,
+            &policy,
+            None,
+            &[],
+            None,
+            &[],
+            &dlp,
+        );
+        let snippets = payload["edited_snippets"]
+            .as_array()
+            .expect("edited_snippets array");
+        assert_eq!(snippets.len(), 2);
+        assert_eq!(snippets[0], "fn check() { todo!() }");
+        let second = snippets[1].as_str().unwrap();
+        assert!(
+            !second.contains(&secret),
+            "secret leaked in snippet: {second}"
+        );
     }
 }

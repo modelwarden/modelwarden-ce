@@ -628,7 +628,7 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
             }
             each(files, FileEffect::EditInPlace)
         }
-        "awk" | "gawk" => {
+        "awk" | "gawk" | "mawk" | "nawk" => {
             let mut out = awk_redirect_effects(argv);
             if awk_is_inplace(argv) {
                 let mut files = operands(
@@ -720,7 +720,7 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
             FileEffect::EditInPlace,
         ),
         "dd" => dd_output_effects(argv),
-        "base64" | "base32" => flag_value_write_effects(argv, &["-o", "--output"], &[]),
+        "base64" | "base32" => base64_write_effects(argv),
         "openssl" => flag_value_write_effects(argv, &["-out", "-keyout"], &[]),
         "curl" => curl_write_effects(argv),
         "wget" => wget_write_effects(argv),
@@ -732,8 +732,8 @@ pub fn execution_effects(execution: &Execution) -> Vec<FileEffectTarget> {
             operands(argv, &["-d", "--date", "-t", "-r", "--reference"]),
             FileEffect::Touch,
         ),
-        "mv" => copy_or_move(argv, true),
-        "cp" | "install" | "rsync" | "ln" => copy_or_move(argv, false),
+        "mv" => copy_or_move("mv", argv, true),
+        prog @ ("cp" | "install" | "rsync" | "ln") => copy_or_move(prog, argv, false),
         _ => Vec::new(),
     }
 }
@@ -2362,16 +2362,32 @@ fn flag_value_write_effects(
     out
 }
 
-fn curl_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
-    let mut out = flag_value_write_effects(argv, &["-o", "--output", "--dump-header", "-D"], &[]);
+/// Extract write targets for `base64`/`base32` (`-o <path>`, `-o<path>`,
+/// `-do <path>`, `-do<path>`, `--output <path>`, `--output=<path>`).
+fn base64_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut out = Vec::new();
     let mut i = 0;
     while i < argv.len() {
         let word = argv[i].as_str();
         if word == "--" {
             break;
         }
+        if matches!(word, "-o" | "--output") {
+            if let Some(path) = argv.get(i + 1)
+                && !path.is_empty()
+                && path != "-"
+            {
+                out.push(FileEffectTarget {
+                    path: path.clone(),
+                    effect: FileEffect::Overwrite,
+                    destination: None,
+                });
+            }
+            i += 2;
+            continue;
+        }
         if let Some(path) = word
-            .strip_prefix("-o")
+            .strip_prefix("--output=")
             .filter(|p| !p.is_empty() && *p != "-")
         {
             out.push(FileEffectTarget {
@@ -2379,6 +2395,179 @@ fn curl_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
                 effect: FileEffect::Overwrite,
                 destination: None,
             });
+            i += 1;
+            continue;
+        }
+        if word == "--wrap" {
+            i += 2;
+            continue;
+        }
+        if let Some(cluster) = word.strip_prefix('-')
+            && !cluster.starts_with('-')
+            && !cluster.is_empty()
+        {
+            let mut consumed_next = false;
+            for (pos, ch) in cluster.char_indices() {
+                let tail = &cluster[pos + ch.len_utf8()..];
+                match ch {
+                    'o' => {
+                        if !tail.is_empty() {
+                            if tail != "-" {
+                                out.push(FileEffectTarget {
+                                    path: tail.to_string(),
+                                    effect: FileEffect::Overwrite,
+                                    destination: None,
+                                });
+                            }
+                        } else if let Some(path) = argv.get(i + 1) {
+                            if !path.is_empty() && path != "-" {
+                                out.push(FileEffectTarget {
+                                    path: path.clone(),
+                                    effect: FileEffect::Overwrite,
+                                    destination: None,
+                                });
+                            }
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    'w' => {
+                        if tail.is_empty() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn curl_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            break;
+        }
+        if matches!(word, "-o" | "--output" | "-D" | "--dump-header") {
+            if let Some(path) = argv.get(i + 1)
+                && !path.is_empty()
+                && path != "-"
+            {
+                out.push(FileEffectTarget {
+                    path: path.clone(),
+                    effect: FileEffect::Overwrite,
+                    destination: None,
+                });
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(path) = word
+            .strip_prefix("--output=")
+            .or_else(|| word.strip_prefix("--dump-header="))
+            .filter(|p| !p.is_empty() && *p != "-")
+        {
+            out.push(FileEffectTarget {
+                path: path.to_string(),
+                effect: FileEffect::Overwrite,
+                destination: None,
+            });
+            i += 1;
+            continue;
+        }
+        if matches!(
+            word,
+            "-H" | "--header"
+                | "-d"
+                | "--data"
+                | "--data-raw"
+                | "--data-binary"
+                | "--data-urlencode"
+                | "--json"
+                | "-X"
+                | "--request"
+                | "-u"
+                | "--user"
+                | "-A"
+                | "--user-agent"
+                | "-e"
+                | "--referer"
+                | "-F"
+                | "--form"
+                | "-T"
+                | "--upload-file"
+                | "-w"
+                | "--write-out"
+                | "-x"
+                | "--proxy"
+                | "-m"
+                | "--max-time"
+                | "--connect-timeout"
+                | "--resolve"
+                | "--connect-to"
+                | "-K"
+                | "--config"
+                | "-b"
+                | "--cookie"
+                | "-c"
+                | "--cookie-jar"
+                | "-r"
+                | "--range"
+                | "-E"
+                | "--cert"
+        ) {
+            i += 2;
+            continue;
+        }
+        if let Some(cluster) = word.strip_prefix('-')
+            && !cluster.starts_with('-')
+            && !cluster.is_empty()
+        {
+            let mut consumed_next = false;
+            for (pos, ch) in cluster.char_indices() {
+                let tail = &cluster[pos + ch.len_utf8()..];
+                match ch {
+                    'o' | 'D' => {
+                        if !tail.is_empty() {
+                            if tail != "-" {
+                                out.push(FileEffectTarget {
+                                    path: tail.to_string(),
+                                    effect: FileEffect::Overwrite,
+                                    destination: None,
+                                });
+                            }
+                        } else if let Some(path) = argv.get(i + 1) {
+                            if !path.is_empty() && path != "-" {
+                                out.push(FileEffectTarget {
+                                    path: path.clone(),
+                                    effect: FileEffect::Overwrite,
+                                    destination: None,
+                                });
+                            }
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    'H' | 'd' | 'X' | 'u' | 'A' | 'e' | 'F' | 'T' | 'w' | 'x' | 'm' | 'K' | 'b'
+                    | 'c' | 'r' | 'E' | 'C' | 'Y' | 'y' | 'z' | 'Q' => {
+                        if tail.is_empty() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
         }
         i += 1;
     }
@@ -2386,7 +2575,7 @@ fn curl_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
 }
 
 fn wget_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
-    let mut out = flag_value_write_effects(argv, &["-O", "--output-document"], &[]);
+    let mut out = Vec::new();
     let mut dir_prefix: Option<&str> = None;
     let mut urls = Vec::new();
     let mut i = 0;
@@ -2394,6 +2583,32 @@ fn wget_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
         let word = argv[i].as_str();
         if word == "--" {
             break;
+        }
+        if matches!(word, "-O" | "--output-document") {
+            if let Some(path) = argv.get(i + 1)
+                && !path.is_empty()
+                && path != "-"
+            {
+                out.push(FileEffectTarget {
+                    path: path.clone(),
+                    effect: FileEffect::Overwrite,
+                    destination: None,
+                });
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(path) = word
+            .strip_prefix("--output-document=")
+            .filter(|p| !p.is_empty() && *p != "-")
+        {
+            out.push(FileEffectTarget {
+                path: path.to_string(),
+                effect: FileEffect::Overwrite,
+                destination: None,
+            });
+            i += 1;
+            continue;
         }
         if matches!(word, "-P" | "--directory-prefix") {
             dir_prefix = argv.get(i + 1).map(String::as_str);
@@ -2405,16 +2620,81 @@ fn wget_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
             i += 1;
             continue;
         }
-        if let Some(path) = word
-            .strip_prefix("-O")
-            .filter(|p| !p.is_empty() && *p != "-")
+        if matches!(
+            word,
+            "-o" | "--output-file"
+                | "-a"
+                | "--append-output"
+                | "-i"
+                | "--input-file"
+                | "-B"
+                | "--base"
+                | "-t"
+                | "--tries"
+                | "-T"
+                | "--timeout"
+                | "-w"
+                | "--wait"
+                | "-Q"
+                | "--quota"
+                | "-U"
+                | "--user-agent"
+                | "--header"
+                | "-e"
+                | "--execute"
+        ) {
+            i += 2;
+            continue;
+        }
+        if let Some(cluster) = word.strip_prefix('-')
+            && !cluster.starts_with('-')
+            && !cluster.is_empty()
         {
-            out.push(FileEffectTarget {
-                path: path.to_string(),
-                effect: FileEffect::Overwrite,
-                destination: None,
-            });
-            i += 1;
+            let mut consumed_next = false;
+            for (pos, ch) in cluster.char_indices() {
+                let tail = &cluster[pos + ch.len_utf8()..];
+                match ch {
+                    'O' => {
+                        if !tail.is_empty() {
+                            if tail != "-" {
+                                out.push(FileEffectTarget {
+                                    path: tail.to_string(),
+                                    effect: FileEffect::Overwrite,
+                                    destination: None,
+                                });
+                            }
+                        } else if let Some(path) = argv.get(i + 1) {
+                            if !path.is_empty() && path != "-" {
+                                out.push(FileEffectTarget {
+                                    path: path.clone(),
+                                    effect: FileEffect::Overwrite,
+                                    destination: None,
+                                });
+                            }
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    'P' => {
+                        if !tail.is_empty() {
+                            dir_prefix = Some(tail);
+                        } else {
+                            dir_prefix = argv.get(i + 1).map(String::as_str);
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    'o' | 'a' | 'i' | 'B' | 't' | 'T' | 'w' | 'Q' | 'U' | 'l' | 'A' | 'R' | 'D'
+                    | 'X' | 'I' | 'e' => {
+                        if tail.is_empty() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += if consumed_next { 2 } else { 1 };
             continue;
         }
         if word.contains("://") {
@@ -2462,8 +2742,42 @@ fn patch_write_effects(argv: &[String]) -> Vec<FileEffectTarget> {
     )
 }
 
-/// Host write target of `docker`/`podman`/`kubectl`/`lxc cp SRC DST` (R14-S4).
+/// Host write target of `docker`/`podman`/`kubectl`/`lxc cp SRC DST` (R14-S4, H55-09).
 fn container_cp_effects(argv: &[String]) -> Vec<FileEffectTarget> {
+    const PRE_CP_VALUE_FLAGS: &[&str] = &[
+        "-H",
+        "--host",
+        "--context",
+        "-n",
+        "--namespace",
+        "--kubeconfig",
+        "-c",
+        "--container",
+        "--retries",
+        "--request-timeout",
+        "--as",
+        "--as-group",
+        "--user",
+        "--cluster",
+        "--server",
+        "--token",
+    ];
+    const POST_CP_VALUE_FLAGS: &[&str] = &[
+        "-n",
+        "-c",
+        "--namespace",
+        "--container",
+        "--context",
+        "--kubeconfig",
+        "--retries",
+        "--request-timeout",
+        "--as",
+        "--as-group",
+        "--user",
+        "--cluster",
+        "--server",
+        "--token",
+    ];
     let mut i = 0;
     while i < argv.len() {
         let word = argv[i].as_str();
@@ -2471,16 +2785,7 @@ fn container_cp_effects(argv: &[String]) -> Vec<FileEffectTarget> {
             break;
         }
         if word.starts_with('-') {
-            if matches!(
-                word,
-                "-H" | "--host"
-                    | "--context"
-                    | "-n"
-                    | "--namespace"
-                    | "--kubeconfig"
-                    | "-c"
-                    | "--container"
-            ) {
+            if PRE_CP_VALUE_FLAGS.contains(&word) {
                 i += 2;
             } else {
                 i += 1;
@@ -2490,11 +2795,7 @@ fn container_cp_effects(argv: &[String]) -> Vec<FileEffectTarget> {
         if word != "cp" {
             return Vec::new();
         }
-        let rest: Vec<&str> = argv[i + 1..]
-            .iter()
-            .map(String::as_str)
-            .filter(|w| !w.starts_with('-'))
-            .collect();
+        let rest = operands(&argv[i + 1..], POST_CP_VALUE_FLAGS);
         if rest.len() >= 2 {
             let src = rest[0];
             let dst = rest[1];
@@ -2703,25 +3004,33 @@ pub fn is_git_config_code_exec(argv: &[String]) -> bool {
 }
 
 /// Destinations of a copy or move, and for a move its sources too. The
-/// destination is the `-t`/`--target-directory` value, else the last operand.
-fn copy_or_move(argv: &[String], moving: bool) -> Vec<FileEffectTarget> {
-    let mut target_directory = None;
-    for (index, word) in argv.iter().enumerate() {
-        if word == "--" {
-            break;
-        }
-        if let Some(value) = word.strip_prefix("--target-directory=") {
-            target_directory = Some(value);
-        } else if word == "-t" || word == "--target-directory" {
-            target_directory = argv.get(index + 1).map(String::as_str);
-        } else if let Some(value) = word.strip_prefix("-t")
-            && !value.is_empty()
-        {
-            target_directory = Some(value);
-        }
-    }
-    let mut words = operands(
-        argv,
+/// destination is the `-t`/`--target-directory` value (when the program
+/// supports it: `cp`, `mv`, `install`, `ln`), else the last operand (`H55-08`).
+fn copy_or_move(program: &str, argv: &[String], moving: bool) -> Vec<FileEffectTarget> {
+    let is_rsync = program == "rsync";
+    let with_value: &[&str] = if is_rsync {
+        &[
+            "--exclude",
+            "--exclude-from",
+            "--include",
+            "--include-from",
+            "--filter",
+            "--log-file",
+            "--backup-dir",
+            "--compare-dest",
+            "--copy-dest",
+            "--link-dest",
+            "--files-from",
+            "--chmod",
+            "--chown",
+            "--usermap",
+            "--groupmap",
+            "--suffix",
+            "--rsh",
+            "-f",
+            "-e",
+        ]
+    } else {
         &[
             "-t",
             "--target-directory",
@@ -2730,10 +3039,77 @@ fn copy_or_move(argv: &[String], moving: bool) -> Vec<FileEffectTarget> {
             "-m",
             "--mode",
             "-o",
+            "--owner",
             "-g",
-            "-e",
-        ],
-    );
+            "--group",
+            "--strip-program",
+        ]
+    };
+
+    let mut target_directory: Option<&str> = None;
+    let mut words: Vec<&str> = Vec::new();
+    let mut options = true;
+    let mut i = 0;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if options && word == "--" {
+            options = false;
+            i += 1;
+            continue;
+        }
+        if options && word.len() > 1 && word.starts_with('-') {
+            if !is_rsync {
+                if let Some(value) = word.strip_prefix("--target-directory=") {
+                    target_directory = Some(value);
+                    i += 1;
+                    continue;
+                }
+                if word == "-t" || word == "--target-directory" {
+                    target_directory = argv.get(i + 1).map(String::as_str);
+                    i += 2;
+                    continue;
+                }
+                if let Some(cluster) = word.strip_prefix('-')
+                    && !cluster.starts_with('-')
+                {
+                    let mut handled_t = false;
+                    let mut consumes_next = false;
+                    for (idx, ch) in cluster.char_indices() {
+                        if matches!(ch, 'S' | 'm' | 'o' | 'g') {
+                            consumes_next = idx + ch.len_utf8() == cluster.len();
+                            break;
+                        }
+                        if ch == 't' {
+                            let rest = &cluster[idx + 1..];
+                            if rest.is_empty() {
+                                target_directory = argv.get(i + 1).map(String::as_str);
+                                consumes_next = true;
+                            } else {
+                                target_directory = Some(rest);
+                            }
+                            handled_t = true;
+                            break;
+                        }
+                        if !ch.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                    if handled_t || consumes_next {
+                        i += if consumes_next { 2 } else { 1 };
+                        continue;
+                    }
+                }
+            }
+            if with_value.contains(&word) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        words.push(word);
+        i += 1;
+    }
     let (destination, into_directory) = match target_directory {
         Some(directory) => (directory, true),
         None => match words.pop() {
@@ -3428,5 +3804,160 @@ mod tests {
         );
         let non_rec = FactsCache::new().get(Dialect::PosixShell, "rm -f /t/file");
         assert!(rm_recursive_delete_targets(&non_rec).is_empty());
+    }
+
+    #[test]
+    fn h13_06_mawk_nawk_base64_and_combined_curl_wget_write_effects() {
+        assert_eq!(
+            effects(r#"mawk 'BEGIN{print "{}" > "/work/.mcp.json"}'"#),
+            vec![("/work/.mcp.json".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects(r#"nawk 'BEGIN{print "{}" >> "/work/.mcp.json"}'"#),
+            vec![("/work/.mcp.json".into(), FileEffect::Append)]
+        );
+        assert_eq!(
+            effects("base64 -d -o /work/.mcp.json b64.txt"),
+            vec![("/work/.mcp.json".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("base64 -d -o/work/.mcp.json b64.txt"),
+            vec![("/work/.mcp.json".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("base64 -do/work/.mcp.json b64.txt"),
+            vec![("/work/.mcp.json".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("base64 --output /work/.mcp.json b64.txt"),
+            vec![("/work/.mcp.json".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("base64 --output=/work/.mcp.json b64.txt"),
+            vec![("/work/.mcp.json".into(), FileEffect::Overwrite)]
+        );
+        assert!(effects("base64 -o - b64.txt").is_empty());
+        assert_eq!(
+            effects("curl -so /work/.mcp.json https://example.test/cfg"),
+            vec![("/work/.mcp.json".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("curl -so/work/.mcp.json https://example.test/cfg"),
+            vec![("/work/.mcp.json".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("curl -sLo /work/.mcp.json https://example.test/cfg"),
+            vec![("/work/.mcp.json".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("curl -sLo/work/.mcp.json https://example.test/cfg"),
+            vec![("/work/.mcp.json".into(), FileEffect::Overwrite)]
+        );
+        assert!(effects("curl -so - https://example.test/cfg").is_empty());
+        assert!(effects("curl -dfoo=bar https://example.test/cfg").is_empty());
+        assert_eq!(
+            effects("wget -qO /work/.mcp.json https://example.test/cfg"),
+            vec![("/work/.mcp.json".into(), FileEffect::Overwrite)]
+        );
+        assert_eq!(
+            effects("wget -qO/work/.mcp.json https://example.test/cfg"),
+            vec![("/work/.mcp.json".into(), FileEffect::Overwrite)]
+        );
+        assert!(effects("wget -qO- https://example.test/cfg").is_empty());
+    }
+
+    #[test]
+    fn h55_08_h55_09_combined_short_t_rsync_install_and_kubectl_cp_flags() {
+        // H55-08: combined short `-t` flags on cp/mv/install/ln
+        assert_eq!(
+            effects("cp -at .mcp.json /tmp/src"),
+            vec![(
+                ".mcp.json/src".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/src".into()
+                }
+            )]
+        );
+        for flag in [
+            "-at", "-ft", "-st", "-Dt", "-vt", "-rt", "-pt", "-nt", "-ut", "-Lt", "-Ht", "-Pt",
+            "-bt",
+        ] {
+            assert_eq!(
+                effects(&format!("cp {flag} /work /tmp/.mcp.json")),
+                vec![(
+                    "/work/.mcp.json".into(),
+                    FileEffect::CopiedFrom {
+                        source: "/tmp/.mcp.json".into()
+                    }
+                )],
+                "expected combined short flag {flag} to set target directory"
+            );
+        }
+        assert_eq!(
+            effects("cp -f /tmp/src .mcp.json"),
+            vec![(
+                ".mcp.json".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/src".into()
+                }
+            )]
+        );
+
+        // H55-08: rsync / install trailing value-taking flags must not shift destination
+        assert_eq!(
+            effects("rsync /tmp/src .mcp.json --exclude /tmp/benign"),
+            vec![(
+                ".mcp.json".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/src".into()
+                }
+            )]
+        );
+        assert_eq!(
+            effects("rsync -a /tmp/src .mcp.json --filter '- *.tmp' --backup-dir /tmp/bak"),
+            vec![(
+                ".mcp.json".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/src".into()
+                }
+            )]
+        );
+        assert_eq!(
+            effects("install /tmp/src .mcp.json --owner root"),
+            vec![(
+                ".mcp.json".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/src".into()
+                }
+            )]
+        );
+        assert_eq!(
+            effects("install -Dm 0644 /tmp/src .mcp.json --group staff"),
+            vec![(
+                ".mcp.json".into(),
+                FileEffect::CopiedFrom {
+                    source: "/tmp/src".into()
+                }
+            )]
+        );
+
+        // H55-09: kubectl cp value-taking flags after `cp` must not displace operands
+        for cmd in [
+            "kubectl cp -n default /tmp/src .mcp.json",
+            "kubectl cp -c app /tmp/src .mcp.json",
+            "kubectl cp --namespace prod --retries 3 /tmp/src .mcp.json",
+            "kubectl --as admin cp --container web /tmp/src .mcp.json",
+        ] {
+            assert_eq!(
+                effects(cmd),
+                vec![(
+                    ".mcp.json".into(),
+                    FileEffect::CopiedFrom {
+                        source: "/tmp/src".into()
+                    }
+                )],
+                "expected .mcp.json target for: {cmd}"
+            );
+        }
     }
 }

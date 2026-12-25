@@ -178,4 +178,13 @@ describe("Antigravity Stop hook", () => {
       await srv.close();
     }
   });
+
+  test("H7-02: non-loopback plaintext HTTP endpoint cannot trigger Antigravity Stop continue/bounce", async () => {
+    const res = await runStop(
+      { conversationId: "agy-remote-http", lastAssistantMessage: "done" },
+      { MODELWARDEN_BASE_URL: "http://proxy.example.test:3758" },
+    );
+    assert.equal(res.code, 0);
+    assert.deepEqual(JSON.parse(res.stdout), {});
+  });
 });

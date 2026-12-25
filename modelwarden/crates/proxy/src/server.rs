@@ -93,7 +93,7 @@ pub struct AppState {
     pub session_ledger: Arc<mw_core::session_ledger::SessionLedgerStore>,
     /// Cross-harness concurrent file-edit lease store (`file_leases`).
     pub file_leases: Arc<mw_core::file_leases::FileLeaseStore>,
-    /// Path-scoped JIT ADR briefing & cold-edit pause session tracker (`#16b chochin`).
+    /// Path-scoped JIT ADR briefing & cold-edit pause session tracker.
     pub adr_tracker: Arc<mw_core::adr_governance::AdrSessionTracker>,
     /// Virtual context (`pi-vctx`) session-scoped private observation store (`#27`).
     pub virtual_context: Arc<crate::virtual_context::VirtualContextStore>,
@@ -1431,6 +1431,11 @@ fn build_router_inner(
             post(crate::hook_gateway::handle_hook_stop)
                 .layer(DefaultBodyLimit::max(512 * 1024)),
         )
+        .route(
+            "/v1/hooks/virtual-context/read-ref",
+            post(crate::virtual_context::handle_hook_virtual_context_read_ref)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/health", get(handle_health));
 
     let provider_health = state.provider_health.clone();
@@ -2505,11 +2510,25 @@ mod tests {
         }
     }
 
+    const TEST_OPERATOR_TOKEN: &str = "mwop_server_test_operator_automation_token_0123456789";
+
+    fn install_test_operator_token(state: &AppState) -> &'static str {
+        state
+            .authentication
+            .set_operator_token(Some(
+                mw_core::credentials::SecretValue::new(TEST_OPERATOR_TOKEN.to_owned()).unwrap(),
+            ))
+            .expect("install test operator token");
+        TEST_OPERATOR_TOKEN
+    }
+
     #[tokio::test]
     async fn config_write_accepts_valid_config_writes_file_and_updates_memory() {
         let path = unique_temp_path("valid-config-write.json");
         let initial = config_write_fixture();
         let shared_config = Arc::new(RwLock::new(initial));
+        let state = config_write_state(shared_config.clone(), path.clone());
+        let operator_token = install_test_operator_token(&state);
         let app = Router::new()
             .route("/admin/api/v1/config", put(handle_config_write))
             .route("/admin/api/v1/failovers", get(handle_list_failovers))
@@ -2517,13 +2536,12 @@ mod tests {
                 "/admin/api/v1/models-dev/import",
                 post(handle_models_dev_import),
             )
-            .with_state(config_write_state(shared_config.clone(), path.clone()));
+            .with_state(state);
         let base_url = spawn_app(app).await;
-        let bearer_token = sha256_hex(CONFIG_WRITE_PASSWORD.as_bytes());
 
         let response = reqwest::Client::new()
             .put(format!("{base_url}/admin/api/v1/config"))
-            .bearer_auth(bearer_token)
+            .bearer_auth(operator_token)
             .json(&config_value("updated"))
             .send()
             .await
@@ -2547,6 +2565,7 @@ mod tests {
         let initial = config_write_fixture();
         let shared_config = Arc::new(RwLock::new(initial));
         let state = config_write_state(shared_config.clone(), path.clone());
+        let operator_token = install_test_operator_token(&state);
         state
             .model_discovered_limits
             .write()
@@ -2576,11 +2595,10 @@ mod tests {
             )
             .with_state(state);
         let base_url = spawn_app(app).await;
-        let bearer_token = sha256_hex(CONFIG_WRITE_PASSWORD.as_bytes());
 
         let response = reqwest::Client::new()
             .put(format!("{base_url}/admin/api/v1/config"))
-            .bearer_auth(bearer_token)
+            .bearer_auth(operator_token)
             .json(&config_value("updated"))
             .send()
             .await
@@ -2634,13 +2652,13 @@ mod tests {
         initial.on_error = "allow".into();
         let shared_config = Arc::new(RwLock::new(initial));
         let state = config_write_state(shared_config.clone(), path.clone());
+        let operator_token = install_test_operator_token(&state);
         // The engine published for later requests (no global pipeline).
         let templates = state.pipeline_templates.clone();
         let app = Router::new()
             .route("/admin/api/v1/config", put(handle_config_write))
             .with_state(state);
         let base_url = spawn_app(app).await;
-        let bearer_token = sha256_hex(CONFIG_WRITE_PASSWORD.as_bytes());
 
         // Sanity: before the write, a curl download is judge-tier (flag/allow
         // territory under heuristics_only) — not a block.
@@ -2676,7 +2694,7 @@ mod tests {
         updated["heuristics"] = json!({"pattern_tiers": {"network_exfil": "block"}});
         let response = reqwest::Client::new()
             .put(format!("{base_url}/admin/api/v1/config"))
-            .bearer_auth(bearer_token)
+            .bearer_auth(operator_token)
             .json(&updated)
             .send()
             .await
@@ -2761,6 +2779,8 @@ mod tests {
         let original = serde_json::to_vec_pretty(&initial).unwrap();
         tokio::fs::write(&path, &original).await.unwrap();
         let shared_config = Arc::new(RwLock::new(initial));
+        let state = config_write_state(shared_config.clone(), path.clone());
+        let operator_token = install_test_operator_token(&state);
         let app = Router::new()
             .route("/admin/api/v1/config", put(handle_config_write))
             .route("/admin/api/v1/failovers", get(handle_list_failovers))
@@ -2768,7 +2788,7 @@ mod tests {
                 "/admin/api/v1/models-dev/import",
                 post(handle_models_dev_import),
             )
-            .with_state(config_write_state(shared_config.clone(), path.clone()));
+            .with_state(state);
         let base_url = spawn_app(app).await;
         let mut invalid = config_value("invalid");
         invalid["thresholds"] = json!({
@@ -2776,11 +2796,10 @@ mod tests {
             "allow_below": 0.7,
             "review_between": [0.4, 0.8]
         });
-        let bearer_token = sha256_hex(CONFIG_WRITE_PASSWORD.as_bytes());
 
         let response = reqwest::Client::new()
             .put(format!("{base_url}/admin/api/v1/config"))
-            .bearer_auth(bearer_token)
+            .bearer_auth(operator_token)
             .json(&invalid)
             .send()
             .await
@@ -2803,6 +2822,8 @@ mod tests {
         tokio::fs::write(&path, "original").await.unwrap();
         let initial = config_write_fixture();
         let shared_config = Arc::new(RwLock::new(initial));
+        let state = config_write_state(shared_config.clone(), path.clone());
+        let operator_token = install_test_operator_token(&state);
         let app = Router::new()
             .route("/admin/api/v1/config", put(handle_config_write))
             .route("/admin/api/v1/failovers", get(handle_list_failovers))
@@ -2810,9 +2831,8 @@ mod tests {
                 "/admin/api/v1/models-dev/import",
                 post(handle_models_dev_import),
             )
-            .with_state(config_write_state(shared_config.clone(), path.clone()));
+            .with_state(state);
         let base_url = spawn_app(app).await;
-        let bearer_token = sha256_hex(CONFIG_WRITE_PASSWORD.as_bytes());
 
         // Raw bytes with a repeated key: axum's former Json<Value> extractor
         // collapsed duplicates last-wins before deny_duplicate_keys ran; the
@@ -2821,7 +2841,7 @@ mod tests {
             r#"{"version":"dup-alias","model_aliases":{"explore":"gpt-*","explore":"claude-*"}}"#;
         let response = reqwest::Client::new()
             .put(format!("{base_url}/admin/api/v1/config"))
-            .bearer_auth(bearer_token)
+            .bearer_auth(operator_token)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(raw.to_owned())
             .send()
@@ -2849,6 +2869,8 @@ mod tests {
         tokio::fs::create_dir_all(&path).await.unwrap();
         let initial = config_write_fixture();
         let shared_config = Arc::new(RwLock::new(initial));
+        let state = config_write_state(shared_config.clone(), path.clone());
+        let operator_token = install_test_operator_token(&state);
         let app = Router::new()
             .route("/admin/api/v1/config", put(handle_config_write))
             .route("/admin/api/v1/failovers", get(handle_list_failovers))
@@ -2856,13 +2878,12 @@ mod tests {
                 "/admin/api/v1/models-dev/import",
                 post(handle_models_dev_import),
             )
-            .with_state(config_write_state(shared_config.clone(), path.clone()));
+            .with_state(state);
         let base_url = spawn_app(app).await;
-        let bearer_token = sha256_hex(CONFIG_WRITE_PASSWORD.as_bytes());
 
         let response = reqwest::Client::new()
             .put(format!("{base_url}/admin/api/v1/config"))
-            .bearer_auth(bearer_token)
+            .bearer_auth(operator_token)
             .json(&config_value("write-fails"))
             .send()
             .await

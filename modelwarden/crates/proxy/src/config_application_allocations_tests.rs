@@ -32,7 +32,6 @@ use crate::{
         ConfigApplyError, ConfigTransactionError, ConfigTransactionPhase, PreparedConfigApply,
         spawn_config_transaction,
     },
-    operator_auth::legacy_password_hash,
     owner_only,
     pipeline::SafetyPipeline,
     server::AppState,
@@ -99,13 +98,19 @@ fn write_config(path: &Path, config: &ModelWardenConfig) -> Vec<u8> {
     bytes
 }
 
-fn authorization(config: &ModelWardenConfig) -> HeaderMap {
+const TEST_OPERATOR_TOKEN: &str = "mwop_alloc_test_operator_automation_token_0123456789";
+
+fn authorization(state: &AppState) -> HeaderMap {
+    state
+        .authentication
+        .set_operator_token(Some(
+            mw_core::credentials::SecretValue::new(TEST_OPERATOR_TOKEN.to_owned()).unwrap(),
+        ))
+        .expect("install test operator token");
     let mut headers = HeaderMap::new();
     headers.insert(
         header::AUTHORIZATION,
-        format!("Bearer {}", legacy_password_hash(config).unwrap())
-            .parse()
-            .unwrap(),
+        format!("Bearer {TEST_OPERATOR_TOKEN}").parse().unwrap(),
     );
     headers
 }
@@ -413,7 +418,7 @@ async fn cancelled_raw_writer_keeps_config_and_allocations_excluded_until_public
     let writer = tokio::spawn(async move {
         let grant = write_state
             .authentication
-            .authenticate_bearer(&authorization(&write_baseline))
+            .authenticate_bearer(&authorization(&write_state))
             .unwrap();
         let guard = write_state.config_write_lock.clone().lock_owned().await;
         assert!(write_state.authentication.is_current_grant(&grant));
@@ -596,7 +601,7 @@ async fn dropped_plan_and_failed_config_persistence_never_publish_loaded_store()
 
     let grant = state
         .authentication
-        .authenticate_bearer(&authorization(&raw))
+        .authenticate_bearer(&authorization(&state))
         .unwrap();
     assert!(state.authentication.is_current_grant(&grant));
     let admitted = owner_only::admit(&grant, &raw, enabled.clone())

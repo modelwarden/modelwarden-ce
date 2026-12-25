@@ -347,6 +347,7 @@ impl DlpEngine {
     pub fn scan_with_match_starts(&self, subject: &str) -> Vec<(DlpMatch, usize)> {
         let view = crate::redaction::strip_obfuscation_view(subject);
         let clean = view.as_str();
+        let clean_view = crate::secret_corpus::CleanScanView::new(clean);
         let bs_view = subject
             .contains('\x08')
             .then(|| crate::redaction::backspace_resolved_view(subject));
@@ -354,44 +355,13 @@ impl DlpEngine {
             .then(|| crate::redaction::bare_cr_stripped_view(subject));
         let mut matches: Vec<(DlpMatch, usize)> = Vec::new();
         let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
-        let mut push_match = |rule_name: &str,
-                              category: DlpCategory,
-                              orig_start: usize,
-                              orig_end: usize,
-                              orig_full_start: usize| {
-            if orig_start >= orig_end {
-                return;
-            }
-            let full_start = orig_full_start.min(orig_start);
-            let category_key = match category {
-                DlpCategory::Secret => 0,
-                DlpCategory::PromptInjection => 1,
-                DlpCategory::Pii => 2,
-            };
-            match seen.entry((orig_start, orig_end, category_key)) {
-                Entry::Occupied(entry) => {
-                    let existing_full = &mut matches[*entry.get()].1;
-                    *existing_full = (*existing_full).min(full_start);
-                }
-                Entry::Vacant(entry) => {
-                    entry.insert(matches.len());
-                    matches.push((
-                        DlpMatch {
-                            rule_name: rule_name.to_string(),
-                            category,
-                            start: orig_start,
-                            end: orig_end,
-                        },
-                        full_start,
-                    ));
-                }
-            }
-        };
 
         // Full-block structural PEM / PGP / SSH2 detection (BUG-014-08 & BUG-014-04).
         for (start, end) in crate::private_key_block::find_pem_spans(clean) {
             let (orig_start, orig_end) = view.orig_span(start, end);
-            push_match(
+            push_dlp_match(
+                &mut matches,
+                &mut seen,
                 "private_key_pem",
                 DlpCategory::Secret,
                 orig_start,
@@ -399,12 +369,29 @@ impl DlpEngine {
                 orig_start,
             );
         }
+        if clean_view.is_modified() {
+            for (start, end) in crate::private_key_block::find_pem_spans(clean_view.as_str()) {
+                let (vs, ve) = clean_view.orig_span(start, end);
+                let (orig_start, orig_end) = view.orig_span(vs, ve);
+                push_dlp_match(
+                    &mut matches,
+                    &mut seen,
+                    "private_key_pem",
+                    DlpCategory::Secret,
+                    orig_start,
+                    orig_end,
+                    orig_start,
+                );
+            }
+        }
         if let Some(ref bv) = bs_view
             && bv.is_modified()
         {
             for (start, end) in crate::private_key_block::find_pem_spans(bv.as_str()) {
                 let (orig_start, orig_end) = bv.orig_span(start, end);
-                push_match(
+                push_dlp_match(
+                    &mut matches,
+                    &mut seen,
                     "private_key_pem",
                     DlpCategory::Secret,
                     orig_start,
@@ -418,7 +405,9 @@ impl DlpEngine {
         {
             for (start, end) in crate::private_key_block::find_pem_spans(cv.as_str()) {
                 let (orig_start, orig_end) = cv.orig_span(start, end);
-                push_match(
+                push_dlp_match(
+                    &mut matches,
+                    &mut seen,
                     "private_key_pem",
                     DlpCategory::Secret,
                     orig_start,
@@ -428,120 +417,335 @@ impl DlpEngine {
             }
         }
 
-        let mut scan_rule =
-            |rule: &DlpRule, haystack: &str, map_span: &dyn Fn(usize, usize) -> (usize, usize)| {
-                let rule_name = rule.name.as_ref();
-                if rule.capture_group == 0 {
-                    for hit in rule.regex.find_iter(haystack) {
-                        if hit.start() >= hit.end() {
-                            continue;
-                        }
-                        let matched = hit.as_str();
-                        if !accept_match(rule_name, matched) {
-                            continue;
-                        }
-                        let (orig_start, orig_end) = map_span(hit.start(), hit.end());
-                        push_match(rule_name, rule.category, orig_start, orig_end, orig_start);
-                    }
-                } else {
-                    for caps in rule.regex.captures_iter(haystack) {
-                        let Some(hit) = caps.get(rule.capture_group) else {
-                            continue;
-                        };
-                        if hit.start() >= hit.end() {
-                            continue;
-                        }
-                        let matched = hit.as_str();
-                        if !accept_match(rule_name, matched) {
-                            continue;
-                        }
-                        let (orig_start, orig_end) = map_span(hit.start(), hit.end());
-                        let orig_full_start = caps
-                            .get(0)
-                            .map_or(orig_start, |full| map_span(full.start(), full.end()).0);
-                        push_match(
-                            rule_name,
-                            rule.category,
-                            orig_start,
-                            orig_end,
-                            orig_full_start,
-                        );
-                    }
-                }
-            };
-
-        let mut scan_haystack =
-            |haystack: &str, map_span: &dyn Fn(usize, usize) -> (usize, usize)| match &self
-                .prefilter
-            {
-                DlpRulePrefilter::BuiltinAll { set, expected_len }
-                    if *expected_len == self.rules.len() && set.len() == self.rules.len() =>
-                {
-                    let matched = set.matches(haystack);
-                    if !matched.matched_any() {
-                        return;
-                    }
-                    for idx in matched.iter() {
-                        scan_rule(&self.rules[idx], haystack, map_span);
-                    }
-                }
-                DlpRulePrefilter::SplitWithExtras {
-                    secrets_set,
-                    secrets_len,
-                    injections_set,
-                    injections_start,
-                    expected_len,
-                } if *expected_len == self.rules.len() => {
-                    if let Some(set) = secrets_set
-                        && set.len() == *secrets_len
-                    {
-                        for idx in set.matches(haystack).iter() {
-                            scan_rule(&self.rules[idx], haystack, map_span);
-                        }
-                    } else {
-                        for rule in &self.rules[..*secrets_len] {
-                            scan_rule(rule, haystack, map_span);
-                        }
-                    }
-                    for rule in &self.rules[*secrets_len..*injections_start] {
-                        scan_rule(rule, haystack, map_span);
-                    }
-                    if let Some(set) = injections_set
-                        && set.len() == self.rules.len() - *injections_start
-                    {
-                        for idx in set.matches(haystack).iter() {
-                            scan_rule(&self.rules[*injections_start + idx], haystack, map_span);
-                        }
-                    } else {
-                        for rule in &self.rules[*injections_start..] {
-                            scan_rule(rule, haystack, map_span);
-                        }
-                    }
-                }
-                _ => {
-                    for rule in &self.rules {
-                        scan_rule(rule, haystack, map_span);
-                    }
-                }
-            };
-
         // Scan raw text first (preserving zero-width word separators), and when
-        // obfuscation characters exist ALSO scan stripped and backspace-resolved views.
-        scan_haystack(subject, &|s, e| (s, e));
+        // obfuscation/homoglyph characters exist ALSO scan stripped, CleanScanView
+        // (filler/escape/homoglyph normalized), backspace-resolved, bare-CR, and
+        // bidi RLO-reversed views (H12-03).
+        self.scan_haystack_into(subject, &|s, e| (s, e), false, &mut matches, &mut seen);
         if view.is_modified() {
-            scan_haystack(clean, &|s, e| view.orig_span(s, e));
+            self.scan_haystack_into(
+                clean,
+                &|s, e| view.orig_span(s, e),
+                false,
+                &mut matches,
+                &mut seen,
+            );
+        }
+        if clean_view.is_modified() {
+            self.scan_haystack_into(
+                clean_view.as_str(),
+                &|s, e| {
+                    let (vs, ve) = clean_view.orig_span(s, e);
+                    view.orig_span(vs, ve)
+                },
+                false,
+                &mut matches,
+                &mut seen,
+            );
         }
         if let Some(ref bv) = bs_view
             && bv.is_modified()
         {
-            scan_haystack(bv.as_str(), &|s, e| bv.orig_span(s, e));
+            self.scan_haystack_into(
+                bv.as_str(),
+                &|s, e| bv.orig_span(s, e),
+                false,
+                &mut matches,
+                &mut seen,
+            );
         }
         if let Some(ref cv) = cr_view
             && cv.is_modified()
         {
-            scan_haystack(cv.as_str(), &|s, e| cv.orig_span(s, e));
+            self.scan_haystack_into(
+                cv.as_str(),
+                &|s, e| cv.orig_span(s, e),
+                false,
+                &mut matches,
+                &mut seen,
+            );
         }
+        if subject.contains('\u{202E}') {
+            for rlo in crate::redaction::build_reversed_rlo_views(subject) {
+                for (start, end) in crate::private_key_block::find_pem_spans(&rlo.text) {
+                    let (orig_start, orig_end) = rlo.orig_span(start, end);
+                    push_dlp_match(
+                        &mut matches,
+                        &mut seen,
+                        "private_key_pem",
+                        DlpCategory::Secret,
+                        orig_start,
+                        orig_end,
+                        orig_start,
+                    );
+                }
+                self.scan_haystack_into(
+                    &rlo.text,
+                    &|s, e| rlo.orig_span(s, e),
+                    false,
+                    &mut matches,
+                    &mut seen,
+                );
+                let rlo_clean = crate::secret_corpus::CleanScanView::new(&rlo.text);
+                if rlo_clean.is_modified() {
+                    self.scan_haystack_into(
+                        rlo_clean.as_str(),
+                        &|s, e| {
+                            let (rs, re) = rlo_clean.orig_span(s, e);
+                            rlo.orig_span(rs, re)
+                        },
+                        false,
+                        &mut matches,
+                        &mut seen,
+                    );
+                }
+            }
+        }
+        // Bounded single-layer base64 secret scan (H12-03).
+        self.scan_base64_candidates(clean, &|s, e| view.orig_span(s, e), &mut matches, &mut seen);
         matches
+    }
+
+    fn scan_rule_into(
+        rule: &DlpRule,
+        haystack: &str,
+        map_span: &dyn Fn(usize, usize) -> (usize, usize),
+        matches: &mut Vec<(DlpMatch, usize)>,
+        seen: &mut HashMap<(usize, usize, u8), usize>,
+    ) {
+        let rule_name = rule.name.as_ref();
+        if rule.capture_group == 0 {
+            for hit in rule.regex.find_iter(haystack) {
+                if hit.start() >= hit.end() {
+                    continue;
+                }
+                let matched = hit.as_str();
+                if !accept_match(rule_name, matched) {
+                    continue;
+                }
+                let (orig_start, orig_end) = map_span(hit.start(), hit.end());
+                push_dlp_match(
+                    matches,
+                    seen,
+                    rule_name,
+                    rule.category,
+                    orig_start,
+                    orig_end,
+                    orig_start,
+                );
+            }
+        } else {
+            for caps in rule.regex.captures_iter(haystack) {
+                let Some(hit) = caps.get(rule.capture_group) else {
+                    continue;
+                };
+                if hit.start() >= hit.end() {
+                    continue;
+                }
+                let matched = hit.as_str();
+                if !accept_match(rule_name, matched) {
+                    continue;
+                }
+                let (orig_start, orig_end) = map_span(hit.start(), hit.end());
+                let orig_full_start = caps
+                    .get(0)
+                    .map_or(orig_start, |full| map_span(full.start(), full.end()).0);
+                push_dlp_match(
+                    matches,
+                    seen,
+                    rule_name,
+                    rule.category,
+                    orig_start,
+                    orig_end,
+                    orig_full_start,
+                );
+            }
+        }
+    }
+
+    fn scan_haystack_into(
+        &self,
+        haystack: &str,
+        map_span: &dyn Fn(usize, usize) -> (usize, usize),
+        secrets_only: bool,
+        matches: &mut Vec<(DlpMatch, usize)>,
+        seen: &mut HashMap<(usize, usize, u8), usize>,
+    ) {
+        match &self.prefilter {
+            DlpRulePrefilter::BuiltinAll { set, expected_len }
+                if *expected_len == self.rules.len() && set.len() == self.rules.len() =>
+            {
+                let matched = set.matches(haystack);
+                if !matched.matched_any() {
+                    return;
+                }
+                for idx in matched.iter() {
+                    let rule = &self.rules[idx];
+                    if secrets_only && rule.category != DlpCategory::Secret {
+                        continue;
+                    }
+                    Self::scan_rule_into(rule, haystack, map_span, matches, seen);
+                }
+            }
+            DlpRulePrefilter::SplitWithExtras {
+                secrets_set,
+                secrets_len,
+                injections_set,
+                injections_start,
+                expected_len,
+            } if *expected_len == self.rules.len() => {
+                if let Some(set) = secrets_set
+                    && set.len() == *secrets_len
+                {
+                    for idx in set.matches(haystack).iter() {
+                        Self::scan_rule_into(&self.rules[idx], haystack, map_span, matches, seen);
+                    }
+                } else {
+                    for rule in &self.rules[..*secrets_len] {
+                        Self::scan_rule_into(rule, haystack, map_span, matches, seen);
+                    }
+                }
+                for rule in &self.rules[*secrets_len..*injections_start] {
+                    if secrets_only && rule.category != DlpCategory::Secret {
+                        continue;
+                    }
+                    Self::scan_rule_into(rule, haystack, map_span, matches, seen);
+                }
+                if !secrets_only {
+                    if let Some(set) = injections_set
+                        && set.len() == self.rules.len() - *injections_start
+                    {
+                        for idx in set.matches(haystack).iter() {
+                            Self::scan_rule_into(
+                                &self.rules[*injections_start + idx],
+                                haystack,
+                                map_span,
+                                matches,
+                                seen,
+                            );
+                        }
+                    } else {
+                        for rule in &self.rules[*injections_start..] {
+                            Self::scan_rule_into(rule, haystack, map_span, matches, seen);
+                        }
+                    }
+                }
+            }
+            _ => {
+                for rule in &self.rules {
+                    if secrets_only && rule.category != DlpCategory::Secret {
+                        continue;
+                    }
+                    Self::scan_rule_into(rule, haystack, map_span, matches, seen);
+                }
+            }
+        }
+    }
+
+    /// Bounded single-layer base64 secret scan over candidate segments in
+    /// `haystack`, mapping any decoded `DlpCategory::Secret` match back to the
+    /// candidate's original span in `subject`.
+    fn scan_base64_candidates(
+        &self,
+        haystack: &str,
+        map_span: &dyn Fn(usize, usize) -> (usize, usize),
+        matches: &mut Vec<(DlpMatch, usize)>,
+        seen: &mut HashMap<(usize, usize, u8), usize>,
+    ) {
+        const MIN_B64_CANDIDATE_LEN: usize = 16;
+        const MAX_B64_CANDIDATE_LEN: usize = 8_192;
+        const MAX_B64_CANDIDATES: usize = 64;
+        const MAX_B64_TOTAL_DECODED_BYTES: usize = 65_536;
+
+        let bytes = haystack.as_bytes();
+        let mut tested = 0usize;
+        let mut decoded_budget = MAX_B64_TOTAL_DECODED_BYTES;
+        let mut i = 0usize;
+        while i < bytes.len() && tested < MAX_B64_CANDIDATES && decoded_budget > 0 {
+            if !is_b64_candidate_byte(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < bytes.len() && is_b64_candidate_byte(bytes[i]) {
+                i += 1;
+            }
+            let run_end = i;
+            if run_end - run_start < MIN_B64_CANDIDATE_LEN
+                || run_end - run_start > MAX_B64_CANDIDATE_LEN
+            {
+                continue;
+            }
+            // Split on internal `=` assignment separators (e.g. `DATA=c2st...`)
+            // while keeping trailing `=` / `==` padding intact.
+            let mut slice_start = run_start;
+            let mut eq_idx = run_start;
+            while eq_idx < run_end {
+                if bytes[eq_idx] == b'=' {
+                    let mut eq_end = eq_idx;
+                    while eq_end < run_end && bytes[eq_end] == b'=' {
+                        eq_end += 1;
+                    }
+                    if eq_end < run_end {
+                        slice_start = eq_end;
+                        eq_idx = eq_end;
+                        continue;
+                    }
+                    break;
+                }
+                eq_idx += 1;
+            }
+            if run_end - slice_start < MIN_B64_CANDIDATE_LEN {
+                continue;
+            }
+            let (orig_s, orig_e) = map_span(slice_start, run_end);
+            if orig_s >= orig_e {
+                continue;
+            }
+            if matches.iter().any(|(m, _)| {
+                m.category == DlpCategory::Secret && m.start <= orig_s && orig_e <= m.end
+            }) {
+                continue;
+            }
+            tested += 1;
+            let cand = &haystack[slice_start..run_end];
+            let Some(decoded_bytes) = decode_base64_candidate(cand, decoded_budget) else {
+                continue;
+            };
+            decoded_budget = decoded_budget.saturating_sub(decoded_bytes.len());
+            let Ok(decoded) = std::str::from_utf8(&decoded_bytes) else {
+                continue;
+            };
+            if decoded.chars().any(|c| {
+                c == '\u{FFFD}'
+                    || (c.is_control() && !matches!(c, '\t' | '\r' | '\n' | '\0' | '\x08' | '\x1b'))
+            }) {
+                continue;
+            }
+            if !crate::private_key_block::find_pem_spans(decoded).is_empty() {
+                push_dlp_match(
+                    matches,
+                    seen,
+                    "private_key_pem",
+                    DlpCategory::Secret,
+                    orig_s,
+                    orig_e,
+                    orig_s,
+                );
+                continue;
+            }
+            self.scan_haystack_into(decoded, &|_, _| (orig_s, orig_e), true, matches, seen);
+            let decoded_clean = crate::secret_corpus::CleanScanView::new(decoded);
+            if decoded_clean.is_modified() {
+                self.scan_haystack_into(
+                    decoded_clean.as_str(),
+                    &|_, _| (orig_s, orig_e),
+                    true,
+                    matches,
+                    seen,
+                );
+            }
+        }
     }
 
     /// Scan + truncate bookkeeping. `truncated` records that unscanned bytes
@@ -658,6 +862,94 @@ impl DlpEngine {
         out.push_str(&subject[cursor..]);
         (out, merged.len())
     }
+}
+
+fn push_dlp_match(
+    matches: &mut Vec<(DlpMatch, usize)>,
+    seen: &mut HashMap<(usize, usize, u8), usize>,
+    rule_name: &str,
+    category: DlpCategory,
+    orig_start: usize,
+    orig_end: usize,
+    orig_full_start: usize,
+) {
+    if orig_start >= orig_end {
+        return;
+    }
+    let full_start = orig_full_start.min(orig_start);
+    let category_key = match category {
+        DlpCategory::Secret => 0,
+        DlpCategory::PromptInjection => 1,
+        DlpCategory::Pii => 2,
+    };
+    match seen.entry((orig_start, orig_end, category_key)) {
+        Entry::Occupied(entry) => {
+            let existing_full = &mut matches[*entry.get()].1;
+            *existing_full = (*existing_full).min(full_start);
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(matches.len());
+            matches.push((
+                DlpMatch {
+                    rule_name: rule_name.to_string(),
+                    category,
+                    start: orig_start,
+                    end: orig_end,
+                },
+                full_start,
+            ));
+        }
+    }
+}
+
+#[inline]
+fn is_b64_candidate_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')
+}
+
+#[inline]
+fn decode_b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_candidate(input: &str, max_out: usize) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let data_end = bytes
+        .iter()
+        .rposition(|&b| b != b'=')
+        .map_or(0, |idx| idx + 1);
+    if data_end == 0 || bytes[..data_end].contains(&b'=') {
+        return None;
+    }
+    let pad_len = bytes.len() - data_end;
+    if pad_len > 2 || data_end % 4 == 1 {
+        return None;
+    }
+    let est_len = (data_end * 3) / 4;
+    if est_len < 12 || est_len > max_out {
+        return None;
+    }
+    let mut out = Vec::with_capacity(est_len);
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+    for &b in &bytes[..data_end] {
+        let v = decode_b64_val(b)?;
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1u32 << bits) - 1;
+        }
+    }
+    (out.len() >= 12 && out.len() <= max_out).then_some(out)
 }
 
 fn accept_match(rule_name: &str, matched: &str) -> bool {
@@ -1416,6 +1708,91 @@ mod tests {
                 assert!(m.start > prev_start);
             }
             prev_start = m.start;
+        }
+    }
+
+    #[test]
+    fn h12_03_catches_clean_scan_homoglyph_rlo_and_base64_secrets_with_zero_fp() {
+        fn encode_b64(input: &[u8]) -> String {
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            let mut i = 0;
+            while i < input.len() {
+                let b0 = input[i];
+                let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+                let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+                out.push(TBL[(b0 >> 2) as usize] as char);
+                out.push(TBL[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                if i + 1 < input.len() {
+                    out.push(TBL[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+                if i + 2 < input.len() {
+                    out.push(TBL[(b2 & 0x3f) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+                i += 3;
+            }
+            out
+        }
+
+        let engine = default_engine();
+        let block = actions_with_secret(DlpAction::Block);
+        let redact = actions_with_secret(DlpAction::Redact);
+        let raw_tok = "sk-proj-abcdefghijklmnopqrstuv";
+        let rev_tok: String = raw_tok.chars().rev().collect();
+        let b64_tok = encode_b64(raw_tok.as_bytes());
+        let b64_benign = encode_b64(b"hello world benign payload");
+        let b64_sklearn = encode_b64(b"sk-learn-classifier-model");
+
+        for (label, payload) in [
+            (
+                "cyrillic",
+                "key \u{0455}k-proj-abcdefghijklmnopqrstuv end".to_owned(),
+            ),
+            (
+                "fillers_c1",
+                "key sk\u{3164}-proj-\u{2800}\u{009B}0Kabcdefghijklmnopqrstuv end".to_owned(),
+            ),
+            ("rlo", format!("note \u{202E}{rev_tok}\u{202C} end")),
+            ("base64", format!("payload {b64_tok} end")),
+            ("base64_kv", format!("DATA={b64_tok}")),
+        ] {
+            let res = engine.scan_subject(&payload, false, &block);
+            assert_eq!(
+                res.action,
+                DlpScanAction::Block,
+                "{label}: expected Block on {payload:?}, got {res:?}"
+            );
+            assert!(
+                res.categories.contains(&DlpCategory::Secret),
+                "{label}: expected Secret category"
+            );
+            let (scrubbed, count) = engine.redact(&payload, "[redacted]", &redact);
+            assert!(count >= 1, "{label}: expected redaction, got {scrubbed:?}");
+            assert!(
+                !scrubbed.contains("abcdefghijklmnopqrstuv")
+                    && !scrubbed.contains(&rev_tok)
+                    && !scrubbed.contains(&b64_tok),
+                "{label}: leaked secret in {scrubbed:?}"
+            );
+        }
+
+        for benign in [
+            format!("payload {b64_benign} end"),
+            format!("payload {b64_sklearn} end"),
+            "café naïve résumé 日本語".to_owned(),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709".to_owned(),
+        ] {
+            let res = engine.scan_subject(&benign, false, &block);
+            assert!(
+                res.is_clear(),
+                "false positive on benign {benign:?}: {:?}",
+                res.matches
+            );
         }
     }
 }

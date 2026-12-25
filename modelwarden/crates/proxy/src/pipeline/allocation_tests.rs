@@ -1613,8 +1613,7 @@ async fn heuristics_only_chain_escalates_to_ask_with_redacted_summary_and_keeps_
     );
     assert!(hold_reason.contains("triggered by: [0]"), "{hold_reason}");
     assert!(!hold_reason.contains(custom_val), "{hold_reason}");
-    let evidence =
-        super::chain_judge_evidence(terminal.chain_match.as_ref().unwrap(), &cfg.redact_keys);
+    let evidence = super::chain_judge_evidence(terminal.chain_match.as_ref().unwrap(), &cfg);
     assert!(!evidence.contains(custom_val));
     assert!(evidence.contains("No direct file link"));
 

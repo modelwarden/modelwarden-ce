@@ -22,8 +22,8 @@ python3 install.py
 
 This copies the plugin into `~/.hermes/plugins/modelwarden/` (respecting `$HERMES_HOME`
 or `--hermes-home`) and adds `modelwarden` to `plugins.enabled` in `~/.hermes/config.yaml`.
-It **preserves** your existing `config.yaml`, `cli-config.yaml`, sibling plugins
-(such as `memhole`), MCP servers, and third-party hooks untouched.
+It **preserves** your existing `config.yaml`, `cli-config.yaml`, sibling plugins,
+MCP servers, and third-party hooks untouched.
 
 Verify or uninstall at any time:
 

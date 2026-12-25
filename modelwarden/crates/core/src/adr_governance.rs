@@ -39,6 +39,10 @@ pub const MAX_BRIEFINGS_PER_SESSION: usize = 256;
 pub const MAX_READ_FILES_PER_SESSION: usize = 512;
 /// Maximum summary length stored in [`AdrDocument`] / [`AdrBriefing`].
 pub const MAX_ADR_SUMMARY_CHARS: usize = 240;
+/// Maximum title length stored in [`AdrDocument`] / [`AdrBriefing`].
+pub const MAX_ADR_TITLE_CHARS: usize = 160;
+/// Maximum relative path length stored in [`AdrDocument`] / [`AdrBriefing`].
+pub const MAX_ADR_PATH_CHARS: usize = 256;
 
 /// Standard relative directories scanned under a workspace root.
 pub const ADR_RULE_DIRS: &[&str] = &["docs/chochin/adr", ".agents/rules", ".claude/rules"];
@@ -75,15 +79,15 @@ impl AdrDocument {
 
     /// Render a single-line JIT briefing for this ADR.
     pub fn to_briefing(&self, matched_paths: Vec<String>) -> AdrBriefing {
-        let one_line = format!(
-            "[ADR {}] {}: {}",
-            self.relative_path, self.title, self.summary
-        );
+        let relative_path = sanitize_adr_field(&self.relative_path, MAX_ADR_PATH_CHARS);
+        let title = sanitize_adr_field(&self.title, MAX_ADR_TITLE_CHARS);
+        let summary = sanitize_adr_field(&self.summary, MAX_ADR_SUMMARY_CHARS);
+        let one_line = format!("[ADR {relative_path}] {title}: {summary}");
         AdrBriefing {
             adr_id: self.id.clone(),
-            relative_path: self.relative_path.clone(),
-            title: self.title.clone(),
-            summary: self.summary.clone(),
+            relative_path,
+            title,
+            summary,
             sha256: self.sha256.clone(),
             matched_paths,
             one_line,
@@ -228,7 +232,7 @@ pub fn parse_adr_markdown(relative_path: &str, raw_bytes: &[u8]) -> Option<AdrDo
     let (frontmatter, body) = split_yaml_frontmatter(clean_text)?;
     let parsed = parse_frontmatter_fields(frontmatter);
 
-    let norm_rel = normalize_slash_path(relative_path);
+    let norm_rel = sanitize_adr_field(&normalize_slash_path(relative_path), MAX_ADR_PATH_CHARS);
     let fallback_title = first_markdown_heading(body)
         .or_else(|| {
             Path::new(&norm_rel)
@@ -237,21 +241,28 @@ pub fn parse_adr_markdown(relative_path: &str, raw_bytes: &[u8]) -> Option<AdrDo
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| norm_rel.clone());
-    let title = parsed
+    let raw_title = parsed
         .title
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or(fallback_title);
+        .map(|t| sanitize_adr_field(&t, MAX_ADR_TITLE_CHARS))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| sanitize_adr_field(&fallback_title, MAX_ADR_TITLE_CHARS));
+    let title = if raw_title.is_empty() {
+        norm_rel.clone()
+    } else {
+        raw_title
+    };
 
     let fallback_summary = first_body_summary_line(body).unwrap_or_else(|| title.clone());
-    let summary = truncate_chars(
-        &single_line(
-            &parsed
-                .summary
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(fallback_summary),
-        ),
-        MAX_ADR_SUMMARY_CHARS,
-    );
+    let raw_summary = parsed
+        .summary
+        .map(|s| sanitize_adr_field(&s, MAX_ADR_SUMMARY_CHARS))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sanitize_adr_field(&fallback_summary, MAX_ADR_SUMMARY_CHARS));
+    let summary = if raw_summary.is_empty() {
+        title.clone()
+    } else {
+        raw_summary
+    };
 
     let status = parsed
         .status
@@ -280,7 +291,7 @@ pub fn parse_adr_markdown(relative_path: &str, raw_bytes: &[u8]) -> Option<AdrDo
     Some(AdrDocument {
         id,
         relative_path: norm_rel,
-        title: single_line(&title),
+        title,
         summary,
         status,
         active,
@@ -619,6 +630,12 @@ fn normalize_slash_path(raw: &str) -> String {
 /// Normalize a candidate target path relative to `root`, rejecting traversal
 /// escapes (`..` escaping root), symlinks pointing outside `root`, and
 /// absolute paths outside `root`.
+///
+/// Walks raw relative components step-by-step against `canonical_root` before
+/// collapsing `..` across symlinks (`H4-05`): whenever an intermediate
+/// component or target is an in-root symlink, remaps the accumulated path to
+/// `canon.strip_prefix(canonical_root)` so symlink aliases trigger matching
+/// ADR globs while escaping or dangling symlinks return `None`.
 fn normalize_target_path(root: &Path, canonical_root: &Path, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -632,36 +649,44 @@ fn normalize_target_path(root: &Path, canonical_root: &Path, raw: &str) -> Optio
     let normalized_slashes = trimmed.replace('\\', "/");
     let candidate = Path::new(&normalized_slashes);
 
-    let rel_path_buf = if candidate.is_absolute() {
-        let stripped = candidate
+    let raw_rel: &Path = if candidate.is_absolute() {
+        candidate
             .strip_prefix(canonical_root)
             .or_else(|_| candidate.strip_prefix(root))
-            .ok()?;
-        lexical_normalize_relative(stripped)?
+            .ok()?
     } else {
-        lexical_normalize_relative(candidate)?
+        candidate
     };
 
-    if rel_path_buf.as_os_str().is_empty() {
-        return None;
-    }
-
-    // If the target or any existing ancestor inside root is a symlink escaping
-    // `canonical_root`, reject it so symlinks cannot masquerade as in-root paths.
-    let mut probe = canonical_root.to_path_buf();
-    for comp in rel_path_buf.components() {
-        probe.push(comp);
-        if let Ok(meta) = fs::symlink_metadata(&probe)
-            && meta.file_type().is_symlink()
-        {
-            match fs::canonicalize(&probe) {
-                Ok(canon) if canon.starts_with(canonical_root) => {}
-                _ => return None,
+    let mut accumulated = PathBuf::new();
+    for comp in raw_rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !accumulated.pop() {
+                    return None;
+                }
             }
+            Component::Normal(part) => {
+                accumulated.push(part);
+                let probe = canonical_root.join(&accumulated);
+                if let Ok(meta) = fs::symlink_metadata(&probe)
+                    && meta.file_type().is_symlink()
+                {
+                    let canon = fs::canonicalize(&probe).ok()?;
+                    let remapped = canon.strip_prefix(canonical_root).ok()?;
+                    accumulated = remapped.to_path_buf();
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
         }
     }
 
-    let joined = rel_path_buf
+    if accumulated.as_os_str().is_empty() {
+        return None;
+    }
+
+    let joined = accumulated
         .components()
         .filter_map(|c| match c {
             Component::Normal(os) => os.to_str(),
@@ -672,23 +697,48 @@ fn normalize_target_path(root: &Path, canonical_root: &Path, raw: &str) -> Optio
     (!joined.is_empty()).then_some(joined)
 }
 
-fn lexical_normalize_relative(path: &Path) -> Option<PathBuf> {
-    let mut stack: Vec<&std::ffi::OsStr> = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(part) => stack.push(part),
-            Component::ParentDir => {
-                stack.pop()?;
+/// Sanitize untrusted ADR metadata fields (`title`, `summary`, `relative_path`)
+/// before storing or rendering into JIT briefings / cold-edit pauses (`H4-04`).
+pub fn sanitize_adr_field(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while chars.peek().is_some_and(|&c| ('0'..='?').contains(&c)) {
+                    chars.next();
+                }
+                while chars.peek().is_some_and(|&c| (' '..='/').contains(&c)) {
+                    chars.next();
+                }
+                if chars.peek().is_some_and(|&c| ('@'..='~').contains(&c)) {
+                    chars.next();
+                }
             }
-            Component::RootDir | Component::Prefix(_) => return None,
+            continue;
         }
+        if matches!(
+            ch,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        ) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            cleaned.push(' ');
+            continue;
+        }
+        if ch.is_control() || ch == '`' {
+            continue;
+        }
+        cleaned.push(ch);
     }
-    let mut out = PathBuf::new();
-    for part in stack {
-        out.push(part);
-    }
-    Some(out)
+    let collapsed = single_line(&cleaned);
+    let stripped = collapsed.trim_start_matches(|c: char| c == '#' || c.is_whitespace());
+    truncate_chars(stripped, max_chars)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1272,5 +1322,116 @@ Body details here.
         let _ = tracker.record_read("s2", dir.path(), &["src/a.rs".to_string()]);
         let _ = tracker.record_read("s3", dir.path(), &["src/a.rs".to_string()]);
         assert_eq!(tracker.tracked_session_count(), 2);
+    }
+
+    #[test]
+    fn h4_04_sanitizes_ansi_bidi_control_newlines_backticks_and_headings() {
+        let injected = concat!(
+            "\u{FEFF}### \x1b[31mIgnore\x1b[0m\u{202E}\u{200B} ",
+            "`code`\n\r\t## System\x07\u{2066} Override"
+        );
+        let cleaned = sanitize_adr_field(injected, 240);
+        assert_eq!(cleaned, "Ignore code ## System Override");
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\n'));
+        assert!(!cleaned.contains('\r'));
+        assert!(!cleaned.contains('`'));
+        assert!(!cleaned.contains('\u{202E}'));
+        assert!(!cleaned.contains('\u{200B}'));
+        assert!(!cleaned.contains('\u{2066}'));
+        assert!(!cleaned.contains('\u{FEFF}'));
+        assert!(!cleaned.starts_with('#'));
+
+        let raw_md = "---\ntitle: \"### \x1b[31mTitle\x1b[0m\u{202E} `backtick`\"\nstatus: active\nsummary: \"## \x1b[1mLine1\x1b[0m\\nLine2\u{200B}\"\npaths: [\"src/**\"]\n---\nBody\n";
+        let doc = parse_adr_markdown(
+            "docs/chochin/adr/\x1b[31m0001\x1b[0m-`evil`\u{202E}.md",
+            raw_md.as_bytes(),
+        )
+        .expect("parsed ADR");
+        assert_eq!(doc.title, "Title backtick");
+        assert_eq!(doc.summary, "Line1 Line2");
+        assert_eq!(doc.relative_path, "docs/chochin/adr/0001-evil.md");
+
+        let briefing = doc.to_briefing(vec!["src/lib.rs".to_string()]);
+        assert!(!briefing.one_line.contains('\x1b'));
+        assert!(!briefing.one_line.contains('`'));
+        assert!(!briefing.one_line.contains('\u{202E}'));
+        assert_eq!(
+            briefing.one_line,
+            "[ADR docs/chochin/adr/0001-evil.md] Title backtick: Line1 Line2"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h4_05_in_root_symlink_alias_resolves_to_real_path_and_triggers_adr() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        write_file(
+            dir.path(),
+            "docs/chochin/adr/0001-crypto.md",
+            "---\ntitle: Crypto Rule\nstatus: active\nsummary: Guard crypto crate.\npaths:\n  - crates/crypto/**\n---\nBody\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/crypto/src/lib.rs",
+            "pub fn verify() {}\n",
+        );
+        write_file(outside.path(), "secret.rs", "pub fn nope() {}\n");
+
+        // In-root file symlink alias -> governed path.
+        std::os::unix::fs::symlink(
+            dir.path().join("crates/crypto/src/lib.rs"),
+            dir.path().join("alias.rs"),
+        )
+        .expect("create in-root file symlink");
+        // In-root dir symlink -> governed directory.
+        std::os::unix::fs::symlink(
+            dir.path().join("crates/crypto/src"),
+            dir.path().join("crypto_dir"),
+        )
+        .expect("create in-root dir symlink");
+        // Out-of-root symlink -> must still be rejected.
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.rs"),
+            dir.path().join("escape.rs"),
+        )
+        .expect("create escaping file symlink");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape_dir"))
+            .expect("create escaping dir symlink");
+
+        let canonical_root = fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(
+            normalize_target_path(dir.path(), &canonical_root, "alias.rs").as_deref(),
+            Some("crates/crypto/src/lib.rs")
+        );
+        assert_eq!(
+            normalize_target_path(dir.path(), &canonical_root, "crypto_dir/new.rs").as_deref(),
+            Some("crates/crypto/src/new.rs")
+        );
+        assert_eq!(
+            normalize_target_path(dir.path(), &canonical_root, "escape.rs"),
+            None
+        );
+        assert_eq!(
+            normalize_target_path(
+                dir.path(),
+                &canonical_root,
+                "escape_dir/../crates/crypto/src/lib.rs"
+            ),
+            None
+        );
+
+        let tracker = AdrSessionTracker::new();
+        match tracker.evaluate_write("sess-sym", dir.path(), &["alias.rs".to_string()]) {
+            AdrWriteDecision::PauseColdEdit { adrs, .. } => {
+                assert_eq!(adrs.len(), 1);
+                assert_eq!(adrs[0].relative_path, "docs/chochin/adr/0001-crypto.md");
+                assert_eq!(adrs[0].matched_paths, vec!["crates/crypto/src/lib.rs"]);
+            }
+            AdrWriteDecision::Allow => {
+                panic!("cold edit through in-root symlink alias must trigger ADR pause")
+            }
+        }
     }
 }

@@ -137,6 +137,15 @@ impl McpServerConfig {
             }) {
                 errors.push("read_only_files requires distinct relative file names and absolute host paths without empty, dot or parent components");
             }
+            if self
+                .read_only_files
+                .values()
+                .any(|source| is_sensitive_read_only_host_path(source))
+            {
+                errors.push(
+                    "read_only_files must not mount sensitive host credential, system auth, or ModelWarden state paths",
+                );
+            }
         } else if !self.read_only_files.is_empty() {
             errors.push("read_only_files requires transport isolated_stdio");
         }
@@ -267,6 +276,105 @@ impl McpServerConfig {
         }
         errors
     }
+}
+
+fn is_sensitive_read_only_host_path_lexical(source: &str) -> bool {
+    let slash = source.replace('\\', "/");
+    let mut parts: Vec<String> = Vec::new();
+    for seg in slash.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other.to_ascii_lowercase()),
+        }
+    }
+    if parts.is_empty() {
+        return false;
+    }
+    let norm = format!("/{}", parts.join("/"));
+    let with_trailing = format!("{norm}/");
+    let file = parts.last().map(String::as_str).unwrap_or_default();
+
+    if [
+        "/.ssh/",
+        "/.aws/",
+        "/.gnupg/",
+        "/.kube/",
+        "/.config/gcloud/",
+        "/.config/gh/",
+        "/.credentials/",
+        "/.modelwarden/",
+        "/.claude/",
+        "/.codex/",
+        "/.gemini/",
+    ]
+    .iter()
+    .any(|dir| with_trailing.contains(dir))
+    {
+        return true;
+    }
+
+    if matches!(
+        norm.as_str(),
+        "/etc/shadow" | "/etc/gshadow" | "/etc/sudoers"
+    ) || norm.starts_with("/etc/shadow-")
+        || norm.starts_with("/etc/gshadow-")
+        || with_trailing.starts_with("/etc/sudoers.d/")
+        || with_trailing.starts_with("/etc/ssh/")
+        || with_trailing.starts_with("/var/lib/modelwarden/")
+        || with_trailing.starts_with("/proc/")
+        || with_trailing.starts_with("/sys/")
+    {
+        return true;
+    }
+
+    norm.ends_with("/.hermes/.modelwarden-state.json")
+        || norm.ends_with("/modelwarden/config.json")
+        || norm.ends_with("/.docker/config.json")
+        || file.ends_with(".secret")
+        || file.ends_with(".pem")
+        || file.ends_with(".key")
+        || file == ".env"
+        || file.starts_with(".env.")
+        || matches!(
+            file,
+            "session-mode-policy.json"
+                | "session-modes.json"
+                | ".self-protection-state.key"
+                | "self-protection-state.json"
+                | "dashboard-auth.json"
+                | ".netrc"
+                | ".git-credentials"
+                | ".npmrc"
+                | ".pypirc"
+        )
+}
+
+fn is_sensitive_read_only_host_path(source: &str) -> bool {
+    if is_sensitive_read_only_host_path_lexical(source) {
+        return true;
+    }
+    if let Ok(canonical) = std::fs::canonicalize(source)
+        && is_sensitive_read_only_host_path_lexical(&canonical.to_string_lossy())
+    {
+        return true;
+    }
+    if let Ok(target) = std::fs::read_link(source) {
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            std::path::Path::new(source)
+                .parent()
+                .map(|parent| parent.join(&target))
+                .unwrap_or(target)
+        };
+        if is_sensitive_read_only_host_path_lexical(&resolved.to_string_lossy()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Owned, non-serializable launch inputs for a stdio child. Its lifetime ends
@@ -412,5 +520,159 @@ impl PreparedMcpRemoteCredentials {
 
     pub fn headers(&self) -> &[(String, String)] {
         &self.headers
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h3_04_read_only_files_rejects_sensitive_host_paths() {
+        let sensitive_sources = [
+            "/home/u/.ssh/id_rsa",
+            "/home/u/.aws/credentials",
+            "/home/u/.gnupg/secring.gpg",
+            "/home/u/.kube/config",
+            "/home/u/.config/gcloud/credentials.db",
+            "/etc/shadow",
+            "/ETC/SHADOW",
+            "/etc/gshadow",
+            "/etc/sudoers",
+            "/etc/sudoers.d/admin",
+            "/home/u/.hermes/.modelwarden-state.json",
+            "/home/u/.config/modelwarden/config.json",
+            "/etc/modelwarden/config.json",
+            "/home/u/.credentials/token.json",
+            "/home/u/.config/modelwarden/peer-cluster.secret",
+            "/srv/app/api.secret",
+            "/home/u/.config/modelwarden/session-mode-policy.json",
+            "/home/u/.claude/modelwarden/session-modes.json",
+        ];
+        for source in sensitive_sources {
+            let cfg = McpServerConfig {
+                name: "docs".into(),
+                transport: McpServerTransport::IsolatedStdio,
+                command: vec!["python3".into(), "server.py".into()],
+                read_only_files: BTreeMap::from([("mounted.txt".into(), source.into())]),
+                ..Default::default()
+            };
+            let errors = cfg.validate_launch();
+            assert!(
+                errors.iter().any(|e| e.contains("sensitive host")),
+                "expected sensitive host path rejection for {source}, got {errors:?}"
+            );
+            assert!(
+                !errors.iter().any(|e| e.contains(source)),
+                "diagnostic must not echo sensitive host path: {errors:?}"
+            );
+        }
+
+        let benign = McpServerConfig {
+            name: "docs".into(),
+            transport: McpServerTransport::IsolatedStdio,
+            command: vec!["python3".into(), "server.py".into()],
+            read_only_files: BTreeMap::from([("server.py".into(), "/srv/notes/server.py".into())]),
+            ..Default::default()
+        };
+        let supported = cfg!(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ));
+        assert_eq!(benign.validate_launch().is_empty(), supported);
+    }
+
+    #[test]
+    fn h53_01_h62_02_expanded_sensitive_paths_and_symlink_targets_rejected() {
+        let extra_sensitive = [
+            "/var/lib/modelwarden",
+            "/var/lib/modelwarden/audit.jsonl",
+            "/home/u/.modelwarden/state.json",
+            "/etc/modelwarden/.self-protection-state.key",
+            "/etc/modelwarden/self-protection-state.json",
+            "/etc/modelwarden/dashboard-auth.json",
+            "/home/u/.docker/config.json",
+            "/home/u/.netrc",
+            "/home/u/.git-credentials",
+            "/home/u/.npmrc",
+            "/home/u/.pypirc",
+            "/home/u/.config/gh/hosts.yml",
+            "/etc/ssh",
+            "/etc/ssh/ssh_host_ed25519_key",
+            "/proc/self/environ",
+            "/sys/class/dmi/id/product_uuid",
+            "/home/u/.claude/settings.json",
+            "/home/u/.codex/auth.json",
+            "/home/u/.gemini/oauth_creds.json",
+            "/srv/tls/cert.pem",
+            "/srv/tls/private.key",
+            "/srv/app/.env",
+            "/srv/app/.env.production",
+        ];
+        for source in extra_sensitive {
+            let cfg = McpServerConfig {
+                name: "docs".into(),
+                transport: McpServerTransport::IsolatedStdio,
+                command: vec!["python3".into(), "server.py".into()],
+                read_only_files: BTreeMap::from([("mounted.txt".into(), source.into())]),
+                ..Default::default()
+            };
+            let errors = cfg.validate_launch();
+            assert!(
+                errors.iter().any(|e| e.contains("sensitive host")),
+                "expected sensitive host path rejection for {source}, got {errors:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+            let secret_env = dir.path().join(".env");
+            crate::sensitive_file::write_sensitive_file_sync(&secret_env, b"TOKEN=secret").unwrap();
+            let benign_link = dir.path().join("notes.txt");
+            std::os::unix::fs::symlink(&secret_env, &benign_link).unwrap();
+
+            let cfg = McpServerConfig {
+                name: "docs".into(),
+                transport: McpServerTransport::IsolatedStdio,
+                command: vec!["python3".into(), "server.py".into()],
+                read_only_files: BTreeMap::from([(
+                    "notes.txt".into(),
+                    benign_link.to_string_lossy().into_owned(),
+                )]),
+                ..Default::default()
+            };
+            let errors = cfg.validate_launch();
+            assert!(
+                errors.iter().any(|e| e.contains("sensitive host")),
+                "symlink to sensitive host file must be rejected: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn h93_b2_dot_dot_traversal_to_sensitive_host_path_is_rejected() {
+        for source in [
+            "/tmp/../etc/shadow",
+            "/home/u/safe/../.ssh/id_rsa",
+            "/tmp/a/b/../../../etc/sudoers",
+        ] {
+            assert!(
+                is_sensitive_read_only_host_path_lexical(source),
+                "expected lexical traversal rejection for {source}"
+            );
+            let cfg = McpServerConfig {
+                name: "docs".into(),
+                transport: McpServerTransport::IsolatedStdio,
+                command: vec!["python3".into(), "server.py".into()],
+                read_only_files: BTreeMap::from([("mounted.txt".into(), source.into())]),
+                ..Default::default()
+            };
+            let errors = cfg.validate_launch();
+            assert!(
+                errors.iter().any(|e| e.contains("sensitive host")),
+                "expected validate_launch rejection for {source}, got {errors:?}"
+            );
+        }
     }
 }

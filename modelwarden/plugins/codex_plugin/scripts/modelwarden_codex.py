@@ -3288,7 +3288,7 @@ def _is_managed_hooks_state_header(segs: tuple[str, ...]) -> bool:
     """Return True only for ModelWarden's own `[hooks.state."..."]` trust tables.
 
     Third-party hook trust entries (such as user `~/.codex/hooks.json:...`,
-    `memhole@nanafy:...`, `chochin@...`, or any other non-ModelWarden qualified
+    `vendor-a@example:...`, `vendor-b@local:...`, or any other non-ModelWarden qualified
     hook key) are evacuated outside the managed fence so refreshing, disabling,
     or uninstalling ModelWarden hooks never clobbers sibling hooks.
     """

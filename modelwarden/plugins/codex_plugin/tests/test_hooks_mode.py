@@ -2895,8 +2895,8 @@ class ManagedFencePreservationTests(unittest.TestCase):
         mw_old_key = f"{controller.HOOKS_PLUGIN_ID}:hooks/hooks.json:pre_tool_use:0:0"
         mw_new_key = f"{controller.HOOKS_PLUGIN_ID}:hooks/hooks.json:post_tool_use:0:0"
         user_hooks_key = "/var/tmp/example-user/.codex/hooks.json:pre_tool_use:0:0"
-        memhole_key = "memhole@nanafy:hooks/hooks.json:pre_tool_use:0:0"
-        chochin_key = "chochin@local:hooks/hooks.json:stop:0:0"
+        sibling_key = "vendor-a@example:hooks/hooks.json:pre_tool_use:0:0"
+        other_key = "vendor-b@local:hooks/hooks.json:stop:0:0"
         digest_a = "sha256:" + "a" * 64
         digest_b = "sha256:" + "b" * 64
         digest_c = "sha256:" + "c" * 64
@@ -2910,29 +2910,29 @@ class ManagedFencePreservationTests(unittest.TestCase):
             f"{controller.HOOKS_BEGIN_MARKER}\n"
             f'[hooks.state."{mw_old_key}"]\n'
             f'trusted_hash = "{digest_a}"\n\n'
-            f'[hooks.state."{memhole_key}"]\n'
+            f'[hooks.state."{sibling_key}"]\n'
             f'trusted_hash = "{digest_d}"\n\n'
-            f'[hooks.state."{chochin_key}"]\n'
+            f'[hooks.state."{other_key}"]\n'
             f'trusted_hash = "{digest_e}"\n\n'
-            '[plugins."memhole@nanafy"]\n'
+            '[plugins."vendor-a@example"]\n'
             "enabled = true\n"
             f"{controller.HOOKS_END_MARKER}\n"
         )
 
         # Refresh updates ModelWarden's trust entry while evacuating & preserving
-        # third-party hooks (user hooks.json, memhole, chochin) outside the fence.
+        # third-party hooks (user hooks.json, vendor-a, vendor-b) outside the fence.
         refreshed = controller._render_hooks_config(config_text, [(mw_new_key, digest_b)])
         parsed_refreshed = tomllib.loads(refreshed)
         hooks_state = parsed_refreshed["hooks"]["state"]
         self.assertEqual(hooks_state[mw_new_key], {"trusted_hash": digest_b})
         self.assertNotIn(mw_old_key, hooks_state)
         self.assertEqual(hooks_state[user_hooks_key], {"trusted_hash": digest_c})
-        self.assertEqual(hooks_state[memhole_key], {"trusted_hash": digest_d})
-        self.assertEqual(hooks_state[chochin_key], {"trusted_hash": digest_e})
-        self.assertEqual(parsed_refreshed["plugins"]["memhole@nanafy"], {"enabled": True})
+        self.assertEqual(hooks_state[sibling_key], {"trusted_hash": digest_d})
+        self.assertEqual(hooks_state[other_key], {"trusted_hash": digest_e})
+        self.assertEqual(parsed_refreshed["plugins"]["vendor-a@example"], {"enabled": True})
         begin_idx = refreshed.index(controller.HOOKS_BEGIN_MARKER)
         end_idx = refreshed.index(controller.HOOKS_END_MARKER)
-        for foreign_marker in (memhole_key, chochin_key, 'plugins."memhole@nanafy"'):
+        for foreign_marker in (sibling_key, other_key, 'plugins."vendor-a@example"'):
             pos = refreshed.index(foreign_marker)
             self.assertTrue(pos < begin_idx or pos > end_idx, f"{foreign_marker} must sit outside fence")
 
@@ -2941,15 +2941,15 @@ class ManagedFencePreservationTests(unittest.TestCase):
         stripped, old_block = controller._split_hooks_block(config_text)
         self.assertIsNotNone(old_block)
         assert old_block is not None
-        self.assertNotIn(memhole_key, old_block)
-        self.assertNotIn(chochin_key, old_block)
+        self.assertNotIn(sibling_key, old_block)
+        self.assertNotIn(other_key, old_block)
         parsed_stripped = tomllib.loads(stripped)
         stripped_state = parsed_stripped["hooks"]["state"]
         self.assertNotIn(mw_old_key, stripped_state)
         self.assertEqual(stripped_state[user_hooks_key], {"trusted_hash": digest_c})
-        self.assertEqual(stripped_state[memhole_key], {"trusted_hash": digest_d})
-        self.assertEqual(stripped_state[chochin_key], {"trusted_hash": digest_e})
-        self.assertEqual(parsed_stripped["plugins"]["memhole@nanafy"], {"enabled": True})
+        self.assertEqual(stripped_state[sibling_key], {"trusted_hash": digest_d})
+        self.assertEqual(stripped_state[other_key], {"trusted_hash": digest_e})
+        self.assertEqual(parsed_stripped["plugins"]["vendor-a@example"], {"enabled": True})
 
 
 if __name__ == "__main__":

@@ -53,10 +53,12 @@ static CONTAINER_FIELD: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A YAML key that opens a block: `key:` (optionally a list item's key)
-/// with nothing after it on the line. Supports raw and JSON-escaped quotes.
+/// with nothing after it on the line, or a YAML block-scalar indicator
+/// (`|`, `>`, `|-`, `>+`, `|2`, `>2-`, etc.) with optional `# comment`.
+/// Supports raw and JSON-escaped quotes.
 static YAML_BLOCK_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"^([ \t]*)(?:-[ \t]+)?(?:\\*["'])?([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+){0,3})(?:\\*["'])?[ \t]*:[ \t]*(?:#.*)?$"#,
+        r#"^([ \t]*)(?:-[ \t]+)?(?:\\*["'])?([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+){0,3})(?:\\*["'])?[ \t]*:[ \t]*([|>](?:[+-]?[0-9]*|[0-9]*[+-]?))?[ \t]*(?:#.*)?$"#,
     )
     .expect("static yaml block key")
 });
@@ -352,12 +354,85 @@ fn string_end(
     }
 }
 
+/// Whether `bytes[..index]` ends with a JSON-escaped whitespace/newline
+/// sequence (`\n`, `\r`, `\t`) at escape depth `quote_k > 0`.
+fn preceded_by_escaped_ws(bytes: &[u8], index: usize, quote_k: usize) -> bool {
+    if quote_k == 0 || index < 2 || !matches!(bytes[index - 1], b'n' | b'r' | b't') {
+        return false;
+    }
+    let unit = quote_k.div_ceil(2);
+    let period = quote_k + 1;
+    let mut bs = 0usize;
+    let mut pos = index - 1;
+    while pos > 0 && bytes[pos - 1] == b'\\' {
+        bs += 1;
+        pos -= 1;
+    }
+    bs > 0 && bs % period == unit
+}
+
+/// If `bytes[index]` starts a `# ...` comment inside a flow container (`[...]`
+/// or `{...}`), return the byte offset of the next line break (or `bytes.len()`
+/// for a trailing comment at EOF with no closing bracket). Quotes and brackets
+/// inside the comment are skipped cleanly without breaking container parsing
+/// (`H29-05`).
+fn flow_comment_end(bytes: &[u8], index: usize, quote_k: usize) -> Option<usize> {
+    if bytes.get(index) != Some(&b'#') {
+        return None;
+    }
+    let preceded_by_ws = index == 0
+        || matches!(bytes[index - 1], b' ' | b'\t' | b'\r' | b'\n')
+        || preceded_by_escaped_ws(bytes, index, quote_k);
+    let preceded_by_delim = index > 0 && matches!(bytes[index - 1], b'[' | b'{' | b',' | b':');
+    if !preceded_by_ws && !preceded_by_delim {
+        return None;
+    }
+    let mut j = index + 1;
+    let mut bs = 0usize;
+    let mut found_line_break = false;
+    while j < bytes.len() {
+        if is_line_break_with_backslashes(bytes, j, bs, quote_k) {
+            found_line_break = true;
+            break;
+        }
+        if bytes[j] == b'\\' {
+            bs += 1;
+        } else {
+            bs = 0;
+        }
+        j += 1;
+    }
+    if found_line_break {
+        if preceded_by_delim && !preceded_by_ws {
+            // Directly after `[`, `{`, `,`, or `:` without whitespace: require
+            // whitespace/`#`/line-break right after `#` (or no closing bracket
+            // on the same line) so single-line bare tokens like `[#secret]` are
+            // still masked rather than skipped as comments.
+            let next_is_comment_char = j == index + 1
+                || matches!(bytes[index + 1], b' ' | b'\t' | b'#')
+                || !bytes[index + 1..j]
+                    .iter()
+                    .any(|&b| matches!(b, b']' | b'}'));
+            if !next_is_comment_char {
+                return None;
+            }
+        }
+        return Some(j);
+    }
+    // No line break before EOF: treat as comment only when no closing bracket
+    // remains on this line (trailing comment inside an unclosed container).
+    if preceded_by_ws && !bytes[index + 1..].iter().any(|&b| matches!(b, b']' | b'}')) {
+        return Some(bytes.len());
+    }
+    None
+}
+
 /// Whether an unquoted line inside an unclosed Judge container still looks like
 /// JSON / Python / YAML container element syntax rather than a trailing shell
 /// command or SQL statement (BUG-014-01 vs Incident #3983 truncated configs).
 fn is_container_continuation_line(line: &str, quote_k: usize) -> bool {
     let trimmed = line.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.starts_with('#') {
         return true;
     }
     let starts_escaped_quote = quote_k > 0
@@ -546,6 +621,13 @@ fn container_end(bytes: &[u8], open: usize, quote_k: usize, policy: UnclosedPoli
             backslashes = next_bs;
             continue;
         }
+        if b == b'#'
+            && let Some(comment_end) = flow_comment_end(bytes, index, quote_k)
+        {
+            index = comment_end;
+            backslashes = 0;
+            continue;
+        }
         match b {
             b'[' | b'{' => {
                 depth += 1;
@@ -678,6 +760,15 @@ fn mask_values(
             }
             continue;
         }
+        if b == b'#'
+            && let Some(comment_end) = flow_comment_end(bytes, index, quote_k)
+        {
+            // Preserve the `# ...` comment verbatim without masking it or
+            // letting quotes/brackets inside it corrupt subsequent elements.
+            index = comment_end;
+            backslashes = 0;
+            continue;
+        }
         if is_bare_token_byte(b) {
             let end = index
                 + bytes[index..]
@@ -723,7 +814,7 @@ fn mask_values(
 }
 
 /// Split `text` into `(body, ending, escaped_line)` tuples supporting BOTH raw
-/// `\r\n`/`\n` and JSON-escaped `\r\n`/`\n` line breaks (BUG-014-01).
+/// `\r\n`/`\n`/`\r` and JSON-escaped `\r\n`/`\n`/`\r` line breaks (BUG-014-01, H63-06).
 fn split_yaml_lines(text: &str) -> Vec<(&str, &str, bool)> {
     let bytes = text.as_bytes();
     let mut lines = Vec::new();
@@ -731,9 +822,14 @@ fn split_yaml_lines(text: &str) -> Vec<(&str, &str, bool)> {
     let mut i = 0;
     let mut backslashes = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-            lines.push((&text[line_start..i], &text[i..i + 2], false));
-            i += 2;
+        if bytes[i] == b'\r' {
+            if bytes.get(i + 1) == Some(&b'\n') {
+                lines.push((&text[line_start..i], &text[i..i + 2], false));
+                i += 2;
+            } else {
+                lines.push((&text[line_start..i], &text[i..i + 1], false));
+                i += 1;
+            }
             line_start = i;
             backslashes = 0;
             continue;
@@ -754,7 +850,7 @@ fn split_yaml_lines(text: &str) -> Vec<(&str, &str, bool)> {
                     backslashes = 0;
                     continue;
                 }
-                if bytes.get(i + 1) == Some(&b'n') {
+                if matches!(bytes.get(i + 1), Some(b'n' | b'r')) {
                     lines.push((&text[line_start..i], &text[i..i + 2], true));
                     i += 2;
                     line_start = i;
@@ -799,11 +895,11 @@ fn mask_yaml_blocks(
     is_secret_name: &impl Fn(&str) -> bool,
     mask_value: &impl Fn(&str) -> Option<String>,
 ) -> String {
-    if !text.contains('\n') && !text.contains("\\n") {
+    if !text.contains(['\n', '\r']) && !text.contains("\\n") && !text.contains("\\r") {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
-    let mut block_indent: Option<usize> = None;
+    let mut block_state: Option<(usize, bool)> = None;
     for (body, ending, escaped_line) in split_yaml_lines(text) {
         // When a YAML block sits inside a JSON string (lines separated by
         // escaped `\n`), the first line may begin with an outer `"` and the
@@ -827,7 +923,7 @@ fn mask_yaml_blocks(
             (yaml_body, "")
         };
 
-        if let Some(indent) = block_indent {
+        if let Some((indent, is_scalar_block)) = block_state {
             let content = yaml_body.trim_start_matches([' ', '\t']);
             let line_indent = yaml_body.len() - content.len();
             if content.is_empty() {
@@ -835,54 +931,87 @@ fn mask_yaml_blocks(
                 out.push_str(ending);
                 continue;
             }
-            let item = content.starts_with('-') && line_indent >= indent;
-            let nested = line_indent > indent;
-            if (item || nested)
-                && let Some(captures) = YAML_ITEM.captures(yaml_body)
-                && !captures[3].is_empty()
-            {
-                let value = &captures[3];
-                let (open_q, inner, close_q) = split_yaml_quotes(value);
-                if value != mask
-                    && inner != mask
-                    && !crate::secret_corpus::is_redaction_marker(inner)
-                    && !value.ends_with(':')
-                    && let Some(replacement) = mask_value(inner)
-                    && replacement != inner
-                {
-                    out.push_str(lead_json_quote);
-                    out.push_str(&captures[1]);
-                    out.push_str(&captures[2]);
-                    // The mask takes the quotes with it (except escaped JSON
-                    // quotes when keeping structure); a value that keeps its
-                    // operators keeps its quotes too.
-                    if (replacement == mask && open_q != "\\\"") || open_q.is_empty() {
+            if is_scalar_block {
+                if line_indent > indent {
+                    let trimmed_content = content.trim_end_matches([' ', '\t']);
+                    let trailing_ws = &content[trimmed_content.len()..];
+                    if !trimmed_content.is_empty()
+                        && trimmed_content != mask
+                        && !crate::secret_corpus::is_redaction_marker(trimmed_content)
+                        && let Some(replacement) = mask_value(trimmed_content)
+                        && replacement != trimmed_content
+                    {
+                        out.push_str(lead_json_quote);
+                        out.push_str(&yaml_body[..line_indent]);
                         out.push_str(&replacement);
+                        out.push_str(trailing_ws);
+                        out.push_str(trail_json_quote);
+                        out.push_str(ending);
                     } else {
-                        out.push_str(open_q);
-                        out.push_str(&replacement);
-                        out.push_str(close_q);
+                        out.push_str(body);
+                        out.push_str(ending);
                     }
-                    out.push_str(trail_json_quote);
-                    out.push_str(ending);
+                    continue;
+                }
+                block_state = None;
+            } else {
+                let item = content.starts_with('-') && line_indent >= indent;
+                let nested = line_indent > indent;
+                if (item || nested)
+                    && let Some(captures) = YAML_ITEM.captures(yaml_body)
+                    && !captures[3].is_empty()
+                {
+                    let value = &captures[3];
+                    let (open_q, inner, close_q) = split_yaml_quotes(value);
+                    if value != mask
+                        && inner != mask
+                        && !crate::secret_corpus::is_redaction_marker(inner)
+                        && !value.ends_with(':')
+                        && let Some(replacement) = mask_value(inner)
+                        && replacement != inner
+                    {
+                        out.push_str(lead_json_quote);
+                        out.push_str(&captures[1]);
+                        out.push_str(&captures[2]);
+                        // The mask takes the quotes with it (except escaped JSON
+                        // quotes when keeping structure); a value that keeps its
+                        // operators keeps its quotes too.
+                        if (replacement == mask && open_q != "\\\"") || open_q.is_empty() {
+                            out.push_str(&replacement);
+                        } else {
+                            out.push_str(open_q);
+                            out.push_str(&replacement);
+                            out.push_str(close_q);
+                        }
+                        out.push_str(trail_json_quote);
+                        out.push_str(ending);
+                    } else {
+                        out.push_str(body);
+                        out.push_str(ending);
+                    }
+                    continue;
+                }
+                if !(item || nested) {
+                    block_state = None;
                 } else {
                     out.push_str(body);
                     out.push_str(ending);
+                    continue;
                 }
-                continue;
-            }
-            if !(item || nested) {
-                block_indent = None;
-            } else {
-                out.push_str(body);
-                out.push_str(ending);
-                continue;
             }
         }
         if let Some(captures) = YAML_BLOCK_KEY.captures(yaml_body)
             && is_secret_name(&captures[2])
         {
-            block_indent = Some(captures[1].len());
+            block_state = Some((captures[1].len(), captures.get(3).is_some()));
+        } else if !yaml_body.is_ascii() {
+            let view = crate::redaction::strip_obfuscation_and_fold_view(yaml_body);
+            if view.is_modified()
+                && let Some(captures) = YAML_BLOCK_KEY.captures(view.as_str())
+                && is_secret_name(&captures[2])
+            {
+                block_state = Some((captures[1].len(), captures.get(3).is_some()));
+            }
         }
         out.push_str(body);
         out.push_str(ending);
@@ -1382,5 +1511,132 @@ mod tests {
         );
         assert_clean(&masked);
         assert!(masked.contains(r#""models":["m1"]"#), "{masked}");
+    }
+
+    #[test]
+    fn h29_05_yaml_block_scalars_and_commented_flow_arrays_are_redacted() {
+        // YAML block scalars (`|`, `>-`, `|2`) under secret keys mask every indented line
+        // while preserving indentation, newlines, and subsequent non-secret keys.
+        let yaml_block = format!(
+            "api_key: |\n  {A}\npassword: >-\n  {B}\nsecret: |2 # rotated\n  {A}\n  {B}\nendpoint: https://api.example.test\nnotes: |\n  keep-me-visible\n"
+        );
+        let masked_yaml = mask_all(&yaml_block);
+        assert_clean(&masked_yaml);
+        assert!(
+            masked_yaml.contains("api_key: |\n  <redacted>\n"),
+            "{masked_yaml}"
+        );
+        assert!(
+            masked_yaml.contains("password: >-\n  <redacted>\n"),
+            "{masked_yaml}"
+        );
+        assert!(
+            masked_yaml.contains("secret: |2 # rotated\n  <redacted>\n  <redacted>\n"),
+            "{masked_yaml}"
+        );
+        assert!(
+            masked_yaml.contains("endpoint: https://api.example.test\n"),
+            "{masked_yaml}"
+        );
+        assert!(
+            masked_yaml.contains("notes: |\n  keep-me-visible\n"),
+            "{masked_yaml}"
+        );
+        assert_eq!(mask_all(&masked_yaml), masked_yaml, "not idempotent");
+
+        // Flow arrays with `# comments` (including quotes and brackets inside comments)
+        // preserve comments verbatim and still redact every subsequent secret element.
+        let flow = format!(
+            "api_keys: [\n  # primary\n  \"{A}\",\n  # don't rotate [this] ] key\n  \"{B}\"\n]\nmodels: [\"m1\"]\n"
+        );
+        let masked_flow = mask_all(&flow);
+        assert_clean(&masked_flow);
+        assert!(masked_flow.contains("  # primary\n"), "{masked_flow}");
+        assert!(
+            masked_flow.contains("  # don't rotate [this] ] key\n"),
+            "{masked_flow}"
+        );
+        assert!(masked_flow.contains("\"<redacted>\""), "{masked_flow}");
+        assert!(masked_flow.contains("models: [\"m1\"]"), "{masked_flow}");
+        assert_eq!(mask_all(&masked_flow), masked_flow, "not idempotent");
+
+        // Inline comment right after `[` and JSON-escaped commented flow container.
+        let inline_flow = format!("api_keys: [ # primary\n  \"{A}\"\n]");
+        let masked_inline = mask_all(&inline_flow);
+        assert!(!masked_inline.contains(A), "{masked_inline}");
+        assert!(masked_inline.contains("# primary"), "{masked_inline}");
+
+        let escaped_flow = serde_json::to_string(&format!(
+            "{{\"api_keys\": [\n  # primary ]\n  \"{A}\"\n], \"ok\": true}}"
+        ))
+        .unwrap();
+        let masked_escaped = mask_all(&escaped_flow);
+        assert!(!masked_escaped.contains(A), "{masked_escaped}");
+        assert!(masked_escaped.contains("# primary ]"), "{masked_escaped}");
+
+        // Bounded Judge mode still stops before trailing commands after an unclosed commented flow array.
+        let bounded = format!("api_keys: [\n  # primary\n  \"{A}\"\nrm -rf /etc/shadow");
+        let masked_bounded =
+            mask_secret_containers_bounded(&bounded, M, secret_name, |_| Some(M.to_owned()));
+        assert!(!masked_bounded.contains(A), "{masked_bounded}");
+        assert!(
+            masked_bounded.contains("rm -rf /etc/shadow"),
+            "{masked_bounded}"
+        );
+    }
+
+    #[test]
+    fn h63_06_bare_cr_yaml_block_scalar_is_redacted() {
+        // Raw CR-only YAML block scalar (no LF anywhere in input).
+        let raw_cr =
+            "api_key: |\r  DUMMY_QA_VAL_CR_ONLY_9912\rendpoint: https://api.example.test\r";
+        let masked_raw = mask_all(raw_cr);
+        assert!(
+            !masked_raw.contains("DUMMY_QA_VAL_CR_ONLY_9912"),
+            "{masked_raw:?}"
+        );
+        assert_eq!(
+            masked_raw,
+            "api_key: |\r  <redacted>\rendpoint: https://api.example.test\r"
+        );
+        assert_eq!(mask_all(&masked_raw), masked_raw, "not idempotent");
+
+        // JSON-escaped CR-only YAML block scalar (\\r without \\n).
+        let escaped_cr = "\"api_key: |\\r  DUMMY_QA_VAL_CR_ONLY_9912\"";
+        let masked_escaped = mask_all(escaped_cr);
+        assert!(
+            !masked_escaped.contains("DUMMY_QA_VAL_CR_ONLY_9912"),
+            "{masked_escaped:?}"
+        );
+        assert_eq!(masked_escaped, "\"api_key: |\\r  <redacted>\"");
+        assert_eq!(mask_all(&masked_escaped), masked_escaped, "not idempotent");
+
+        // CRLF (raw and JSON-escaped) still splits as a single ending without
+        // emitting spurious empty lines.
+        let crlf = format!("api_key: |\r\n  {A}\r\nendpoint: ok\r\n");
+        let masked_crlf = mask_all(&crlf);
+        assert_eq!(
+            masked_crlf,
+            "api_key: |\r\n  <redacted>\r\nendpoint: ok\r\n"
+        );
+        let escaped_crlf = format!("\"api_key: |\\r\\n  {A}\\r\\nendpoint: ok\"");
+        let masked_escaped_crlf = mask_all(&escaped_crlf);
+        assert_eq!(
+            masked_escaped_crlf,
+            "\"api_key: |\\r\\n  <redacted>\\r\\nendpoint: ok\""
+        );
+    }
+
+    #[test]
+    fn h63_06_homoglyph_yaml_sequence_and_scalar_are_redacted() {
+        let seq = "p\u{0430}ssword:\n  - DUMMY_HOMO_YAML\n";
+        let masked_seq = mask_all(seq);
+        assert_eq!(masked_seq, "p\u{0430}ssword:\n  - <redacted>\n");
+        assert_eq!(mask_all(&masked_seq), masked_seq, "not idempotent");
+
+        let scalar = "p\u{0430}ssword: |\n  DUMMY_HOMO_SCALAR\n";
+        let masked_scalar = mask_all(scalar);
+        assert_eq!(masked_scalar, "p\u{0430}ssword: |\n  <redacted>\n");
+        assert_eq!(mask_all(&masked_scalar), masked_scalar, "not idempotent");
     }
 }

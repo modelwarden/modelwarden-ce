@@ -584,14 +584,62 @@ function sameDirectoryPath(a, b) {
     }
 }
 
-// R8-1: accept explicit absolute MODELWARDEN_DISCOVERY_FILE without '..' traversal.
+// R8-1 / H7-01: accept explicit absolute MODELWARDEN_DISCOVERY_FILE without '..'
+// traversal only when its directory (or nearest existing ancestor) is an
+// owner-only non-symlink directory on POSIX.
 function sessionModeDir(env) {
     const canonical = canonicalDiscoveryDir(env);
     const explicit = firstNonEmpty(env.MODELWARDEN_DISCOVERY_FILE);
     if (!explicit) return canonical;
     const pathImpl = process.platform === "win32" ? win32 : posix;
     if (!pathImpl.isAbsolute(explicit) || explicit.split(/[\\/]+/).includes("..")) return "";
-    return pathImpl.dirname(explicit);
+    const explicitDir = pathImpl.dirname(explicit);
+    if (process.platform !== "win32") {
+        let cur = pathImpl.resolve(explicitDir);
+        let existing = "";
+        while (true) {
+            let st;
+            try {
+                st = lstatSync(cur);
+            } catch (err) {
+                if (err && err.code === "ENOENT") {
+                    const parent = pathImpl.dirname(cur);
+                    if (parent === cur) return "";
+                    cur = parent;
+                    continue;
+                }
+                return "";
+            }
+            if (
+                st.isSymbolicLink()
+                || !st.isDirectory()
+                || (typeof process.getuid === "function" && st.uid !== process.getuid())
+                || (st.mode & 0o022) !== 0
+            ) {
+                return "";
+            }
+            existing = cur;
+            break;
+        }
+        let anc = pathImpl.dirname(existing);
+        while (anc && anc !== pathImpl.dirname(anc)) {
+            let st;
+            try {
+                st = lstatSync(anc);
+            } catch {
+                return "";
+            }
+            if (
+                (st.isSymbolicLink() && st.uid !== 0)
+                || (!st.isSymbolicLink() && !st.isDirectory())
+                || ((st.mode & 0o002) !== 0 && (st.mode & 0o1000) === 0)
+            ) {
+                return "";
+            }
+            anc = pathImpl.dirname(anc);
+        }
+    }
+    return explicitDir;
 }
 
 // Offline mode for a session, when the owner set one (plan
@@ -1697,9 +1745,15 @@ async function modelWardenFetch(path, init = {}, proxy = resolveProxy(), retryOp
     const connectTimeoutMs = proxy?.connectTimeoutMs ?? resolveConnectTimeoutMs(env);
     const cooldownMs = proxy?.failoverCooldownMs ?? resolveFailoverCooldownMs(env);
 
+    const requiresTrustedTransport =
+        path === "/hooks/tool-call"
+        || path === "/hooks/tool-outcome"
+        || path === "/hooks/stop";
+
     const sendTo = async (candidate, refresh) => {
-        // R8-30: refuse plaintext remote HTTP verdicts for pre-tool hook calls.
-        if (path === "/hooks/tool-call" && !trustedForAllow(candidate.origin)) {
+        // R8-30 / H7-02: refuse plaintext remote HTTP responses for tool-call,
+        // tool-outcome (redaction), and stop (Completion Guard) hook calls.
+        if (requiresTrustedTransport && !trustedForAllow(candidate.origin)) {
             throw destinationFailure("ModelWarden endpoint refused by transport trust policy (HTTPS or loopback HTTP required).");
         }
         const key = withAuth ? await keyFor(candidate, refresh) : { value: "", source: "none" };
@@ -1740,7 +1794,7 @@ async function modelWardenFetch(path, init = {}, proxy = resolveProxy(), retryOp
 
     const healthState = readEndpointHealth(env);
     const ordered = orderEndpoints(
-        path === "/hooks/tool-call" ? endpoints.filter((ep) => trustedForAllow(ep.origin)) : endpoints,
+        requiresTrustedTransport ? endpoints.filter((ep) => trustedForAllow(ep.origin)) : endpoints,
         { sessionId, healthState, nowMs: Date.now() },
     );
     if (ordered.length === 0) {
@@ -2126,7 +2180,7 @@ async function handleSessionStop(toolContext, sessionID, options = {}) {
 
             const stopTimeoutMs = resolveStopTimeoutMs(process.env);
             const proxy = resolveProxy();
-            const { response: res } = await modelWardenFetch(
+            const { response: res, proxy: usedProxy } = await modelWardenFetch(
                 "/hooks/stop",
                 {
                     method: "POST",
@@ -2138,6 +2192,7 @@ async function handleSessionStop(toolContext, sessionID, options = {}) {
                 { sessionId: root, maxBytes: MAX_HOOK_RESPONSE_BYTES },
             );
             if (res.status !== 200) return { action: "allow", status: res.status };
+            if (!trustedForAllow(usedProxy?.origin ?? proxy.origin)) return { action: "allow", error: "untrusted_transport" };
             let answer;
             try { answer = await res.json(); } catch { return { action: "allow", error: "invalid_json" }; }
             if (answer?.action === "bounce" && typeof answer?.challenge === "string" && answer.challenge.trim() !== "") {

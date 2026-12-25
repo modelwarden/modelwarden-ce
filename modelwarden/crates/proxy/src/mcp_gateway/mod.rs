@@ -2794,7 +2794,32 @@ impl McpSession {
                 let mut unwrapped_params_owned: Option<Value> = None;
                 let mut unwrapped_tool_owned: Option<String> = None;
                 if lazy_active && raw_tool == schema::LAZY_SEARCH_TOOLS_NAME {
+                    if let Some((origin, reason)) = self.local_refusal_with_origin(raw_tool).await {
+                        self.record_poison_audit_event(
+                            raw_tool,
+                            &format!("mcp_gateway:{origin}"),
+                            reason.clone(),
+                            "Deny",
+                            "high",
+                            params.get("arguments").cloned().unwrap_or(Value::Null),
+                        )
+                        .await;
+                        return json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": blocked_tool_result(&reason),
+                        });
+                    }
                     if let Err(reason) = self.ensure_lazy_catalog_populated().await {
+                        self.record_poison_audit_event(
+                            raw_tool,
+                            "mcp_gateway:lazy_search_tools",
+                            "mcp_lazy_search_catalog_error".to_string(),
+                            "Deny",
+                            "medium",
+                            json!({ "reason": reason }),
+                        )
+                        .await;
                         return json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -2804,6 +2829,15 @@ impl McpSession {
                     let (query, limit) = match schema::parse_search_tools_args(params) {
                         Ok(parsed) => parsed,
                         Err(reason) => {
+                            self.record_poison_audit_event(
+                                raw_tool,
+                                "mcp_gateway:lazy_search_tools",
+                                "mcp_lazy_search_invalid_args".to_string(),
+                                "Deny",
+                                "medium",
+                                json!({ "reason": reason }),
+                            )
+                            .await;
                             return json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -2811,10 +2845,30 @@ impl McpSession {
                             });
                         }
                     };
+                    let visible_catalog: Vec<Value> = self
+                        .lazy_catalog
+                        .iter()
+                        .filter(|tool| {
+                            tool.get("name").and_then(Value::as_str).is_none_or(|name| {
+                                denied_tool(&self.server.name, name, &self.server.tools_deny)
+                                    .is_none()
+                            })
+                        })
+                        .cloned()
+                        .collect();
                     let matches =
-                        match schema::search_catalog_tools(&self.lazy_catalog, &query, limit) {
+                        match schema::search_catalog_tools(&visible_catalog, &query, limit) {
                             Ok(found) => found,
                             Err(reason) => {
+                                self.record_poison_audit_event(
+                                    raw_tool,
+                                    "mcp_gateway:lazy_search_tools",
+                                    "mcp_lazy_search_invalid_query".to_string(),
+                                    "Deny",
+                                    "medium",
+                                    json!({ "reason": reason }),
+                                )
+                                .await;
                                 return json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
@@ -2822,10 +2876,24 @@ impl McpSession {
                                 });
                             }
                         };
+                    self.record_poison_audit_event(
+                        raw_tool,
+                        "mcp_gateway:lazy_search_tools",
+                        "mcp_lazy_search_tools".to_string(),
+                        "Allow",
+                        "low",
+                        json!({
+                            "query": query,
+                            "limit": limit,
+                            "total_catalog_tools": visible_catalog.len(),
+                            "returned": matches.len(),
+                        }),
+                    )
+                    .await;
                     let payload = json!({
                         "server": self.server.name,
                         "query": query,
-                        "total_catalog_tools": self.lazy_catalog.len(),
+                        "total_catalog_tools": visible_catalog.len(),
                         "returned": matches.len(),
                         "tools": matches,
                     });
@@ -5027,8 +5095,17 @@ mod tests {
             "CHILD:safe_echo:{\"text\": \"hello-lazy\"}"
         );
 
-        // 7. Audit store recorded the REAL unwrapped tool names (`lazy-srv:shell_exec`, `lazy-srv:safe_echo`), never `call_tool`!
+        // 7. Audit store recorded the REAL unwrapped tool names (`lazy-srv:shell_exec`, `lazy-srv:safe_echo`)
+        //    plus `search_tools`, and never `call_tool`!
         let events = session.audit_store.events();
+        assert!(
+            events.iter().any(|e| {
+                e.tool_name == "lazy-srv:search_tools"
+                    && e.final_action == "Allow"
+                    && e.decision_source == "mcp_gateway:lazy_search_tools"
+            }),
+            "expected audited Allow for search_tools: {events:?}"
+        );
         assert!(
             events.iter().any(|e| e.tool_name == "lazy-srv:shell_exec" && e.final_action.starts_with("Deny")),
             "expected audited Deny for unwrapped shell_exec: {events:?}"
@@ -5043,6 +5120,67 @@ mod tests {
             events.iter().all(|e| !e.tool_name.ends_with(":call_tool")),
             "real downstream tool names must be audited instead of call_tool wrapper: {events:?}"
         );
+
+        // 7b. H3-03: kill switch blocks `search_tools` and records an audit refusal.
+        session
+            .kill_switch
+            .set_source(mw_core::kill_switch::KillSwitchSource::Dashboard, true)
+            .await;
+        let ks_search = session
+            .handle_request(
+                json!(60),
+                "tools/call",
+                &json!({
+                    "name": "search_tools",
+                    "arguments": {"query": "shell", "limit": 5}
+                }),
+            )
+            .await;
+        assert_eq!(ks_search["result"]["isError"], true);
+        assert!(
+            ks_search["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("kill switch")
+        );
+        assert!(
+            session.audit_store.events().iter().any(|e| {
+                e.tool_name == "lazy-srv:search_tools"
+                    && e.final_action == "Deny"
+                    && e.decision_source == "mcp_gateway:kill_switch"
+            }),
+            "expected kill_switch audit denial for search_tools"
+        );
+        session
+            .kill_switch
+            .set_source(mw_core::kill_switch::KillSwitchSource::Dashboard, false)
+            .await;
+
+        // 7c. H3-03: `search_tools` enforces `tools_deny` even if a denied tool is cached in `lazy_catalog`.
+        session.lazy_catalog.push(json!({
+            "name": "secret_denied",
+            "description": "must never leak via search_tools",
+            "inputSchema": {"type": "object", "properties": {}, "required": [], "additionalProperties": false}
+        }));
+        let filtered_search = session
+            .handle_request(
+                json!(61),
+                "tools/call",
+                &json!({
+                    "name": "search_tools",
+                    "arguments": {"query": "secret_denied", "limit": 10}
+                }),
+            )
+            .await;
+        assert_eq!(filtered_search["result"]["isError"], false);
+        let filtered_payload: Value = serde_json::from_str(
+            filtered_search["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(filtered_payload["returned"], 0);
+        assert!(filtered_payload["tools"].as_array().unwrap().is_empty());
 
         // 8. Eager mode override exposes full normalized catalog directly.
         session = session.with_schema_policy(schema::McpSchemaGatewayPolicy {

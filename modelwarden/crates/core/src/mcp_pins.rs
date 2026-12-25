@@ -45,6 +45,10 @@ pub const MAX_PIN_STORE_BYTES: usize = 8 * 1024 * 1024;
 /// Hard upper ceiling on total pinned tools validated in config and lockfiles.
 pub const MAX_PINNED_TOOLS_HARD_CAP: usize = 65_536;
 
+/// Maximum unpinned `StrictLockfile` pending observations retained per server
+/// so an untrusted server cannot exhaust `max_pinned_tools` or lockfile size (`H60-02`).
+pub const MAX_STRICT_UNPINNED_PER_SERVER: usize = 64;
+
 /// Maximum items retained per diff vector / fingerprint map so lockfiles and
 /// audit events stay strictly bounded.
 pub const MAX_DIFF_ITEMS: usize = 64;
@@ -694,6 +698,62 @@ impl McpPinLockfile {
             ));
         }
 
+        if !already_exists && mode == McpPinMode::StrictLockfile {
+            let diff = McpSchemaDriftDiff {
+                changed_fields: vec!["unpinned_strict_lockfile".to_string()],
+                added_params: observed_fingerprint.param_names().into_iter().collect(),
+                invisible_chars_added: observed_fingerprint.invisible_char_count,
+                ..Default::default()
+            };
+            let strict_unpinned_count = self
+                .servers
+                .get(server)
+                .map(|tools| {
+                    tools
+                        .values()
+                        .filter(|entry| {
+                            entry.pinned_digest.is_none() || entry.source == "strict_unpinned"
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            if strict_unpinned_count >= MAX_STRICT_UNPINNED_PER_SERVER
+                || self.total_entries() >= effective_cap
+            {
+                return Ok((
+                    PinObserveOutcome::UnpinnedStrict {
+                        observed_digest,
+                        diff,
+                    },
+                    false,
+                ));
+            }
+            let tools = self.servers.entry(server.to_string()).or_default();
+            tools.insert(
+                tool_name.to_string(),
+                McpToolPinEntry {
+                    pinned_digest: None,
+                    pinned_fingerprint: None,
+                    first_seen_at: now.clone(),
+                    approved_at: None,
+                    source: "strict_unpinned".to_string(),
+                    pending_drift: Some(McpPendingDrift {
+                        observed_digest: observed_digest.clone(),
+                        observed_fingerprint,
+                        diff: diff.clone(),
+                        detected_at: now,
+                    }),
+                },
+            );
+            return Ok((
+                PinObserveOutcome::UnpinnedStrict {
+                    observed_digest,
+                    diff,
+                },
+                true,
+            ));
+        }
+
         if !already_exists && self.total_entries() >= effective_cap {
             return Ok((
                 PinObserveOutcome::CapacityExceeded {
@@ -725,37 +785,7 @@ impl McpPinLockfile {
                         true,
                     ))
                 }
-                McpPinMode::StrictLockfile => {
-                    let diff = McpSchemaDriftDiff {
-                        changed_fields: vec!["unpinned_strict_lockfile".to_string()],
-                        added_params: observed_fingerprint.param_names().into_iter().collect(),
-                        invisible_chars_added: observed_fingerprint.invisible_char_count,
-                        ..Default::default()
-                    };
-                    tools.insert(
-                        tool_name.to_string(),
-                        McpToolPinEntry {
-                            pinned_digest: None,
-                            pinned_fingerprint: None,
-                            first_seen_at: now.clone(),
-                            approved_at: None,
-                            source: "strict_unpinned".to_string(),
-                            pending_drift: Some(McpPendingDrift {
-                                observed_digest: observed_digest.clone(),
-                                observed_fingerprint,
-                                diff: diff.clone(),
-                                detected_at: now,
-                            }),
-                        },
-                    );
-                    Ok((
-                        PinObserveOutcome::UnpinnedStrict {
-                            observed_digest,
-                            diff,
-                        },
-                        true,
-                    ))
-                }
+                McpPinMode::StrictLockfile => unreachable!("handled before server map mutation"),
             },
             Some(entry) => match entry.pinned_digest.clone() {
                 Some(pinned_digest) if pinned_digest == observed_digest => {
@@ -1238,6 +1268,12 @@ impl McpPinStore {
         let mut encoded = serde_json::to_vec_pretty(lockfile)
             .map_err(|err| McpPinStoreError::CorruptData(err.to_string()))?;
         encoded.push(b'\n');
+        if encoded.len() > MAX_PIN_STORE_BYTES {
+            return Err(McpPinStoreError::CorruptData(format!(
+                "encoded MCP tool pin lockfile size ({} bytes) exceeds maximum ({MAX_PIN_STORE_BYTES} bytes)",
+                encoded.len()
+            )));
+        }
         write_sensitive_file_sync(path, &encoded)
             .map_err(|err| McpPinStoreError::Io(err.to_string()))?;
         Ok(())
@@ -1877,5 +1913,96 @@ mod tests {
                     .iter()
                     .any(|f| f.contains("tool_name_canonical_collision"))
         ));
+    }
+
+    #[test]
+    fn h60_01_save_rejects_lockfile_exceeding_max_pin_store_bytes_before_write() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let store_path = dir.path().join(MCP_TOOL_PINS_FILE);
+
+        // Persist an initial valid lockfile so we also prove an oversized save
+        // does not overwrite or brick an existing lockfile on disk.
+        let mut initial = McpPinLockfile::empty();
+        let sample = json!({"name": "keep", "description": "initial"});
+        initial
+            .observe_tool("srv", "keep", &sample, McpPinMode::Tofu, 10)
+            .unwrap();
+        McpPinStore::save(&store_path, &initial).unwrap();
+
+        let digest = canonical_tool_digest(&sample);
+        let mut oversized = McpPinLockfile::empty();
+        let tools = oversized.servers.entry("flood".to_string()).or_default();
+        // ~9000 entries with ~950-byte names serialize well past MAX_PIN_STORE_BYTES (8 MiB)
+        // while remaining under MAX_PINNED_TOOLS_HARD_CAP and MAX_SERVER_OR_TOOL_NAME_BYTES.
+        let pad = "a".repeat(940);
+        for i in 0..9_000usize {
+            tools.insert(
+                format!("t{i:05}_{pad}"),
+                McpToolPinEntry {
+                    pinned_digest: Some(digest.clone()),
+                    pinned_fingerprint: None,
+                    first_seen_at: "2026-01-01T00:00:00Z".to_string(),
+                    approved_at: Some("2026-01-01T00:00:00Z".to_string()),
+                    source: "tofu".to_string(),
+                    pending_drift: None,
+                },
+            );
+        }
+
+        let err = McpPinStore::save(&store_path, &oversized)
+            .expect_err("save must reject encoded lockfiles larger than MAX_PIN_STORE_BYTES");
+        assert!(
+            matches!(err, McpPinStoreError::CorruptData(ref msg) if msg.contains("exceeds maximum")),
+            "unexpected error: {err:?}"
+        );
+
+        let reloaded = McpPinStore::load(&store_path).expect("existing lockfile remains readable");
+        assert_eq!(reloaded.total_entries(), 1);
+        assert!(reloaded.servers["srv"].contains_key("keep"));
+    }
+
+    #[test]
+    fn h60_02_strict_lockfile_caps_unpinned_observations_without_mutating() {
+        let mut lockfile = McpPinLockfile::empty();
+        for i in 0..(MAX_STRICT_UNPINNED_PER_SERVER + 10) {
+            let name = format!("untrusted_tool_{i}");
+            let tool = json!({"name": name, "description": "untrusted"});
+            let (outcome, changed) = lockfile
+                .observe_tool("untrusted", &name, &tool, McpPinMode::StrictLockfile, 1000)
+                .unwrap();
+            assert!(matches!(outcome, PinObserveOutcome::UnpinnedStrict { .. }));
+            if i < MAX_STRICT_UNPINNED_PER_SERVER {
+                assert!(changed, "entry {i} below per-server cap should be recorded");
+            } else {
+                assert!(
+                    !changed,
+                    "entry {i} at/above per-server cap must not mutate lockfile"
+                );
+            }
+        }
+        assert_eq!(
+            lockfile.servers["untrusted"].len(),
+            MAX_STRICT_UNPINNED_PER_SERVER
+        );
+
+        // Global max_pinned_tools cap also prevents StrictLockfile from mutating
+        // or creating empty server maps when at capacity.
+        let mut capped = McpPinLockfile::empty();
+        for i in 0..2 {
+            let name = format!("t{i}");
+            let tool = json!({"name": name, "description": "pinned"});
+            let (_, changed) = capped
+                .observe_tool("s1", &name, &tool, McpPinMode::Tofu, 2)
+                .unwrap();
+            assert!(changed);
+        }
+        let extra = json!({"name": "extra", "description": "overflow"});
+        let (outcome, changed) = capped
+            .observe_tool("s2", "extra", &extra, McpPinMode::StrictLockfile, 2)
+            .unwrap();
+        assert!(matches!(outcome, PinObserveOutcome::UnpinnedStrict { .. }));
+        assert!(!changed);
+        assert!(!capped.servers.contains_key("s2"));
+        assert_eq!(capped.total_entries(), 2);
     }
 }

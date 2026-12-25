@@ -64,7 +64,7 @@ const PROTOCOL_KEYS: &[&str] = &[
 
 /// Protocol enum/identifier keys whose short closed-vocabulary values must not
 /// be corrupted by short attempt credentials (e.g., `"k"` inside `"stop"` or
-/// `"read_file"`).
+/// `"tool_calls"`).
 const PROTOCOL_ENUM_KEYS: &[&str] = &[
     "role",
     "type",
@@ -73,6 +73,56 @@ const PROTOCOL_ENUM_KEYS: &[&str] = &[
     "status",
     "action",
     "risk_level",
+];
+
+/// Closed vocabulary of literal values exempt from exact attempt-credential
+/// rewriting under [`PROTOCOL_ENUM_KEYS`]. Any non-matching value (such as an
+/// echoed opaque attempt API key) is scrubbed by `redact_text_and_canonical`.
+const PROTOCOL_ENUM_VALUES: &[&str] = &[
+    "assistant",
+    "user",
+    "system",
+    "developer",
+    "tool",
+    "model",
+    "stop",
+    "length",
+    "tool_calls",
+    "content_filter",
+    "end_turn",
+    "max_tokens",
+    "stop_sequence",
+    "tool_use",
+    "completed",
+    "incomplete",
+    "failed",
+    "in_progress",
+    "queued",
+    "cancelled",
+    "allow",
+    "ask",
+    "deny",
+    "low",
+    "medium",
+    "high",
+    "critical",
+    "function",
+    "function_call",
+    "message",
+    "reasoning",
+    "text",
+    "output_text",
+    "input_text",
+    "thinking",
+    "redacted_thinking",
+    "chat.completion",
+    "chat.completion.chunk",
+    "response",
+    "STOP",
+    "MAX_TOKENS",
+    "SAFETY",
+    "RECITATION",
+    "OTHER",
 ];
 
 /// Known Judge read-only tool names kept intact inside `ToolCall` responses.
@@ -330,9 +380,9 @@ impl<'a> JudgeResponseRedactor<'a> {
         match value {
             Value::String(text) => {
                 if let Some(key) = parent_key {
-                    if PROTOCOL_ENUM_KEYS.contains(&key) {
-                        // Still scrub canonical secrets if an untrusted judge stuffed a real token here.
-                        *text = crate::redaction::redact_text(text);
+                    if PROTOCOL_ENUM_KEYS.contains(&key)
+                        && PROTOCOL_ENUM_VALUES.contains(&text.as_str())
+                    {
                         return;
                     }
                     if key == "name" && JUDGE_TOOL_NAMES.contains(&text.as_str()) {
@@ -391,7 +441,11 @@ impl<'a> JudgeResponseRedactor<'a> {
                     return;
                 }
                 let Ok(mut nested) = serde_json::from_str::<Value>(&redacted) else {
-                    *text = redacted;
+                    *text = if canonical && redacted.contains("\\u") {
+                        self.redact_escaped_unicode_fallback(&redacted)
+                    } else {
+                        redacted
+                    };
                     return;
                 };
                 self.redact_json_strings(&mut nested, nested_depth + 1, canonical);
@@ -638,6 +692,44 @@ mod tests {
             fallback["choices"][0]["message"]
                 .get("reasoning_content")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn h29_02_opaque_attempt_key_in_protocol_enum_fields_is_redacted() {
+        let opaque_secret = "opaque-custom-attempt-key-9f8e7d6c5b";
+        let redactor = JudgeResponseRedactor::new([opaque_secret, "k"]);
+
+        // Echoed opaque attempt key inside `status` and `finish_reason` on a non-verdict branch
+        // must be redacted, while valid closed enum values (`assistant`, `tool_calls`, `function`)
+        // remain intact even with the 1-char attempt key `"k"`.
+        let response = json!({
+            "status": opaque_secret,
+            "choices": [{
+                "finish_reason": format!("err:{opaque_secret}"),
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let safe = redactor.redact_successful_response(response);
+        let text = safe.to_string();
+        assert!(!text.contains(opaque_secret), "leaked opaque key: {text}");
+        assert_eq!(safe["status"], "[REDACTED]");
+        assert_eq!(safe["choices"][0]["finish_reason"], "err:[REDACTED]");
+        assert_eq!(safe["choices"][0]["message"]["role"], "assistant");
+        assert_eq!(
+            safe["choices"][0]["message"]["tool_calls"][0]["type"],
+            "function"
         );
     }
 }

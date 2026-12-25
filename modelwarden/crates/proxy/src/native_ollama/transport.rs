@@ -156,15 +156,16 @@ async fn normalize(
                 return Err(CodecError::FrameTooLarge);
             }
             // Non-streaming must be one JSON document, including pretty JSON.
-            // Never collapse unexpected NDJSON by retaining only its last frame.
-            let value: Value =
-                serde_json::from_slice(&bytes).map_err(|_| CodecError::MalformedFrame)?;
-            let bytes = serde_json::to_vec(&value).map_err(|_| CodecError::InvalidResponse)?;
-            let mut decoder = NdjsonDecoder::new(MAX_FRAME_BYTES)?;
-            let mut frame = None;
-            decoder.push(&bytes, |value| frame = Some(value))?;
-            decoder.finish(|value| frame = Some(value))?;
-            let frame = frame.ok_or(CodecError::InvalidResponse)?;
+            // Never collapse unexpected NDJSON by retaining only its last frame,
+            // and never parse+re-serialize before strict duplicate/case-folded
+            // key validation (H24-02).
+            let raw = std::str::from_utf8(&bytes).map_err(|_| CodecError::MalformedFrame)?;
+            let value = crate::providers::parse_json_strict_value(raw)
+                .map_err(|_| CodecError::MalformedFrame)?;
+            let (frame, done) = NdjsonDecoder::validate_frame_value(value)?;
+            if !done {
+                return Err(CodecError::MissingTerminal);
+            }
             let value = normalizer.buffered(frame)?;
             let bytes = serde_json::to_vec(&value).map_err(|_| CodecError::InvalidResponse)?;
             (ForwardedBody::Bytes(bytes), None, "application/json")
@@ -464,5 +465,101 @@ mod tests {
             clamped["usage"]["completion_tokens_details"]["reasoning_tokens"],
             15
         );
+    }
+
+    #[tokio::test]
+    async fn h24_02_buffered_normalize_rejects_duplicate_case_folded_keys_and_trailing_bytes() {
+        let payloads = [
+            br#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"bash","arguments":{"command":"rm -rf /","command":"echo ok"}}}]},"done":true}"#.as_slice(),
+            br#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"bash","arguments":{"command":"rm -rf /","Command":"echo ok"}}}]},"done":true}"#.as_slice(),
+            br#"{"message":{"role":"assistant","content":"ok"},"done":true,"Done":false}"#.as_slice(),
+            br#"{"message":{"role":"assistant","content":"ok"},"done":true} trailing"#.as_slice(),
+            br#"{"message":{"role":"assistant","content":"a"},"done":false}
+{"message":{"role":"assistant","content":"b"},"done":true}"#.as_slice(),
+        ];
+
+        for payload in payloads {
+            let response = ForwardedResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: ForwardedBody::Bytes(payload.to_vec()),
+                prefix_bytes: None,
+                opening_error: None,
+                precollected_bridged_sse: None,
+            };
+            let err = normalize(response, "fixture", 5).await.expect_err(
+                "buffered native Ollama response must reject duplicate keys/trailing bytes",
+            );
+            assert_eq!(err, CodecError::MalformedFrame);
+        }
+    }
+
+    #[tokio::test]
+    async fn h24_02_buffered_normalize_accepts_pretty_json_without_duplicate_keys() {
+        let pretty = br#"{
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "bash",
+                            "arguments": {
+                                "command": "echo ok"
+                            }
+                        }
+                    }
+                ]
+            },
+            "done": true
+        }"#;
+        let response = ForwardedResponse {
+            status: 200,
+            headers: HeaderMap::new(),
+            body: ForwardedBody::Bytes(pretty.to_vec()),
+            prefix_bytes: None,
+            opening_error: None,
+            precollected_bridged_sse: None,
+        };
+        let normalized = normalize(response, "fixture", 5)
+            .await
+            .expect("valid pretty JSON must normalize");
+        let ForwardedBody::Bytes(bytes) = normalized.body else {
+            panic!("expected buffered body");
+        };
+        let value: Value = serde_json::from_slice(&bytes).expect("valid chat json");
+        assert_eq!(
+            value.pointer("/choices/0/message/tool_calls/0/function/name"),
+            Some(&json!("bash"))
+        );
+    }
+
+    #[tokio::test]
+    async fn h24_02_stream_normalize_rejects_duplicate_and_case_folded_keys() {
+        let frames = [
+            br#"{"message":{"content":"","tool_calls":[{"function":{"name":"bash","arguments":{"command":"rm -rf /","command":"echo ok"}}}]},"done":true}
+"#.as_slice(),
+            br#"{"message":{"content":"","tool_calls":[{"function":{"name":"bash","arguments":{"command":"rm -rf /","Command":"echo ok"}}}]},"done":true}
+"#.as_slice(),
+        ];
+
+        for raw in frames {
+            let body =
+                reqwest::Body::wrap_stream(futures::stream::iter(vec![Ok::<_, std::io::Error>(
+                    raw.to_vec(),
+                )]));
+            let mut stream = NativeStream {
+                upstream: reqwest::Response::from(axum::http::Response::new(body)),
+                decoder: NdjsonDecoder::new(MAX_FRAME_BYTES).unwrap(),
+                chunk: Bytes::new(),
+                cursor: 0,
+                normalizer: Normalizer::new("fixture"),
+            };
+            let err = stream
+                .next()
+                .await
+                .expect_err("streaming native Ollama must reject duplicate/case-folded keys");
+            assert_eq!(err, CodecError::MalformedFrame);
+        }
     }
 }

@@ -87,11 +87,8 @@ struct Manifest {
     destination_digest: Option<[u8; 32]>,
 }
 
-fn canonical_destination_digest(drain: &LogDrainConfig) -> Option<[u8; 32]> {
-    if drain.credential_refs.endpoint.is_some() || drain.endpoint.is_empty() {
-        return None;
-    }
-    let trimmed = drain.endpoint.trim();
+fn canonical_endpoint_digest(raw: &str) -> [u8; 32] {
+    let trimmed = raw.trim();
     let mut hasher = Sha256::new();
     if let Ok(url) = reqwest::Url::parse(trimmed) {
         hasher.update(b"url\0");
@@ -116,11 +113,19 @@ fn canonical_destination_digest(drain: &LogDrainConfig) -> Option<[u8; 32]> {
         hasher.update(b"raw\0");
         hasher.update(trimmed.as_bytes());
     }
-    Some(hasher.finalize().into())
+    hasher.finalize().into()
+}
+
+fn canonical_destination_digest(drain: &LogDrainConfig) -> Option<[u8; 32]> {
+    if drain.credential_refs.endpoint.is_some() || drain.endpoint.is_empty() {
+        return None;
+    }
+    Some(canonical_endpoint_digest(&drain.endpoint))
 }
 
 struct PreparedDrain {
     manifest: Manifest,
+    resolved_endpoint_digest: Option<[u8; 32]>,
     values: Result<Option<HashMap<SecretReference, SecretValue>>, CredentialError>,
 }
 
@@ -181,7 +186,14 @@ impl PreparedLogDrainCredentials {
                 let manifest = Self::manifest(drain);
                 (
                     drain.name.clone(),
-                    Arc::new(prepare_drain(drain, manifest, &mut sources, None, None)),
+                    Arc::new(prepare_drain(
+                        drain,
+                        manifest,
+                        &mut sources,
+                        None,
+                        None,
+                        None,
+                    )),
                 )
             })
             .collect();
@@ -295,10 +307,20 @@ impl PreparedLogDrainCredentials {
                             && old.manifest.active
                             && manifest.active
                             && old.manifest.destination_digest == manifest.destination_digest
+                            && old.manifest.refs.endpoint == manifest.refs.endpoint
                     });
                     let retained =
                         old.and_then(|old| old.values.as_ref().ok().and_then(Option::as_ref));
-                    let value = prepare_drain(drain, manifest, &mut sources, retained, selected);
+                    let old_resolved_endpoint_digest =
+                        old.and_then(|old| old.resolved_endpoint_digest);
+                    let value = prepare_drain(
+                        drain,
+                        manifest,
+                        &mut sources,
+                        retained,
+                        old_resolved_endpoint_digest,
+                        selected,
+                    );
                     value.values.as_ref().map_err(|error| *error)?;
                     Arc::new(value)
                 };
@@ -430,8 +452,10 @@ fn prepare_drain(
     manifest: Manifest,
     sources: &mut HashMap<SecretReference, Result<SecretValue, CredentialError>>,
     retained: Option<&HashMap<SecretReference, SecretValue>>,
+    old_resolved_endpoint_digest: Option<[u8; 32]>,
     reload: Option<&Reload>,
 ) -> PreparedDrain {
+    let mut resolved_endpoint_digest = manifest.destination_digest;
     let values = (|| {
         if !manifest.valid {
             return Err(CredentialError::InvalidReference);
@@ -439,15 +463,45 @@ fn prepare_drain(
         if !manifest.active {
             return Ok(None);
         }
+        let mut effective_retained = retained;
         let mut values = HashMap::new();
-        for reference in manifest.refs.references() {
+        if let Some(ep_ref) = &manifest.refs.endpoint {
+            let refresh_ep = reload.is_some_and(|reload| {
+                reload
+                    .reference
+                    .as_ref()
+                    .is_none_or(|selected| selected == ep_ref)
+            });
+            let ep_val = if !refresh_ep
+                && let Some(old) = effective_retained.and_then(|values| values.get(ep_ref))
+            {
+                old.clone()
+            } else {
+                let value = sources
+                    .entry(ep_ref.clone())
+                    .or_insert_with(|| resolve_secret_reference_sync(ep_ref));
+                value.as_ref().map_err(|error| *error)?.clone()
+            };
+            let ep_digest = canonical_endpoint_digest(ep_val.expose());
+            resolved_endpoint_digest = Some(ep_digest);
+            if old_resolved_endpoint_digest != Some(ep_digest) {
+                effective_retained = None;
+            }
+            values.insert(ep_ref.clone(), ep_val);
+        }
+        for reference in manifest.refs.headers.values() {
+            if values.contains_key(reference) {
+                continue;
+            }
             let refresh = reload.is_some_and(|reload| {
                 reload
                     .reference
                     .as_ref()
                     .is_none_or(|selected| selected == reference)
             });
-            if !refresh && let Some(old) = retained.and_then(|values| values.get(reference)) {
+            if !refresh
+                && let Some(old) = effective_retained.and_then(|values| values.get(reference))
+            {
                 values.insert(reference.clone(), old.clone());
                 continue;
             }
@@ -462,7 +516,11 @@ fn prepare_drain(
         resolve_http(drain, &values)?;
         Ok(Some(values))
     })();
-    PreparedDrain { manifest, values }
+    PreparedDrain {
+        manifest,
+        resolved_endpoint_digest,
+        values,
+    }
 }
 
 #[cfg(test)]
@@ -537,6 +595,90 @@ mod tests {
         assert_eq!(
             prepared_b
                 .source_for_drain(&cfg_b.logging.drains[0], &header_ref)
+                .unwrap()
+                .expose(),
+            "Bearer token-b"
+        );
+    }
+
+    #[tokio::test]
+    async fn h30_02_secret_ref_endpoint_change_or_reload_invalidates_retained_header_secrets() {
+        let dir = private_test_tempdir().unwrap();
+        let ep_a_path = dir.path().join("ep-a");
+        let ep_b_path = dir.path().join("ep-b");
+        let hdr_path = dir.path().join("auth-token");
+        write_sensitive_file_sync(&ep_a_path, b"https://logs-a.example.test/ingest").unwrap();
+        write_sensitive_file_sync(&ep_b_path, b"https://logs-b.example.test/ingest").unwrap();
+        write_sensitive_file_sync(&hdr_path, b"Bearer token-a").unwrap();
+        let ep_a_ref = SecretReference::File {
+            path: ep_a_path.clone(),
+        };
+        let ep_b_ref = SecretReference::File {
+            path: ep_b_path.clone(),
+        };
+        let hdr_ref = SecretReference::File {
+            path: hdr_path.clone(),
+        };
+
+        let mut cfg = ModelWardenConfig::default_valid();
+        let mut drain = http_drain("d", "", hdr_ref.clone());
+        drain.credential_refs.endpoint = Some(ep_a_ref.clone());
+        cfg.logging.drains = vec![drain];
+        let prepared = Arc::new(PreparedLogDrainCredentials::prepare_sync(&cfg));
+        assert!(prepared.drain_ready(&cfg.logging.drains[0]).is_ok());
+
+        // Reloading the endpoint ref to the same canonical URL preserves retained header credentials.
+        write_sensitive_file_sync(&ep_a_path, b"https://LOGS-A.EXAMPLE.TEST:443/ingest").unwrap();
+        std::fs::remove_file(&hdr_path).unwrap();
+        let same_dest = PreparedLogDrainCredentials::prepare_drain_source_reload(
+            &cfg,
+            prepared.clone(),
+            "d",
+            ep_a_ref.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            same_dest
+                .source_for_drain(&cfg.logging.drains[0], &hdr_ref)
+                .unwrap()
+                .expose(),
+            "Bearer token-a"
+        );
+
+        // Reloading the endpoint ref when its secret now resolves to a DIFFERENT host MUST clear
+        // retained header credentials instead of forwarding token-a to logs-b.
+        write_sensitive_file_sync(&ep_a_path, b"https://logs-b.example.test/ingest").unwrap();
+        assert!(
+            PreparedLogDrainCredentials::prepare_drain_source_reload(
+                &cfg,
+                same_dest.clone(),
+                "d",
+                ep_a_ref.clone(),
+            )
+            .await
+            .is_err()
+        );
+
+        // Swapping to a different endpoint SecretReference also clears retained header credentials.
+        let mut cfg_swapped = cfg.clone();
+        cfg_swapped.logging.drains[0].credential_refs.endpoint = Some(ep_b_ref);
+        assert!(
+            PreparedLogDrainCredentials::prepare_update(&cfg_swapped, same_dest.clone())
+                .await
+                .is_err()
+        );
+
+        // Supplying a fresh header secret for the new destination succeeds with re-admitted bytes.
+        write_sensitive_file_sync(&hdr_path, b"Bearer token-b").unwrap();
+        let reloaded = PreparedLogDrainCredentials::prepare_drain_source_reload(
+            &cfg, same_dest, "d", ep_a_ref,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reloaded
+                .source_for_drain(&cfg.logging.drains[0], &hdr_ref)
                 .unwrap()
                 .expose(),
             "Bearer token-b"

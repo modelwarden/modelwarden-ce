@@ -70,12 +70,12 @@ test("modelwarden-pi.ts uses pi/pi-bolt-compatible imports and documents pi-bolt
   assert.match(readme, /pi-bolt --list-models modelwarden/);
 });
 
-test("modelwarden-pi coexists non-destructively with sibling extensions (memhole, chochin, activity)", async () => {
+test("modelwarden-pi coexists non-destructively with sibling extensions (sibling-notes, other-ext, activity)", async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "mw-pi-coexist-"));
   const extDir = path.join(tmp, "extensions");
   mkdirSync(extDir, { recursive: true });
-  writeFileSync(path.join(extDir, "memhole.js"), "export default function(pi) { pi.on('tool_call', () => undefined); }\n");
-  writeFileSync(path.join(extDir, "chochin.ts"), "export default function(pi) { pi.on('tool_call', () => undefined); }\n");
+  writeFileSync(path.join(extDir, "sibling-notes.js"), "export default function(pi) { pi.on('tool_call', () => undefined); }\n");
+  writeFileSync(path.join(extDir, "other-ext.ts"), "export default function(pi) { pi.on('tool_call', () => undefined); }\n");
   writeFileSync(path.join(extDir, "activity-monitor.ts"), "export default function(pi) { pi.on('tool_call', () => undefined); }\n");
 
   const prevBase = process.env.MODELWARDEN_BASE_URL;
@@ -147,7 +147,7 @@ test("modelwarden-pi coexists non-destructively with sibling extensions (memhole
         assert.ok(requests.some((r) => r.url === "/v1/hooks/tool-call" && r.body.client === "pi"));
 
         // Sibling extension files in extensions/ remain untouched.
-        assert.deepEqual(readdirSync(extDir).sort(), ["activity-monitor.ts", "chochin.ts", "memhole.js"]);
+        assert.deepEqual(readdirSync(extDir).sort(), ["activity-monitor.ts", "other-ext.ts", "sibling-notes.js"]);
 
         // If `pi-bolt` is installed on this machine, verify live native catalog load too
         // (async spawn so this process's mock HTTP server stays responsive).

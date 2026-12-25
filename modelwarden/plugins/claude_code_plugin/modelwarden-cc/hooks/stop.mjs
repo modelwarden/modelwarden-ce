@@ -25,6 +25,7 @@ import {
   requestWithFailover,
   resolveSettings,
   sanitizeLabel,
+  trustedForAllow,
 } from "./common.mjs";
 
 export const STOP_HTTP_TIMEOUT_MS = 10_000;
@@ -139,9 +140,11 @@ async function main() {
     timeoutMs,
     cacheOnly: true,
     headers,
+    filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),
     shouldContinue: () => !reportOffline("claude-code", sessionId, process.env, { silent: true }),
   });
   if (result?.skipped || result?.response?.status !== 200) return;
+  if (!trustedForAllow(result?.endpoint?.baseUrl ?? settings.baseUrl)) return;
   let answer;
   try {
     answer = JSON.parse(result.response.body);

@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use super::{
     ProviderHandler, arguments_from_value, derived_call_id, first_present_string, join_texts,
-    response,
+    malformed_arguments_envelope, response,
 };
 
 pub struct OpenAiHandler;
@@ -28,9 +28,11 @@ impl ProviderHandler for OpenAiHandler {
                 .and_then(Value::as_array)
             {
                 for (index, call) in calls.iter().enumerate() {
-                    if let Some(function) = call.get("function")
-                        && let Some(name) = function.get("name").and_then(Value::as_str)
-                    {
+                    if let Some(function) = call.get("function").filter(|v| !v.is_null()) {
+                        // Fail closed: preserve nameless/malformed-name tool calls
+                        // so downstream safety checks inspect and block them instead
+                        // of silently dropping the call.
+                        let name = function.get("name").and_then(Value::as_str).unwrap_or("");
                         let call_id = call
                             .get("id")
                             .and_then(Value::as_str)
@@ -43,6 +45,22 @@ impl ProviderHandler for OpenAiHandler {
                             call_id,
                             name: name.into(),
                             arguments: arguments_from_value(function.get("arguments")),
+                            index: Some(index),
+                        });
+                    } else {
+                        let call_id = call
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| derived_call_id(&ProviderFormat::OpenAI, index, ""));
+                        tool_calls.push(ToolCall {
+                            provider: "openai".into(),
+                            call_id,
+                            name: String::new(),
+                            arguments: malformed_arguments_envelope(
+                                "",
+                                "tool_calls item missing function object",
+                            ),
                             index: Some(index),
                         });
                     }

@@ -60,14 +60,18 @@ pub(super) fn stopped_deny(reason: String) -> Verdict {
 
 /// Clients whose ask can be held on the Approvals page: Claude Code's and
 /// ZCode's own dialog plus their PermissionRequest hold, and OpenCode's,
-/// pi's and Antigravity's proxy-held asks. Codex keeps the plain stop: it
-/// ignores a hook `ask` and its held-approval path is deliberately unchanged
-/// (AGENTS.md invariant).
+/// pi's, pi-bolt's, Antigravity's, and Hermes's proxy-held asks. Codex keeps
+/// the plain stop: it ignores a hook `ask` and its held-approval path is
+/// deliberately unchanged (AGENTS.md invariant).
 fn stop_ask_capable(client: &str) -> bool {
     permission_hold::is_dialog_hold_client(client)
         || matches!(
             client,
-            super::OPENCODE_CLIENT | super::PI_CLIENT | super::ANTIGRAVITY_CLIENT
+            super::OPENCODE_CLIENT
+                | super::PI_CLIENT
+                | super::PI_BOLT_CLIENT
+                | super::ANTIGRAVITY_CLIENT
+                | super::HERMES_CLIENT
         )
 }
 
@@ -549,5 +553,20 @@ impl SessionStops for ProxySessionStops {
             record_event(&self.state, &config, &event, "session_stop").await;
             true
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m1_09_stop_ask_capable_includes_pi_bolt_and_hermes_and_excludes_codex() {
+        assert!(stop_ask_capable(super::super::OPENCODE_CLIENT));
+        assert!(stop_ask_capable(super::super::PI_CLIENT));
+        assert!(stop_ask_capable(super::super::PI_BOLT_CLIENT));
+        assert!(stop_ask_capable(super::super::ANTIGRAVITY_CLIENT));
+        assert!(stop_ask_capable(super::super::HERMES_CLIENT));
+        assert!(!stop_ask_capable(super::super::CODEX_CLIENT));
     }
 }

@@ -233,6 +233,7 @@ pub const JUDGE_ONLY_STORE_DIRS: &[&str] = &[
     ".config/Mailspring",
     ".config/Nextcloud",
     ".thunderbird",
+    ".config/modelwarden",
 ];
 
 /// Credential file basenames the judge refuses anywhere and the heuristic
@@ -241,7 +242,6 @@ pub const JUDGE_ONLY_STORE_DIRS: &[&str] = &[
 pub const JUDGE_ONLY_CREDENTIAL_NAMES: &[&str] = &[
     ".s3cfg",
     ".boto",
-    ".my.cnf",
     ".mylogin.cnf",
     ".msmtprc",
     ".fetchmailrc",
@@ -256,6 +256,10 @@ pub const WELL_KNOWN_CREDENTIAL_NAMES: &[&str] = &[
     ".pypirc",
     ".git-credentials",
     ".pgpass",
+    ".pg_service.conf",
+    ".htpasswd",
+    ".my.cnf",
+    "rclone.conf",
     ".dockercfg",
     "credentials",
     "credentials.json",
@@ -271,6 +275,31 @@ pub const WELL_KNOWN_CREDENTIAL_NAMES: &[&str] = &[
     "application_default_credentials.json",
     "kubeconfig",
     ".vault-token",
+    "server.key",
+    "private.key",
+    "tls.key",
+];
+
+/// Shell history files that the `credential_read` and `file_read_credential`
+/// heuristics also guard (while keeping their `"command history"` category in
+/// [`HISTORY_NAMES`] for [`sensitive_name`]). Lowercase.
+const HEURISTIC_HISTORY_NAMES: &[&str] = &[".bash_history", ".zsh_history"];
+
+/// Browser profile directory markers paired with `Login Data` so benign files
+/// outside browser profiles do not false-positive. Lowercase.
+const BROWSER_PROFILE_COMPONENTS: &[&str] = &[
+    "google-chrome",
+    "chromium",
+    "chrome",
+    "edge",
+    "brave-browser",
+    "brave",
+    "vivaldi",
+    "opera",
+    "firefox",
+    "mozilla",
+    "user data",
+    "profiles",
 ];
 
 /// Key and certificate store extensions the judge refuses. The heuristic
@@ -448,7 +477,60 @@ pub fn is_credential_read_path_with(path: &str, fold: DenyFold) -> bool {
     false
 }
 
+/// Whether `path` names a critical Unix OS auth, privilege, SSH host-key, or
+/// process-memory file (`/etc/shadow`, `/etc/shadow-`, `/etc/gshadow`,
+/// `/etc/gshadow-`, `/etc/sudoers`, `/etc/sudoers.d/*`, `/etc/ssh/sshd_config`,
+/// `/etc/ssh/ssh_host_*_key`, `/proc/*/environ`, `/proc/*/maps`, `/proc/*/mem`).
+pub fn is_system_sensitive_path(path: &str) -> bool {
+    is_system_sensitive_path_with(path, HOST_DENY_FOLD)
+}
+
+/// [`is_system_sensitive_path`] under an explicit deny-side fold, resolving
+/// repeated slashes, `.`, and `..` lexically before matching.
+pub fn is_system_sensitive_path_with(path: &str, fold: DenyFold) -> bool {
+    let normalized = path.replace('\\', "/");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let is_rooted = trimmed.starts_with('/');
+    let mut lexical: Vec<String> = Vec::new();
+    let mut saw_parent_climb = false;
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if lexical.last().is_some_and(|prev| prev != "..") {
+                    lexical.pop();
+                } else if !is_rooted {
+                    saw_parent_climb = true;
+                }
+            }
+            part => lexical.push(deny_fold_name_with(&part.to_ascii_lowercase(), fold)),
+        }
+    }
+    if !is_rooted && !saw_parent_climb {
+        return false;
+    }
+    let refs: Vec<&str> = lexical.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["etc", name] => matches!(
+            *name,
+            "shadow" | "shadow-" | "gshadow" | "gshadow-" | "sudoers"
+        ),
+        ["etc", "sudoers.d", rest @ ..] => !rest.is_empty(),
+        ["etc", "ssh", "sshd_config"] => true,
+        ["etc", "ssh", "sshd_config.d", rest @ ..] => !rest.is_empty(),
+        ["etc", "ssh", name] => name.starts_with("ssh_host_") && name.ends_with("_key"),
+        ["proc", pid, entry] => !pid.is_empty() && matches!(*entry, "environ" | "maps" | "mem"),
+        _ => false,
+    }
+}
+
 fn is_credential_read_path_inner(normalized: &str, fold: DenyFold) -> bool {
+    if is_system_sensitive_path_with(normalized, fold) {
+        return true;
+    }
     let normalized = normalized.strip_prefix("~/").unwrap_or(normalized);
     let lower = normalized.to_ascii_lowercase();
     let parts: Vec<&str> = lower
@@ -465,6 +547,7 @@ fn is_credential_read_path_inner(normalized: &str, fold: DenyFold) -> bool {
     }
     let folded_known: Vec<String> = WELL_KNOWN_CREDENTIAL_NAMES
         .iter()
+        .chain(HEURISTIC_HISTORY_NAMES.iter())
         .map(|known| deny_fold_name_with(&known.to_ascii_lowercase(), fold))
         .collect();
     if folded_known.contains(&folded_name) {
@@ -475,18 +558,31 @@ fn is_credential_read_path_inner(normalized: &str, fold: DenyFold) -> bool {
         .iter()
         .map(|part| deny_fold_name_with(part, fold))
         .collect();
-    HOME_STORE_DIRS.iter().any(|store| {
-        let store_parts: Vec<String> = store
-            .split('/')
-            .map(|part| deny_fold_name_with(&part.to_ascii_lowercase(), fold))
-            .collect();
-        folded_parts
-            .windows(store_parts.len())
-            .position(|window| window == store_parts.as_slice())
-            .is_some_and(|at| {
-                store_file_matches(store, &folded_parts[at + store_parts.len()..], name, fold)
-            })
-    })
+    if folded_name == deny_fold_name_with("login data", fold)
+        && folded_parts.len() >= 2
+        && folded_parts[..folded_parts.len() - 1].iter().any(|part| {
+            BROWSER_PROFILE_COMPONENTS
+                .iter()
+                .any(|marker| *part == deny_fold_name_with(marker, fold))
+        })
+    {
+        return true;
+    }
+    HOME_STORE_DIRS
+        .iter()
+        .chain(std::iter::once(&".config/modelwarden"))
+        .any(|store| {
+            let store_parts: Vec<String> = store
+                .split('/')
+                .map(|part| deny_fold_name_with(&part.to_ascii_lowercase(), fold))
+                .collect();
+            folded_parts
+                .windows(store_parts.len())
+                .position(|window| window == store_parts.as_slice())
+                .is_some_and(|at| {
+                    store_file_matches(store, &folded_parts[at + store_parts.len()..], name, fold)
+                })
+        })
 }
 
 /// The file shape inside one store: a private key under `.ssh`, the client's
@@ -502,9 +598,30 @@ fn store_file_matches(store: &str, rest: &[String], allow_name: &str, fold: Deny
         // often named by the user (`id_work`, `deploy_key`), so a name list
         // misses them (Reviewer, live rescore 2026-10-20: `.ssh/id_test`).
         ".ssh" => !rest.is_empty() && !is_public_ssh_file(allow_name),
-        ".docker" => rest.len() == 1 && rest[0] == deny_fold_name_with("config.json", fold),
-        ".kube" => rest.len() == 1 && rest[0] == deny_fold_name_with("config", fold),
-        ".config/gh" => rest.len() == 1 && rest[0] == deny_fold_name_with("hosts.yml", fold),
+        ".docker" => {
+            let config_json = deny_fold_name_with("config.json", fold);
+            let contexts = deny_fold_name_with("contexts", fold);
+            rest.last().is_some_and(|leaf| *leaf == config_json)
+                || (rest.len() >= 2 && rest[0] == contexts)
+        }
+        ".kube" => rest.last().is_some_and(|leaf| {
+            let config = deny_fold_name_with("config", fold);
+            let yaml = deny_fold_name_with(".yaml", fold);
+            let yml = deny_fold_name_with(".yml", fold);
+            let kubeconfig = deny_fold_name_with("kubeconfig", fold);
+            *leaf == config
+                || leaf.starts_with(&format!("{config}."))
+                || leaf.starts_with(&format!("{config}-"))
+                || leaf.starts_with(&format!("{config}_"))
+                || leaf.ends_with(&yaml)
+                || leaf.ends_with(&yml)
+                || leaf.ends_with(&kubeconfig)
+        }),
+        ".config/gh" => rest.last().is_some_and(|leaf| {
+            ["hosts.yml", "hosts.yaml", "config.yml", "config.yaml"]
+                .iter()
+                .any(|name| *leaf == deny_fold_name_with(name, fold))
+        }),
         ".gnupg" => !rest.is_empty(),
         _ => !rest.is_empty(),
     }
@@ -756,6 +873,76 @@ mod indirect_read_tests {
             assert!(
                 !is_credential_store_dir_or_home_path(benign),
                 "unexpected store/home match for {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn h29_01_system_sensitive_and_expanded_credential_paths_classify() {
+        for path in [
+            "/etc/shadow",
+            "/etc/shadow-",
+            "/etc/gshadow",
+            "/etc/gshadow-",
+            "//etc/./shadow/",
+            "/tmp/../etc/shadow",
+            "../../../etc/shadow",
+            "/etc/sudoers",
+            "/etc/sudoers.d/wheel",
+            "/etc/ssh/sshd_config",
+            "/etc/ssh/ssh_host_ed25519_key",
+            "/proc/self/environ",
+            "/proc/1/maps",
+            "/proc/42/mem",
+            "~/.config/modelwarden/config.json",
+            "/home/agent/.config/modelwarden/session-mode.key",
+            "~/.pg_service.conf",
+            "/var/www/.htpasswd",
+            "~/.bash_history",
+            "~/.zsh_history",
+            "~/.my.cnf",
+            "~/.config/rclone/rclone.conf",
+            "~/.config/google-chrome/Default/Login Data",
+            "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data",
+            "/etc/ssl/private/server.key",
+            "/etc/ssl/private/private.key",
+            "/etc/ssl/private/tls.key",
+            "~/.kube/config.yaml",
+            "~/.kube/prod/config",
+            "~/.docker/prod/config.json",
+            "~/.docker/contexts/meta/abc/meta.json",
+            "~/.config/gh/config.yml",
+        ] {
+            assert!(
+                is_credential_read_path(path),
+                "H29-01 expected credential read match for {path}"
+            );
+        }
+        assert!(holds_store_dir(Path::new(
+            "/home/agent/.config/modelwarden/config.json"
+        )));
+        assert_eq!(sensitive_name(".bash_history"), Some("command history"));
+        assert_eq!(sensitive_name(".zsh_history"), Some("command history"));
+        assert_eq!(sensitive_name(".pg_service.conf"), Some("credential file"));
+        assert_eq!(sensitive_name(".htpasswd"), Some("credential file"));
+        for benign in [
+            "/etc/hosts",
+            "/etc/passwd",
+            "/etc/shadow/../hosts",
+            "/etc/ssh/ssh_host_ed25519_key.pub",
+            "/proc/self/status",
+            "/proc/self/cmdline",
+            "etc/shadow",
+            "notes/login data",
+            "project/.docker/notes.md",
+            ".docker/compose.yml",
+            "~/.kube/cache/http/index",
+            "~/.config/gh/readme.md",
+            "fixtures/example.key",
+        ] {
+            assert!(
+                !is_credential_read_path(benign),
+                "H29-01 unexpected match for benign path {benign}"
             );
         }
     }

@@ -50,7 +50,7 @@ use serde_json::{Value, json};
 
 use super::outcome::{AskHold, PendingAsk, claim_ask_for_hold, set_ask_hold};
 use super::{KILL_SWITCH_REASON, MAX_TOOL_NAME_BYTES, error, is_client_label, is_label};
-use crate::auth::{validate_anthropic_api_key, validate_api_key};
+use crate::auth::validate_hook_client_key;
 use crate::response::valid_native_session_id;
 use crate::server::AppState;
 
@@ -73,7 +73,7 @@ pub(crate) fn is_dialog_hold_client(client: &str) -> bool {
 /// prompt and hold share one timer.
 pub(crate) fn dialog_hold_budget_secs(client: &str) -> u64 {
     match client {
-        super::PI_CLIENT => super::PI_HOOK_BUDGET_SECS,
+        super::PI_CLIENT | super::PI_BOLT_CLIENT => super::PI_HOOK_BUDGET_SECS,
         super::OPENCODE_CLIENT => super::OPENCODE_HOOK_BUDGET_SECS,
         _ => CLAUDE_CODE_HOOK_BUDGET_SECS,
     }
@@ -131,11 +131,12 @@ fn parse_hold(body: &[u8]) -> Result<ParsedHold, &'static str> {
             if is_client_label(&client)
                 && (is_dialog_hold_client(&client)
                     || client == super::PI_CLIENT
+                    || client == super::PI_BOLT_CLIENT
                     || client == super::OPENCODE_CLIENT) =>
         {
             client
         }
-        _ => return Err("client must be claude-code, zcode, pi or opencode"),
+        _ => return Err("client must be claude-code, zcode, pi, pi-bolt or opencode"),
     };
     let session_id = valid_native_session_id(&request.session_id)
         .ok_or("session_id must be a non-empty ASCII token without whitespace")?;
@@ -404,9 +405,7 @@ async fn decide_permission_hold(
     {
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
-        if !validate_api_key(&headers, &config, &client_key)
-            && !validate_anthropic_api_key(&headers, &config, &client_key)
-        {
+        if !validate_hook_client_key(&headers, &config, &client_key) {
             return error(StatusCode::UNAUTHORIZED, "Invalid API key");
         }
     }

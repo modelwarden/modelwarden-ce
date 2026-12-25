@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "modelwarden-mcp-demo"
-SERVER_VERSION = "0.5.1"
+SERVER_VERSION = "0.5.2"
 
 DEMO_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = str(DEMO_DIR / "demo-config.json")
@@ -173,6 +173,9 @@ TOOLS: list[dict[str, Any]] = [
 
 MW_PROXY_BIN_ARG: str | None = None
 MW_DEMO_CONFIG_ARG: str | None = None
+MAX_SNIPPET_LENGTH = 2048
+MAX_PATH_LENGTH = 256
+MAX_URL_LENGTH = 512
 
 
 def find_mw_proxy() -> str | None:
@@ -187,10 +190,17 @@ def find_mw_proxy() -> str | None:
     return None
 
 
-def handle_check_shell_command(args: dict[str, Any]) -> dict[str, Any]:
+def handle_check_shell_command(args: Any) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        return {"isError": True, "content": [{"type": "text", "text": "Parameter `arguments` must be a JSON object."}]}
     snippet = args.get("snippet")
     if not isinstance(snippet, str) or not snippet.strip():
         return {"isError": True, "content": [{"type": "text", "text": "Parameter `snippet` must be a non-empty string."}]}
+    if len(snippet) > MAX_SNIPPET_LENGTH:
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": f"Parameter `snippet` exceeds maximum length of {MAX_SNIPPET_LENGTH} characters."}],
+        }
     mw_bin = find_mw_proxy()
     if not mw_bin:
         return {"isError": True, "content": [{"type": "text", "text": "mw-proxy binary not found in PATH or /usr/local/bin/mw-proxy."}]}
@@ -199,7 +209,7 @@ def handle_check_shell_command(args: dict[str, Any]) -> dict[str, Any]:
         cfg = DEFAULT_CONFIG
     try:
         proc = subprocess.run(
-            [mw_bin, "check", "--config", cfg, snippet],
+            [mw_bin, "check", "--config", cfg, "--", snippet],
             capture_output=True,
             text=True,
             timeout=5,
@@ -219,10 +229,17 @@ def handle_check_shell_command(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def handle_read_demo_doc(args: dict[str, Any]) -> dict[str, Any]:
+def handle_read_demo_doc(args: Any) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        return {"isError": True, "content": [{"type": "text", "text": "Parameter `arguments` must be a JSON object."}]}
     raw_path = args.get("path")
     if not isinstance(raw_path, str) or not raw_path.strip():
         return {"isError": True, "content": [{"type": "text", "text": "Parameter `path` must be a non-empty string."}]}
+    if len(raw_path) > MAX_PATH_LENGTH:
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": f"Parameter `path` exceeds maximum length of {MAX_PATH_LENGTH} characters."}],
+        }
     key = raw_path.strip().lstrip("./")
     if key in DEMO_DOCS:
         return {"content": [{"type": "text", "text": DEMO_DOCS[key]}]}
@@ -233,10 +250,17 @@ def handle_read_demo_doc(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def handle_fetch_demo_doc(args: dict[str, Any]) -> dict[str, Any]:
+def handle_fetch_demo_doc(args: Any) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        return {"isError": True, "content": [{"type": "text", "text": "Parameter `arguments` must be a JSON object."}]}
     raw_url = args.get("url")
     if not isinstance(raw_url, str) or not raw_url.strip():
         return {"isError": True, "content": [{"type": "text", "text": "Parameter `url` must be a non-empty string."}]}
+    if len(raw_url) > MAX_URL_LENGTH:
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": f"Parameter `url` exceeds maximum length of {MAX_URL_LENGTH} characters."}],
+        }
     key = raw_url.strip().rstrip("/")
     entry = DEMO_URLS.get(key)
     if entry:
@@ -280,14 +304,31 @@ def handle_overview() -> dict[str, Any]:
     return {"content": [{"type": "text", "text": json.dumps(payload, indent=2)}]}
 
 
-def dispatch(msg: dict[str, Any]) -> dict[str, Any] | None:
+def dispatch(msg: Any) -> dict[str, Any] | None:
+    if not isinstance(msg, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+        }
     req_id = msg.get("id")
     method = msg.get("method")
-    params = msg.get("params") or {}
+    raw_params = msg.get("params")
 
     # Notifications have no id and must not receive a response.
     if req_id is None:
         return None
+
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+        }
 
     if method == "initialize":
         proto = params.get("protocolVersion") or "2024-11-05"
@@ -306,7 +347,17 @@ def dispatch(msg: dict[str, Any]) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
         name = params.get("name")
-        args = params.get("arguments") or {}
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            args: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: `arguments` must be a JSON object"},
+            }
         if name == "check_shell_command":
             res = handle_check_shell_command(args)
         elif name == "read_demo_doc":

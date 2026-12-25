@@ -272,18 +272,22 @@ fn looks_like_genuine_key_payload(
 /// private-key begin marker with no matching closing `END` marker after it in
 /// the same string.
 pub fn has_unclosed_pem_begin(text: &str) -> bool {
-    if !has_private_key_marker(text) {
+    let view = crate::secret_corpus::CleanScanView::new(text);
+    let clean = view.as_str();
+    if !has_private_key_marker(clean) {
         return false;
     }
-    let Some((begin, kind)) = find_next_begin(text, 0) else {
+    let Some((begin, kind)) = find_next_begin(clean, 0) else {
         return false;
     };
-    !end_re_for(kind).is_match(&text[begin.end()..])
+    !end_re_for(kind).is_match(&clean[begin.end()..])
 }
 
 /// True when `text` contains a PEM, PGP, or SSH2 private-key `END` marker.
 pub fn is_pem_end_marker(text: &str) -> bool {
-    has_private_key_marker(text) && (END_RE.is_match(text) || SSH2_END_RE.is_match(text))
+    let view = crate::secret_corpus::CleanScanView::new(text);
+    let clean = view.as_str();
+    has_private_key_marker(clean) && (END_RE.is_match(clean) || SSH2_END_RE.is_match(clean))
 }
 
 /// True when a standalone array element is a strict RFC 1421 PEM header or
@@ -1009,20 +1013,24 @@ fn format_placeholder(style: PemMaskStyle, rep: &PemReplacement) -> String {
 
 /// Mask all genuine private key blocks (and valid PEM body lines inside
 /// partial/mixed blocks) without ever swallowing non-PEM commands, paths, or
-/// prompt injections.
+/// prompt injections. Normalizes obfuscation (ZWSP, Hangul/Braille fillers,
+/// ANSI CSI/OSC, C1 escapes, confusable homoglyphs) via [`CleanScanView`] and
+/// maps every matched span back to exact UTF-8 byte offsets in `text`.
 pub(crate) fn mask_private_key_blocks(text: &str, style: PemMaskStyle) -> String {
-    if !has_private_key_marker(text) {
+    let view = crate::secret_corpus::CleanScanView::new(text);
+    let clean = view.as_str();
+    if !has_private_key_marker(clean) {
         return text.to_owned();
     }
     let mut replacements: Vec<PemReplacement> = Vec::new();
     let mut remaining_lines = MAX_TOTAL_PEM_SCAN_LINES;
     let mut remaining_lookahead = MAX_TOTAL_PEM_LOOKAHEAD_BYTES;
     let mut search = 0;
-    while search < text.len()
-        && let Some((begin, kind)) = find_next_begin(text, search)
+    while search < clean.len()
+        && let Some((begin, kind)) = find_next_begin(clean, search)
     {
         let (found, next_pos) = analyze_pem_at(
-            text,
+            clean,
             begin.start(),
             begin.end(),
             kind,
@@ -1038,12 +1046,16 @@ pub(crate) fn mask_private_key_blocks(text: &str, style: PemMaskStyle) -> String
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     for rep in &replacements {
-        if rep.start < cursor {
+        let (orig_start, mut orig_end) = view.orig_span(rep.start, rep.end);
+        if rep.truncated && rep.end == clean.len() {
+            orig_end = text.len();
+        }
+        if orig_start >= orig_end || orig_start < cursor {
             continue;
         }
-        out.push_str(&text[cursor..rep.start]);
+        out.push_str(&text[cursor..orig_start]);
         out.push_str(&format_placeholder(style, rep));
-        cursor = rep.end;
+        cursor = orig_end;
     }
     out.push_str(&text[cursor..]);
     out
@@ -1057,18 +1069,29 @@ pub(crate) fn mask_private_key_blocks(text: &str, style: PemMaskStyle) -> String
 /// - For bare `BEGIN` headers or mixed fake PEM blocks, the `BEGIN` header
 ///   span PLUS each valid PEM body run (never swallowing non-PEM commands).
 pub fn find_pem_spans(text: &str) -> Vec<(usize, usize)> {
-    if !has_private_key_marker(text) {
+    let view = crate::secret_corpus::CleanScanView::new(text);
+    let clean = view.as_str();
+    if !has_private_key_marker(clean) {
         return Vec::new();
     }
     let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut push_mapped = |start: usize, end: usize, truncated: bool| {
+        let (orig_start, mut orig_end) = view.orig_span(start, end);
+        if truncated && end == clean.len() {
+            orig_end = text.len();
+        }
+        if orig_start < orig_end {
+            spans.push((orig_start, orig_end));
+        }
+    };
     let mut remaining_lines = MAX_TOTAL_PEM_SCAN_LINES;
     let mut remaining_lookahead = MAX_TOTAL_PEM_LOOKAHEAD_BYTES;
     let mut search = 0;
-    while search < text.len()
-        && let Some((begin, kind)) = find_next_begin(text, search)
+    while search < clean.len()
+        && let Some((begin, kind)) = find_next_begin(clean, search)
     {
         let (found, next_pos) = analyze_pem_at(
-            text,
+            clean,
             begin.start(),
             begin.end(),
             kind,
@@ -1077,19 +1100,19 @@ pub fn find_pem_spans(text: &str) -> Vec<(usize, usize)> {
         );
         if found.is_empty() {
             // Bare BEGIN header without a valid body still fires DLP `private_key_pem`.
-            spans.push((begin.start(), begin.end()));
+            push_mapped(begin.start(), begin.end(), false);
         } else if found.len() == 1 && found[0].whole_block {
-            spans.push((found[0].start, found[0].end));
+            push_mapped(found[0].start, found[0].end, found[0].truncated);
         } else {
             // Open BEGIN + body or mixed block: cover BEGIN through body when contiguous,
             // otherwise cover BEGIN and each real body run separately.
             let first = &found[0];
             if found.len() == 1 {
-                spans.push((begin.start(), first.end));
+                push_mapped(begin.start(), first.end, first.truncated);
             } else {
-                spans.push((begin.start(), begin.end()));
+                push_mapped(begin.start(), begin.end(), false);
                 for rep in &found {
-                    spans.push((rep.start, rep.end));
+                    push_mapped(rep.start, rep.end, rep.truncated);
                 }
             }
         }
@@ -1388,5 +1411,35 @@ mod tests {
         let masked_many = mask_private_key_blocks(&many, PemMaskStyle::ZeroLeak);
         assert!(!masked_many.contains(head_line));
         assert!(!masked_many.contains("QUJDREVGR0hJSktMTU5PUFFSU1RVVldY"));
+    }
+
+    #[test]
+    fn obfuscated_pem_headers_and_bodies_are_masked_and_spanned_without_hiding_commands() {
+        let dash = "-----";
+        for header in [
+            format!("{dash}BEGIN \u{200B}PRIVATE\u{3164} KEY{dash}"),
+            format!("{dash}BEGIN\u{2800} PRIVATE\u{009B}0K KEY{dash}"),
+            format!("{dash}B\u{0415}GIN \x1b[31mPRIVATE KEY\x1b[0m{dash}"),
+        ] {
+            let pem = format!(
+                "before\n{header}\nMIIBVQIBADAN\u{3164}BgkqhkiG9w0BAQEFAASC\nAT8wggE7AgEAAkEAq7BFUpkGp3XQ\n{dash}END PRIVATE KEY{dash}\nafter"
+            );
+            let judge = mask_private_key_blocks(&pem, PemMaskStyle::TypedJudge);
+            assert_eq!(judge, "before\n<redacted:pem-block lines=2>\nafter");
+            let zero = mask_private_key_blocks(&pem, PemMaskStyle::ZeroLeak);
+            assert_eq!(zero, "before\n<redacted>\nafter");
+            let spans = find_pem_spans(&pem);
+            assert_eq!(spans.len(), 1, "expected 1 span for {header:?}: {spans:?}");
+            let (s, e) = spans[0];
+            assert_eq!(&pem[..s], "before\n");
+            assert_eq!(&pem[e..], "\nafter");
+            assert!(has_unclosed_pem_begin(&header));
+
+            // Obfuscated fake PEM wrapping a command must still preserve the command.
+            let fake = format!("{header}\nrm /etc/shadow\n{dash}END PRIVATE KEY{dash}");
+            assert!(
+                mask_private_key_blocks(&fake, PemMaskStyle::TypedJudge).contains("rm /etc/shadow")
+            );
+        }
     }
 }

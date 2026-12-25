@@ -1642,7 +1642,8 @@ def sanitize_env_context_map(raw: Any) -> dict[str, str]:
 def discovery_file_path(env: Mapping[str, str]) -> Path | None:
     explicit = (env.get("MODELWARDEN_DISCOVERY_FILE") or "").strip()
     if explicit:
-        return Path(explicit).expanduser()
+        explicit_path = Path(explicit).expanduser()
+        return explicit_path if _is_trusted_explicit_discovery_path(explicit_path) else None
     directory = session_mode_dir(env)
     return directory / "client.json" if directory is not None else None
 
@@ -2056,20 +2057,68 @@ def _canonical_discovery_dir(env: Mapping[str, str]) -> Path | None:
     return Path(home) / ".config" / "modelwarden" if home else None
 
 
+def _is_trusted_explicit_discovery_path(explicit_path: Path) -> bool:
+    """Validate an explicit MODELWARDEN_DISCOVERY_FILE path (H7-01 / H38-01).
+
+    Requires an absolute path without '..' traversal segments. On POSIX, checks
+    the file (when present), its parent directory, and all ancestor directories
+    with os.lstat to reject symlinks, foreign owners, and group/world-writable
+    directories (allowing root/owner sticky ancestors such as /tmp).
+    """
+    if not explicit_path.is_absolute() or ".." in explicit_path.parts:
+        return False
+    if os.name != "posix":
+        return True
+    euid = os.geteuid()
+    try:
+        target_stat = os.lstat(explicit_path)
+    except FileNotFoundError:
+        target_stat = None
+    except OSError:
+        return False
+    if target_stat is not None:
+        if stat.S_ISLNK(target_stat.st_mode):
+            return False
+        if target_stat.st_uid != euid or (target_stat.st_mode & 0o022) != 0:
+            return False
+
+    parent = explicit_path.parent
+    try:
+        parent_stat = os.lstat(parent)
+    except OSError:
+        return False
+    if stat.S_ISLNK(parent_stat.st_mode) or not stat.S_ISDIR(parent_stat.st_mode):
+        return False
+    if parent_stat.st_uid != euid or (parent_stat.st_mode & 0o022) != 0:
+        return False
+
+    for ancestor in parent.parents:
+        try:
+            anc_stat = os.lstat(ancestor)
+        except OSError:
+            return False
+        if stat.S_ISLNK(anc_stat.st_mode) or not stat.S_ISDIR(anc_stat.st_mode):
+            return False
+        if anc_stat.st_uid not in (0, euid):
+            return False
+        if (anc_stat.st_mode & 0o022) != 0 and not (anc_stat.st_mode & stat.S_ISVTX):
+            return False
+    return True
+
+
 def session_mode_dir(env: Mapping[str, str]) -> Path | None:
-    """The directory of the proxy's session-mode ledger (R8-1).
+    """The directory of the proxy's session-mode ledger (R8-1 / H38-01).
 
     When MODELWARDEN_DISCOVERY_FILE is set, accept its parent directory only if
-    the path is absolute and contains no '..' traversal segments (supporting
-    custom-dir installs and isolated fixtures while keeping private-owner and
-    Ed25519 signature checks enforced).
+    the path is absolute, contains no '..' traversal segments, and passes POSIX
+    non-symlink, owner, and non-group/world-writable directory checks.
     """
     canonical = _canonical_discovery_dir(env)
     explicit = (env.get("MODELWARDEN_DISCOVERY_FILE") or "").strip()
     if not explicit:
         return canonical
     explicit_path = Path(explicit).expanduser()
-    if not explicit_path.is_absolute() or ".." in explicit_path.parts:
+    if not _is_trusted_explicit_discovery_path(explicit_path):
         return None
     return explicit_path.parent
 
