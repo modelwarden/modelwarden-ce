@@ -969,7 +969,7 @@ async fn try_chat_providers(
                         state,
                         timeouts,
                         prompt_caching,
-                        virtual_context,
+                        safety_enabled.then_some(virtual_context),
                         session_id,
                         max_incomplete_event_bytes,
                         &keyed,
@@ -1381,7 +1381,7 @@ async fn forward_chat_completion(
     state: &AppState,
     timeouts: &mw_core::config::UpstreamTimeoutConfig,
     prompt_caching: &mw_core::config::PromptCachingConfig,
-    virtual_context: &mw_core::config::VirtualContextPolicy,
+    virtual_context: Option<&mw_core::config::VirtualContextPolicy>,
     session_id: &str,
     max_incomplete_event_bytes: usize,
     entry: &ProviderEntry,
@@ -1409,9 +1409,9 @@ async fn forward_chat_completion(
         crate::forward::DispatchSettings {
             support,
             prompt_caching: Some(prompt_caching),
-            virtual_context: Some(crate::forward::VirtualContextDispatch {
+            virtual_context: virtual_context.map(|policy| crate::forward::VirtualContextDispatch {
                 store: state.virtual_context.as_ref(),
-                policy: virtual_context,
+                policy,
                 session_key: session_id,
             }),
             max_incomplete_event_bytes: Some(max_incomplete_event_bytes),

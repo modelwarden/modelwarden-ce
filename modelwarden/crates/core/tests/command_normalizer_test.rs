@@ -166,7 +166,9 @@ fn arbitrary_base64_is_not_decoded_without_shell_context() {
     let result = normalize("cm0gLXJmIC8=");
 
     assert_eq!(result.normalized, "cm0gLXJmIC8=");
-    assert_eq!(result.primary_token.as_deref(), Some("cm0gLXJmIC8="));
+    // Commit e2b3cc25a (Wave 2): `normalize_program_head` lowercases
+    // `primary_token` for case-insensitive matching while `normalized` stays verbatim.
+    assert_eq!(result.primary_token.as_deref(), Some("cm0glxjmic8="));
     assert!(result.decoded_variants.is_empty());
     assert!(!result.flags.contains(&NormalizationFlag::Base64Decoded));
 }

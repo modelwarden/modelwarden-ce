@@ -670,7 +670,9 @@ async fn headerless_or_oversized_session_rows_have_no_identity() {
     let fixture = start().await;
     let oversized = format!("ses_u04_{}", "o".repeat(300));
     for path in PATHS {
-        // Oversized explicit session (> 256 bytes): no identity at all.
+        // Commit a1c9b5652 (Wave 3, EC-1): oversized explicit `x-modelwarden-session`
+        // (> 256 bytes) fails closed with 400 Bad Request before evaluation and
+        // creates no audit row.
         let before = settled(&fixture.built.audit_store).await.len();
         let sent = send(
             &fixture,
@@ -681,23 +683,23 @@ async fn headerless_or_oversized_session_rows_have_no_identity() {
             None,
         )
         .await;
-        assert_eq!(sent.status, StatusCode::OK, "{path:?}: {}", sent.body);
-        let events = settled(&fixture.built.audit_store).await;
-        let oversized_rows: Vec<_> = events[before..].iter().collect();
-        assert!(
-            oversized_rows
-                .iter()
-                .any(|row| row.tool_name == "exec_command"),
-            "{path:?}: oversized call evaluated: {oversized_rows:?}"
+        assert_eq!(
+            sent.status,
+            StatusCode::BAD_REQUEST,
+            "{path:?}: {}",
+            sent.body
         );
-        for row in oversized_rows {
-            assert!(
-                row.client_identity.is_none(),
-                "{path:?}: oversized session {} has identity {:?}",
-                row.session_id.len(),
-                row.client_identity
-            );
-        }
+        assert!(
+            sent.body.contains("Invalid session header value"),
+            "{path:?}: unexpected body {}",
+            sent.body
+        );
+        let events = settled(&fixture.built.audit_store).await;
+        assert_eq!(
+            events.len(),
+            before,
+            "{path:?}: rejected oversized session must not create audit rows"
+        );
 
         // Unsessioned request carrying display headers: only display-only
         // `client` is populated (`source = user_agent`); `cwd`, `project_dir`,

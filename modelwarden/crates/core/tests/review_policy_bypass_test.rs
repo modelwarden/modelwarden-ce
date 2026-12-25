@@ -151,7 +151,9 @@ fn trusted_bypass_requires_every_executed_program_to_be_safe_listed() {
         ("if true; then ls; fi", false),
         ("lsof -i", false),
         ("ls; X=$(touch /tmp/mw-x)", false),
-        ("ls > /tmp/mw-out.txt", true),
+        // Commit a1c9b5652 (Wave 3) rejects safe-listed commands carrying shell
+        // redirections or env overrides from bypassing Judge review.
+        ("ls > /tmp/mw-out.txt", false),
         ("X=1", false),
         ("./ls -la", false),
     ];

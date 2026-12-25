@@ -743,11 +743,13 @@ fn disable_is_inert_retains_data_and_stale_mutations_cannot_cross_a_transition()
 
 #[test]
 fn lookup_floor_checks_the_request_after_prefix_normalization_not_only_the_saved_pattern() {
+    // Commit a1c9b5652 (Wave 3, R10-B-1): env-prefixed requests keep distinct
+    // canonical identities and never match an unprefixed saved Allow grant.
     let store = store();
     add(&store, draft("pwd", AllocationVerdict::Allow));
-    assert!(lookup(&store, "MODE=quiet pwd", None, now()).is_some());
+    assert!(lookup(&store, "MODE=quiet pwd", None, now()).is_none());
     let request = "DATA=$(python3 -c 'print(1)') pwd";
-    assert_eq!(
+    assert_ne!(
         canonicalize_command(request).unwrap(),
         canonicalize_command("pwd").unwrap()
     );

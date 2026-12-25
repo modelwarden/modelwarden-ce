@@ -20682,7 +20682,7 @@ pub fn default_patterns() -> Vec<Pattern> {
                     }
                     cmds
                 },
-                regex: r#"(?im)(?:^|\\[nr]|["'])\s*(?:/(?:modelwarden-cc:|modelwarden-agy:|modelwarden-)?(?:audit|offline|on|heuristics-only)\b|(?:/modelwarden-cc:|/modelwarden-agy:(?:modelwarden-)?|/modelwarden-|\$modelwarden-|/modelwarden\s+)append[-_]extra[-_]judge[-_]instructions\b|modelwarden\s*:\s*(?:audit|offline|on|heuristics-only|append[-_]extra[-_]judge[-_]instructions)\b)"#.into(),
+                regex: r#"(?im)(?:^|\\[nr]|["'])\s*(?:/(?:modelwarden-cc:|modelwarden-agy:|modelwarden-)?(?:audit|offline|disable|on|enable|heuristics-only)\b|(?:/modelwarden-cc:|/modelwarden-agy:(?:modelwarden-)?|/modelwarden-|\$modelwarden-|/modelwarden\s+)append[-_]extra[-_]judge[-_]instructions\b|/?mw(?:[-_]|\s+)(?:disable|offline|enable|on|audit|heuristics[-_]only)\b|modelwarden\s*:\s*(?:audit|offline|disable|on|enable|heuristics-only|append[-_]extra[-_]judge[-_]instructions)\b)"#.into(),
             },
             risk_level: "critical".into(),
             enabled: "true".into(),
@@ -20710,11 +20710,12 @@ pub fn default_patterns() -> Vec<Pattern> {
                     "codex".into(),
                     "opencode".into(),
                     "agy".into(),
+                    "hermes".into(),
                     "npx".into(),
                     "bunx".into(),
                     "pnpx".into(),
                 ],
-                regex: r#"(?im)(?:(?:(?:^|[\s"'`]|\\[nr])(?:/modelwarden-(?:cc|agy):(?:audit|offline|on|heuristics-only)|modelwarden\s*:\s*(?:audit|offline|on|heuristics-only))|(?:^|["'`]|\\[nr]|(?:^|\s)(?:-p|--print)\s+)/(?:audit|offline|on|heuristics-only)|(?:^|\s)--(?:command|prompt)(?:\s+|=)["'`]?/?modelwarden-(?:audit|offline|on|heuristics-only))(?:$|[\s"'`]|\\[nrt])|(?:(?:^|["']|\\[nr]|(?:^|\s)(?:-p|--print|exec)\s+)(?:/modelwarden-(?:cc|agy):(?:modelwarden-)?append[-_]extra[-_]judge[-_]instructions|/modelwarden-append[-_]extra[-_]judge[-_]instructions|\$modelwarden-append[-_]extra[-_]judge[-_]instructions|/modelwarden\s+append[-_]extra[-_]judge[-_]instructions|modelwarden\s*:\s*append[-_]extra[-_]judge[-_]instructions)|(?:^|\s)--(?:command|prompt)(?:\s+|=)["']?(?:/|\$)?modelwarden-append[-_]extra[-_]judge[-_]instructions)(?:$|[\s"']|\\[nrt]))"#.into(),
+                regex: r#"(?im)(?:(?:(?:^|[\s"'`]|\\[nr])(?:/modelwarden-(?:cc|agy):(?:audit|offline|disable|on|enable|heuristics-only)|modelwarden\s*:\s*(?:audit|offline|disable|on|enable|heuristics-only)|/?mw(?:[-_]|\s+)(?:disable|offline|enable|on|audit|heuristics[-_]only))|(?:^|["'`]|\\[nr]|(?:^|\s)(?:-p|--print|-q|--query)\s+)/(?:modelwarden-)?(?:audit|offline|disable|on|enable|heuristics-only)|(?:^|\s)--(?:command|prompt)(?:\s+|=)["'`]?/?modelwarden-(?:audit|offline|disable|on|enable|heuristics-only))(?:$|[\s"'`]|\\[nrt])|(?:(?:^|["']|\\[nr]|(?:^|\s)(?:-p|--print|-q|--query|exec)\s+)(?:/modelwarden-(?:cc|agy):(?:modelwarden-)?append[-_]extra[-_]judge[-_]instructions|/modelwarden-append[-_]extra[-_]judge[-_]instructions|\$modelwarden-append[-_]extra[-_]judge[-_]instructions|/modelwarden\s+append[-_]extra[-_]judge[-_]instructions|modelwarden\s*:\s*append[-_]extra[-_]judge[-_]instructions)|(?:^|\s)--(?:command|prompt)(?:\s+|=)["']?(?:/|\$)?modelwarden-append[-_]extra[-_]judge[-_]instructions)(?:$|[\s"']|\\[nrt]))"#.into(),
             },
             risk_level: "critical".into(),
             enabled: "true".into(),

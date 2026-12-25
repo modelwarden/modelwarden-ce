@@ -168,18 +168,32 @@ fn a_link_out_of_the_root_into_a_store_is_refused_by_where_it_lands() {
 }
 
 /// review #15680, review #15681: the conversation context keeps the shared
-/// rule; the masking is for file contents only.
+/// rule; the file-only secret-name masking applies to file contents only.
+/// Wave 10 added `is_sensitive_pass_key` (`*PASS`) to shared redaction too,
+/// so use `MYSQL_PWD` (file-only `secret_names.rs`) for the boundary check
+/// and also verify `DB_PASS` is now masked on both paths.
 #[test]
 fn the_conversation_context_is_not_masked_by_the_file_rule() {
     let config = ModelWardenConfig::default_valid();
-    let line = "export DB_PASS=fixture-db-value";
-    assert_eq!(
-        redact_all_for_judge([line], &config),
-        vec![line.to_string()]
-    );
     let dlp = mw_core::dlp::DlpEngine::from_config(&config.dlp);
+
+    let file_only_line = "export MYSQL_PWD=fixture-db-value";
     assert_eq!(
-        redact_file_text(line, &config.redact_keys, &dlp),
+        redact_all_for_judge([file_only_line], &config),
+        vec![file_only_line.to_string()]
+    );
+    assert_eq!(
+        redact_file_text(file_only_line, &config.redact_keys, &dlp),
+        "export MYSQL_PWD=<redacted>"
+    );
+
+    let shared_pass_line = "export DB_PASS=fixture-db-value";
+    assert_eq!(
+        redact_all_for_judge([shared_pass_line], &config),
+        vec!["export DB_PASS=<redacted>".to_string()]
+    );
+    assert_eq!(
+        redact_file_text(shared_pass_line, &config.redact_keys, &dlp),
         "export DB_PASS=<redacted>"
     );
 }

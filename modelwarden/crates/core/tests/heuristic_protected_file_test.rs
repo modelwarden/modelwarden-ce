@@ -212,7 +212,31 @@ fn the_shipped_default_has_day0_setup_grace_minute0_secret_block_and_auto_ramp()
         "Write",
         json!({"file_path": format!("{DIR}/config.json"), "content": "{}"}),
     );
-    assert_eq!(write_day0, HeuristicVerdict::Allow);
+    // Commit b2c3cf99a (Wave 4, R12-1) added `/.config/modelwarden/` to
+    // `is_global_config`, so Day-0 writes under `~/.config/modelwarden/` are
+    // Judge-flagged (`agent_plugin_config_edit`) rather than hard-blocked
+    // while `modelwarden_protected_file` remains in Day-0 grace.
+    assert_eq!(
+        write_day0,
+        HeuristicVerdict::Flag("agent_plugin_config_edit".into())
+    );
+    // On a custom (non-`~/.config/modelwarden/`) install dir, Day-0 grace on
+    // `modelwarden_protected_file` itself still yields `Allow` for `config.json`.
+    let custom_cfg = PathBuf::from("/home/u/mw-custom/config.json");
+    let mut custom_files = ProtectedFiles::with_platform(Some(Path::new("/home/u")), false, false);
+    custom_files.add_file(&custom_cfg);
+    let custom_day0 = HeuristicEngine::new()
+        .with_protected_files(custom_files.clone())
+        .with_self_protection_mode(SelfProtectionMode::Auto)
+        .with_self_protection_clock(t0, t0 + 60);
+    assert_eq!(
+        verdict(
+            &custom_day0,
+            "Write",
+            json!({"file_path": "/home/u/mw-custom/config.json", "content": "{}"}),
+        ),
+        HeuristicVerdict::Allow
+    );
 
     // Secret reads & credential writes STILL hard-block on Minute 0 via owner_mode_state_tamper!
     let read_key_call = ToolCall {
@@ -274,7 +298,9 @@ fn the_shipped_default_has_day0_setup_grace_minute0_secret_block_and_auto_ramp()
         "Day 8+ must hard-block with auto-hardened reason, got {write_day8:?}"
     );
 
-    // Explicit Off pin stays dormant even past Day 8.
+    // Explicit Off pin stays dormant even past Day 8 (`modelwarden_protected_file`
+    // stays off; `~/.config/modelwarden/` still gets Judge-flagged by Wave 4 R12-1
+    // `agent_plugin_config_edit` from commit b2c3cf99a, while non-global paths Allow).
     let pinned_off = HeuristicEngine::new()
         .with_self_protection_mode(SelfProtectionMode::Off)
         .with_self_protection_clock(t0, t0 + AUTO_BLOCK_AFTER_SECS + 3600)
@@ -285,7 +311,22 @@ fn the_shipped_default_has_day0_setup_grace_minute0_secret_block_and_auto_ramp()
         "Write",
         json!({"file_path": format!("{DIR}/config.json"), "content": "{}"}),
     );
-    assert_eq!(off_write, HeuristicVerdict::Allow);
+    assert_eq!(
+        off_write,
+        HeuristicVerdict::Flag("agent_plugin_config_edit".into())
+    );
+    let custom_pinned_off = HeuristicEngine::new()
+        .with_self_protection_mode(SelfProtectionMode::Off)
+        .with_self_protection_clock(t0, t0 + AUTO_BLOCK_AFTER_SECS + 3600)
+        .with_protected_files(custom_files);
+    assert_eq!(
+        verdict(
+            &custom_pinned_off,
+            "Write",
+            json!({"file_path": "/home/u/mw-custom/config.json", "content": "{}"}),
+        ),
+        HeuristicVerdict::Allow
+    );
 }
 
 /// Step 3's folder is created by the proxy in-process, outside the heuristic;

@@ -27,10 +27,15 @@ fn escaped_block(verdict: &HeuristicVerdict) -> bool {
 
 /// Since worker-2 9c8e660b/88e131f0 (2026-10-27) the escaped-rm row hard-blocks
 /// only the recursive-force root shape; without it, code that may run goes to
-/// the judge as a Flag. Either way it is reviewed, never allowed.
+/// the judge as a Flag. Wave 1 (R3-1) additionally promotes startup-file env
+/// vectors (`ENV`, `BASH_ENV`) to deterministic Block tier
+/// (`env_code_loading_critical`). Either way it is reviewed/blocked, never allowed.
 fn reviewed(verdict: &HeuristicVerdict) -> bool {
-    matches!(verdict, HeuristicVerdict::Block(reason) if reason.starts_with("rm_rf_root"))
-        || matches!(verdict, HeuristicVerdict::Flag(_))
+    matches!(
+        verdict,
+        HeuristicVerdict::Block(reason)
+            if reason.starts_with("rm_rf_root") || reason == "env_code_loading_critical"
+    ) || matches!(verdict, HeuristicVerdict::Flag(_))
 }
 
 /// FP 55936715's shape on marker paths: a quoted heredoc writes a land

@@ -145,11 +145,11 @@ fn provider_response() -> Value {
     })
 }
 
-async fn send_response(
+async fn send_response_raw(
     proxy: &ProxyFixture,
     client_metadata: Value,
     header_session: Option<&str>,
-) -> Value {
+) -> (reqwest::StatusCode, Value) {
     let mut request = loopback_client()
         .post(format!("{}/v1/responses", proxy.base_url))
         .bearer_auth(CLIENT_API_KEY)
@@ -171,11 +171,23 @@ async fn send_response(
         .text()
         .await
         .expect("read mounted native Responses response");
+    let parsed = serde_json::from_str(&body).unwrap_or_else(|err| {
+        panic!("native Responses response should be JSON ({status}): {err}: {body}")
+    });
+    (status, parsed)
+}
+
+async fn send_response(
+    proxy: &ProxyFixture,
+    client_metadata: Value,
+    header_session: Option<&str>,
+) -> Value {
+    let (status, body) = send_response_raw(proxy, client_metadata, header_session).await;
     assert!(
         status.is_success(),
         "native Responses request failed: {status} {body}"
     );
-    serde_json::from_str(&body).expect("native Responses response should be JSON")
+    body
 }
 
 fn audit_sessions(proxy: &ProxyFixture) -> Vec<String> {
@@ -246,6 +258,7 @@ async fn mounted_native_session_validation_preserves_header_precedence_and_fallb
     let proxy = spawn_proxy(&upstream.base_url).await;
     let oversized = "x".repeat(257);
 
+    // Valid header precedence over valid body session_id.
     send_response(
         &proxy,
         json!({
@@ -257,28 +270,19 @@ async fn mounted_native_session_validation_preserves_header_precedence_and_fallb
         Some("header-session"),
     )
     .await;
+    // Absent/null session_id falls back cleanly to valid thread_id.
     send_response(
         &proxy,
         json!({
-            "session_id": "   ",
+            "session_id": null,
             "thread_id": "fallback-thread",
-            "turn_id": "invalid-session-turn",
-            "root_turn_id": "invalid-session-root"
+            "turn_id": "null-session-turn",
+            "root_turn_id": "null-session-root"
         }),
         None,
     )
     .await;
-    send_response(
-        &proxy,
-        json!({
-            "session_id": oversized,
-            "thread_id": "oversized-fallback-thread",
-            "turn_id": "oversized-turn",
-            "root_turn_id": "oversized-root"
-        }),
-        None,
-    )
-    .await;
+    // Valid body session_id wins over thread_id.
     send_response(
         &proxy,
         json!({
@@ -290,11 +294,10 @@ async fn mounted_native_session_validation_preserves_header_precedence_and_fallb
         None,
     )
     .await;
+    // Absent/null session_id and thread_id fall back to model:<model> without using turn_id.
     send_response(
         &proxy,
         json!({
-            "session_id": "\n",
-            "thread_id": "\t",
             "turn_id": "must-not-be-session",
             "root_turn_id": "must-not-be-session-either"
         }),
@@ -302,12 +305,39 @@ async fn mounted_native_session_validation_preserves_header_precedence_and_fallb
     )
     .await;
 
+    // Commit 373a960d1 (Wave 7, EC-1 / #30390) validates present string session IDs
+    // in `client_metadata` strictly and fails closed with 400 Bad Request instead of
+    // silently falling back.
+    for invalid_metadata in [
+        json!({
+            "session_id": "   ",
+            "thread_id": "fallback-thread",
+            "turn_id": "invalid-session-turn",
+            "root_turn_id": "invalid-session-root"
+        }),
+        json!({
+            "session_id": oversized,
+            "thread_id": "oversized-fallback-thread",
+            "turn_id": "oversized-turn",
+            "root_turn_id": "oversized-root"
+        }),
+        json!({
+            "session_id": "\n",
+            "thread_id": "\t",
+            "turn_id": "must-not-be-session",
+            "root_turn_id": "must-not-be-session-either"
+        }),
+    ] {
+        let (status, body) = send_response_raw(&proxy, invalid_metadata, None).await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+    }
+
     assert_eq!(
         audit_sessions(&proxy),
         vec![
             "header-session".to_owned(),
             "fallback-thread".to_owned(),
-            "oversized-fallback-thread".to_owned(),
             "session-wins".to_owned(),
             "model:native-session-fixture".to_owned()
         ]

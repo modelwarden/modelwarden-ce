@@ -56,10 +56,12 @@ async fn a_relative_write_is_joined_to_the_calls_validated_cwd() {
         arguments: json!({"file_path": "src/new.rs", "content": "x"}),
         index: None,
     };
+    // Commit e2b3cc25a (Wave 2, A8-F2) stopped `normalize_path` from resolving
+    // relative paths against the proxy process's own `current_dir()`, failing closed.
     assert_eq!(
         HeuristicEngine::from_config(&ModelWardenConfig::default_valid()).evaluate(&call),
-        HeuristicVerdict::Allow,
-        "precondition: the engine alone resolves against the proxy's folder"
+        flagged,
+        "precondition (A8-F2 fail-closed): relative paths without a call cwd are not resolved against the proxy's folder"
     );
     let etc = std::path::Path::new("/etc").canonicalize().unwrap();
     assert_eq!(

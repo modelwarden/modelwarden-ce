@@ -110,11 +110,12 @@ fn files_read_are_only_the_files_a_program_reads() {
     assert_eq!(files("echo mw | tee /tmp/mw-out"), Vec::<String>::new());
     assert_eq!(files("tr a-z A-Z"), Vec::<String>::new());
     assert_eq!(files("read mwvar"), Vec::<String>::new());
-    // Wave F (F2 re-check): archivers may write an operand, so they are not
-    // readers. `openssl` reads `-in`/operand files (J3-5).
+    // Commit a1c9b5652 (Wave 3, EA-3) added `tar` source-operand tracking via
+    // `extra_reader_operands` while excluding `-f` archive output; `zip`
+    // remains untracked. `openssl` reads `-in`/operand files (J3-5).
     assert_eq!(
         files("tar -cf /tmp/mw-out.tar /tmp/mw-src"),
-        Vec::<String>::new()
+        ["/tmp/mw-src"]
     );
     assert_eq!(
         files("zip -r /tmp/mw-out.zip /tmp/mw-src"),

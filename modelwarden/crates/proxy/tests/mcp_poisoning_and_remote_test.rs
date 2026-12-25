@@ -62,19 +62,33 @@ async fn run_session_lines(
     let (client_in_tx, mut gateway_in_rx) = tokio::io::duplex(256 * 1024);
     let (mut gateway_out_tx, client_out_rx) = tokio::io::duplex(256 * 1024);
 
+    // Commit a1c9b5652 (Wave 3, R3-M5) tightened `MAX_QUEUED_CLIENT_BATCHES`
+    // to 8. Pace client requests over duplex in request/response lockstep so
+    // normal multi-step tests do not pipeline >8 batches before responses drain.
     let reqs = requests.to_vec();
-    let writer_task = tokio::spawn(async move {
+    let client_task = tokio::spawn(async move {
         let mut tx = client_in_tx;
-        for req in reqs {
-            let line = format!("{req}\n");
-            tx.write_all(line.as_bytes()).await.unwrap();
-        }
-        tx.shutdown().await.unwrap();
-    });
-
-    let reader_task = tokio::spawn(async move {
         let mut lines = BufReader::new(client_out_rx).lines();
         let mut out = Vec::new();
+        for req in reqs {
+            let expects_response = req.get("id").is_some_and(|v| !v.is_null())
+                || req.as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .any(|item| item.get("id").is_some_and(|v| !v.is_null()))
+                });
+            let line = format!("{req}\n");
+            tx.write_all(line.as_bytes()).await.unwrap();
+            tx.flush().await.unwrap();
+            if expects_response {
+                while let Ok(Some(resp_line)) = lines.next_line().await {
+                    if !resp_line.trim().is_empty() {
+                        out.push(serde_json::from_str::<Value>(&resp_line).unwrap());
+                        break;
+                    }
+                }
+            }
+        }
+        tx.shutdown().await.unwrap();
         while let Ok(Some(line)) = lines.next_line().await {
             if !line.trim().is_empty() {
                 out.push(serde_json::from_str::<Value>(&line).unwrap());
@@ -88,8 +102,7 @@ async fn run_session_lines(
         .await
         .expect("McpSession::run should complete cleanly");
     drop(gateway_out_tx);
-    writer_task.await.unwrap();
-    let responses = reader_task.await.unwrap();
+    let responses = client_task.await.unwrap();
     (responses, audit_store)
 }
 

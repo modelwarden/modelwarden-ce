@@ -103,11 +103,27 @@ async fn unparsable_only_item_is_removed_in_every_mode() {
         ("default", |_| {}),
         ("audit_only", |config| config.audit_only = true),
         ("warn", |config| config.enforcement = EnforcementLevel::Warn),
+        // Commit a1c9b5652 (Wave 3) hardened `check_stage_exclusion` to reject
+        // empty-string wildcard prefixes; match the unparsable item's actual path.
         ("heuristic excluded", |config| {
-            config.stage_exclusions.heuristic = vec![String::new()]
+            let item = unparsable_local_shell();
+            let kind = crate::builtin_items::landed_builtin_kind(&item).unwrap();
+            let call_id = crate::builtin_items::item_call_id(0, &item);
+            config.stage_exclusions.heuristic = vec![
+                crate::builtin_items::item_views(kind, 0, &call_id, &item).calls[0]
+                    .arguments
+                    .to_string(),
+            ]
         }),
         ("audit excluded", |config| {
-            config.stage_exclusions.audit = vec![String::new()]
+            let item = unparsable_local_shell();
+            let kind = crate::builtin_items::landed_builtin_kind(&item).unwrap();
+            let call_id = crate::builtin_items::item_call_id(0, &item);
+            config.stage_exclusions.audit = vec![
+                crate::builtin_items::item_views(kind, 0, &call_id, &item).calls[0]
+                    .arguments
+                    .to_string(),
+            ]
         }),
     ];
     for (mode, adjust) in modes {
@@ -249,18 +265,21 @@ async fn prechecks_are_keyed_on_the_wire_item() {
     let config = config(&audit_dir);
     let audit = Arc::new(InMemoryAuditStore::new(32));
     let mut pipeline = pipeline(&config, &audit);
+    // Commit 0931d6c1d (Wave 1, R3-1) promoted `LD_PRELOAD` to core Block-tier
+    // `env_code_loading_critical`; use `GCONV_PATH` (in `INJECTION_ENV` only)
+    // to exercise `local_shell_risky_env` wire-item keying without weakening R3-1.
     let body = body(json!([
         {"type": "local_shell_call", "id": "lsh_1", "call_id": "call_env", "status": "completed",
             "action": {"type": "exec", "command": ["echo", "harmless"],
-                "env": {"LD_PRELOAD": "/tmp/mwmarker.so"}}},
+                "env": {"GCONV_PATH": "/tmp/mwmarker-gconv"}}},
         {"type": "function_call", "id": "fc_1", "call_id": "call_env", "name": "exec_command",
-            "arguments": json!({"cmd": "LD_PRELOAD=/tmp/mwmarker.so echo harmless",
+            "arguments": json!({"cmd": "GCONV_PATH=/tmp/mwmarker-gconv echo harmless",
                 "_builtin_item": "local_shell_call"}).to_string()}
     ]));
     let result = evaluate(&mut pipeline, &config, &body).await;
     assert_eq!(
         result.evaluations[0].heuristic_verdict,
-        HeuristicVerdict::Block("local_shell_risky_env:LD_PRELOAD".into())
+        HeuristicVerdict::Block("local_shell_risky_env:GCONV_PATH".into())
     );
     assert!(!matches!(
         result.evaluations[1].heuristic_verdict,

@@ -3386,49 +3386,6 @@ impl McpSession {
                 if !gating || forwarded.get("error").is_some() {
                     return with_id(forwarded, &id);
                 }
-                if self.gateway.scan_tool_descriptions
-                    && forwarded
-                        .pointer("/result/prompts")
-                        .and_then(Value::as_array)
-                        .is_none()
-                {
-                    tracing::warn!(
-                        session = %self.session_id,
-                        server = %self.server.name,
-                        "mcp prompts/list failed closed: non-array or missing result.prompts"
-                    );
-                    return error_response(
-                        Some(&id),
-                        framing::INTERNAL_ERROR,
-                        "MCP server returned invalid non-array result.prompts",
-                    );
-                }
-                let inspector = self
-                    .tool_def_inspector
-                    .for_config(&self.config.blocklist_patterns);
-                let outcome = project_and_scan_resources_list(
-                    &forwarded,
-                    gating,
-                    self.gateway.scan_tool_descriptions,
-                    self.gateway.on_poisoned_tool,
-                    inspector.as_ref(),
-                );
-                let projected = self
-                    .scan_catalog_list_response(&forwarded, "mcp_resources_list_scanner", outcome)
-                    .await;
-                with_id(projected, &id)
-            }
-            "prompts/list" => {
-                let forwarded = match self
-                    .forward_for_client(Some(&id), "prompts/list", params.clone())
-                    .await
-                {
-                    Ok(response) => response,
-                    Err(error) => return self.protocol_child_failure_response(&id, &error),
-                };
-                if !gating || forwarded.get("error").is_some() {
-                    return with_id(forwarded, &id);
-                }
                 if self.gateway.scan_tool_descriptions {
                     let required_ptr = if method == "resources/templates/list" {
                         "/result/resourceTemplates"
@@ -3460,6 +3417,49 @@ impl McpSession {
                             "MCP server returned invalid non-array catalog response",
                         );
                     }
+                }
+                let inspector = self
+                    .tool_def_inspector
+                    .for_config(&self.config.blocklist_patterns);
+                let outcome = project_and_scan_resources_list(
+                    &forwarded,
+                    gating,
+                    self.gateway.scan_tool_descriptions,
+                    self.gateway.on_poisoned_tool,
+                    inspector.as_ref(),
+                );
+                let projected = self
+                    .scan_catalog_list_response(&forwarded, "mcp_resources_list_scanner", outcome)
+                    .await;
+                with_id(projected, &id)
+            }
+            "prompts/list" => {
+                let forwarded = match self
+                    .forward_for_client(Some(&id), "prompts/list", params.clone())
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => return self.protocol_child_failure_response(&id, &error),
+                };
+                if !gating || forwarded.get("error").is_some() {
+                    return with_id(forwarded, &id);
+                }
+                if self.gateway.scan_tool_descriptions
+                    && forwarded
+                        .pointer("/result/prompts")
+                        .and_then(Value::as_array)
+                        .is_none()
+                {
+                    tracing::warn!(
+                        session = %self.session_id,
+                        server = %self.server.name,
+                        "mcp prompts/list failed closed: non-array or missing result.prompts"
+                    );
+                    return error_response(
+                        Some(&id),
+                        framing::INTERNAL_ERROR,
+                        "MCP server returned invalid non-array result.prompts",
+                    );
                 }
                 let inspector = self
                     .tool_def_inspector

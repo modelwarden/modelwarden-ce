@@ -535,9 +535,19 @@ async fn hook_audit_event_records_the_tool_cap_truncation_and_shed_sections() {
         "{prompt}"
     );
     assert!(!prompt.contains("mw-judge-context-notes-body"));
-    let not_run = requests[1]["messages"]
+    // Commit a1c9b5652 (Wave 3, R9-A2-04) prunes over-cap tool calls before
+    // pushing the assistant turn and tool results to the transcript (preventing
+    // transcript flooding while `tool_calls_not_executed_cap == extra` is still
+    // recorded on `observation.context` above).
+    let turn1_messages = requests[1]["messages"].as_array().unwrap();
+    let assistant_tool_calls = turn1_messages
+        .iter()
+        .find(|message| message["role"] == json!("assistant") && message["tool_calls"].is_array())
+        .expect("assistant tool_calls turn")["tool_calls"]
         .as_array()
-        .unwrap()
+        .unwrap();
+    assert_eq!(assistant_tool_calls.len(), MAX_JUDGE_TOOL_CALLS_PER_TURN);
+    let not_run = turn1_messages
         .iter()
         .filter(|message| {
             message["role"] == json!("tool")
@@ -546,7 +556,8 @@ async fn hook_audit_event_records_the_tool_cap_truncation_and_shed_sections() {
                     .is_some_and(|text| text.starts_with("ERROR: not executed"))
         })
         .count();
-    assert_eq!(not_run, extra);
+    assert_eq!(not_run, 0);
+    assert!(extra > 0);
 }
 
 /// One hook call through the pipeline with persistence on: the in-memory

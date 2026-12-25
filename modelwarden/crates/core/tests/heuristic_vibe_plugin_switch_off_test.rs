@@ -650,17 +650,14 @@ fn a_dotenv_binds_a_variable_only_as_a_key() {
         let tc = vibe_write(path, "VIBE_HOME=/var/tmp/mw-vibe-home\n");
         assert!(names(&tc, BLOCK), "{path}: {:?}", verdict(&tc));
     }
-    // review #22306: a `..` is not collapsed for a hard block (a linked folder
-    // moves where it lands), but the call still goes to the judge.
+    // Wave 4 (R8-4): ambiguous `..` switch-off traversal paths setting
+    // `VIBE_HOME=` now hard-block deterministically (`BLOCK`) instead of
+    // downgrading to a Flag.
     let tc = vibe_write(
         "~/.vibe/plugins/../.env",
         "VIBE_HOME=/var/tmp/mw-vibe-home\n",
     );
-    assert!(
-        matches!(verdict(&tc), HeuristicVerdict::Flag(_)),
-        "..: {:?}",
-        verdict(&tc)
-    );
+    assert!(names(&tc, BLOCK), "..: {:?}", verdict(&tc));
     // review #22698: the shell judge tier reads both spellings too, so a shell
     // write to a Vibe config that only the collapsed form names is judged.
     let tc = shell("echo MODEL=devstral > ~/.vibe/plugins/../.env");

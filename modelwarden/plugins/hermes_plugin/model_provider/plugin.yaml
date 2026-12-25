@@ -1,0 +1,5 @@
+name: modelwarden-provider
+kind: model-provider
+version: "1.1.0"
+description: "ModelWarden local safety proxy — routes Hermes LLM traffic through your configured ModelWarden routes with dynamic /v1/models discovery."
+author: ModelWarden

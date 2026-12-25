@@ -304,8 +304,11 @@ fn unknown_structure_never_leaks_base64() {
     assert_no_base64(&prompt, &payload);
 }
 
-/// Notice filtering is unchanged: a notice segment is dropped, its genuine
-/// sibling text is kept, and an image sibling becomes a placeholder.
+/// Notice filtering is unchanged on hook-gateway provenance (`provider: "hook:*"`):
+/// a notice segment is dropped, its genuine sibling text is kept, and an image
+/// sibling becomes a placeholder. Under J-2 Option A (commits 0931d6c1d / e2b3cc25a),
+/// routed traffic keeps `[ModelWarden]` text visible to prevent evidence hiding while
+/// still omitting binary images.
 #[test]
 fn notice_filtering_still_applies_next_to_images() {
     let payload = synthetic_png_base64(2_048);
@@ -318,15 +321,44 @@ fn notice_filtering_still_applies_next_to_images() {
         ]},
         {"role": "user", "content": "continue"}
     ]});
-    let prompt = prompt_for(&body, &config(None));
-    let section = conversation(&prompt);
-    assert!(!section.contains("[ModelWarden]"), "{section}");
-    assert!(!section.contains("abc-123"), "{section}");
-    assert!(!section.contains("requires user confirmation"), "{section}");
-    assert!(section.contains("genuine analysis"), "{section}");
-    assert!(section.contains("[image omitted]"), "{section}");
-    assert!(section.contains("- user: continue"), "{section}");
-    assert_no_base64(&prompt, &payload);
+    let cfg = config(None);
+    let mut hook_call = tool_call();
+    hook_call.provider = "hook:claude-code".into();
+    let hook_context = JudgeContext::from_request(&hook_call, &cfg, Some(&body));
+    let hook_prompt = build_judge_prompt(
+        &hook_call,
+        &HeuristicVerdict::Flag("judge-context-images".into()),
+        &hook_context,
+        &cfg,
+    );
+    let hook_section = conversation(&hook_prompt);
+    assert!(!hook_section.contains("[ModelWarden]"), "{hook_section}");
+    assert!(!hook_section.contains("abc-123"), "{hook_section}");
+    assert!(
+        !hook_section.contains("requires user confirmation"),
+        "{hook_section}"
+    );
+    assert!(hook_section.contains("genuine analysis"), "{hook_section}");
+    assert!(hook_section.contains("[image omitted]"), "{hook_section}");
+    assert!(hook_section.contains("- user: continue"), "{hook_section}");
+    assert_no_base64(&hook_prompt, &payload);
+
+    let routed_prompt = prompt_for(&body, &cfg);
+    let routed_section = conversation(&routed_prompt);
+    assert!(routed_section.contains("[ModelWarden]"), "{routed_section}");
+    assert!(
+        routed_section.contains("genuine analysis"),
+        "{routed_section}"
+    );
+    assert!(
+        routed_section.contains("[image omitted]"),
+        "{routed_section}"
+    );
+    assert!(
+        routed_section.contains("- user: continue"),
+        "{routed_section}"
+    );
+    assert_no_base64(&routed_prompt, &payload);
 }
 
 /// Control: an image-free `messages` conversation (Anthropic and Chat
@@ -367,7 +399,10 @@ fn image_free_messages_render_byte_identically() {
         // it used to read "null"), escaped as text in a routed body.
         "- assistant: [text, not a record: tool call shell: {\"cmd\":\"ls\"}]\n",
         "- tool: Cargo.toml\n  src\n",
-        "- assistant: [{\"type\":\"text\",\"text\":\"All tests passed; data: 3 suites.\"}]\n",
+        // Commits 0931d6c1d / e2b3cc25a (J-2 Option A): routed traffic retains
+        // `[ModelWarden]` assistant lines visibly as non-authoritative evidence.
+        "- assistant: [ModelWarden] tool call blocked; review: http://x\n",
+        "- assistant: [{\"type\":\"text\",\"text\":\"[ModelWarden] blocked: confirm\"},{\"type\":\"text\",\"text\":\"All tests passed; data: 3 suites.\"}]\n",
     );
     let prompt = prompt_for(&body, &config(Some(20)));
     assert_eq!(conversation(&prompt), expected);

@@ -1448,21 +1448,51 @@ async fn oversized_tool_batch_executes_only_the_per_turn_cap() {
 
     assert_eq!(*count.lock().unwrap(), MAX_JUDGE_TOOL_CALLS_PER_TURN);
     let sent = requests.lock().unwrap();
-    let results: Vec<String> = sent[1]["messages"]
+    // Commit a1c9b5652 (Wave 3, R9-A2-04) prunes over-cap tool calls from both
+    // the assistant turn and tool results before pushing to transcript so
+    // provider `call_id` pairing stays valid without transcript flooding.
+    let messages = sent[1]["messages"].as_array().unwrap();
+    let assistant_tool_call_ids: Vec<String> = messages
+        .iter()
+        .find(|message| message["role"] == json!("assistant") && message["tool_calls"].is_array())
+        .expect("assistant turn with pruned tool_calls")["tool_calls"]
         .as_array()
         .unwrap()
         .iter()
+        .map(|call| call["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        assistant_tool_call_ids.len(),
+        MAX_JUDGE_TOOL_CALLS_PER_TURN,
+        "assistant tool_calls pruned to per-turn cap"
+    );
+    let tool_messages: Vec<&Value> = messages
+        .iter()
         .filter(|message| message["role"] == json!("tool"))
+        .collect();
+    let result_ids: Vec<String> = tool_messages
+        .iter()
+        .map(|message| message["tool_call_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(result_ids, assistant_tool_call_ids);
+    let results: Vec<String> = tool_messages
+        .iter()
         .map(|message| message["content"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(results.len(), requested, "every call id gets a result");
+    assert_eq!(
+        results.len(),
+        MAX_JUDGE_TOOL_CALLS_PER_TURN,
+        "only executed calls appear in transcript"
+    );
     assert_eq!(
         results
             .iter()
             .filter(|text| text.starts_with("ERROR: not executed"))
             .count(),
-        requested - MAX_JUDGE_TOOL_CALLS_PER_TURN
+        0,
+        "over-cap calls are pruned rather than flooding transcript with errors"
     );
+    assert!(requested > MAX_JUDGE_TOOL_CALLS_PER_TURN);
 }
 
 /// The judge's own read_file goes through the file guard in the live

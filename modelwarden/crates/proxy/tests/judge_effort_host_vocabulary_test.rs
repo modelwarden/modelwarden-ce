@@ -91,14 +91,19 @@ fn vocabulary_rejection(value: &str, accepted: &[&str]) -> String {
     )
 }
 
-/// Store the profile a THREE_LEVEL host teaches, as learned `days` ago
-/// (a learned profile outranks the built-in list only while fresh).
-fn learn_three_level_profile_days_ago(days: i64) {
+/// Store the profile a THREE_LEVEL host teaches, as learned `days` ago for
+/// `provider_scope` (P-1 / R8-A2-05 provider-scoped learned thinking store).
+fn learn_three_level_profile_days_ago_scoped(provider_scope: &str, days: i64) {
     let (_, reply) = error_reply(vocabulary_rejection("max", THREE_LEVEL));
     let profile =
         mw_proxy::thinking_profiles::parse_supported_levels(reply.to_string().as_bytes()).unwrap();
     let learned_at = mw_core::thinking_learned::now_secs() - days * 86_400;
-    mw_core::thinking_learned::global_learned_thinking_store().learn_at(MODEL, profile, learned_at);
+    mw_core::thinking_learned::global_learned_thinking_store().learn_scoped_at(
+        provider_scope,
+        MODEL,
+        profile,
+        learned_at,
+    );
 }
 
 async fn host_handler(State(state): State<HostState>, body: Bytes) -> Response {
@@ -138,7 +143,7 @@ enum JudgePath {
 }
 
 async fn judge_twice(host: Host, effort: &str) -> (Vec<Option<JudgeAction>>, Vec<Option<String>>) {
-    judge_twice_with(host, effort, "openai", JudgePath::SingleShot).await
+    judge_twice_with_seed(host, effort, "openai", JudgePath::SingleShot, None).await
 }
 
 async fn judge_twice_with(
@@ -147,6 +152,16 @@ async fn judge_twice_with(
     format: &str,
     path: JudgePath,
 ) -> (Vec<Option<JudgeAction>>, Vec<Option<String>>) {
+    judge_twice_with_seed(host, effort, format, path, None).await
+}
+
+async fn judge_twice_with_seed(
+    host: Host,
+    effort: &str,
+    format: &str,
+    path: JudgePath,
+    seed_days_ago: Option<i64>,
+) -> (Vec<Option<JudgeAction>>, Vec<Option<String>>) {
     let state = HostState {
         host,
         efforts_seen: Arc::new(Mutex::new(Vec::new())),
@@ -154,6 +169,10 @@ async fn judge_twice_with(
     let seen = state.efforts_seen.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let endpoint = format!("http://{address}/v1");
+    if let Some(days) = seed_days_ago {
+        learn_three_level_profile_days_ago_scoped(&endpoint, days);
+    }
     let task = tokio::spawn(async move {
         axum::serve(
             listener,
@@ -174,7 +193,7 @@ async fn judge_twice_with(
     config.judge.provider_chain = vec![
         serde_json::from_value(json!({
             "model": MODEL,
-            "endpoint": format!("http://{address}/v1"),
+            "endpoint": endpoint,
             "api_key": "synthetic-host-key",
             "format": format,
             "reasoning_effort": effort
@@ -376,13 +395,20 @@ async fn responses_slot_resends_max_at_the_highest_level() {
 
 /// I042.2: a profile learned 1 day ago (the default lifetime is 30 days)
 /// outranks the built-in list, so the first call already sends high.
+/// P-1 / R8-A2-05 scopes learned profiles by provider endpoint.
 #[tokio::test]
 async fn a_fresh_learned_profile_is_used_from_the_first_call() {
     if !in_isolated_child("a_fresh_learned_profile_is_used_from_the_first_call") {
         return;
     }
-    learn_three_level_profile_days_ago(1);
-    let (actions, seen) = judge_twice(Host::Vocabulary(THREE_LEVEL), "max").await;
+    let (actions, seen) = judge_twice_with_seed(
+        Host::Vocabulary(THREE_LEVEL),
+        "max",
+        "openai",
+        JudgePath::SingleShot,
+        Some(1),
+    )
+    .await;
     assert_eq!(seen, efforts(&[Some("high"), Some("high")]));
     assert_eq!(actions, vec![Some(JudgeAction::Allow); 2]);
 }
@@ -395,8 +421,14 @@ async fn a_stale_learned_profile_yields_to_the_builtin_list_until_relearned() {
     if !in_isolated_child("a_stale_learned_profile_yields_to_the_builtin_list_until_relearned") {
         return;
     }
-    learn_three_level_profile_days_ago(31);
-    let (actions, seen) = judge_twice(Host::Vocabulary(THREE_LEVEL), "max").await;
+    let (actions, seen) = judge_twice_with_seed(
+        Host::Vocabulary(THREE_LEVEL),
+        "max",
+        "openai",
+        JudgePath::SingleShot,
+        Some(31),
+    )
+    .await;
     assert_eq!(seen, efforts(&[Some("max"), Some("high"), Some("high")]));
     assert_eq!(actions, vec![Some(JudgeAction::Allow); 2]);
 }

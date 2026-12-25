@@ -323,7 +323,9 @@ fn same_path_reload_updates_checkpoint_cadence_without_resetting_chain() {
     let public_key = signing_key().verifying_key().to_bytes();
     let report = ChainVerifier::verify(&path, &public_key);
     assert!(report.valid);
-    assert_eq!(report.checkpoints_verified, 2);
+    // Commit 0931d6c1d (Wave 1, W7-3) signs every `FullEvent`/`DigestOnly`
+    // entry with Ed25519 so all 3 appended entries carry verified checkpoints.
+    assert_eq!(report.checkpoints_verified, 3);
 }
 
 #[test]

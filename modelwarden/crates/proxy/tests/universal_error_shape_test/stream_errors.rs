@@ -748,12 +748,15 @@ async fn i052_responses_incomplete_events_preserve_content_without_operational_e
             "{reason} incomplete event became a client error: {}",
             probe.body
         );
+        // Commit 373a960d1 (Wave 7, R19-M3; initial mapping in cf2189950):
+        // unknown `incomplete_details.reason` values fail closed to `"incomplete"`
+        // rather than misreporting benign `"length"`.
         assert_eq!(
             parsed["choices"][0]["finish_reason"],
-            if reason == "content_filter" {
-                "content_filter"
-            } else {
-                "length"
+            match reason {
+                "content_filter" => "content_filter",
+                "max_output_tokens" => "length",
+                _ => "incomplete",
             }
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -806,12 +809,14 @@ async fn i052_incremental_responses_incomplete_keeps_content_and_finish_reason()
                     .cloned()
             })
             .collect();
+        // Commit 373a960d1 (Wave 7, R19-M3; initial mapping in cf2189950):
+        // unknown `incomplete_details.reason` values fail closed to `"incomplete"`.
         assert_eq!(
             finish,
-            vec![json!(if reason == "content_filter" {
-                "content_filter"
-            } else {
-                "length"
+            vec![json!(match reason {
+                "content_filter" => "content_filter",
+                "max_output_tokens" => "length",
+                _ => "incomplete",
             })]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);

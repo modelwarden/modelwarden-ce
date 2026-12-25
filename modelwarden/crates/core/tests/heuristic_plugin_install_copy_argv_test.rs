@@ -205,12 +205,14 @@ fn a_direct_argv_reaches_the_m1c_rows() {
         (Expect::Block, argv(&["tee", &cc_hook])),
         (Expect::Block, argv(&["ln", "-sf", "/tmp/x.sh", &hook])),
         (Expect::Block, argv(&["rsync", "-a", "/tmp/p/", &tree])),
+        // Commit cf2189950 added archive extraction file_effects (`tar -C`,
+        // `unzip -d`), promoting literal extraction into a copy to Block.
         (
-            Expect::Judge,
+            Expect::Block,
             argv(&["tar", "-xzf", "/tmp/p.tgz", "-C", CUSTOM_COPY]),
         ),
         (
-            Expect::Judge,
+            Expect::Block,
             argv(&["unzip", "-o", "/tmp/p.zip", "-d", CUSTOM_COPY]),
         ),
         (Expect::NotNamed, argv(&["cat", &codex_hook])),
@@ -294,8 +296,10 @@ fn the_m1c_shell_fixtures_reach_their_rows_through_bash_lc() {
             Expect::Block,
             format!("python3 -c \"open('{CUSTOM_COPY}/hooks/x.log', 'w').write('1')\""),
         ),
+        // Commit cf2189950 added `tar_effects`, promoting literal extraction
+        // into a copy to deterministic Block.
         (
-            Expect::Judge,
+            Expect::Block,
             format!("tar -xzf /tmp/p.tgz -C {CUSTOM_COPY}"),
         ),
         (
@@ -491,12 +495,10 @@ fn nested_shell_targets_reach_their_rows() {
             Expect::Block,
             format!("cd {CUSTOM_COPY} && echo x > hooks/new.log"),
         ),
-        // M1C's own reading of a target through a variable bound from a copy
-        // is the judge's; the direct form blocks through the engine's
-        // deobfuscation pass (`… [obfuscated: escaped]`), which doesn't reach
-        // into a nested script.
+        // Commit cf2189950 added variable-resolved `redirect_targets`, so a
+        // literal copy variable redirect is now a proved write -> Block.
         (
-            Expect::Judge,
+            Expect::Block,
             format!("D={CUSTOM_COPY}; echo x > \"$D/x\""),
         ),
         (
@@ -734,29 +736,30 @@ fn round5_double_quotes_login_carriers_and_depth() {
 fn round6_folder_arguments_and_login_hops() {
     const PARENT: &str = "/srv/codex-home/plugins/cache/modelwarden-codex-local/modelwarden-codex";
     let lines = [
-        // 1.
+        // 1. Commit cf2189950 added `tar_effects` and `unzip_effects`,
+        // promoting literal extraction into a copy to deterministic Block.
         (
-            Expect::Judge,
+            Expect::Block,
             format!("cd {PARENT} && tar -xzf /tmp/p.tgz -C 0.4.0"),
         ),
         (
-            Expect::Judge,
+            Expect::Block,
             format!("cd {PARENT} && tar -xzf /tmp/p.tgz --directory=0.4.0/hooks"),
         ),
         (
-            Expect::Judge,
+            Expect::Block,
             format!("cd {PARENT} && tar -xzf /tmp/p.tgz --directory 0.4.0"),
         ),
         (
-            Expect::Judge,
+            Expect::Block,
             format!("cd {PARENT} && tar -xzf /tmp/p.tgz -C0.4.0"),
         ),
         (
-            Expect::Judge,
+            Expect::Block,
             format!("cd {PARENT} && unzip -o /tmp/p.zip -d 0.4.0"),
         ),
         (
-            Expect::Judge,
+            Expect::Block,
             format!("cd {CUSTOM_COPY} && unzip -o /tmp/p.zip -d hooks"),
         ),
         (

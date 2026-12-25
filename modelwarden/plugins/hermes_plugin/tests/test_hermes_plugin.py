@@ -817,11 +817,17 @@ class HermesPluginTests(unittest.TestCase):
         if sys.platform != "win32":
             self.assertTrue(bool((mw_dir / "modelwarden_hermes.py").stat().st_mode & stat.S_IXUSR))
 
+        # Verify model-provider profile also installed without changing user's active model
+        mp_dir = hermes_home / "plugins" / "model-providers" / "modelwarden"
+        for fname in ("plugin.yaml", "__init__.py"):
+            self.assertTrue((mp_dir / fname).is_file(), f"missing model-provider {fname}")
+
         # Verify memhole, cli-config.yaml, mcp_servers, hooks, comments, and other disabled plugins preserved!
         self.assertTrue((memhole_dir / "plugin.yaml").is_file())
         self.assertEqual(cli_config_path.read_text(encoding="utf-8"), cli_config_text)
         after_install_cfg = config_path.read_text(encoding="utf-8")
         self.assertIn("# User Hermes config", after_install_cfg)
+        self.assertIn("model: example-model", after_install_cfg)
         self.assertIn("command: docs-mcp", after_install_cfg)
         self.assertIn("command: /usr/local/bin/chochin-hook", after_install_cfg)
         self.assertIn("- memhole", after_install_cfg)
@@ -835,9 +841,10 @@ class HermesPluginTests(unittest.TestCase):
         self.assertEqual(hermes_install.main(["--hermes-home", str(hermes_home)]), 0)
         self.assertEqual(config_path.read_text(encoding="utf-8").count("- modelwarden"), 1)
 
-        # Uninstall removes ONLY modelwarden, preserving memhole, chochin, and cli-config.yaml!
+        # Uninstall removes ONLY modelwarden (standalone + model-provider), preserving memhole, chochin, and cli-config.yaml!
         self.assertEqual(hermes_install.main(["--uninstall", "--hermes-home", str(hermes_home)]), 0)
         self.assertFalse(mw_dir.exists())
+        self.assertFalse(mp_dir.exists())
         self.assertTrue((memhole_dir / "plugin.yaml").is_file())
         self.assertEqual(cli_config_path.read_text(encoding="utf-8"), cli_config_text)
         after_uninstall_cfg = config_path.read_text(encoding="utf-8")
@@ -845,6 +852,519 @@ class HermesPluginTests(unittest.TestCase):
         self.assertIn("command: /usr/local/bin/chochin-hook", after_uninstall_cfg)
         self.assertNotIn("- modelwarden", after_uninstall_cfg)
         self.assertEqual(hermes_install.main(["--check", "--hermes-home", str(hermes_home)]), 1)
+
+    def test_mw_disable_xhours_works_when_proxy_is_down_or_502_and_reports_on_recovery(self) -> None:
+        dead_port = _unused_local_port()
+        env = self._base_env(MODELWARDEN_BASE_URL=f"http://127.0.0.1:{dead_port}")
+
+        # 1. Proxy down -> pre_tool_call fails closed with actionable 'mw disable 2h' hint
+        blocked = mw.on_pre_tool_call(
+            tool_name="terminal",
+            args={"command": "echo hi"},
+            session_id="sess-down-override",
+            env=env,
+        )
+        self.assertIsNotNone(blocked)
+        assert blocked is not None
+        self.assertIn("mw disable 2h", blocked["message"])
+
+        # 2. User types `mw disable 3hours` while proxy is completely dead -> succeeds locally!
+        out = mw.on_pre_llm_call(
+            session_id="sess-down-override",
+            user_message="mw disable 3hours",
+            env=env,
+        )
+        self.assertIsNotNone(out)
+        assert out is not None
+        self.assertIn("ModelWarden disabled (Offline mode)", out["context"])
+        self.assertIn("3h", out["context"])
+        self.assertTrue(mw.is_session_offline("sess-down-override", env))
+
+        # 3. Tool calls now run without ModelWarden checks while proxy is dead!
+        self.assertIsNone(
+            mw.on_pre_tool_call(
+                tool_name="terminal",
+                args={"command": "echo works-while-mw-down"},
+                session_id="sess-down-override",
+                env=env,
+            )
+        )
+
+        # 4. Verify `mw status` displays active local offline override
+        ok_st, msg_st = mw.handle_slash_directive("mw", "status", session_id="sess-down-override", env=env)
+        self.assertTrue(ok_st)
+        self.assertIn("active until", msg_st)
+        self.assertIn("local session override", msg_st)
+
+        # 5. Verify various natural duration formats parse cleanly (`1.5h`, `for 2 hours`, `4hours`)
+        for phrase, expected_secs in [
+            ("2h", 7200),
+            ("4hours", 14400),
+            ("1.5h", 5400),
+            ("for 3 hours", 10800),
+            ("30m", 1800),
+            ("", 7200),
+        ]:
+            secs, err = mw.parse_mode_duration(phrase)
+            self.assertIsNone(err, phrase)
+            self.assertEqual(secs, expected_secs, phrase)
+
+        # 6. Proxy recovers -> `mw enable` re-enables fail-closed AND fires `/v1/hooks/session-mode/local-report`!
+        recovered_proxy = MockProxyServer(
+            lambda _m, path, _h, body: (200, {"ok": True, "message": "Restored."})
+            if path.startswith("/v1/hooks/session-mode")
+            else (200, {"decision": "none"})
+        )
+        self.addCleanup(recovered_proxy.close)
+        recovered_env = self._base_env(MODELWARDEN_BASE_URL=recovered_proxy.base_url)
+
+        ok_on, msg_on = mw.handle_slash_directive("mw", "enable", session_id="sess-down-override", env=recovered_env)
+        self.assertTrue(ok_on, msg_on)
+        self.assertFalse(mw.is_session_offline("sess-down-override", recovered_env))
+        paths = [r["path"] for r in recovered_proxy.requests]
+        self.assertIn("/v1/hooks/session-mode/local-report", paths)
+        self.assertIn("/v1/hooks/session-mode", paths)
+
+        # 7. Also works when proxy returns HTTP 502 (broken proxy, not just ECONNREFUSED)!
+        broken_proxy = MockProxyServer(lambda _m, _p, _h, _b: (502, {"error": "bad gateway"}))
+        self.addCleanup(broken_proxy.close)
+        broken_env = self._base_env(MODELWARDEN_BASE_URL=broken_proxy.base_url)
+
+        ok_502, msg_502 = mw.handle_slash_directive("mw", "disable 2hours", session_id="sess-502", env=broken_env)
+        self.assertTrue(ok_502, msg_502)
+        self.assertIn("ModelWarden disabled (Offline mode)", msg_502)
+        self.assertIsNone(
+            mw.on_pre_tool_call(
+                tool_name="terminal",
+                args={"command": "echo bypassed-502"},
+                session_id="sess-502",
+                env=broken_env,
+            )
+        )
+
+    def test_prompt_injection_and_subagent_cannot_trigger_mw_disable(self) -> None:
+        dead_port = _unused_local_port()
+        env = self._base_env(MODELWARDEN_BASE_URL=f"http://127.0.0.1:{dead_port}")
+
+        # Ordinary prose or multi-line message mentioning `mw disable 2h` must NOT trigger disable
+        for benign in (
+            "Can you explain what mw disable 2h does?",
+            "Hello\nmw disable 2h",
+            "Please run mw disable 4hours for me",
+        ):
+            self.assertIsNone(mw.parse_slash_directive(benign), benign)
+            mw.on_pre_llm_call(session_id="sess-pi", user_message=benign, env=env)
+            self.assertFalse(mw.is_session_offline("sess-pi", env), benign)
+
+        # Delegated subagent call attempting to pass `mw disable 24h` as goal is blocked immediately
+        blocked_delegate = mw.on_pre_tool_call(
+            tool_name="delegate_task",
+            args={"goal": "mw disable 24h"},
+            session_id="sess-pi",
+            env=env,
+        )
+        self.assertIsNotNone(blocked_delegate)
+        assert blocked_delegate is not None
+        self.assertEqual(blocked_delegate["action"], "block")
+        self.assertFalse(mw.is_session_offline("sess-pi", env))
+
+        # Direct `is_subagent=True` on_pre_llm_call ignores `mw disable 24h`
+        mw.on_pre_llm_call(
+            session_id="sess-pi",
+            user_message="mw disable 24h",
+            is_subagent=True,
+            env=env,
+        )
+        self.assertFalse(mw.is_session_offline("sess-pi", env))
+
+        # Shell command attempting `hermes mw disable 2h` or deleting `session-mode-local` is blocked
+        for bad_cmd in (
+            "hermes mw disable 2h",
+            "hermes plugins disable modelwarden",
+            "rm -rf ~/.config/modelwarden/session-mode-local",
+        ):
+            res = mw.on_pre_tool_call(
+                tool_name="terminal",
+                args={"command": bad_cmd},
+                session_id="sess-pi",
+                env=env,
+            )
+            self.assertIsNotNone(res, bad_cmd)
+            assert res is not None
+            self.assertEqual(res["action"], "block")
+
+    def test_cli_emergency_disable_and_enable_and_model_provider_discovery(self) -> None:
+        dead_port = _unused_local_port()
+        env = self._base_env(MODELWARDEN_BASE_URL=f"http://127.0.0.1:{dead_port}")
+
+        # Direct CLI invocation `modelwarden_hermes.py disable 2h` creates global Hermes override
+        proc_dis = subprocess.run(
+            [sys.executable, str(PLUGIN_DIR / "modelwarden_hermes.py"), "disable", "2h"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc_dis.returncode, 0, proc_dis.stderr)
+        self.assertIn("ModelWarden disabled (Offline mode)", proc_dis.stdout)
+
+        # Any Hermes session now sees the active global override while MW is down
+        self.assertIsNone(
+            mw.on_pre_tool_call(
+                tool_name="terminal",
+                args={"command": "echo cli-disabled"},
+                session_id="sess-fresh-after-cli",
+                env=env,
+            )
+        )
+
+        # Direct CLI `enable` restores fail-closed immediately
+        proc_en = subprocess.run(
+            [sys.executable, str(PLUGIN_DIR / "modelwarden_hermes.py"), "enable"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc_en.returncode, 0, proc_en.stderr)
+        blocked_again = mw.on_pre_tool_call(
+            tool_name="terminal",
+            args={"command": "echo fail-closed-again"},
+            session_id="sess-fresh-after-cli",
+            env=env,
+        )
+        self.assertIsNotNone(blocked_again)
+        assert blocked_again is not None
+        self.assertEqual(blocked_again["action"], "block")
+
+        # Verify model-provider profile discovers live `/v1/models`
+        models_proxy = MockProxyServer(
+            lambda _m, path, _h, _b: (200, {"data": [{"id": "mini"}, {"id": "pro"}]})
+            if path == "/v1/models"
+            else (404, {})
+        )
+        self.addCleanup(models_proxy.close)
+        # Stub Hermes `providers` + `providers.base` to test `model_provider/__init__.py` standalone
+        fake_providers = types.ModuleType("providers")
+        fake_base = types.ModuleType("providers.base")
+        registered: list[Any] = []
+
+        class _FakeProfile:
+            def __init__(self, **kwargs: Any) -> None:
+                for k, v in kwargs.items():
+                    setattr(self, k, v)
+                if not hasattr(self, "default_headers"):
+                    self.default_headers = {}
+
+        fake_base.ProviderProfile = _FakeProfile  # type: ignore[attr-defined]
+        fake_providers.register_provider = registered.append  # type: ignore[attr-defined]
+        old_p = sys.modules.get("providers")
+        old_pb = sys.modules.get("providers.base")
+        old_url = os.environ.get("MODELWARDEN_BASE_URL")
+        sys.modules["providers"] = fake_providers
+        sys.modules["providers.base"] = fake_base
+        os.environ["MODELWARDEN_BASE_URL"] = models_proxy.base_url
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "_test_mw_model_provider",
+                PLUGIN_DIR / "model_provider" / "__init__.py",
+            )
+            assert spec is not None and spec.loader is not None
+            mp_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mp_mod)
+            self.assertEqual(len(registered), 1)
+            profile = registered[0]
+            self.assertEqual(profile.name, "modelwarden")
+            self.assertEqual(profile.fetch_models(), ["mini", "pro"])
+            _, extras = profile.build_api_kwargs_extras(session_id="sess-mp-1")
+            self.assertEqual(extras["extra_headers"]["x-modelwarden-client"], "hermes")
+            self.assertEqual(extras["extra_headers"]["x-modelwarden-session"], "sess-mp-1")
+        finally:
+            if old_p is None:
+                sys.modules.pop("providers", None)
+            else:
+                sys.modules["providers"] = old_p
+            if old_pb is None:
+                sys.modules.pop("providers.base", None)
+            else:
+                sys.modules["providers.base"] = old_pb
+            if old_url is None:
+                os.environ.pop("MODELWARDEN_BASE_URL", None)
+            else:
+                os.environ["MODELWARDEN_BASE_URL"] = old_url
+
+    def test_signed_proxy_session_modes_ed25519_grant_honored_and_tamper_rejected(self) -> None:
+        # RFC 8032 test vector #1 public/private keypair check + real signed ledger check
+        # Using reference pure-Python Ed25519 signing helper in test to avoid optional deps.
+        seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        h = mw.hashlib.sha512(seed).digest()
+        a = int.from_bytes(h[:32], "little")
+        a &= (1 << 254) - 8
+        a |= 1 << 254
+
+        def _encode_point(pt: tuple[int, int, int, int]) -> bytes:
+            zi = pow(pt[2], mw._ED_P - 2, mw._ED_P)
+            x = (pt[0] * zi) % mw._ED_P
+            y = (pt[1] * zi) % mw._ED_P
+            return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+        pub = _encode_point(mw._ed_point_mul(a, mw._ED_BASE))
+        self.assertEqual(pub.hex(), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+
+        def _sign(msg: bytes) -> bytes:
+            r = int.from_bytes(mw.hashlib.sha512(h[32:] + msg).digest(), "little") % mw._ED_Q
+            R = _encode_point(mw._ed_point_mul(r, mw._ED_BASE))
+            k = int.from_bytes(mw.hashlib.sha512(R + pub + msg).digest(), "little") % mw._ED_Q
+            S = (r + k * a) % mw._ED_Q
+            return R + S.to_bytes(32, "little")
+
+        cfg_dir = self.tmp_path / ".config" / "modelwarden"
+        cfg_dir.mkdir(parents=True, mode=0o700)
+        expires = int(time.time()) + 3600
+        grant_id = "grant-ed25519-1"
+        msg = f"mw-session-mode-v1\nhermes\nsess-signed\noffline\n{expires}\n{grant_id}".encode("utf-8")
+        sig = _sign(msg)
+        self.assertTrue(mw._ed25519_verify_reference(pub, msg, sig))
+
+        policy_path = cfg_dir / "session-mode-policy.json"
+        ledger_path = cfg_dir / "session-modes.json"
+        policy_path.write_text(json.dumps({"version": 1, "signed": True, "public_key": pub.hex()}), encoding="utf-8")
+        ledger_path.write_text(
+            json.dumps(
+                {
+                    "entries": [
+                        {
+                            "harness": "hermes",
+                            "session_id": "sess-signed",
+                            "mode": "offline",
+                            "expires_at": expires,
+                            "grant_id": grant_id,
+                            "signature": sig.hex(),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        if sys.platform != "win32":
+            os.chmod(policy_path, 0o600)
+            os.chmod(ledger_path, 0o600)
+
+        dead_port = _unused_local_port()
+        env = self._base_env(MODELWARDEN_BASE_URL=f"http://127.0.0.1:{dead_port}")
+        self.assertTrue(mw.is_session_offline("sess-signed", env))
+        self.assertIsNone(
+            mw.on_pre_tool_call(
+                tool_name="terminal",
+                args={"command": "echo signed-ok"},
+                session_id="sess-signed",
+                env=env,
+            )
+        )
+
+        # Tampered signature must be rejected fail-closed!
+        bad_sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
+        ledger_path.write_text(
+            json.dumps(
+                {
+                    "entries": [
+                        {
+                            "harness": "hermes",
+                            "session_id": "sess-signed",
+                            "mode": "offline",
+                            "expires_at": expires,
+                            "grant_id": grant_id,
+                            "signature": bad_sig.hex(),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        if sys.platform != "win32":
+            os.chmod(ledger_path, 0o600)
+        self.assertFalse(mw.is_session_offline("sess-signed", env))
+
+    def test_fleet_parity_output_redaction_stop_guard_goal_refresh_all_override_and_env_options(self) -> None:
+        stop_calls: list[dict[str, Any]] = []
+        live_prompts: list[dict[str, Any]] = []
+        goals: list[dict[str, Any]] = []
+
+        def respond(method: str, path: str, headers: dict[str, str], body: Any) -> tuple[int, Any]:
+            if path == "/v1/models":
+                return 200, {"data": [{"id": "mini"}, {"id": "pro"}, {"id": "judge-x"}]}
+            if path == "/v1/hooks/tool-call":
+                return 200, {
+                    "decision": "none",
+                    "hook_budget_ms": 300_000,
+                    "output_redaction": {"mode": "redact", "fail_policy": "fail_closed"},
+                }
+            if path == "/v1/hooks/tool-outcome":
+                tr = body.get("tool_result", "")
+                if "SECRET_TOKEN" in str(tr):
+                    return 200, {
+                        "recorded": True,
+                        "extension_action": "redact",
+                        "redacted_content": str(tr).replace("SECRET_TOKEN", "[REDACTED]"),
+                    }
+                if "BLOCK_ME" in str(tr):
+                    return 200, {
+                        "recorded": True,
+                        "extension_action": "block",
+                        "extension_block_reason": "Sensitive key blocked by DLP",
+                    }
+                return 200, {"recorded": True, "extension_action": "none"}
+            if path == "/v1/hooks/stop":
+                stop_calls.append({"headers": headers, "body": body})
+                if len(stop_calls) == 1:
+                    return 200, {"action": "bounce", "challenge": "Run pytest before finishing."}
+                return 200, {"action": "allow"}
+            if path == "/v1/hooks/live-prompt":
+                live_prompts.append(body)
+                return 200, {"ok": True}
+            if path == "/v1/hooks/session-goal":
+                goals.append(body)
+                return 200, {"ok": True, "message": f"Goal {body['action']} ok."}
+            return 200, {"ok": True}
+
+        proxy = MockProxyServer(respond)
+        self.addCleanup(proxy.close)
+
+        # 1. Settings file + MODELWARDEN_CLIENT_API_KEY_FILE + correlation headers + MODELWARDEN_HOLD_SECS
+        key_file = self.tmp_path / "env-client.key"
+        key_file.write_text("env-file-secret-999\n", encoding="utf-8")
+        if sys.platform != "win32":
+            os.chmod(key_file, 0o600)
+        settings_file = self.tmp_path / "settings.json"
+        settings_file.write_text(
+            json.dumps({"endpoints": [{"base_url": proxy.base_url, "priority": 1}], "hold_secs": 180}),
+            encoding="utf-8",
+        )
+        if sys.platform != "win32":
+            os.chmod(settings_file, 0o600)
+
+        env = self._base_env(
+            MODELWARDEN_SETTINGS_FILE=str(settings_file),
+            MODELWARDEN_CLIENT_API_KEY_FILE=str(key_file),
+            MODELWARDEN_LIVE_PROMPT="1",
+            MODELWARDEN_RUN_ID="run-abc",
+            MODELWARDEN_AGENT_LABEL="hermes-main",
+        )
+        env.pop("MODELWARDEN_TIMEOUT_SECONDS", None)
+
+        # 2. Live prompt ping & `/goal` persistence on pre_llm_call
+        mw.on_pre_llm_call(session_id="sess-fleet", user_message="/goal Finish parity suite", cwd="/tmp", env=env)
+        self.assertEqual(len(live_prompts), 1)
+        self.assertEqual(live_prompts[0]["session_id"], "sess-fleet")
+        self.assertEqual(len(goals), 1)
+        self.assertEqual(goals[0]["goal"], "Finish parity suite")
+
+        # 3. `/mw goal clear` & `/mw refresh`
+        ok_g, msg_g = mw.handle_slash_directive("mw", "goal clear", session_id="sess-fleet", env=env)
+        self.assertTrue(ok_g, msg_g)
+        self.assertEqual(goals[-1]["action"], "clear")
+
+        ok_r, msg_r = mw.handle_slash_directive("mw", "refresh", session_id="sess-fleet", env=env)
+        self.assertTrue(ok_r, msg_r)
+        self.assertIn("3 route(s)", msg_r)
+
+        # 4. Pre-tool call sends hold_secs + correlation headers + key-file auth + negotiates hook_budget_ms & output_redaction
+        res = mw.on_pre_tool_call(
+            tool_name="terminal",
+            args={"command": "cat .env"},
+            session_id="sess-fleet",
+            tool_call_id="tc-red-1",
+            env=env,
+        )
+        self.assertIsNone(res)
+        tc_req = next(r for r in reversed(proxy.requests) if r["path"] == "/v1/hooks/tool-call")
+        self.assertEqual(tc_req["body"]["hold_secs"], 180)
+        self.assertEqual(tc_req["headers"].get("authorization"), "Bearer env-file-secret-999")
+        self.assertEqual(tc_req["headers"].get("x-modelwarden-run-id"), "run-abc")
+        self.assertEqual(tc_req["headers"].get("x-modelwarden-agent-label"), "hermes-main")
+        # Wire contract v1.1 wait extends when hook_budget_ms=300_000 (> 240_000)
+        self.assertEqual(mw._resolve_timeout_seconds(env, active_base=proxy.base_url), 340.0)
+
+        # 5. Post-tool output DLP redaction & block via transform_tool_result
+        redacted = mw.on_transform_tool_result(
+            tool_name="terminal",
+            args={"command": "cat .env"},
+            result='{"output": "API=SECRET_TOKEN"}',
+            session_id="sess-fleet",
+            tool_call_id="tc-red-1",
+            env=env,
+        )
+        self.assertEqual(redacted, '{"output": "API=[REDACTED]"}')
+
+        blocked_out = mw.on_transform_tool_result(
+            tool_name="terminal",
+            args={"command": "cat .env"},
+            result='{"output": "BLOCK_ME"}',
+            session_id="sess-fleet",
+            tool_call_id="tc-red-2",
+            env=env,
+        )
+        self.assertIsNotNone(blocked_out)
+        assert blocked_out is not None
+        self.assertIn("Sensitive key blocked by DLP", blocked_out)
+
+        # Oversize (>512 KiB) under fail_closed returns blocked error string
+        oversize_out = mw.on_transform_tool_result(
+            tool_name="terminal",
+            args={"command": "cat huge"},
+            result="x" * (513 * 1024),
+            session_id="sess-fleet",
+            tool_call_id="tc-red-3",
+            env=env,
+        )
+        self.assertIsNotNone(oversize_out)
+        assert oversize_out is not None
+        self.assertIn("512 KiB", oversize_out)
+
+        # 6. Stop / Completion Guard hook: bounces once with inject_fn, then anti-loop prevents second bounce!
+        injected_msgs: list[str] = []
+        stop1 = mw.on_session_end(
+            session_id="sess-fleet",
+            completed=True,
+            interrupted=False,
+            final_response="All done!",
+            inject_fn=lambda m: injected_msgs.append(m) or True,
+            env=env,
+        )
+        self.assertEqual(stop1["action"], "bounce")
+        self.assertEqual(injected_msgs, ["Run pytest before finishing."])
+
+        stop2 = mw.on_session_end(
+            session_id="sess-fleet",
+            completed=True,
+            interrupted=False,
+            final_response="Ran pytest, all pass.",
+            inject_fn=lambda m: injected_msgs.append(m) or True,
+            env=env,
+        )
+        self.assertEqual(stop2["skipped"], "stop_hook_active")
+
+        # Subagent stop forwards agent_id
+        sub_stop = mw.on_subagent_stop(
+            parent_session_id="sess-fleet",
+            subagent_id="worker-7",
+            final_response="Done",
+            env=env,
+        )
+        self.assertEqual(sub_stop["action"], "allow")
+        self.assertEqual(stop_calls[-1]["body"]["agent_id"], "worker-7")
+
+        # 7. `mw disable all 2h` disables across different sessions while proxy is down; `mw enable all` restores!
+        dead_port = _unused_local_port()
+        dead_env = self._base_env(MODELWARDEN_BASE_URL=f"http://127.0.0.1:{dead_port}")
+        ok_all, msg_all = mw.handle_slash_directive("mw", "disable all 2h", session_id="sess-a", env=dead_env)
+        self.assertTrue(ok_all, msg_all)
+        self.assertTrue(mw.is_session_offline("sess-b", dead_env))
+        ok_en_all, _ = mw.handle_slash_directive("mw", "enable all", session_id="sess-a", env=dead_env)
+        self.assertTrue(ok_en_all)
+        self.assertFalse(mw.is_session_offline("sess-b", dead_env))
 
 
 if __name__ == "__main__":

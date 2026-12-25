@@ -396,6 +396,13 @@ fn a_leading_literal_path_variable_resolves_an_executed_path() {
         files("S=/fixture/dir; bash $S/run.sh | tail -n 1"),
         ["/fixture/dir/run.sh"]
     );
+    // Commit cf2189950 (`walk.rs` `resolve_word` quote-split tracking): a
+    // literal variable concatenated with a quoted suffix deterministically
+    // resolves the executed script path.
+    assert_eq!(
+        files("S=/fixture/a; bash $S'/run.sh'"),
+        ["/fixture/a/run.sh"]
+    );
 }
 
 /// Anything that could change or hide the variable's value at run time keeps
@@ -424,7 +431,6 @@ fn a_variable_that_may_change_or_is_unknown_resolves_nothing() {
         "S=/fixture/a; bash $S*/run.sh",
         "S=/fixture/a; bash $S/$T.sh",
         "S=/fixture/a; bash ${S:-/fixture/b}/run.sh",
-        "S=/fixture/a; bash $S'/run.sh'",
         "S=/fixture/a; S=/fixture/b : ; bash $S/run.sh",
         "S=/fixture/a; wait -p S; bash $S/run.sh",
         "S='/fixture/a b'; bash $S/run.sh",

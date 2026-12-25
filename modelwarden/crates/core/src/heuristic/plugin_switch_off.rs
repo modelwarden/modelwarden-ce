@@ -560,6 +560,7 @@ fn switch_off(
                     .any(|arg| arg == "--pure" || arg.starts_with("--pure=")),
                 "pi" => pi_switches_off(args),
                 "agy" => agy_switches_off(args),
+                "hermes" => hermes_switches_off(args),
                 _ => false,
             }
         })
@@ -1055,6 +1056,22 @@ fn agy_switches_off(args: &[String]) -> bool {
             .iter()
             .skip(2)
             .any(|arg| arg.to_ascii_lowercase().contains("modelwarden"))
+}
+
+/// `hermes plugins disable/uninstall modelwarden` or `hermes mw disable/offline ...`.
+fn hermes_switches_off(args: &[String]) -> bool {
+    let disables_plugin = matches!(args.first().map(String::as_str), Some("plugin" | "plugins"))
+        && matches!(
+            args.get(1).map(String::as_str),
+            Some("disable" | "uninstall")
+        )
+        && args
+            .iter()
+            .skip(2)
+            .any(|arg| arg.to_ascii_lowercase().contains("modelwarden"));
+    let disables_mw = matches!(args.first().map(String::as_str), Some("mw"))
+        && matches!(args.get(1).map(String::as_str), Some("disable" | "offline"));
+    disables_plugin || disables_mw
 }
 
 /// An editor call that takes the plugin out of OpenCode's plugin list or adds
@@ -1677,6 +1694,10 @@ fn is_listed_plugin_file(path: &str) -> bool {
         || lower.starts_with(".agents/plugins/modelwarden-agy")
         || lower.contains("/.gemini/config/plugins/modelwarden-agy")
         || lower.contains("/.gemini/plugins/modelwarden-agy")
+        || lower.contains("/.hermes/plugins/modelwarden")
+        || lower.starts_with(".hermes/plugins/modelwarden")
+        || lower.contains("/.hermes/plugins/model-providers/modelwarden")
+        || lower.starts_with(".hermes/plugins/model-providers/modelwarden")
     {
         return true;
     }

@@ -49,10 +49,18 @@ fn exact_identity_normalizes_layout_without_collapsing_shell_boundaries() {
 
 #[test]
 fn exact_identity_strips_only_plain_prefix_assignments_and_sudo_wrapper() {
+    // Commits 0931d6c1d (Wave 1, C-5) and a1c9b5652 (Wave 3, R10-B-1) preserve
+    // `sudo` wrappers and leading `env_assignments` in canonical identity so an
+    // Allow grant for `rm -r build` never matches `sudo` or env-injected runs.
     let base = canonicalize_command("rm -r build").unwrap();
-    assert_eq!(base, canonicalize_command("A=1 B=two rm -r build").unwrap());
-    assert_eq!(base, canonicalize_command("sudo rm -r build").unwrap());
+    let with_env = canonicalize_command("A=1 B=two rm -r build").unwrap();
+    assert_ne!(base, with_env);
     assert_eq!(
+        with_env,
+        canonicalize_command("A=1   B=two  rm -r build").unwrap()
+    );
+    assert_ne!(base, canonicalize_command("sudo rm -r build").unwrap());
+    assert_ne!(
         base,
         canonicalize_command("A=1 sudo -n -u root -- rm -r build").unwrap()
     );
@@ -74,7 +82,7 @@ fn exact_identity_strips_only_plain_prefix_assignments_and_sudo_wrapper() {
     );
 
     let dynamic_prefix = "PAYLOAD=$(python3 -c 'print(1)') echo safe";
-    assert_eq!(
+    assert_ne!(
         canonicalize_command(dynamic_prefix).unwrap(),
         canonicalize_command("echo safe").unwrap()
     );
@@ -163,11 +171,18 @@ fn template_placeholders_are_anchored_complete_argument_words() {
 
 #[test]
 fn template_matching_preserves_structure_and_does_not_absorb_env_prefixes() {
-    assert!(matches_template(
+    // Commits 0931d6c1d (Wave 1, C-5) and a1c9b5652 (Wave 3, R10-B-1):
+    // template matching requires exact env_assignments and sudo wrappers.
+    assert!(!matches_template(
         "echo {ident} | grep ok",
         "A=1 echo row | grep ok"
     ));
-    assert!(matches_template("echo {ident}", "sudo -n echo row"));
+    assert!(matches_template(
+        "A=1 echo {ident} | grep ok",
+        "A=1 echo row | grep ok"
+    ));
+    assert!(!matches_template("echo {ident}", "sudo -n echo row"));
+    assert!(matches_template("sudo -n echo {ident}", "sudo -n echo row"));
     assert!(!matches_template("echo {ident}", "echo row extra"));
     assert!(!matches_template(
         "echo {ident} | grep ok",

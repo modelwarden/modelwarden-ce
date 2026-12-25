@@ -518,22 +518,32 @@ async fn smtp_test_uses_actual_sender_and_reports_tls_rejection_without_downgrad
 #[tokio::test]
 async fn failed_and_disabled_sends_do_not_report_success_or_leak_destination() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!(
-        "http://{}/private-webhook-canary",
-        listener.local_addr().unwrap()
-    );
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}/private-webhook-canary");
+    let retryable_endpoint = format!("http://{addr}/bad-gateway-canary");
     let task = tokio::spawn(async move {
         axum::serve(
             listener,
-            Router::new().fallback(|| async { StatusCode::BAD_REQUEST }),
+            Router::new()
+                .route(
+                    "/bad-gateway-canary",
+                    axum::routing::any(|| async { StatusCode::BAD_GATEWAY }),
+                )
+                .fallback(|| async { StatusCode::BAD_REQUEST }),
         )
         .await
         .unwrap();
     });
-    let result = send_test_loopback(config("Webhook", &endpoint))
+    // Wave 5 (R16-B-1) classifies non-retryable 4xx webhook responses as
+    // `Configuration`, while 5xx responses stay retryable `Http`.
+    let bad_request = send_test_loopback(config("Webhook", &endpoint))
         .await
         .unwrap_err();
-    assert_eq!(result, NotificationTestSendError::Http);
+    assert_eq!(bad_request, NotificationTestSendError::Configuration);
+    let bad_gateway = send_test_loopback(config("Webhook", &retryable_endpoint))
+        .await
+        .unwrap_err();
+    assert_eq!(bad_gateway, NotificationTestSendError::Http);
     let mut disabled = config("Webhook", &endpoint);
     disabled.enabled = false;
     assert_eq!(

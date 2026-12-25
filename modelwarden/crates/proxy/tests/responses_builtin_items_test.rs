@@ -636,9 +636,27 @@ async fn local_shell_env_lists_block_or_flag() {
         let report = outcome.report("local_shell LD_PRELOAD");
         assert_disarmed_local_shell(&outcome, "call_ld", &report);
         assert!(!outcome.delivered("mwmarker.so"), "{report}");
+        // Commit 0931d6c1d (Wave 1, R3-1) promoted `LD_PRELOAD` to core Block
+        // tier `env_code_loading_critical`, which `builtin_items::strengthen`
+        // keeps over the `local_shell_risky_env` fallback label.
         assert_eq!(
             outcome.rows("exec_command")[0].heuristic_result,
-            "block:local_shell_risky_env:LD_PRELOAD",
+            "block:env_code_loading_critical",
+            "{report}"
+        );
+    }
+    let precheck_only = local_shell_action(
+        "call_gconv",
+        json!({"type": "exec", "command": ["echo", "harmless"],
+            "env": {"GCONV_PATH": "/tmp/mwmarker-gconv"}}),
+    );
+    for outcome in both(std::slice::from_ref(&precheck_only), json!({})).await {
+        let report = outcome.report("local_shell GCONV_PATH");
+        assert_disarmed_local_shell(&outcome, "call_gconv", &report);
+        assert!(!outcome.delivered("mwmarker-gconv"), "{report}");
+        assert_eq!(
+            outcome.rows("exec_command")[0].heuristic_result,
+            "block:local_shell_risky_env:GCONV_PATH",
             "{report}"
         );
     }

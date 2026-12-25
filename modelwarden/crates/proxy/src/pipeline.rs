@@ -10191,9 +10191,11 @@ mod tests {
     async fn heuristic_stage_exclusion_skips_heuristic_blocking() {
         let body = openai_tool_response(":(){ :|:& };:");
         let parsed = parse_provider_response(ProviderFormat::OpenAI, body.clone());
+        // Commit a1c9b5652 (Wave 3) hardened `check_stage_exclusion` to require
+        // exact or `/` segment-boundary matches rather than arbitrary character prefixes.
         let config = config_from_json(json!({
             "stage_exclusions": {
-                "heuristic": [":"]
+                "heuristic": [":(){ :|:& };:"]
             }
         }));
         let mut pipeline = SafetyPipeline::new(4);
@@ -10402,9 +10404,11 @@ mod tests {
     async fn audit_stage_exclusion_skips_audit_recording() {
         let body = openai_tool_response("rm -rf /");
         let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
+        // Commit a1c9b5652 (Wave 3) requires exact or `/` segment-boundary match
+        // in `check_stage_exclusion` (prefix `"rm"` no longer matches `"rm -rf /"`).
         let config = config_from_json(json!({
             "stage_exclusions": {
-                "audit": ["rm"]
+                "audit": ["rm -rf /"]
             },
             "audit": {
                 "log_dir": "/tmp/modelwarden-pipeline-audit-stage-skip",

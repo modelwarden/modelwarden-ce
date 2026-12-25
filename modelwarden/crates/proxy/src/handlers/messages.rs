@@ -906,11 +906,13 @@ async fn try_messages_providers(
                         crate::forward::DispatchSettings {
                             support: &support,
                             prompt_caching: Some(prompt_caching),
-                            virtual_context: Some(crate::forward::VirtualContextDispatch {
-                                store: state.virtual_context.as_ref(),
-                                policy: virtual_context,
-                                session_key: session_id,
-                            }),
+                            virtual_context: safety_enabled.then_some(
+                                crate::forward::VirtualContextDispatch {
+                                    store: state.virtual_context.as_ref(),
+                                    policy: virtual_context,
+                                    session_key: session_id,
+                                },
+                            ),
                             max_incomplete_event_bytes: Some(max_incomplete_event_bytes),
                         },
                         attempt_headers,

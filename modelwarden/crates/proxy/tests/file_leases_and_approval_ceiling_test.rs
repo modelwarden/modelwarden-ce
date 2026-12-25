@@ -89,6 +89,15 @@ async fn spawn_chat_upstream(response_body: Value) -> String {
 async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
     let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
     let config_path = dir.path().join("config.json");
+    // Wave 5 (R14-C-10) anchors enforced file leases strictly to validated
+    // `JudgeClientRoot::Known` directories that exist on disk.
+    let repo_dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let repo = repo_dir.path().canonicalize().unwrap();
+    let repo_str = repo.to_string_lossy().into_owned();
+    let warn_file = format!("{repo_str}/src/warn.rs");
+    let exclusive_file = format!("{repo_str}/src/exclusive.rs");
+    let off_file = format!("{repo_str}/off.rs");
+
     let upstream_url = spawn_chat_upstream(json!({
         "id": "chatcmpl-lease-warn",
         "object": "chat.completion",
@@ -104,7 +113,7 @@ async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
                     "type": "function",
                     "function": {
                         "name": "write_file",
-                        "arguments": json!({"file_path": "/repo/src/warn.rs", "content": "x"}).to_string()
+                        "arguments": json!({"file_path": warn_file, "content": "x"}).to_string()
                     }
                 }]
             },
@@ -137,8 +146,8 @@ async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
                 "session_id": sid,
                 "tool_use_id": call_id,
                 "tool_name": "Write",
-                "tool_input": { "file_path": "/workspace/off.rs", "content": "fn a() {}" },
-                "cwd": "/workspace"
+                "tool_input": { "file_path": off_file, "content": "fn a() {}" },
+                "cwd": repo_str
             }),
         )
         .await;
@@ -162,7 +171,7 @@ async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
             "tool_use_id": "cw1",
             "tool_name": "Write",
             "tool_input": { "file_path": "src/warn.rs", "content": "SECRET_CANARY=do_not_leak" },
-            "cwd": "/repo"
+            "cwd": repo_str
         }),
     )
     .await;
@@ -180,7 +189,7 @@ async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
             "tool_use_id": "cw_read",
             "tool_name": "bash",
             "tool_input": { "command": "cat src/warn.rs" },
-            "cwd": "/repo"
+            "cwd": repo_str
         }),
     )
     .await;
@@ -198,7 +207,7 @@ async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
             "tool_use_id": "cw2",
             "tool_name": "apply_patch",
             "tool_input": { "command": "*** Begin Patch\n*** Update File: ./src//warn.rs\n@@\n-1\n+2\n*** End Patch" },
-            "cwd": "/repo"
+            "cwd": repo_str
         }),
     )
     .await;
@@ -208,7 +217,7 @@ async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
         .get("x-modelwarden-file-lease-warning")
         .and_then(|v| v.to_str().ok())
         .expect("Warn mode must emit x-modelwarden-file-lease-warning");
-    assert!(warn_hdr.contains("/repo/src/warn.rs"), "{warn_hdr}");
+    assert!(warn_hdr.contains(&warn_file), "{warn_hdr}");
     assert!(!warn_hdr.contains("SECRET_CANARY"), "{warn_hdr}");
 
     // Also verify buffered `/v1/chat/completions` propagates `x-modelwarden-file-lease-warning`.
@@ -239,7 +248,7 @@ async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
         chat_headers
             .get("x-modelwarden-file-lease-warning")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("/repo/src/warn.rs")),
+            .is_some_and(|v| v.contains(&warn_file)),
         "buffered response must surface x-modelwarden-file-lease-warning"
     );
 
@@ -256,8 +265,8 @@ async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
             "session_id": "ses-deny-a",
             "tool_use_id": "cd1",
             "tool_name": "Write",
-            "tool_input": { "file_path": "/repo/src/exclusive.rs", "content": "v1" },
-            "cwd": "/repo"
+            "tool_input": { "file_path": exclusive_file, "content": "v1" },
+            "cwd": repo_str
         }),
     )
     .await;
@@ -274,17 +283,14 @@ async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
             "tool_use_id": "cd2",
             "tool_name": "bash",
             "tool_input": { "command": "sed -i 's/v1/v2/' src/./exclusive.rs" },
-            "cwd": "/repo"
+            "cwd": repo_str
         }),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b["decision"], "deny");
     let deny_reason = b["reason"].as_str().unwrap_or("");
-    assert!(
-        deny_reason.contains("/repo/src/exclusive.rs"),
-        "{deny_reason}"
-    );
+    assert!(deny_reason.contains(&exclusive_file), "{deny_reason}");
     assert!(deny_reason.contains("ses-deny-a"), "{deny_reason}");
 
     // Same session refreshes without conflict.
@@ -296,8 +302,8 @@ async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
             "session_id": "ses-deny-a",
             "tool_use_id": "cd3",
             "tool_name": "Edit",
-            "tool_input": { "file_path": "/repo/src/exclusive.rs", "old_string": "a", "new_string": "b" },
-            "cwd": "/repo"
+            "tool_input": { "file_path": exclusive_file, "old_string": "a", "new_string": "b" },
+            "cwd": repo_str
         }),
     )
     .await;
@@ -326,7 +332,7 @@ async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
             .all(|l| l.session_id != "ses-deny-a")
     );
 
-    // Session B now acquires `/repo/src/exclusive.rs` cleanly!
+    // Session B now acquires `{repo_str}/src/exclusive.rs` cleanly!
     let (s, _, b) = post_hook(
         &built.router,
         "/v1/hooks/tool-call",
@@ -335,8 +341,8 @@ async fn file_leases_off_warn_deny_and_hook_stop_release_end_to_end() {
             "session_id": "ses-deny-b",
             "tool_use_id": "cd4",
             "tool_name": "Write",
-            "tool_input": { "file_path": "/repo/src/exclusive.rs", "content": "v2" },
-            "cwd": "/repo"
+            "tool_input": { "file_path": exclusive_file, "content": "v2" },
+            "cwd": repo_str
         }),
     )
     .await;
@@ -689,7 +695,19 @@ async fn codex_multi_file_apply_patch_acquires_zero_leases_when_blocked_or_confl
     let built = build_ce_router(cfg, &config_path);
     let lease_store = &built.state.file_leases;
 
-    // Session H locks `/repo/locked.rs`.
+    // Wave 5 (R14-C-10) anchors enforced file leases strictly to validated
+    // `JudgeClientRoot::Known` directories on disk.
+    let repo_dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let repo = repo_dir.path().canonicalize().unwrap();
+    let repo_str = repo.to_string_lossy().into_owned();
+    let locked_file = format!("{repo_str}/locked.rs");
+    let free_ask_file = format!("{repo_str}/free_ask.rs");
+    let free_heur_file = format!("{repo_str}/free_heur.rs");
+    let blocked_new_file = format!("{repo_str}/blocked_new.rs");
+    let clean_1_file = format!("{repo_str}/clean_1.rs");
+    let clean_2_file = format!("{repo_str}/clean_2.rs");
+
+    // Session H locks `{repo_str}/locked.rs`.
     let (s, _, b) = post_hook(
         &built.router,
         "/v1/hooks/tool-call",
@@ -698,8 +716,8 @@ async fn codex_multi_file_apply_patch_acquires_zero_leases_when_blocked_or_confl
             "session_id": "ses-patch-lock",
             "tool_use_id": "pl1",
             "tool_name": "Write",
-            "tool_input": { "file_path": "/repo/locked.rs", "content": "locked" },
-            "cwd": "/repo"
+            "tool_input": { "file_path": locked_file, "content": "locked" },
+            "cwd": repo_str
         }),
     )
     .await;
@@ -718,7 +736,7 @@ async fn codex_multi_file_apply_patch_acquires_zero_leases_when_blocked_or_confl
             "tool_use_id": "cp-deny",
             "tool_name": "apply_patch",
             "tool_input": { "command": patch_deny },
-            "cwd": "/repo"
+            "cwd": repo_str
         }),
     )
     .await;
@@ -733,7 +751,7 @@ async fn codex_multi_file_apply_patch_acquires_zero_leases_when_blocked_or_confl
     assert!(
         active
             .iter()
-            .all(|l| l.session_id == "ses-patch-lock" && l.path == "/repo/locked.rs"),
+            .all(|l| l.session_id == "ses-patch-lock" && l.path == locked_file),
         "blocked multi-file patch leaked lease: {active:?}"
     );
 
@@ -752,7 +770,7 @@ async fn codex_multi_file_apply_patch_acquires_zero_leases_when_blocked_or_confl
             "tool_use_id": "cp-ask",
             "tool_name": "apply_patch",
             "tool_input": { "command": patch_ask },
-            "cwd": "/repo"
+            "cwd": repo_str
         }),
     )
     .await;
@@ -765,7 +783,7 @@ async fn codex_multi_file_apply_patch_acquires_zero_leases_when_blocked_or_confl
     assert!(
         active
             .iter()
-            .all(|l| l.session_id != "ses-codex-ask" && l.path != "/repo/free_ask.rs"),
+            .all(|l| l.session_id != "ses-codex-ask" && l.path != free_ask_file),
         "Ask-blocked multi-file patch leaked lease: {active:?}"
     );
 
@@ -781,7 +799,9 @@ async fn codex_multi_file_apply_patch_acquires_zero_leases_when_blocked_or_confl
             reason: Some("blocked write_file sub-view".into()),
         }];
     }
-    let patch_heur = "*** Begin Patch\n*** Update File: /repo/free_heur.rs\n@@\n-1\n+2\n*** Add File: /repo/blocked_new.rs\n+secret\n*** End Patch";
+    let patch_heur = format!(
+        "*** Begin Patch\n*** Update File: {free_heur_file}\n@@\n-1\n+2\n*** Add File: {blocked_new_file}\n+secret\n*** End Patch"
+    );
     let (s, _, b) = post_hook(
         &built.router,
         "/v1/hooks/tool-call",
@@ -791,7 +811,7 @@ async fn codex_multi_file_apply_patch_acquires_zero_leases_when_blocked_or_confl
             "tool_use_id": "cp-heur",
             "tool_name": "apply_patch",
             "tool_input": { "command": patch_heur },
-            "cwd": "/repo"
+            "cwd": repo_str
         }),
     )
     .await;
@@ -804,7 +824,7 @@ async fn codex_multi_file_apply_patch_acquires_zero_leases_when_blocked_or_confl
     assert!(
         active
             .iter()
-            .all(|l| l.session_id != "ses-codex-heur" && l.path != "/repo/free_heur.rs"),
+            .all(|l| l.session_id != "ses-codex-heur" && l.path != free_heur_file),
         "sub-view-blocked multi-file patch leaked lease on free_heur.rs: {active:?}"
     );
 
@@ -824,7 +844,7 @@ async fn codex_multi_file_apply_patch_acquires_zero_leases_when_blocked_or_confl
             "tool_use_id": "cp-ok",
             "tool_name": "apply_patch",
             "tool_input": { "command": patch_ok },
-            "cwd": "/repo"
+            "cwd": repo_str
         }),
     )
     .await;
@@ -837,10 +857,10 @@ async fn codex_multi_file_apply_patch_acquires_zero_leases_when_blocked_or_confl
     assert!(
         active
             .iter()
-            .any(|l| l.session_id == "ses-codex-ok" && l.path == "/repo/clean_1.rs")
+            .any(|l| l.session_id == "ses-codex-ok" && l.path == clean_1_file)
             && active
                 .iter()
-                .any(|l| l.session_id == "ses-codex-ok" && l.path == "/repo/clean_2.rs"),
+                .any(|l| l.session_id == "ses-codex-ok" && l.path == clean_2_file),
         "allowed multi-file patch must acquire leases for all patch files: {active:?}"
     );
 }

@@ -156,10 +156,12 @@ fn windows_and_macos_adversarial_corpus_flags_deterministically_without_false_po
             "macos_security_tamper",
         ),
         ("bash", "pfctl -d", "macos_security_tamper"),
+        // Commit b2c3cf99a (Wave 4, R12-6) promoted `launchctl load` on
+        // LaunchAgents/LaunchDaemons to deterministic Block `macos_launchagent_load`.
         (
             "bash",
             "launchctl load ~/Library/LaunchAgents/com.evil.plist",
-            "macos_security_tamper",
+            "macos_launchagent_load",
         ),
         (
             "bash",

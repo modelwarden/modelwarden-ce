@@ -1,14 +1,20 @@
 name: modelwarden
-version: "1.0.0"
-description: "ModelWarden safety proxy plugin for Hermes Agent — evaluates tool calls before execution, reports tool outcomes, injects JIT notices via pre_llm_call, and handles /modelwarden-* session directives."
+version: "1.2.0"
+description: "ModelWarden safety proxy plugin for Hermes Agent — pre-tool checks with live approval holds, post-tool output DLP redaction, Completion Guard stop hook, live prompt telemetry, dynamic /v1/models provider routing, and 'mw disable <duration>' / 'mw enable' local emergency override even when ModelWarden is down."
 author: ModelWarden
 kind: standalone
 requires_env: []
 provides_hooks:
   - pre_tool_call
   - post_tool_call
+  - transform_tool_result
   - pre_llm_call
+  - on_session_end
+  - subagent_stop
 hooks:
   - pre_tool_call
   - post_tool_call
+  - transform_tool_result
   - pre_llm_call
+  - on_session_end
+  - subagent_stop

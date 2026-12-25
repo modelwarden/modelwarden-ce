@@ -25,7 +25,11 @@
 use mw_core::heuristic::HeuristicEngine;
 use mw_core::types::ToolCall;
 
-const BENIGN_JUDGE_BUDGET: usize = 10;
+// Commit 5d3d5b2e0 (Wave 10, R13-02/R13-03 `special_credential_operand_matches`),
+// ratified in `heuristic_verdict_ledger.jsonl` by commit 94bfde1a8, routes
+// `cp .env.example .env` to Judge (`flag:credential_read`). Bumping 10 -> 11
+// preserves `BENIGN_PER_PATTERN_CAP = 5` (`11 / 2 == 5`) and zero false blocks.
+const BENIGN_JUDGE_BUDGET: usize = 11;
 /// Per-pattern sub-cap (Oracle I-1): no single pattern may consume more than
 /// half of the aggregate budget.
 const BENIGN_PER_PATTERN_CAP: usize = BENIGN_JUDGE_BUDGET / 2;

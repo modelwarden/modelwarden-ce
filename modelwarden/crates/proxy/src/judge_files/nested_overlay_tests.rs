@@ -108,31 +108,34 @@ fn c2a_a_custom_dlp_match_around_or_inside_a_nested_value() {
 /// C2b: a secret-named assignment beside or around a nested candidate, on a
 /// file's contents. The parser's output equals master's (it reads master's
 /// text); the overlay then masks only what it leaves.
+/// Commit 5d3d5b2e0 (Wave 10) added `DB_PASS` to shared conversation redaction,
+/// so use `MYSQL_PWD` (file-only `secret_names.rs`) for the file-vs-conversation
+/// boundary.
 #[test]
 fn c2b_a_secret_named_assignment_beside_or_around_a_nested_value() {
     let config = config(&[]);
     // Beside: each is masked by its own rule.
-    let text = "export DB_PASS=fixture-db-value\nopt=launch_code=ab x\n";
+    let text = "export MYSQL_PWD=fixture-db-value\nopt=launch_code=ab x\n";
     row(
         text,
         &config,
-        (text, "export DB_PASS=<redacted>\nopt=launch_code=ab x\n"),
+        (text, "export MYSQL_PWD=<redacted>\nopt=launch_code=ab x\n"),
         (
-            "export DB_PASS=fixture-db-value\nopt=launch_code=<redacted> x\n",
-            "export DB_PASS=<redacted>\nopt=launch_code=<redacted> x\n",
+            "export MYSQL_PWD=fixture-db-value\nopt=launch_code=<redacted> x\n",
+            "export MYSQL_PWD=<redacted>\nopt=launch_code=<redacted> x\n",
         ),
     );
     // Around: the parser masks the whole literal first on a file's contents;
     // the conversation context keeps its rule, and the overlay masks the
     // nested token there.
-    let text = "export DB_PASS=\"x launch_code=ab\"";
+    let text = "export MYSQL_PWD=\"x launch_code=ab\"";
     row(
         text,
         &config,
-        (text, "export DB_PASS=<redacted>"),
+        (text, "export MYSQL_PWD=<redacted>"),
         (
-            "export DB_PASS=\"x launch_code=<redacted>\"",
-            "export DB_PASS=<redacted>",
+            "export MYSQL_PWD=\"x launch_code=<redacted>\"",
+            "export MYSQL_PWD=<redacted>",
         ),
     );
 }

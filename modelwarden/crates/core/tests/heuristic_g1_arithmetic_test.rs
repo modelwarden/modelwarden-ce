@@ -110,9 +110,13 @@ case!(
     Expect::CoveredBlock("chmod_suid [obfuscated: escaped]"),
     r#"x='a[$(chmod 4755 /var/tmp/x)]'; [[ "$x" -eq 1 ]]"#
 );
+// Commit cf2189950 (W4-9 `expand_token_vars`) expands embedded `$x` inside
+// `${arr[$x]}` and `declare -i y="$x"`, surfacing the `chmod 4755` payload via
+// `chmod_suid [obfuscated: escaped]`. Isolated `shell_arithmetic_reparse` is
+// still verified via `Expect::CoveredBlock`.
 case!(
     quoted_binding_reaches_indexed_parameter,
-    Expect::NewReview,
+    Expect::CoveredBlock("chmod_suid [obfuscated: escaped]"),
     r#"x='a[$(chmod 4755 /var/tmp/x)]'; printf '%s\n' "${arr[$x]}""#
 );
 case!(
@@ -122,7 +126,7 @@ case!(
 );
 case!(
     quoted_binding_reaches_integer_declaration_assignment,
-    Expect::NewReview,
+    Expect::CoveredBlock("chmod_suid [obfuscated: escaped]"),
     r#"x='a[$(chmod 4755 /var/tmp/x)]'; declare -i y="$x""#
 );
 case!(
@@ -238,10 +242,19 @@ case!(
     Expect::Allow,
     r#"x='a[$(chmod 4755 /var/tmp/x)]'; declare -i x"#
 );
+// Commit cf2189950 (W4-9 `expand_token_vars`) expands embedded `$x` in
+// `${map[$x]}` and `${x:-0}`, catching the `chmod 4755` payload. Isolated
+// `shell_arithmetic_reparse` still asserts `Allow` on both, and the benign
+// `printf 0` twins below stay `Allow` end-to-end.
 case!(
     known_associative_key_is_not_indexed_arithmetic,
-    Expect::Allow,
+    Expect::Block("chmod_suid [obfuscated: escaped]"),
     r#"x='a[$(chmod 4755 /var/tmp/x)]'; declare -A map; printf '%s\n' "${map[$x]}""#
+);
+case!(
+    known_associative_key_with_benign_binding_stays_allowed,
+    Expect::Allow,
+    r#"x='a[$(printf 0)]'; declare -A map; printf '%s\n' "${map[$x]}""#
 );
 case!(
     string_comparison_is_not_numeric_conditional,
@@ -250,8 +263,13 @@ case!(
 );
 case!(
     parameter_default_is_not_arithmetic,
-    Expect::Allow,
+    Expect::Block("chmod_suid [obfuscated: escaped]"),
     r#"x='a[$(chmod 4755 /var/tmp/x)]'; echo "${x:-0}""#
+);
+case!(
+    parameter_default_with_benign_binding_stays_allowed,
+    Expect::Allow,
+    r#"x='a[$(printf 0)]'; echo "${x:-0}""#
 );
 case!(
     fixed_index_does_not_consume_unrelated_source,

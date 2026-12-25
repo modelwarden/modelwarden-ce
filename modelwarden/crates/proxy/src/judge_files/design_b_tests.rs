@@ -734,15 +734,31 @@ async fn an_interpreter_operand_through_the_literal_scope_is_shown() {
     guard
         .hydrate_executed_files(&mut context, &mut counts, &f.config)
         .await;
+    // R2-1 bare `$VAR` resolution in `walk.rs` causes `sed -i` to record `$C`
+    // in `referenced_files`, which `hydrate_executed_files` upgrades in place
+    // with `WRITTEN_ON_DISK` rather than duplicating into `referenced_scripts`.
     let edited = format!("{g}/x.py");
-    let snippet = context
+    let content = context
         .referenced_scripts
         .iter()
-        .find(|script| script.path.as_deref() == Some(edited.as_str()))
+        .filter_map(|script| {
+            script
+                .path
+                .as_deref()
+                .map(|path| (path, script.content.as_str()))
+        })
+        .chain(
+            context
+                .referenced_files
+                .iter()
+                .map(|file| (file.path.as_str(), file.content.as_str())),
+        )
+        .find(|(path, _)| *path == edited.as_str())
+        .map(|(_, content)| content)
         .expect("the edited file is shown");
     assert!(
-        snippet.content.starts_with(super::written::WRITTEN_ON_DISK),
-        "{snippet:?}"
+        content.starts_with(super::written::WRITTEN_ON_DISK),
+        "{content:?}"
     );
     // Controls: an unbound name and a substitution (review #15496); the
     // scope reaches no word of these, so neither spelling names x.py.

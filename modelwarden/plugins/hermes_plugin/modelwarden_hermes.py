@@ -29,32 +29,60 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.2.0"
 HOOK_CLIENT = "hermes"
 DEFAULT_BASE_URL = "http://127.0.0.1:3758"
-DEFAULT_TIMEOUT_SECONDS = 120.0
-DEFAULT_CONNECT_TIMEOUT_SECONDS = 2.0
+DEFAULT_TIMEOUT_SECONDS = 280.0
+DEFAULT_FAIL_OPEN_TIMEOUT_SECONDS = 250.0
+DEFAULT_HOOK_BUDGET_MS = 240_000
+MAX_HOOK_TIMEOUT_SECONDS = 3590.0
+DEFAULT_CONNECT_TIMEOUT_MS = 1000
+DEFAULT_FAILOVER_COOLDOWN_MS = 15_000
+ENDPOINT_HEALTH_FILE = "endpoint-health.json"
+ENDPOINT_HEALTH_MAX_BYTES = 16 * 1024
+CA_CERT_MAX_BYTES = 256 * 1024
 OUTCOME_TIMEOUT_SECONDS = 2.0
 SESSION_MODE_TIMEOUT_SECONDS = 5.0
+SESSION_GOAL_TIMEOUT_SECONDS = 5.0
+OFFLINE_PROXY_NOTIFY_TIMEOUT_SECONDS = 2.0
+LOCAL_REPORT_TIMEOUT_SECONDS = 1.5
+LIVE_PROMPT_TIMEOUT_SECONDS = 1.5
+LIVE_PROMPT_MAX_BYTES = 16 * 1024
+STOP_TIMEOUT_DEFAULT_MS = 15_000
+STOP_FINAL_RESPONSE_MAX_BYTES = 16 * 1024
 HEALTH_TIMEOUT_SECONDS = 3.0
+MODELS_TIMEOUT_SECONDS = 8.0
 KEY_HELPER_TIMEOUT_SECONDS = 10.0
 KEY_HELPER_TTL_SECONDS = 300.0
 KEY_HELPER_MAX_OUTPUT_BYTES = 16 * 1024
+HOLD_SECS_MIN = 10
+HOLD_SECS_MAX = 540
 
 MAX_STATE_BYTES = 64 * 1024
+MAX_LEDGER_BYTES = 64 * 1024
 MAX_KEY_BYTES = 16 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024
+MAX_OUTCOME_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024
+OUTPUT_REDACTION_MAX_BYTES = 512 * 1024
 MAX_STDIN_BYTES = 8 * 1024 * 1024
 MAX_REASON_CHARS = 600
 MAX_PENDING_NOTICES_PER_SESSION = 16
 MAX_CONTEXT_MESSAGES = 16
 MAX_CONTEXT_MESSAGE_CHARS = 4000
+
+SESSION_MODE_MESSAGE_PREFIX = "mw-session-mode-v1"
+OWNER_MODE_VERSION = 2
+OWNER_MODE_DIR_PARTS = ("session-mode-local", "owner-v2", "hermes")
+GLOBAL_SESSION_KEY = "__global__"
+DELEGATION_GUARD_TTL_SECONDS = 600.0
 
 MODE_DEFAULT_SECS = 7200
 MODE_MIN_SECS = 60
@@ -100,9 +128,43 @@ JUDGE_USAGE = (
     "[instructions | + more instructions | add more instructions | show | clear]. Nothing changed."
 )
 
+MW_USAGE = (
+    "ModelWarden: usage: /mw disable [duration] (or 'mw disable all 2h'), /mw enable (or 'mw enable all'), "
+    "/mw status, /mw refresh, /mw audit [duration], /mw heuristics-only [duration], "
+    "/mw goal [text | clear], or /mw judge [instructions | + more | show | clear]."
+)
+
 SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
+    "mw": (
+        "Control ModelWarden (disable 2h, enable, status, refresh, audit 2h, goal, judge)",
+        "[disable 2h | enable | status | refresh | audit 2h | goal | judge]",
+    ),
+    "mw-disable": (
+        "Temporarily disable ModelWarden checks (works even if ModelWarden is down; default 2h)",
+        "[duration]",
+    ),
+    "mw-offline": (
+        "Alias for /mw-disable: skip ModelWarden tool checks for this session (default 2h)",
+        "[duration]",
+    ),
+    "mw-enable": (
+        "Re-enable full ModelWarden checks immediately",
+        "",
+    ),
+    "mw-on": (
+        "Alias for /mw-enable: restore full ModelWarden checks immediately",
+        "",
+    ),
+    "modelwarden-disable": (
+        "Temporarily disable ModelWarden checks (works even if ModelWarden is down; default 2h)",
+        "[duration]",
+    ),
     "modelwarden-offline": (
-        "Skip ModelWarden tool checks for this session (default 2h; e.g. 30m, 8h, 7d, forever)",
+        "Skip ModelWarden tool checks for this session (works even if proxy is down; default 2h, e.g. 30m, 4hours, 7d, forever)",
+        "[duration]",
+    ),
+    "modelwarden-offline-all": (
+        "Skip ModelWarden tool checks across all Hermes sessions on this machine (works even if proxy is down)",
         "[duration]",
     ),
     "modelwarden-audit": (
@@ -113,23 +175,46 @@ SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
         "ModelWarden Heuristics-only mode for this session: hard rules block, judge off (default 2h)",
         "[duration]",
     ),
+    "modelwarden-enable": (
+        "End any active ModelWarden session mode and restore full checks immediately",
+        "",
+    ),
     "modelwarden-on": (
         "End any active ModelWarden session mode and restore full checks immediately",
         "",
+    ),
+    "modelwarden-on-all": (
+        "End every active ModelWarden override across all Hermes sessions immediately",
+        "",
+    ),
+    "modelwarden-refresh": (
+        "Refresh ModelWarden /v1/models route catalog from the active proxy",
+        "",
+    ),
+    "modelwarden-goal": (
+        "Pin or clear the session goal held by ModelWarden across compaction",
+        "[goal text | clear]",
     ),
     "modelwarden-append-extra-judge-instructions": (
         "Set, append (+/add), show, or clear per-session ModelWarden judge instructions",
         "[instructions | + more | show | clear]",
     ),
     "modelwarden-status": (
-        "Show ModelWarden Hermes plugin version, proxy reachability, key source, and fail policy",
+        "Show ModelWarden Hermes plugin version, proxy reachability, key source, routes, and fail policy",
         "",
     ),
 }
 
 _SLASH_DIRECTIVE_RE = re.compile(
-    r"^\s*/?(?:modelwarden[-_](offline|audit|heuristics[-_]only|on|status|"
-    r"append[-_]extra[-_]judge[-_]instructions))(?:\s+([\s\S]*))?\Z",
+    r"^\s*/?(?:modelwarden[-_](disable[-_]all|offline[-_]all|disable|offline|audit|heuristics[-_]only|enable[-_]all|on[-_]all|enable|on|status|refresh|goal|"
+    r"append[-_]extra[-_]judge[-_]instructions)|"
+    r"modelwarden\s*:\s*(disable[-_]all|offline[-_]all|disable|offline|audit|heuristics[-_]only|enable[-_]all|on[-_]all|enable|on|status|refresh|goal|"
+    r"append[-_]extra[-_]judge[-_]instructions)|"
+    r"modelwarden\s+(disable[-_]all|offline[-_]all|disable|offline|audit|heuristics[-_]only|enable[-_]all|on[-_]all|enable|on|status|refresh|goal|"
+    r"append[-_]extra[-_]judge[-_]instructions)|"
+    r"mw[-_](disable[-_]all|offline[-_]all|disable|offline|audit|heuristics[-_]only|enable[-_]all|on[-_]all|enable|on|status|refresh|goal|judge)|"
+    r"mw\s*:\s*(disable[-_]all|offline[-_]all|disable|offline|audit|heuristics[-_]only|enable[-_]all|on[-_]all|enable|on|status|refresh|goal|judge)|"
+    r"mw\s+(disable[-_]all|offline[-_]all|disable|offline|audit|heuristics[-_]only|enable[-_]all|on[-_]all|enable|on|status|refresh|goal|judge))(?:\s+([\s\S]*))?\Z",
     re.IGNORECASE,
 )
 
@@ -145,6 +230,13 @@ _OFFLINE_SESSIONS: dict[str, float] = {}
 _RECENT_CONTEXT: dict[str, list[dict[str, str]]] = {}
 _LAST_SESSION_ID: str = ""
 _HELPER_CACHE: dict[str, tuple[str, float]] = {}
+_ACTIVE_DELEGATIONS: list[float] = []
+_OUTPUT_REDACTION: dict[str, dict[str, str]] = {}
+_STOP_HOOK_ACTIVE_SESSIONS: set[str] = set()
+_LAST_HOOK_BUDGET_MS: dict[str, int] = {}
+_LAST_USER_PROMPT: dict[str, str] = {}
+_LAST_MODELS: list[str] = []
+_LAST_MODELS_REFRESHED_AT: float | None = None
 
 
 class HookError(Exception):
@@ -161,12 +253,19 @@ class DestinationError(HookError):
 
 def _reset_state_for_tests() -> None:
     """Clear in-memory caches and queues (test helper)."""
-    global _LAST_SESSION_ID
+    global _LAST_SESSION_ID, _LAST_MODELS_REFRESHED_AT
     with _STATE_LOCK:
         _PENDING_NOTICES.clear()
         _OFFLINE_SESSIONS.clear()
         _RECENT_CONTEXT.clear()
         _HELPER_CACHE.clear()
+        _ACTIVE_DELEGATIONS.clear()
+        _OUTPUT_REDACTION.clear()
+        _STOP_HOOK_ACTIVE_SESSIONS.clear()
+        _LAST_HOOK_BUDGET_MS.clear()
+        _LAST_USER_PROMPT.clear()
+        _LAST_MODELS.clear()
+        _LAST_MODELS_REFRESHED_AT = None
         _LAST_SESSION_ID = ""
 
 
@@ -494,15 +593,259 @@ def read_discovery(env: Mapping[str, str] | None = None) -> dict[str, Any]:
         "endpoints": endpoints,
         "ca_cert": top_ca,
         "client_key": top_key,
+        "live_prompt_ping": doc.get("live_prompt_ping") is True,
         "path": str(path),
     }
 
 
-def resolve_endpoints(env: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
-    """Resolve ordered proxy endpoints: explicit env > client.json > default localhost."""
+def read_plugin_settings(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Read optional `~/.config/modelwarden/settings.json` (or `MODELWARDEN_SETTINGS_FILE`)."""
     environ = env if env is not None else os.environ
+    candidates: list[Path] = []
+    explicit = (environ.get("MODELWARDEN_SETTINGS_FILE") or "").strip()
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    else:
+        mode_dir = session_mode_dir(environ)
+        if mode_dir is not None:
+            candidates.append(mode_dir / "settings.json")
+
+    for path in candidates:
+        if not path.exists():
+            continue
+        try:
+            text = _read_owned_file(path, MAX_STATE_BYTES, private=False)
+            doc = json.loads(text)
+        except (HookError, ValueError, OSError):
+            return {}
+        if not isinstance(doc, dict):
+            return {}
+        has_inline = bool(
+            (doc.get("apiKey") or doc.get("api_key"))
+            or (isinstance(doc.get("client_key"), Mapping) and doc["client_key"].get("kind") == "inline")
+            or any(
+                isinstance(ep, Mapping)
+                and bool(
+                    (ep.get("apiKey") or ep.get("api_key"))
+                    or (isinstance(ep.get("client_key"), Mapping) and ep["client_key"].get("kind") == "inline")
+                )
+                for ep in (doc.get("endpoints") if isinstance(doc.get("endpoints"), list) else [])
+            )
+        )
+        if has_inline:
+            try:
+                _read_owned_file(path, MAX_STATE_BYTES, private=True)
+            except HookError:
+                return {}
+        return doc
+    return {}
+
+
+def _fnv1a32(text: str) -> int:
+    h = 0x811C9DC5
+    for b in text.encode("utf-8"):
+        h ^= b
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def _endpoint_health_file(env: Mapping[str, str] | None = None) -> Path | None:
+    mode_dir = session_mode_dir(env)
+    return (mode_dir / ENDPOINT_HEALTH_FILE) if mode_dir is not None else None
+
+
+def read_endpoint_health(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    empty: dict[str, Any] = {"version": 1, "unhealthy": {}}
+    path = _endpoint_health_file(env)
+    if path is None or not path.exists():
+        return empty
+    try:
+        doc = json.loads(_read_owned_file(path, ENDPOINT_HEALTH_MAX_BYTES, private=True))
+    except (HookError, ValueError, OSError):
+        return empty
+    if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("unhealthy"), dict):
+        return empty
+    clean: dict[str, dict[str, int]] = {}
+    for k, v in doc["unhealthy"].items():
+        if (
+            isinstance(k, str)
+            and k
+            and isinstance(v, Mapping)
+            and isinstance(v.get("unhealthy_until_ms"), int)
+            and not isinstance(v.get("unhealthy_until_ms"), bool)
+            and v["unhealthy_until_ms"] > 0
+        ):
+            clean[k] = {"unhealthy_until_ms": v["unhealthy_until_ms"]}
+    return {"version": 1, "unhealthy": clean}
+
+
+def write_endpoint_health(
+    state: Mapping[str, Any],
+    env: Mapping[str, str] | None = None,
+    *,
+    now_ms: int | None = None,
+) -> bool:
+    path = _endpoint_health_file(env)
+    if path is None:
+        return False
+    try:
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        raw_unhealthy = state.get("unhealthy") if isinstance(state.get("unhealthy"), Mapping) else {}
+        pruned: dict[str, dict[str, int]] = {}
+        for k, v in raw_unhealthy.items():
+            if (
+                isinstance(k, str)
+                and k
+                and isinstance(v, Mapping)
+                and isinstance(v.get("unhealthy_until_ms"), int)
+                and v["unhealthy_until_ms"] > 0
+                and (now_ms is None or v["unhealthy_until_ms"] > now_ms)
+            ):
+                pruned[k] = {"unhealthy_until_ms": int(v["unhealthy_until_ms"])}
+        data = json.dumps({"version": 1, "unhealthy": pruned}, separators=(",", ":")).encode("utf-8")
+        if len(data) > ENDPOINT_HEALTH_MAX_BYTES:
+            return False
+        fd, tmp_name = tempfile.mkstemp(prefix=".endpoint-health-", suffix=".tmp", dir=str(path.parent))
+        try:
+            if sys.platform != "win32":
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return True
+    except OSError:
+        return False
+
+
+def mark_endpoint_unhealthy(
+    base_url: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    cooldown_ms: int | None = None,
+    now_ms: int | None = None,
+) -> bool:
+    environ = env if env is not None else os.environ
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    cd = cooldown_ms if cooldown_ms is not None else _resolve_failover_cooldown_ms(environ)
+    health = read_endpoint_health(environ)
+    health["unhealthy"][normalize_base_url(base_url)] = {"unhealthy_until_ms": now_val + max(1, int(cd))}
+    return write_endpoint_health(health, environ, now_ms=now_val)
+
+
+def clear_endpoint_unhealthy(
+    base_url: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    now_ms: int | None = None,
+) -> bool:
+    environ = env if env is not None else os.environ
+    key = normalize_base_url(base_url)
+    health = read_endpoint_health(environ)
+    if key not in health["unhealthy"]:
+        return False
+    del health["unhealthy"][key]
+    return write_endpoint_health(health, environ, now_ms=int(time.time() * 1000) if now_ms is None else int(now_ms))
+
+
+def order_endpoints(
+    endpoints: list[dict[str, Any]],
+    *,
+    session_id: str = "",
+    health_state: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> list[dict[str, Any]]:
+    if not endpoints:
+        return []
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    unhealthy = health_state.get("unhealthy") if isinstance(health_state, Mapping) and isinstance(health_state.get("unhealthy"), Mapping) else {}
+    ready: list[dict[str, Any]] = []
+    cooling: list[dict[str, Any]] = []
+    for ep in endpoints:
+        key = normalize_base_url(ep["base_url"])
+        rec = unhealthy.get(key)
+        until = rec.get("unhealthy_until_ms") if isinstance(rec, Mapping) else None
+        if isinstance(until, int) and now_val < until:
+            cooling.append(ep)
+        else:
+            ready.append(ep)
+
+    def _order_group(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        by_prio: dict[int, list[dict[str, Any]]] = {}
+        for item in items:
+            by_prio.setdefault(int(item.get("priority") or 1), []).append(item)
+        out: list[dict[str, Any]] = []
+        for prio in sorted(by_prio):
+            group = by_prio[prio]
+            if len(group) <= 1:
+                out.extend(group)
+            else:
+                start = _fnv1a32(session_id or "") % len(group)
+                out.extend(group[start:] + group[:start])
+        return out
+
+    return _order_group(ready) + _order_group(cooling)
+
+
+def _resolve_connect_timeout_seconds(env: Mapping[str, str], settings: Mapping[str, Any] | None = None) -> float:
+    raw = (env.get("MODELWARDEN_CONNECT_TIMEOUT_MS") or "").strip()
+    if not raw and isinstance(settings, Mapping):
+        val = settings.get("connectTimeoutMs") or settings.get("connect_timeout_ms")
+        raw = str(val) if val is not None else ""
+    try:
+        ms = int(float(raw)) if raw else DEFAULT_CONNECT_TIMEOUT_MS
+        if ms > 0:
+            return min(max(1, ms), 60_000) / 1000.0
+    except ValueError:
+        pass
+    return DEFAULT_CONNECT_TIMEOUT_MS / 1000.0
+
+
+def _resolve_failover_cooldown_ms(env: Mapping[str, str], settings: Mapping[str, Any] | None = None) -> int:
+    raw = (env.get("MODELWARDEN_FAILOVER_COOLDOWN_MS") or "").strip()
+    if not raw and isinstance(settings, Mapping):
+        val = settings.get("failoverCooldownMs") or settings.get("failover_cooldown_ms")
+        raw = str(val) if val is not None else ""
+    try:
+        ms = int(float(raw)) if raw else DEFAULT_FAILOVER_COOLDOWN_MS
+        if ms > 0:
+            return min(max(1, ms), 3_600_000)
+    except ValueError:
+        pass
+    return DEFAULT_FAILOVER_COOLDOWN_MS
+
+
+def _resolve_env_ca_cert(env: Mapping[str, str], settings: Mapping[str, Any] | None = None) -> str | None:
+    for var in ("MODELWARDEN_CA_CERT", "MODELWARDEN_CA_CERT_PATH"):
+        val = (env.get(var) or "").strip()
+        if val:
+            return val
+    if isinstance(settings, Mapping):
+        for key in ("caCert", "ca_cert", "ca_cert_path", "caCertPath"):
+            val = settings.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def resolve_endpoints(
+    env: Mapping[str, str] | None = None,
+    *,
+    session_id: str = "",
+) -> list[dict[str, Any]]:
+    """Resolve ordered proxy endpoints: explicit env > settings.json > client.json > default localhost."""
+    environ = env if env is not None else os.environ
+    settings = read_plugin_settings(environ)
     discovery = read_discovery(environ)
     disc_by_url = {ep["base_url"]: ep for ep in discovery.get("endpoints", [])}
+    env_ca = _resolve_env_ca_cert(environ, settings)
+    lb_mode = (environ.get("MODELWARDEN_LOAD_BALANCE") or str(settings.get("load_balance") or settings.get("loadBalance") or "")).strip().lower()
+    sticky_lb = lb_mode in ("1", "true", "yes", "on", "sticky", "round_robin")
 
     raw_urls = (environ.get("MODELWARDEN_URLS") or "").strip()
     if raw_urls:
@@ -520,16 +863,16 @@ def resolve_endpoints(env: Mapping[str, str] | None = None) -> list[dict[str, An
             out.append(
                 {
                     "base_url": norm,
-                    "priority": idx + 1,
-                    "ca_cert": matched["ca_cert"] if matched else None,
+                    "priority": 1 if sticky_lb else (idx + 1),
+                    "ca_cert": env_ca or (matched["ca_cert"] if matched else None),
                     "key_spec": matched["key_spec"] if matched else None,
                     "source": "MODELWARDEN_URLS",
                 }
             )
         if out:
-            return out
+            return order_endpoints(out, session_id=session_id, health_state=read_endpoint_health(environ))
 
-    explicit_base = (environ.get("MODELWARDEN_BASE_URL") or "").strip()
+    explicit_base = (environ.get("MODELWARDEN_BASE_URL") or environ.get("MODELWARDEN_URL") or "").strip()
     if explicit_base:
         norm = validate_destination(explicit_base)
         matched = disc_by_url.get(norm)
@@ -537,21 +880,72 @@ def resolve_endpoints(env: Mapping[str, str] | None = None) -> list[dict[str, An
             {
                 "base_url": norm,
                 "priority": 1,
-                "ca_cert": matched["ca_cert"] if matched else None,
+                "ca_cert": env_ca or (matched["ca_cert"] if matched else None),
                 # Only reuse client.json's key when pointing at the same discovered origin.
                 "key_spec": matched["key_spec"] if matched else None,
                 "source": "MODELWARDEN_BASE_URL",
             }
         ]
 
+    raw_settings_eps = settings.get("endpoints") if isinstance(settings.get("endpoints"), list) else []
+    if raw_settings_eps:
+        s_out: list[dict[str, Any]] = []
+        s_seen: set[str] = set()
+        top_key = _extract_key_spec(settings)
+        for idx, item in enumerate(raw_settings_eps):
+            if not isinstance(item, Mapping):
+                continue
+            raw_u = item.get("base_url") or item.get("baseUrl")
+            if not isinstance(raw_u, str) or not raw_u.strip():
+                continue
+            try:
+                norm = validate_destination(raw_u)
+            except DestinationError:
+                continue
+            if norm in s_seen:
+                continue
+            s_seen.add(norm)
+            ep_ca = item.get("ca_cert") or item.get("caCert") or item.get("ca_cert_path") or item.get("caCertPath")
+            s_out.append(
+                {
+                    "base_url": norm,
+                    "priority": _normalize_priority(item.get("priority"), 1 if sticky_lb else idx + 1),
+                    "ca_cert": (ep_ca.strip() if isinstance(ep_ca, str) and ep_ca.strip() else None) or env_ca,
+                    "key_spec": _extract_key_spec(item) or top_key,
+                    "source": "settings.json",
+                }
+            )
+        if s_out:
+            return order_endpoints(s_out, session_id=session_id, health_state=read_endpoint_health(environ))
+
+    settings_base = settings.get("base_url") or settings.get("baseUrl")
+    if isinstance(settings_base, str) and settings_base.strip():
+        try:
+            norm = validate_destination(settings_base)
+            return [
+                {
+                    "base_url": norm,
+                    "priority": 1,
+                    "ca_cert": env_ca,
+                    "key_spec": _extract_key_spec(settings),
+                    "source": "settings.json",
+                }
+            ]
+        except DestinationError:
+            pass
+
     if discovery.get("endpoints"):
-        return list(discovery["endpoints"])
+        eps = [
+            {**ep, "ca_cert": ep.get("ca_cert") or env_ca}
+            for ep in discovery["endpoints"]
+        ]
+        return order_endpoints(eps, session_id=session_id, health_state=read_endpoint_health(environ))
 
     return [
         {
             "base_url": DEFAULT_BASE_URL,
             "priority": 1,
-            "ca_cert": None,
+            "ca_cert": env_ca,
             "key_spec": None,
             "source": "default",
         }
@@ -609,6 +1003,17 @@ def resolve_client_key(
         val = (environ.get(var) or "").strip()
         if val:
             return val, var
+
+    key_file_env = (environ.get("MODELWARDEN_CLIENT_API_KEY_FILE") or "").strip()
+    if key_file_env:
+        try:
+            text = _read_owned_file(Path(key_file_env).expanduser(), MAX_KEY_BYTES, private=True)
+        except HookError as exc:
+            raise KeyResolutionError(f"MODELWARDEN_CLIENT_API_KEY_FILE refused: {exc}") from exc
+        first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+        if not first:
+            raise KeyResolutionError("MODELWARDEN_CLIENT_API_KEY_FILE is empty")
+        return first, "MODELWARDEN_CLIENT_API_KEY_FILE"
 
     helper = (environ.get("MODELWARDEN_CLIENT_KEY_HELPER") or "").strip()
     if helper:
@@ -696,12 +1101,450 @@ def _save_persisted_state(state: Mapping[str, Any], env: Mapping[str, str] | Non
         pass
 
 
+def _canonical_discovery_dir(env: Mapping[str, str] | None = None) -> Path | None:
+    environ = env if env is not None else os.environ
+    home_raw = (environ.get("HOME") or environ.get("USERPROFILE") or "").strip()
+    if sys.platform == "win32":
+        appdata = (environ.get("APPDATA") or "").strip()
+        return Path(appdata) / "modelwarden" if appdata else None
+    if sys.platform == "darwin":
+        return Path(home_raw) / "Library" / "Application Support" / "modelwarden" if home_raw else None
+    xdg = (environ.get("XDG_CONFIG_HOME") or "").strip()
+    if xdg and os.path.isabs(xdg):
+        return Path(xdg) / "modelwarden"
+    if home_raw:
+        return Path(home_raw) / ".config" / "modelwarden"
+    return Path.home() / ".config" / "modelwarden"
+
+
+def session_mode_dir(env: Mapping[str, str] | None = None) -> Path | None:
+    """Locate the directory holding ModelWarden's session-mode ledger & local owner overrides."""
+    environ = env if env is not None else os.environ
+    for var in ("MODELWARDEN_CLIENT_FILE", "MODELWARDEN_DISCOVERY_FILE"):
+        explicit = (environ.get(var) or "").strip()
+        if explicit:
+            explicit_path = Path(explicit).expanduser()
+            if not explicit_path.is_absolute() or ".." in explicit_path.parts:
+                return None
+            return explicit_path.parent
+    return _canonical_discovery_dir(environ)
+
+
+# Pure-Python stdlib Ed25519 verification (RFC 8032 section 5.1.7, verify-only),
+# matching codex_plugin so Hermes verifies proxy-signed session-modes.json grants
+# without requiring any third-party packages.
+_ED_P = 2**255 - 19
+_ED_D = -121665 * pow(121666, _ED_P - 2, _ED_P) % _ED_P
+_ED_Q = 2**252 + 27742317777372353535851937790883648493
+_ED_SQRT_M1 = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_point_add(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    first = (a[1] - a[0]) * (b[1] - b[0]) % _ED_P
+    second = (a[1] + a[0]) * (b[1] + b[0]) % _ED_P
+    third = 2 * a[3] * b[3] * _ED_D % _ED_P
+    fourth = 2 * a[2] * b[2] % _ED_P
+    e, f, g, h = second - first, fourth - third, fourth + third, second + first
+    return (e * f % _ED_P, g * h % _ED_P, f * g % _ED_P, e * h % _ED_P)
+
+
+def _ed_point_mul(scalar: int, point: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    result = (0, 1, 1, 0)
+    while scalar > 0:
+        if scalar & 1:
+            result = _ed_point_add(result, point)
+        point = _ed_point_add(point, point)
+        scalar >>= 1
+    return result
+
+
+def _ed_point_equal(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    return (a[0] * b[2] - b[0] * a[2]) % _ED_P == 0 and (a[1] * b[2] - b[1] * a[2]) % _ED_P == 0
+
+
+def _ed_recover_x(y: int, sign: int) -> int | None:
+    if y >= _ED_P:
+        return None
+    x2 = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P) % _ED_P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - x2) % _ED_P != 0:
+        x = x * _ED_SQRT_M1 % _ED_P
+    if (x * x - x2) % _ED_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    return x
+
+
+def _ed_decompress(data: bytes) -> tuple[int, int, int, int] | None:
+    if len(data) != 32:
+        return None
+    y = int.from_bytes(data, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, x * y % _ED_P)
+
+
+_ED_BASE_Y = 4 * pow(5, _ED_P - 2, _ED_P) % _ED_P
+_ED_BASE_X = _ed_recover_x(_ED_BASE_Y, 0)
+_ED_BASE = (_ED_BASE_X, _ED_BASE_Y, 1, _ED_BASE_X * _ED_BASE_Y % _ED_P) if _ED_BASE_X is not None else (0, 1, 1, 0)
+
+
+def _ed25519_verify_reference(public: bytes, message: bytes, signature: bytes) -> bool:
+    if len(public) != 32 or len(signature) != 64:
+        return False
+    point_a = _ed_decompress(public)
+    point_r = _ed_decompress(signature[:32])
+    if point_a is None or point_r is None:
+        return False
+    s = int.from_bytes(signature[32:], "little")
+    if s >= _ED_Q:
+        return False
+    h = int.from_bytes(hashlib.sha512(signature[:32] + public + message).digest(), "little") % _ED_Q
+    return _ed_point_equal(_ed_point_mul(s, _ED_BASE), _ed_point_add(point_r, _ed_point_mul(h, point_a)))
+
+
+def ed25519_verify(public: bytes, message: bytes, signature: bytes) -> bool:
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        return _ed25519_verify_reference(public, message, signature)
+    try:
+        Ed25519PublicKey.from_public_bytes(public).verify(signature, message)
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
+def read_signed_proxy_offline_grant(
+    session_id: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Verify an unexpired Ed25519-signed Offline grant from the proxy's `session-modes.json`."""
+    try:
+        sid = _valid_session_id(session_id)
+        if not sid:
+            return None
+        directory = session_mode_dir(env)
+        if directory is None:
+            return None
+        policy = json.loads(_read_owned_file(directory / "session-mode-policy.json", MAX_LEDGER_BYTES, private=True))
+        ledger = json.loads(_read_owned_file(directory / "session-modes.json", MAX_LEDGER_BYTES, private=True))
+        entries = ledger.get("entries") if isinstance(ledger, dict) else None
+        entry = next(
+            (
+                candidate
+                for candidate in (entries if isinstance(entries, list) else [])
+                if isinstance(candidate, dict)
+                and candidate.get("harness") == HOOK_CLIENT
+                and candidate.get("session_id") == sid
+                and candidate.get("mode") == "offline"
+            ),
+            None,
+        )
+        if entry is None:
+            return None
+        now_ts = time.time() if now is None else float(now)
+        expires_at = entry.get("expires_at")
+        if not isinstance(expires_at, int) or isinstance(expires_at, bool) or expires_at <= now_ts:
+            return None
+        public_key = policy.get("public_key") if isinstance(policy, dict) else None
+        signature = entry.get("signature")
+        grant_id = entry.get("grant_id")
+        if not (isinstance(public_key, str) and re.fullmatch(r"[0-9a-f]{64}", public_key)):
+            return None
+        if not (isinstance(signature, str) and re.fullmatch(r"[0-9a-f]{128}", signature)) or not isinstance(grant_id, str):
+            return None
+        message = f"{SESSION_MODE_MESSAGE_PREFIX}\n{HOOK_CLIENT}\n{sid}\noffline\n{expires_at}\n{grant_id}".encode("utf-8")
+        if not ed25519_verify(bytes.fromhex(public_key), message, bytes.fromhex(signature)):
+            return None
+        return {
+            "expires_at": float(expires_at),
+            "grant_id": grant_id,
+            "authority": "signed proxy grant",
+        }
+    except Exception:
+        return None
+
+
+def _owner_mode_file(session_key: str, env: Mapping[str, str] | None = None) -> Path | None:
+    directory = session_mode_dir(env)
+    if directory is None:
+        return None
+    digest = hashlib.sha256(f"{HOOK_CLIENT}\0{session_key}".encode("utf-8")).hexdigest()
+    target = directory
+    for part in OWNER_MODE_DIR_PARTS:
+        target = target / part
+    return target / f"{digest}.json"
+
+
+def _ensure_private_owner_dirs(base_dir: Path) -> Path | None:
+    """Create/validate `base_dir/session-mode-local/owner-v2/hermes` as owner-only 0700 dirs."""
+    try:
+        if not base_dir.exists():
+            base_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        base_stat = os.lstat(base_dir)
+        if stat.S_ISLNK(base_stat.st_mode) or not stat.S_ISDIR(base_stat.st_mode):
+            return None
+        if sys.platform != "win32" and hasattr(os, "getuid"):
+            if base_stat.st_uid != os.getuid() or (base_stat.st_mode & 0o022):
+                return None
+
+        cur = base_dir
+        for part in OWNER_MODE_DIR_PARTS:
+            cur = cur / part
+            if not cur.exists():
+                os.mkdir(cur, 0o700)
+                if sys.platform != "win32":
+                    os.chmod(cur, 0o700)
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                return None
+            if sys.platform != "win32" and hasattr(os, "getuid"):
+                if st.st_uid != os.getuid() or (st.st_mode & 0o077):
+                    return None
+        return cur
+    except OSError:
+        return None
+
+
+def _read_owner_mode_record(session_key: str, env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    path = _owner_mode_file(session_key, env)
+    if path is None or not path.exists():
+        return None
+    try:
+        doc = json.loads(_read_owned_file(path, MAX_STATE_BYTES, private=True))
+    except (HookError, ValueError, OSError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    if doc.get("version") != OWNER_MODE_VERSION or doc.get("client") != HOOK_CLIENT:
+        return None
+    mode = doc.get("mode")
+    if mode not in ("offline", "on"):
+        return None
+    created = doc.get("created_at")
+    expires = doc.get("expires_at")
+    if not isinstance(created, (int, float)) or isinstance(created, bool):
+        return None
+    if not isinstance(expires, (int, float)) or isinstance(expires, bool):
+        return None
+    return doc
+
+
+def _write_owner_mode_record(
+    session_key: str,
+    mode: str,
+    *,
+    session_id: str,
+    created_at: int,
+    expires_at: int,
+    reported_to_proxy: bool,
+    kind: str,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    base_dir = session_mode_dir(env)
+    if base_dir is None:
+        return None
+    owner_dir = _ensure_private_owner_dirs(base_dir)
+    if owner_dir is None:
+        return None
+    path = _owner_mode_file(session_key, env)
+    if path is None:
+        return None
+    payload = {
+        "version": OWNER_MODE_VERSION,
+        "client": HOOK_CLIENT,
+        "session_id": session_id,
+        "mode": mode,
+        "created_at": int(created_at),
+        "expires_at": int(expires_at),
+        "reported_to_proxy": bool(reported_to_proxy),
+        "kind": kind,
+    }
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".owner-v2-", suffix=".tmp", dir=str(owner_dir))
+        try:
+            if sys.platform != "win32":
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return path
+    except OSError:
+        return None
+
+
+def _report_local_override_best_effort(
+    record: Mapping[str, Any] | None,
+    *,
+    ended_at: int,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Best-effort audit report of an unsigned local Offline override once the proxy is reachable."""
+    if not isinstance(record, Mapping):
+        return False
+    if record.get("mode") != "offline" or record.get("reported_to_proxy") is True:
+        return False
+    sid = str(record.get("session_id") or "hermes-default")
+    body = {
+        "client": HOOK_CLIENT,
+        "session_id": sid,
+        "origin": "unsigned_local",
+        "created_at": int(record.get("created_at") or ended_at),
+        "expires_at": int(record.get("expires_at") or ended_at),
+        "ended_at": int(ended_at),
+        "kind": "refused",
+    }
+    try:
+        status, _resp, _active = request_with_failover(
+            "POST",
+            "/v1/hooks/session-mode/local-report",
+            payload=body,
+            extra_headers={"x-modelwarden-client": HOOK_CLIENT, "x-modelwarden-session": sid},
+            timeout_seconds=LOCAL_REPORT_TIMEOUT_SECONDS,
+            with_auth=True,
+            env=env,
+        )
+        return status == 200
+    except Exception:
+        return False
+
+
+def _format_utc_until(expires_at: float, now: float | None = None) -> str:
+    now_ts = time.time() if now is None else float(now)
+    dt = datetime.fromtimestamp(int(expires_at), tz=timezone.utc)
+    if expires_at - now_ts > 86_400:
+        return dt.strftime("%Y-%m-%d %H:%M UTC")
+    return dt.strftime("%H:%M UTC")
+
+
+def _format_duration_human(secs: int) -> str:
+    if secs >= MODE_MAX_SECS:
+        return "forever"
+    if secs % 86_400 == 0:
+        days = secs // 86_400
+        return f"{days}d"
+    if secs % 3600 == 0:
+        hours = secs // 3600
+        return f"{hours}h"
+    if secs % 60 == 0:
+        mins = secs // 60
+        return f"{mins}m"
+    return f"{secs}s"
+
+
+def effective_offline_grant(
+    session_id: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Resolve whether an active Offline/disable grant applies to `session_id`.
+
+    Checks in precedence order:
+    1. Durable local owner-v2 session record (`session-mode-local/owner-v2/hermes/<hash>.json`).
+    2. Durable local owner-v2 global record (e.g. set via `hermes mw disable 2h` before session start).
+    3. Proxy-signed Ed25519 grant in `session-modes.json`.
+    4. In-process / legacy persisted offline session map.
+    """
+    sid = _valid_session_id(session_id)
+    if not sid:
+        return None
+    now_ts = time.time() if now is None else float(now)
+
+    sess_rec = _read_owner_mode_record(sid, env)
+    glob_rec = _read_owner_mode_record(GLOBAL_SESSION_KEY, env)
+
+    # Report expired unreported local overrides once (best-effort) when encountered.
+    for key, rec in ((sid, sess_rec), (GLOBAL_SESSION_KEY, glob_rec)):
+        if rec is not None and rec.get("mode") == "offline" and float(rec["expires_at"]) <= now_ts:
+            if not rec.get("reported_to_proxy"):
+                if _report_local_override_best_effort(rec, ended_at=int(now_ts), env=env):
+                    _write_owner_mode_record(
+                        key,
+                        "offline",
+                        session_id=str(rec.get("session_id") or sid),
+                        created_at=int(rec["created_at"]),
+                        expires_at=int(rec["expires_at"]),
+                        reported_to_proxy=True,
+                        kind=str(rec.get("kind") or "local_fallback"),
+                        env=env,
+                    )
+
+    # 1. Explicit local `on` overrides older grants; explicit local `offline` wins while unexpired.
+    if sess_rec is not None:
+        if sess_rec["mode"] == "offline" and float(sess_rec["expires_at"]) > now_ts:
+            return {
+                "expires_at": float(sess_rec["expires_at"]),
+                "authority": "local session override" if sess_rec.get("kind") == "local_fallback" else "proxy-recorded session override",
+                "kind": sess_rec.get("kind", "local_fallback"),
+            }
+        if sess_rec["mode"] == "on":
+            # Only a strictly newer global disable command (e.g. `hermes mw disable 2h` run later)
+            # can supersede an earlier per-session `on`.
+            if (
+                glob_rec is not None
+                and glob_rec["mode"] == "offline"
+                and float(glob_rec["expires_at"]) > now_ts
+                and float(glob_rec["created_at"]) > float(sess_rec["created_at"])
+            ):
+                return {
+                    "expires_at": float(glob_rec["expires_at"]),
+                    "authority": "local Hermes override",
+                    "kind": glob_rec.get("kind", "local_fallback"),
+                }
+            return None
+
+    # 2. Global local Hermes override (e.g. `hermes mw disable 2h` run from terminal or before turn 1).
+    if glob_rec is not None and glob_rec["mode"] == "offline" and float(glob_rec["expires_at"]) > now_ts:
+        return {
+            "expires_at": float(glob_rec["expires_at"]),
+            "authority": "local Hermes override",
+            "kind": glob_rec.get("kind", "local_fallback"),
+        }
+
+    # 3. Signed proxy ledger (`session-modes.json` set via `/admin/sessions` or another process).
+    signed = read_signed_proxy_offline_grant(sid, env, now=now_ts)
+    if signed is not None:
+        return signed
+
+    # 4. In-process / legacy persisted map (used by `set_session_offline`).
+    with _STATE_LOCK:
+        exp = _OFFLINE_SESSIONS.get(sid)
+        if exp is not None:
+            if exp > now_ts:
+                return {"expires_at": float(exp), "authority": "session offline grant"}
+            _OFFLINE_SESSIONS.pop(sid, None)
+        state = _load_persisted_state(env)
+        persisted_exp = state["offline"].get(sid)
+        if isinstance(persisted_exp, (int, float)) and persisted_exp > now_ts:
+            _OFFLINE_SESSIONS[sid] = float(persisted_exp)
+            return {"expires_at": float(persisted_exp), "authority": "session offline grant"}
+    return None
+
+
 def set_session_offline(
     session_id: str,
     expires_at: float | None,
     env: Mapping[str, str] | None = None,
 ) -> None:
-    """Record or clear a proxy-confirmed Offline grant for a Hermes session."""
+    """Record or clear an Offline grant for a Hermes session."""
     sid = _valid_session_id(session_id)
     if not sid:
         return
@@ -726,23 +1569,8 @@ def set_session_offline(
 
 
 def is_session_offline(session_id: str, env: Mapping[str, str] | None = None) -> bool:
-    """Return True if a proxy-confirmed, unexpired Offline grant is active for `session_id`."""
-    sid = _valid_session_id(session_id)
-    if not sid:
-        return False
-    now = time.time()
-    with _STATE_LOCK:
-        exp = _OFFLINE_SESSIONS.get(sid)
-        if exp is not None:
-            if exp > now:
-                return True
-            _OFFLINE_SESSIONS.pop(sid, None)
-        state = _load_persisted_state(env)
-        persisted_exp = state["offline"].get(sid)
-        if isinstance(persisted_exp, (int, float)) and persisted_exp > now:
-            _OFFLINE_SESSIONS[sid] = float(persisted_exp)
-            return True
-    return False
+    """Return True if an unexpired Offline/disable grant is active for `session_id`."""
+    return effective_offline_grant(session_id, env) is not None
 
 
 def queue_notice(session_id: str, notice: str, env: Mapping[str, str] | None = None) -> None:
@@ -861,6 +1689,39 @@ def canonicalize_tool_call(tool_name: str, args: Any) -> tuple[str, dict[str, An
     return raw_name, dict(raw_args), True
 
 
+def _correlation_headers(env: Mapping[str, str]) -> dict[str, str]:
+    mapping = (
+        ("MODELWARDEN_RUN_ID", "X-ModelWarden-Run-Id"),
+        ("MODELWARDEN_AGENT_LABEL", "X-ModelWarden-Agent-Label"),
+        ("MODELWARDEN_PARENT_SESSION", "X-ModelWarden-Parent-Session"),
+        ("MODELWARDEN_TERMINAL_ID", "X-ModelWarden-Terminal-Id"),
+        ("MODELWARDEN_TERMINAL_GENERATION", "X-ModelWarden-Terminal-Generation"),
+        ("MODELWARDEN_CLIENT_PID", "X-ModelWarden-Client-Pid"),
+    )
+    out: dict[str, str] = {}
+    for env_key, hdr_name in mapping:
+        val = _display_header(env.get(env_key))
+        if val:
+            out[hdr_name] = val
+    return out
+
+
+def _build_ssl_context(ca_cert: str | None) -> ssl.SSLContext:
+    if not ca_cert or not ca_cert.strip():
+        return ssl.create_default_context()
+    spec = ca_cert.strip()
+    if spec.startswith("-----") and "CERTIFICATE" in spec:
+        if len(spec.encode("utf-8")) > CA_CERT_MAX_BYTES:
+            raise HookError("CA certificate exceeds size limit")
+        ctx = ssl.create_default_context()
+        ctx.load_verify_locations(cadata=spec)
+        return ctx
+    pem = _read_owned_file(Path(spec).expanduser(), CA_CERT_MAX_BYTES, private=False)
+    ctx = ssl.create_default_context()
+    ctx.load_verify_locations(cadata=pem)
+    return ctx
+
+
 def _http_request_once(
     base_url: str,
     method: str,
@@ -869,7 +1730,9 @@ def _http_request_once(
     body_bytes: bytes | None,
     headers: Mapping[str, str],
     timeout_seconds: float,
+    connect_timeout_seconds: float | None = None,
     ca_cert: str | None = None,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
 ) -> tuple[int, bytes]:
     parts = urlsplit(base_url)
     scheme = parts.scheme.lower()
@@ -880,18 +1743,22 @@ def _http_request_once(
     prefix = parts.path.rstrip("/")
     full_path = f"{prefix}{path}" if prefix else path
 
+    conn_timeout = min(connect_timeout_seconds, timeout_seconds) if connect_timeout_seconds else timeout_seconds
     conn: http.client.HTTPConnection
     if scheme == "https":
-        ctx = ssl.create_default_context(cafile=ca_cert if ca_cert else None)
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout_seconds, context=ctx)
+        ctx = _build_ssl_context(ca_cert)
+        conn = http.client.HTTPSConnection(host, port, timeout=conn_timeout, context=ctx)
     else:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout_seconds)
+        conn = http.client.HTTPConnection(host, port, timeout=conn_timeout)
 
     try:
+        conn.connect()
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout_seconds)
         conn.request(method, full_path, body=body_bytes, headers=dict(headers))
         resp = conn.getresponse()
-        raw = resp.read(MAX_RESPONSE_BYTES + 1)
-        if len(raw) > MAX_RESPONSE_BYTES:
+        raw = resp.read(max_response_bytes + 1)
+        if len(raw) > max_response_bytes:
             raise HookError("ModelWarden response exceeded byte limit")
         return resp.status, raw
     finally:
@@ -909,16 +1776,22 @@ def request_with_failover(
     extra_headers: Mapping[str, str] | None = None,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     with_auth: bool = True,
+    session_id: str = "",
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
     env: Mapping[str, str] | None = None,
 ) -> tuple[int, dict[str, Any] | None, str]:
-    """Send an HTTP request across resolved ModelWarden endpoints with failover."""
+    """Send an HTTP request across resolved ModelWarden endpoints with failover & cooldown."""
     environ = env if env is not None else os.environ
-    endpoints = resolve_endpoints(environ)
+    settings = read_plugin_settings(environ)
+    connect_timeout = _resolve_connect_timeout_seconds(environ, settings)
+    cooldown_ms = _resolve_failover_cooldown_ms(environ, settings)
+    endpoints = resolve_endpoints(environ, session_id=session_id)
     body_bytes = (
         json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if payload is not None
         else None
     )
+    corr_headers = _correlation_headers(environ)
 
     last_error: Exception | None = None
     last_status: int | None = None
@@ -933,6 +1806,7 @@ def request_with_failover(
             "x-modelwarden-client": HOOK_CLIENT,
             "x-modelwarden-client-version": PLUGIN_VERSION,
         }
+        headers.update(corr_headers)
         if body_bytes is not None:
             headers["Content-Type"] = "application/json"
         if extra_headers:
@@ -954,7 +1828,9 @@ def request_with_failover(
                 body_bytes=body_bytes,
                 headers=headers,
                 timeout_seconds=timeout_seconds,
+                connect_timeout_seconds=connect_timeout,
                 ca_cert=ep.get("ca_cert"),
+                max_response_bytes=max_response_bytes,
             )
             # Single retry on 401 when using a dynamic key helper.
             if status == 401 and with_auth and key_source == "MODELWARDEN_CLIENT_KEY_HELPER":
@@ -968,9 +1844,13 @@ def request_with_failover(
                         body_bytes=body_bytes,
                         headers=headers,
                         timeout_seconds=timeout_seconds,
+                        connect_timeout_seconds=connect_timeout,
                         ca_cert=ep.get("ca_cert"),
+                        max_response_bytes=max_response_bytes,
                     )
         except (OSError, http.client.HTTPException, TimeoutError) as exc:
+            if len(endpoints) > 1:
+                mark_endpoint_unhealthy(base_url, environ, cooldown_ms=cooldown_ms)
             last_error = exc
             continue
 
@@ -984,9 +1864,13 @@ def request_with_failover(
                 parsed = None
 
         if status in FAILOVER_HTTP_STATUSES and len(endpoints) > 1:
+            mark_endpoint_unhealthy(base_url, environ, cooldown_ms=cooldown_ms)
             last_status = status
             last_body = parsed
             continue
+
+        if len(endpoints) > 1 and status == 200:
+            clear_endpoint_unhealthy(base_url, environ)
 
         return status, parsed, base_url
 
@@ -1064,33 +1948,159 @@ def _effective_session_id(
     return "hermes-default"
 
 
-def _resolve_timeout_seconds(env: Mapping[str, str]) -> float:
+def _resolve_fail_open(env: Mapping[str, str]) -> bool:
+    if (env.get("MODELWARDEN_FAIL_OPEN") or "").strip() != "":
+        return _env_truthy(env, "MODELWARDEN_FAIL_OPEN")
+    settings = read_plugin_settings(env)
+    return settings.get("fail_open") is True or settings.get("failOpen") is True
+
+
+def _resolve_hold_secs(env: Mapping[str, str]) -> int | None:
+    raw = (env.get("MODELWARDEN_HOLD_SECS") or "").strip()
+    if not raw:
+        settings = read_plugin_settings(env)
+        val = settings.get("hold_secs") or settings.get("holdSecs")
+        raw = str(val) if val is not None else ""
+    if not raw:
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return None
+    if parsed <= 0:
+        return None
+    return max(HOLD_SECS_MIN, min(HOLD_SECS_MAX, parsed))
+
+
+def _resolve_stop_timeout_seconds(env: Mapping[str, str]) -> float:
+    raw = (env.get("MODELWARDEN_STOP_TIMEOUT_MS") or "").strip()
+    try:
+        ms = int(float(raw)) if raw else STOP_TIMEOUT_DEFAULT_MS
+        if 100 <= ms <= 120_000:
+            return ms / 1000.0
+    except ValueError:
+        pass
+    return STOP_TIMEOUT_DEFAULT_MS / 1000.0
+
+
+def _resolve_timeout_seconds(env: Mapping[str, str], *, active_base: str = "") -> float:
     raw = (env.get("MODELWARDEN_TIMEOUT_SECONDS") or "").strip()
     if raw:
         try:
             val = float(raw)
-            if 0.2 <= val <= 3590.0:
+            if 0.2 <= val <= MAX_HOOK_TIMEOUT_SECONDS:
                 return val
         except ValueError:
             pass
-    return DEFAULT_TIMEOUT_SECONDS
+    base_wait = DEFAULT_FAIL_OPEN_TIMEOUT_SECONDS if _resolve_fail_open(env) else DEFAULT_TIMEOUT_SECONDS
+    with _STATE_LOCK:
+        budget_ms = _LAST_HOOK_BUDGET_MS.get(active_base) if active_base else None
+    if isinstance(budget_ms, int) and budget_ms > DEFAULT_HOOK_BUDGET_MS:
+        extra = (budget_ms - DEFAULT_HOOK_BUDGET_MS) / 1000.0
+        return min(MAX_HOOK_TIMEOUT_SECONDS, base_wait + extra)
+    return base_wait
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8", errors="ignore")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _context_opted_out(env: Mapping[str, str]) -> bool:
+    return _env_truthy(env, "MODELWARDEN_NO_CONTEXT") or _env_falsy(env, "MODELWARDEN_SEND_CONTEXT")
+
+
+def _should_send_live_prompt(env: Mapping[str, str]) -> bool:
+    if _context_opted_out(env):
+        return False
+    if _env_falsy(env, "MODELWARDEN_LIVE_PROMPT"):
+        return False
+    if _env_truthy(env, "MODELWARDEN_LIVE_PROMPT"):
+        return True
+    return read_discovery(env).get("live_prompt_ping") is True
+
+
+def _report_live_prompt_best_effort(
+    session_id: str,
+    prompt: str,
+    *,
+    cwd: str = "",
+    env: Mapping[str, str] | None = None,
+) -> None:
+    environ = env if env is not None else os.environ
+    if not prompt.strip() or not _should_send_live_prompt(environ):
+        return
+    if is_session_offline(session_id, environ):
+        return
+    body: dict[str, Any] = {
+        "client": HOOK_CLIENT,
+        "session_id": session_id,
+        "prompt": _truncate_utf8_bytes(prompt.strip(), LIVE_PROMPT_MAX_BYTES),
+    }
+    if cwd:
+        body["cwd"] = cwd
+    host = _machine_host(environ)
+    if host:
+        body["host"] = host
+    try:
+        request_with_failover(
+            "POST",
+            "/v1/hooks/live-prompt",
+            payload=body,
+            extra_headers={"x-modelwarden-client": HOOK_CLIENT, "x-modelwarden-session": session_id},
+            timeout_seconds=LIVE_PROMPT_TIMEOUT_SECONDS,
+            with_auth=True,
+            session_id=session_id,
+            env=environ,
+        )
+    except Exception:
+        pass
+
+
+def _remember_output_redaction(session_id: str, active_base: str, capability: Any) -> None:
+    with _STATE_LOCK:
+        if not isinstance(capability, Mapping):
+            _OUTPUT_REDACTION.pop(session_id, None)
+            return
+        mode = str(capability.get("mode") or "").strip().lower()
+        fail_policy = str(capability.get("fail_policy") or "fail_open").strip().lower()
+        if mode not in ("redact", "block"):
+            _OUTPUT_REDACTION.pop(session_id, None)
+            return
+        _OUTPUT_REDACTION[session_id] = {
+            "mode": mode,
+            "fail_policy": "fail_closed" if fail_policy == "fail_closed" else "fail_open",
+            "origin": normalize_base_url(active_base),
+        }
+
+
+def _lookup_output_redaction(session_id: str) -> dict[str, str] | None:
+    with _STATE_LOCK:
+        val = _OUTPUT_REDACTION.get(session_id)
+        return dict(val) if val is not None else None
 
 
 def parse_mode_duration(text: str) -> tuple[int | None, str | None]:
-    """Parse duration such as `30m`, `8h`, `7d`, `1y`, or `forever`; empty defaults to 2h."""
+    """Parse duration such as `30m`, `2h`, `4hours`, `1.5h`, `for 3 hours`, `7d`, or `forever`; empty defaults to 2h."""
     raw = (text or "").strip()
+    if raw:
+        raw = re.sub(r"^for\s+", "", raw, flags=re.IGNORECASE).strip()
     if not raw:
         return MODE_DEFAULT_SECS, None
     if re.fullmatch(r"(?:forever|indefinite|indefinitely|permanent|unlimited)", raw, re.IGNORECASE):
         return MODE_MAX_SECS, None
     match = re.fullmatch(
-        r"(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|y|yr|yrs|year|years)",
+        r"(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|y|yr|yrs|year|years)",
         raw,
         re.IGNORECASE,
     )
     if not match:
-        return None, f'"{raw[:40]}" is not a duration; use for example 30m, 8h, 7d or forever'
-    secs = int(match.group(1)) * MODE_UNIT_SECS[match.group(2)[0].lower()]
+        return None, f'"{raw[:40]}" is not a duration; use for example 30m, 2h, 4hours, 7d or forever'
+    amount = float(match.group(1))
+    unit_secs = MODE_UNIT_SECS[match.group(2)[0].lower()]
+    secs = int(round(amount * unit_secs))
     if secs > MODE_MAX_SECS:
         return None, "duration is too large; use up to 1000y or forever"
     if secs < MODE_MIN_SECS:
@@ -1116,19 +2126,48 @@ def parse_judge_directive(text: str) -> tuple[dict[str, str] | None, str | None]
     return {"action": "set", "instructions": trimmed}, None
 
 
+def _normalize_command_name(raw_cmd: str) -> str:
+    cmd = raw_cmd.lower().strip().lstrip("/").replace("_", "-")
+    if cmd.startswith("modelwarden-"):
+        cmd = cmd[len("modelwarden-") :]
+    elif cmd.startswith("mw-"):
+        cmd = cmd[len("mw-") :]
+    if cmd in ("disable",):
+        return "offline"
+    if cmd in ("disable-all", "offline-all"):
+        return "offline-all"
+    if cmd in ("enable",):
+        return "on"
+    if cmd in ("enable-all", "on-all"):
+        return "on-all"
+    if cmd == "judge":
+        return "append-extra-judge-instructions"
+    return cmd
+
+
 def parse_slash_directive(text: Any) -> tuple[str, str] | None:
-    """Detect a standalone `/modelwarden-*` directive line; returns `(command, args)` or None."""
+    """Detect a standalone user ModelWarden directive (slash or shorthand `mw disable 2h`).
+
+    Returns `(canonical_command, args)` or `None`.
+    Strictly requires a standalone directive (never matches prose or multi-line session modes).
+    """
     if not isinstance(text, str):
         return None
     stripped = text.strip()
-    if not stripped or not stripped.startswith("/"):
+    if not stripped:
         return None
     match = _SLASH_DIRECTIVE_RE.match(stripped)
     if not match:
         return None
-    cmd = match.group(1).lower().replace("_", "-")
-    args = (match.group(2) or "").strip()
+    raw_cmd = next((g for g in match.groups()[:-1] if g), "")
+    cmd = _normalize_command_name(raw_cmd)
+    args = (match.groups()[-1] or "").strip()
+    if cmd not in ("append-extra-judge-instructions", "goal") and ("\n" in stripped or "\r" in stripped):
+        return None
     return cmd, args
+
+
+parse_user_directive = parse_slash_directive
 
 
 def handle_slash_directive(
@@ -1137,24 +2176,121 @@ def handle_slash_directive(
     *,
     session_id: str = "",
     env: Mapping[str, str] | None = None,
+    origin: str = "user_prompt_submit",
+    apply_global: bool = False,
 ) -> tuple[bool, str]:
-    """Execute a ModelWarden slash directive against the proxy."""
+    """Execute a ModelWarden directive (`mw disable <xhours>`, `/modelwarden-*`, etc.)."""
     environ = env if env is not None else os.environ
     sid = _effective_session_id(session_id, env=environ)
-    cmd = command.lower().strip().lstrip("/").replace("_", "-")
-    if cmd.startswith("modelwarden-"):
-        cmd = cmd[len("modelwarden-") :]
+    clean_cmd = command.lower().strip().lstrip("/").replace("_", "-")
     clean_args = (args or "").strip()
+
+    if clean_cmd in ("mw", "modelwarden"):
+        if not clean_args:
+            return False, MW_USAGE
+        parts = clean_args.split(None, 1)
+        clean_cmd = parts[0].lower().replace("_", "-")
+        clean_args = parts[1].strip() if len(parts) > 1 else ""
+
+    cmd = _normalize_command_name(clean_cmd)
+    if cmd == "offline-all":
+        cmd = "offline"
+        apply_global = True
+    elif cmd == "on-all":
+        cmd = "on"
+        apply_global = True
+    elif cmd == "offline":
+        m_all = re.match(r"^(?:--all|all)(?:\s+(.*))?\Z", clean_args, re.IGNORECASE)
+        if m_all:
+            apply_global = True
+            clean_args = (m_all.group(1) or "").strip()
+    elif cmd == "on":
+        if re.fullmatch(r"--all|all", clean_args, re.IGNORECASE):
+            apply_global = True
+            clean_args = ""
+
+    effective_origin = origin if origin in ("user_prompt_submit", "hermes_command") else "user_prompt_submit"
 
     extra_headers = {
         "x-modelwarden-client": HOOK_CLIENT,
         "x-modelwarden-session": sid,
     }
 
+    if cmd == "refresh":
+        if clean_args:
+            return False, "ModelWarden: /mw refresh (/modelwarden-refresh) takes no arguments."
+        try:
+            status, body, active = request_with_failover(
+                "GET",
+                "/v1/models",
+                extra_headers=extra_headers,
+                timeout_seconds=MODELS_TIMEOUT_SECONDS,
+                with_auth=True,
+                session_id=sid,
+                max_response_bytes=MAX_MODELS_RESPONSE_BYTES,
+                env=environ,
+            )
+        except HookError as exc:
+            return False, f"ModelWarden refresh failed: {exc}."
+        if status != 200 or not isinstance(body, Mapping) or not isinstance(body.get("data"), list):
+            return False, f"ModelWarden refresh failed: proxy returned HTTP {status}."
+        ids = [
+            item["id"].strip()
+            for item in body["data"]
+            if isinstance(item, Mapping) and isinstance(item.get("id"), str) and item["id"].strip()
+        ]
+        with _STATE_LOCK:
+            _LAST_MODELS[:] = ids
+            global _LAST_MODELS_REFRESHED_AT
+            _LAST_MODELS_REFRESHED_AT = time.time()
+        preview = ", ".join(ids[:6]) + (f", … (+{len(ids) - 6} more)" if len(ids) > 6 else "")
+        return True, (
+            f"ModelWarden catalog refreshed from {display_base_url(active)}: "
+            f"{len(ids)} route(s){': ' + preview if preview else ''}."
+        )
+
+    if cmd == "goal":
+        trimmed_goal = clean_args.strip()
+        if not trimmed_goal:
+            return False, "ModelWarden: usage: /mw goal <goal text | clear>."
+        is_clear = bool(re.fullmatch(r"clear|off|reset|none", trimmed_goal, re.IGNORECASE))
+        body: dict[str, Any] = {
+            "client": HOOK_CLIENT,
+            "session_id": sid,
+            "action": "clear" if is_clear else "set",
+            "origin": effective_origin,
+        }
+        if not is_clear:
+            body["goal"] = trimmed_goal
+        try:
+            status, answer, _active = request_with_failover(
+                "POST",
+                "/v1/hooks/session-goal",
+                payload=body,
+                extra_headers=extra_headers,
+                timeout_seconds=SESSION_GOAL_TIMEOUT_SECONDS,
+                with_auth=True,
+                session_id=sid,
+                env=environ,
+            )
+        except HookError as exc:
+            return False, f"ModelWarden: {exc}, so the session goal was not updated."
+        if status == 200 and isinstance(answer, Mapping) and answer.get("ok") is True:
+            msg = answer.get("message")
+            return True, msg if isinstance(msg, str) and msg.strip() else (
+                "ModelWarden: session goal cleared." if is_clear else "ModelWarden: session goal pinned."
+            )
+        why = (
+            answer.get("error")
+            if isinstance(answer, Mapping) and isinstance(answer.get("error"), str) and answer["error"].strip()
+            else f"HTTP {status}"
+        )
+        return False, f"ModelWarden did not update session goal: {why}."
+
     if cmd == "status":
         if clean_args:
-            return False, "ModelWarden: /modelwarden-status takes no arguments."
-        endpoints = resolve_endpoints(environ)
+            return False, "ModelWarden: /mw status (/modelwarden-status) takes no arguments."
+        endpoints = resolve_endpoints(environ, session_id=sid)
         active = endpoints[0]["base_url"]
         reach = "does not answer"
         try:
@@ -1164,6 +2300,7 @@ def handle_slash_directive(
                 extra_headers=extra_headers,
                 timeout_seconds=HEALTH_TIMEOUT_SECONDS,
                 with_auth=False,
+                session_id=sid,
                 env=environ,
             )
             reach = "answers" if status == 200 else f"answers with HTTP {status}"
@@ -1173,8 +2310,21 @@ def handle_slash_directive(
             _, key_source = resolve_client_key(endpoints[0], environ)
         except KeyResolutionError as exc:
             key_source = f"error ({exc})"
-        offline_active = is_session_offline(sid, environ)
-        fail_policy = "allow (MODELWARDEN_FAIL_OPEN is set)" if _env_truthy(environ, "MODELWARDEN_FAIL_OPEN") else "block (fail-closed)"
+        grant = effective_offline_grant(sid, environ)
+        if grant is not None:
+            until_str = _format_utc_until(float(grant["expires_at"]))
+            offline_desc = f"active until {until_str} ({grant.get('authority', 'local')})"
+        else:
+            offline_desc = "off"
+        fail_policy = "allow (fail-open)" if _resolve_fail_open(environ) else "block (fail-closed)"
+        with _STATE_LOCK:
+            route_count = len(_LAST_MODELS)
+        redaction_policy = _lookup_output_redaction(sid)
+        redaction_desc = (
+            f"{redaction_policy['mode']} ({redaction_policy['fail_policy']})"
+            if redaction_policy
+            else "off / negotiated on first tool call"
+        )
         return True, "\n".join(
             [
                 "ModelWarden status",
@@ -1182,7 +2332,10 @@ def handle_slash_directive(
                 f"proxy: {reach} ({display_base_url(active)})",
                 f"client key: {key_source}",
                 f"if unreachable: {fail_policy}",
-                f"session offline mode: {'active' if offline_active else 'off'}",
+                f"session offline mode: {offline_desc}",
+                f"output redaction: {redaction_desc}",
+                f"cached routes: {route_count} (run '/mw refresh' to update)",
+                "commands: mw disable 2h | mw disable all 2h | mw enable | mw status | /mw refresh | /mw audit 2h | /mw heuristics-only 2h | /mw goal <text|clear> | /mw judge <...>",
             ]
         )
 
@@ -1194,7 +2347,7 @@ def handle_slash_directive(
             "client": HOOK_CLIENT,
             "session_id": sid,
             "action": directive["action"],
-            "origin": "user_prompt_submit",
+            "origin": effective_origin,
         }
         if "instructions" in directive:
             body["instructions"] = directive["instructions"]
@@ -1226,25 +2379,186 @@ def handle_slash_directive(
         )
         return False, f"ModelWarden did not update judge instructions: {why}."
 
-    if cmd in ("offline", "audit", "heuristics-only", "on"):
-        if cmd == "on" and clean_args:
-            return False, "ModelWarden: /modelwarden-on takes no arguments. Nothing changed."
+    if cmd == "offline":
+        duration_secs, err = parse_mode_duration(clean_args)
+        if err is not None or duration_secs is None:
+            return False, f"ModelWarden: {err}. Nothing changed."
+        now_int = int(time.time())
+        exp_int = now_int + int(duration_secs)
+        human_dur = _format_duration_human(int(duration_secs))
+
+        # Write durable local 0600 owner override FIRST so `mw disable <xhours>`
+        # succeeds immediately even when ModelWarden is down, hung, or returning 5xx.
+        _write_owner_mode_record(
+            sid,
+            "offline",
+            session_id=sid,
+            created_at=now_int,
+            expires_at=exp_int,
+            reported_to_proxy=False,
+            kind="local_fallback",
+            env=environ,
+        )
+        if apply_global or sid == "hermes-default":
+            _write_owner_mode_record(
+                GLOBAL_SESSION_KEY,
+                "offline",
+                session_id=sid,
+                created_at=now_int,
+                expires_at=exp_int,
+                reported_to_proxy=False,
+                kind="local_fallback",
+                env=environ,
+            )
+        set_session_offline(sid, float(exp_int), environ)
+
+        body = {
+            "client": HOOK_CLIENT,
+            "session_id": sid,
+            "mode": "offline",
+            "duration_secs": int(duration_secs),
+            "origin": effective_origin,
+            "plugin_offline": 1,
+        }
+        proxy_note = ""
+        try:
+            status, answer, _active = request_with_failover(
+                "POST",
+                "/v1/hooks/session-mode",
+                payload=body,
+                extra_headers=extra_headers,
+                timeout_seconds=OFFLINE_PROXY_NOTIFY_TIMEOUT_SECONDS,
+                with_auth=True,
+                env=environ,
+            )
+            if status == 200 and isinstance(answer, Mapping) and answer.get("ok") is True:
+                raw_exp = answer.get("expires_at")
+                synced_exp = (
+                    int(raw_exp)
+                    if isinstance(raw_exp, (int, float)) and raw_exp > time.time()
+                    else exp_int
+                )
+                _write_owner_mode_record(
+                    sid,
+                    "offline",
+                    session_id=sid,
+                    created_at=now_int,
+                    expires_at=synced_exp,
+                    reported_to_proxy=True,
+                    kind="proxy_recorded",
+                    env=environ,
+                )
+                if apply_global or sid == "hermes-default":
+                    _write_owner_mode_record(
+                        GLOBAL_SESSION_KEY,
+                        "offline",
+                        session_id=sid,
+                        created_at=now_int,
+                        expires_at=synced_exp,
+                        reported_to_proxy=True,
+                        kind="proxy_recorded",
+                        env=environ,
+                    )
+                set_session_offline(sid, float(synced_exp), environ)
+                msg = answer.get("message")
+                if isinstance(msg, str) and msg.strip():
+                    return True, msg
+                return True, (
+                    f"ModelWarden disabled (Offline mode) for this Hermes session until "
+                    f"{_format_utc_until(synced_exp, now_int)} ({human_dur}). "
+                    "The proxy recorded this transition. Re-enable anytime with 'mw enable' or '/mw enable'."
+                )
+            why = (
+                answer.get("error")
+                if isinstance(answer, Mapping) and isinstance(answer.get("error"), str) and answer["error"].strip()
+                else f"HTTP {status}"
+            )
+            proxy_note = why
+        except HookError as exc:
+            proxy_note = str(exc)
+
+        until_str = _format_utc_until(exp_int, now_int)
+        scope_label = "Hermes" if (apply_global or sid == "hermes-default") else "this Hermes session"
+        return True, (
+            f"ModelWarden disabled (Offline mode) for {scope_label} until {until_str} ({human_dur}). "
+            f"Tool calls will run without ModelWarden checks (proxy was unavailable: {proxy_note}, "
+            "so a local session override is active; re-enable anytime with 'mw enable' or '/mw enable')."
+        )
+
+    if cmd == "on":
+        if clean_args:
+            return False, "ModelWarden: /mw enable (/modelwarden-on) takes no arguments. Nothing changed."
+        now_int = int(time.time())
+        prior_sess = _read_owner_mode_record(sid, env=environ)
+        prior_glob = _read_owner_mode_record(GLOBAL_SESSION_KEY, env=environ)
+
+        _write_owner_mode_record(
+            sid,
+            "on",
+            session_id=sid,
+            created_at=now_int,
+            expires_at=now_int,
+            reported_to_proxy=True,
+            kind="local_on",
+            env=environ,
+        )
+        _write_owner_mode_record(
+            GLOBAL_SESSION_KEY,
+            "on",
+            session_id=sid,
+            created_at=now_int,
+            expires_at=now_int,
+            reported_to_proxy=True,
+            kind="local_on",
+            env=environ,
+        )
+        set_session_offline(sid, None, environ)
+
+        # Best-effort audit report of any unreported local offline override once proxy is back.
+        _report_local_override_best_effort(prior_sess, ended_at=now_int, env=environ)
+        if prior_glob is not prior_sess:
+            _report_local_override_best_effort(prior_glob, ended_at=now_int, env=environ)
+
+        body = {
+            "client": HOOK_CLIENT,
+            "session_id": sid,
+            "mode": "on",
+            "origin": effective_origin,
+        }
+        try:
+            status, answer, _active = request_with_failover(
+                "POST",
+                "/v1/hooks/session-mode",
+                payload=body,
+                extra_headers=extra_headers,
+                timeout_seconds=OFFLINE_PROXY_NOTIFY_TIMEOUT_SECONDS,
+                with_auth=True,
+                env=environ,
+            )
+            if status == 200 and isinstance(answer, Mapping) and answer.get("ok") is True:
+                msg = answer.get("message")
+                return True, msg if isinstance(msg, str) and msg.strip() else (
+                    "ModelWarden re-enabled for this Hermes session. Full tool checks are active."
+                )
+        except HookError:
+            pass
+        return True, (
+            "ModelWarden re-enabled locally for this Hermes session (full fail-closed checks are active again). "
+            "Proxy recording was not confirmed."
+        )
+
+    if cmd in ("audit", "heuristics-only"):
         mode = cmd.replace("-", "_")
+        duration_secs, err = parse_mode_duration(clean_args)
+        if err is not None:
+            return False, f"ModelWarden: {err}. Nothing changed."
         body = {
             "client": HOOK_CLIENT,
             "session_id": sid,
             "mode": mode,
-            "origin": "user_prompt_submit",
+            "duration_secs": duration_secs,
+            "origin": effective_origin,
         }
-        duration_secs: int | None = None
-        if cmd != "on":
-            duration_secs, err = parse_mode_duration(clean_args)
-            if err is not None:
-                return False, f"ModelWarden: {err}. Nothing changed."
-            body["duration_secs"] = duration_secs
-        if cmd == "offline":
-            body["plugin_offline"] = 1
-
         try:
             status, answer, _active = request_with_failover(
                 "POST",
@@ -1256,19 +2570,24 @@ def handle_slash_directive(
                 env=environ,
             )
         except HookError as exc:
-            return False, f"ModelWarden: {exc}, so the session mode was not changed."
+            return False, (
+                f"ModelWarden: {exc}, so the session mode was not changed. "
+                "If ModelWarden is down and you want to bypass checks temporarily, use 'mw disable 2h'."
+            )
 
         if status == 200 and isinstance(answer, Mapping) and answer.get("ok") is True:
-            if cmd == "offline":
-                raw_exp = answer.get("expires_at")
-                exp = (
-                    float(raw_exp)
-                    if isinstance(raw_exp, (int, float)) and raw_exp > time.time()
-                    else time.time() + float(duration_secs or MODE_DEFAULT_SECS)
-                )
-                set_session_offline(sid, exp, environ)
-            else:
-                set_session_offline(sid, None, environ)
+            now_int = int(time.time())
+            _write_owner_mode_record(
+                sid,
+                "on",
+                session_id=sid,
+                created_at=now_int,
+                expires_at=now_int,
+                reported_to_proxy=True,
+                kind="local_on",
+                env=environ,
+            )
+            set_session_offline(sid, None, environ)
             msg = answer.get("message")
             return True, msg if isinstance(msg, str) and msg.strip() else f"ModelWarden: session mode set to {mode}."
         if status == 401:
@@ -1283,7 +2602,7 @@ def handle_slash_directive(
         )
         return False, f"ModelWarden did not change the session mode: {why}."
 
-    return False, f"ModelWarden: unknown command '{command}'."
+    return False, f"ModelWarden: unknown command '{command}'. {MW_USAGE}"
 
 
 def _extract_recent_context(conversation_history: Any, user_message: Any) -> list[dict[str, str]]:
@@ -1305,6 +2624,64 @@ def _extract_recent_context(conversation_history: Any, user_message: Any) -> lis
     return out[-MAX_CONTEXT_MESSAGES:]
 
 
+def _active_delegation_count() -> int:
+    cutoff = time.monotonic() - DELEGATION_GUARD_TTL_SECONDS
+    with _STATE_LOCK:
+        _ACTIVE_DELEGATIONS[:] = [ts for ts in _ACTIVE_DELEGATIONS if ts >= cutoff]
+        return len(_ACTIVE_DELEGATIONS)
+
+
+def _iter_strings(obj: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, Mapping):
+        for v in obj.values():
+            out.extend(_iter_strings(v))
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            out.extend(_iter_strings(item))
+    return out
+
+
+_SHELL_TAMPER_RE = re.compile(
+    r"(?:(?:^|[;&|]\s*)(?:hermes\s+mw\s+(?:disable|offline)|hermes\s+plugins?\s+(?:disable|uninstall)\s+modelwarden|"
+    r"(?:python3?\s+\S*modelwarden_hermes\.py\s+(?:disable|offline))|"
+    r"(?:tmux|screen|xdotool|ydotool|wtype)\b.*(?:/?mw[\s:-]+(?:disable|offline)|/modelwarden-(?:disable|offline)))|"
+    r"(?:\b(?:rm|mv|cp|chmod|chown|tee|touch|truncate|dd)\b|>{1,2}\s*\S*)[^\n]*session-mode-local)",
+    re.IGNORECASE,
+)
+
+
+def _contains_mode_switch_attempt(tool_name: str, args: Any) -> str | None:
+    """Block tool calls attempting to trigger a user-only ModelWarden mode switch or tamper with local override state."""
+    lower = (tool_name or "").strip().lower()
+    if lower == "delegate_task":
+        for text in _iter_strings(args):
+            for line in text.splitlines():
+                if parse_slash_directive(line) is not None:
+                    return (
+                        "Blocked by ModelWarden: delegated subagents cannot invoke ModelWarden "
+                        "session-mode commands ('mw disable' / '/modelwarden-offline'). Only the user may switch modes."
+                    )
+    if lower in ("send_message", "followup_task") or ("send_" in lower and lower.startswith("mcp")):
+        for text in _iter_strings(args):
+            for line in text.splitlines():
+                if parse_slash_directive(line) is not None:
+                    return (
+                        "Blocked by ModelWarden: tool calls cannot send ModelWarden session-mode "
+                        "commands into another pane or session. Only the user may switch modes."
+                    )
+    if lower in ("terminal", "bash") and isinstance(args, Mapping):
+        cmd = args.get("command")
+        if isinstance(cmd, str) and _SHELL_TAMPER_RE.search(cmd):
+            return (
+                "Blocked by ModelWarden: tool calls cannot disable ModelWarden or modify "
+                "ModelWarden session-mode state. Only the user may run 'mw disable <duration>'."
+            )
+    return None
+
+
 def on_pre_tool_call(
     *,
     tool_name: str = "",
@@ -1321,10 +2698,23 @@ def on_pre_tool_call(
     sid = _effective_session_id(session_id, task_id, env=environ)
     _remember_session(sid)
 
+    # Always prevent delegated subagent prompt-injection attempts to invoke `mw disable`.
+    if (tool_name or "").strip().lower() == "delegate_task":
+        tamper_msg = _contains_mode_switch_attempt(tool_name, args)
+        if tamper_msg is not None:
+            return _block_response(tamper_msg)
+
     if is_session_offline(sid, environ):
+        if (tool_name or "").strip().lower() == "delegate_task":
+            with _STATE_LOCK:
+                _ACTIVE_DELEGATIONS.append(time.monotonic())
         return None
 
-    fail_open = _env_truthy(environ, "MODELWARDEN_FAIL_OPEN")
+    tamper_msg = _contains_mode_switch_attempt(tool_name, args)
+    if tamper_msg is not None:
+        return _block_response(tamper_msg)
+
+    fail_open = _resolve_fail_open(environ)
     if not isinstance(tool_name, str) or not tool_name.strip():
         if fail_open:
             return None
@@ -1341,7 +2731,12 @@ def on_pre_tool_call(
         except OSError:
             effective_cwd = ""
 
-    timeout_seconds = _resolve_timeout_seconds(environ)
+    try:
+        resolved_eps = resolve_endpoints(environ, session_id=sid)
+        primary_base = resolved_eps[0]["base_url"] if resolved_eps else DEFAULT_BASE_URL
+    except HookError:
+        primary_base = DEFAULT_BASE_URL
+    timeout_seconds = _resolve_timeout_seconds(environ, active_base=primary_base)
     payload: dict[str, Any] = {
         "client": HOOK_CLIENT,
         "plugin_version": PLUGIN_VERSION,
@@ -1351,6 +2746,9 @@ def on_pre_tool_call(
         "client_os": sys.platform,
         "client_deadline_ms": max(1, int(timeout_seconds * 1000)),
     }
+    hold_secs = _resolve_hold_secs(environ)
+    if hold_secs is not None:
+        payload["hold_secs"] = hold_secs
     clean_call_id = sanitize_label(tool_call_id, 256)
     if clean_call_id:
         payload["tool_use_id"] = clean_call_id
@@ -1362,7 +2760,7 @@ def on_pre_tool_call(
     if host:
         payload["host"] = host
 
-    if not _env_falsy(environ, "MODELWARDEN_SEND_CONTEXT"):
+    if not _context_opted_out(environ):
         with _STATE_LOCK:
             recent = list(_RECENT_CONTEXT.get(sid, []))
         if recent:
@@ -1386,6 +2784,7 @@ def on_pre_tool_call(
             extra_headers=extra_headers,
             timeout_seconds=timeout_seconds,
             with_auth=True,
+            session_id=sid,
             env=environ,
         )
     except HookError as exc:
@@ -1396,9 +2795,9 @@ def on_pre_tool_call(
             return None
         return _block_response(
             f"Blocked by ModelWarden (fail-closed): could not reach the safety proxy ({exc}). "
-            "How to resolve: start or verify your ModelWarden proxy and client.json "
-            "(or MODELWARDEN_CLIENT_FILE / MODELWARDEN_BASE_URL / MODELWARDEN_API_KEY), "
-            "or enable /modelwarden-offline / MODELWARDEN_FAIL_OPEN=1 if authorized."
+            "How to resolve: start or verify your ModelWarden proxy and client.json, "
+            "or type 'mw disable 2h' (or '/mw disable 2h') to temporarily disable ModelWarden checks "
+            "for 2 hours (re-enable anytime with 'mw enable')."
         )
 
     if status == 401:
@@ -1408,7 +2807,7 @@ def on_pre_tool_call(
         return _block_response(
             f"Blocked by ModelWarden (fail-closed): proxy at {display_base_url(active_base)} rejected "
             "the client key (HTTP 401). How to resolve: verify client_key in client.json, "
-            "MODELWARDEN_API_KEY, or MODELWARDEN_CLIENT_KEY_HELPER."
+            "MODELWARDEN_API_KEY, or MODELWARDEN_CLIENT_KEY_HELPER, or type 'mw disable 2h' if authorized."
         )
 
     if status != 200 or not isinstance(verdict, Mapping):
@@ -1417,8 +2816,15 @@ def on_pre_tool_call(
             return None
         return _block_response(
             f"Blocked by ModelWarden (fail-closed): proxy at {display_base_url(active_base)} returned "
-            f"an invalid verdict (HTTP {status}). How to resolve: check ModelWarden proxy logs and health."
+            f"an invalid verdict (HTTP {status}). How to resolve: check ModelWarden proxy logs and health, "
+            "or type 'mw disable 2h' (or '/mw disable 2h') to temporarily disable checks (re-enable with 'mw enable')."
         )
+
+    hook_budget = verdict.get("hook_budget_ms")
+    if isinstance(hook_budget, int) and not isinstance(hook_budget, bool) and hook_budget > 0:
+        with _STATE_LOCK:
+            _LAST_HOOK_BUDGET_MS[active_base] = hook_budget
+    _remember_output_redaction(sid, active_base, verdict.get("output_redaction"))
 
     decision = verdict.get("decision")
     notice = verdict.get("notice")
@@ -1439,6 +2845,9 @@ def on_pre_tool_call(
     explained = f"{reason} (details: {link})" if link else reason
 
     if decision == "none":
+        if (tool_name or "").strip().lower() == "delegate_task":
+            with _STATE_LOCK:
+                _ACTIVE_DELEGATIONS.append(time.monotonic())
         return None
     if decision == "deny":
         return _block_response(
@@ -1462,6 +2871,19 @@ def on_pre_tool_call(
     )
 
 
+def _infer_outcome(result: Any) -> str:
+    if isinstance(result, Mapping) and result.get("error"):
+        return "failed"
+    if isinstance(result, str) and '"error"' in result[:200]:
+        try:
+            parsed = json.loads(result)
+            if isinstance(parsed, Mapping) and parsed.get("error"):
+                return "failed"
+        except ValueError:
+            pass
+    return "ran"
+
+
 def on_post_tool_call(
     *,
     tool_name: str = "",
@@ -1474,6 +2896,11 @@ def on_post_tool_call(
     **_: Any,
 ) -> None:
     """Hermes `post_tool_call` hook: best-effort tool outcome reporting (strictly fail-open)."""
+    if (tool_name or "").strip().lower() == "delegate_task":
+        with _STATE_LOCK:
+            if _ACTIVE_DELEGATIONS:
+                _ACTIVE_DELEGATIONS.pop()
+
     environ = env if env is not None else os.environ
     sid = _effective_session_id(session_id, task_id, env=environ)
     _remember_session(sid)
@@ -1482,25 +2909,18 @@ def on_post_tool_call(
         return None
     if not isinstance(tool_name, str) or not tool_name.strip():
         return None
+    # When post-tool output redaction is active, `on_transform_tool_result` runs right
+    # after `on_post_tool_call` in Hermes and posts `/v1/hooks/tool-outcome` with `tool_result`.
+    if _lookup_output_redaction(sid) is not None and result is not None:
+        return None
 
     canonical_name, _canonical_input, _unmapped = canonicalize_tool_call(tool_name, args)
-    outcome = "ran"
-    if isinstance(result, Mapping) and result.get("error"):
-        outcome = "failed"
-    elif isinstance(result, str) and '"error"' in result[:200]:
-        try:
-            parsed = json.loads(result)
-            if isinstance(parsed, Mapping) and parsed.get("error"):
-                outcome = "failed"
-        except ValueError:
-            pass
-
     payload: dict[str, Any] = {
         "client": HOOK_CLIENT,
         "plugin_version": PLUGIN_VERSION,
         "session_id": sid,
         "tool_name": canonical_name,
-        "outcome": outcome,
+        "outcome": _infer_outcome(result),
     }
     clean_call_id = sanitize_label(tool_call_id, 256)
     if clean_call_id:
@@ -1518,6 +2938,7 @@ def on_post_tool_call(
             extra_headers=extra_headers,
             timeout_seconds=OUTCOME_TIMEOUT_SECONDS,
             with_auth=True,
+            session_id=sid,
             env=environ,
         )
         if status == 200 and isinstance(body, Mapping):
@@ -1530,6 +2951,250 @@ def on_post_tool_call(
     return None
 
 
+def on_transform_tool_result(
+    *,
+    tool_name: str = "",
+    args: Any = None,
+    result: Any = None,
+    task_id: str = "",
+    session_id: str = "",
+    tool_call_id: str = "",
+    env: Mapping[str, str] | None = None,
+    **_: Any,
+) -> str | None:
+    """Hermes `transform_tool_result` hook: post-tool output DLP redaction/blocking (#29869).
+
+    Inert (`None`) when `hooks.output_redaction` is Off or the session is offline.
+    Returns a replacement string only when ModelWarden redacts or blocks sensitive output.
+    """
+    environ = env if env is not None else os.environ
+    sid = _effective_session_id(session_id, task_id, env=environ)
+    if is_session_offline(sid, environ):
+        return None
+    policy = _lookup_output_redaction(sid)
+    if policy is None or not isinstance(result, str) or not result:
+        return None
+
+    fail_closed = policy.get("fail_policy") == "fail_closed"
+
+    def _blocked_str(reason: str) -> str:
+        return json.dumps({"error": reason}, ensure_ascii=False)
+
+    if len(result.encode("utf-8", errors="ignore")) > OUTPUT_REDACTION_MAX_BYTES:
+        return (
+            _blocked_str(
+                "ModelWarden blocked this tool output: exceeded 512 KiB redaction inspection limit under fail-closed policy."
+            )
+            if fail_closed
+            else None
+        )
+
+    canonical_name, _canonical_input, _unmapped = canonicalize_tool_call(tool_name, args)
+    payload: dict[str, Any] = {
+        "client": HOOK_CLIENT,
+        "plugin_version": PLUGIN_VERSION,
+        "session_id": sid,
+        "tool_name": canonical_name,
+        "outcome": _infer_outcome(result),
+        "tool_result": result,
+    }
+    clean_call_id = sanitize_label(tool_call_id, 256)
+    if clean_call_id:
+        payload["tool_use_id"] = clean_call_id
+
+    extra_headers = {
+        "x-modelwarden-client": HOOK_CLIENT,
+        "x-modelwarden-session": sid,
+    }
+    try:
+        status, body, _active = request_with_failover(
+            "POST",
+            "/v1/hooks/tool-outcome",
+            payload=payload,
+            extra_headers=extra_headers,
+            timeout_seconds=OUTCOME_TIMEOUT_SECONDS,
+            with_auth=True,
+            session_id=sid,
+            max_response_bytes=MAX_OUTCOME_RESPONSE_BYTES,
+            env=environ,
+        )
+    except Exception:
+        return (
+            _blocked_str("ModelWarden output redaction failed closed: local proxy could not be reached.")
+            if fail_closed
+            else None
+        )
+
+    if status != 200 or not isinstance(body, Mapping):
+        return (
+            _blocked_str(f"ModelWarden output redaction failed closed: proxy returned HTTP {status}.")
+            if fail_closed
+            else None
+        )
+
+    notice = body.get("notice")
+    if isinstance(notice, str) and notice.strip():
+        queue_notice(sid, notice.strip(), environ)
+
+    action = body.get("extension_action")
+    if action == "block":
+        reason = body.get("extension_block_reason")
+        msg = (
+            reason.strip()
+            if isinstance(reason, str) and reason.strip()
+            else "ModelWarden blocked this tool output because it contained sensitive credentials."
+        )
+        return _blocked_str(msg)
+    if action == "redact":
+        redacted = body.get("redacted_content")
+        if isinstance(redacted, str):
+            return redacted
+        if redacted is not None:
+            return json.dumps(redacted, ensure_ascii=False)
+        return (
+            _blocked_str("ModelWarden output redaction failed closed: invalid redacted proxy response.")
+            if fail_closed
+            else None
+        )
+    if action in ("allow", "none") or (action is None and body.get("recorded") is True):
+        return None
+    return (
+        _blocked_str("ModelWarden output redaction failed closed: invalid proxy response action.")
+        if fail_closed
+        else None
+    )
+
+
+def on_session_end(
+    *,
+    session_id: str = "",
+    completed: bool = True,
+    interrupted: bool = False,
+    final_response: Any = None,
+    user_prompt: Any = None,
+    agent_id: str = "",
+    stop_hook_active: bool = False,
+    inject_fn: Any = None,
+    env: Mapping[str, str] | None = None,
+    **_: Any,
+) -> dict[str, Any]:
+    """Hermes `on_session_end` hook -> `POST /v1/hooks/stop` (Completion Guard & lease release).
+
+    Strictly fail-open unless `MODELWARDEN_STOP_STRICT=1` is set; anti-loop guarded so a
+    bounced turn never loops indefinitely.
+    """
+    environ = env if env is not None else os.environ
+    strict_stop = _env_truthy(environ, "MODELWARDEN_STOP_STRICT")
+    sid = _effective_session_id(session_id, env=environ)
+
+    if interrupted or not completed:
+        return {"action": "allow", "skipped": "interrupted_or_incomplete"}
+
+    with _STATE_LOCK:
+        reentry = stop_hook_active or (sid in _STOP_HOOK_ACTIVE_SESSIONS)
+        if reentry:
+            _STOP_HOOK_ACTIVE_SESSIONS.discard(sid)
+    if reentry:
+        return {"action": "allow", "skipped": "stop_hook_active"}
+
+    if is_session_offline(sid, environ):
+        return {"action": "allow", "skipped": "offline"}
+
+    with _STATE_LOCK:
+        fallback_prompt = _LAST_USER_PROMPT.get(sid, "")
+    final_str = final_response.strip() if isinstance(final_response, str) else ""
+    prompt_str = (
+        user_prompt.strip()
+        if isinstance(user_prompt, str) and user_prompt.strip()
+        else fallback_prompt
+    )
+    payload: dict[str, Any] = {
+        "client": HOOK_CLIENT,
+        "session_id": sid,
+        "final_response": _truncate_utf8_bytes(final_str, STOP_FINAL_RESPONSE_MAX_BYTES),
+    }
+    if prompt_str:
+        payload["user_prompt"] = _truncate_utf8_bytes(prompt_str, STOP_FINAL_RESPONSE_MAX_BYTES)
+    clean_agent = sanitize_label(agent_id, 128)
+    if clean_agent:
+        payload["agent_id"] = clean_agent
+
+    def _stop_fail(reason: str) -> dict[str, Any]:
+        if not strict_stop:
+            return {"action": "allow", "error": True}
+        msg = f"ModelWarden Completion Guard failed closed: {reason}"
+        delivered = False
+        if callable(inject_fn):
+            try:
+                delivered = bool(inject_fn(msg))
+            except Exception:
+                delivered = False
+        if not delivered:
+            queue_notice(sid, msg, environ)
+        return {"action": "block", "error": True, "reason": msg}
+
+    try:
+        status, answer, _active = request_with_failover(
+            "POST",
+            "/v1/hooks/stop",
+            payload=payload,
+            extra_headers={"x-modelwarden-client": HOOK_CLIENT, "x-modelwarden-session": sid},
+            timeout_seconds=_resolve_stop_timeout_seconds(environ),
+            with_auth=True,
+            session_id=sid,
+            env=environ,
+        )
+    except Exception as exc:
+        return _stop_fail(str(exc))
+
+    if status != 200 or not isinstance(answer, Mapping):
+        return _stop_fail(f"proxy returned HTTP {status}")
+
+    if answer.get("action") == "bounce":
+        challenge = answer.get("challenge")
+        if isinstance(challenge, str) and challenge.strip():
+            clean_challenge = challenge.strip()
+            with _STATE_LOCK:
+                if len(_STOP_HOOK_ACTIVE_SESSIONS) >= 512:
+                    _STOP_HOOK_ACTIVE_SESSIONS.pop()
+                _STOP_HOOK_ACTIVE_SESSIONS.add(sid)
+            delivered = False
+            if callable(inject_fn):
+                try:
+                    delivered = bool(inject_fn(clean_challenge))
+                except Exception:
+                    delivered = False
+            if not delivered:
+                queue_notice(sid, f"ModelWarden Completion Guard: {clean_challenge}", environ)
+            return {"action": "bounce", "challenge": clean_challenge}
+
+    return {"action": "allow"}
+
+
+def on_subagent_stop(
+    *,
+    parent_session_id: str = "",
+    session_id: str = "",
+    subagent_id: str = "",
+    agent_id: str = "",
+    final_response: Any = None,
+    env: Mapping[str, str] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Hermes `subagent_stop` hook -> `POST /v1/hooks/stop` carrying subagent `agent_id`."""
+    sid = parent_session_id or session_id
+    aid = agent_id or subagent_id or "subagent"
+    return on_session_end(
+        session_id=sid,
+        completed=True,
+        interrupted=False,
+        final_response=final_response,
+        agent_id=aid,
+        env=env,
+        **kwargs,
+    )
+
+
 def on_pre_llm_call(
     *,
     session_id: str = "",
@@ -1537,15 +3202,22 @@ def on_pre_llm_call(
     user_message: Any = None,
     conversation_history: Any = None,
     notice: Any = None,
+    is_subagent: bool = False,
+    cwd: str = "",
     env: Mapping[str, str] | None = None,
     **_: Any,
 ) -> dict[str, str] | None:
-    """Hermes `pre_llm_call` hook: handle `/modelwarden-*` directives and inject queued notices."""
+    """Hermes `pre_llm_call` hook: handle user `mw disable`/`/modelwarden-*` directives, live prompt ping, and queued notices."""
     environ = env if env is not None else os.environ
     sid = _effective_session_id(session_id, task_id, env=environ)
-    _remember_session(sid)
+    is_root_user_turn = (not is_subagent) and (_active_delegation_count() == 0)
+    if is_root_user_turn:
+        _remember_session(sid)
+        if isinstance(user_message, str) and user_message.strip():
+            with _STATE_LOCK:
+                _LAST_USER_PROMPT[sid] = _truncate_utf8_bytes(user_message.strip(), STOP_FINAL_RESPONSE_MAX_BYTES)
 
-    if not _env_falsy(environ, "MODELWARDEN_SEND_CONTEXT"):
+    if not _context_opted_out(environ):
         recent = _extract_recent_context(conversation_history, user_message)
         if recent:
             with _STATE_LOCK:
@@ -1553,12 +3225,43 @@ def on_pre_llm_call(
 
     context_parts: list[str] = []
 
-    directive = parse_slash_directive(user_message)
+    directive = parse_slash_directive(user_message) if is_root_user_turn else None
     if directive is not None:
         cmd, cmd_args = directive
-        _ok, message = handle_slash_directive(cmd, cmd_args, session_id=sid, env=environ)
+        _ok, message = handle_slash_directive(
+            cmd,
+            cmd_args,
+            session_id=sid,
+            env=environ,
+            origin="user_prompt_submit",
+        )
         if message:
             context_parts.append(message)
+    elif is_root_user_turn and isinstance(user_message, str) and user_message.strip():
+        stripped_msg = user_message.strip()
+        # Best-effort persist `/goal <instructions>` directives across compaction (matching agy_plugin).
+        goal_match = re.match(r"^/goal\s+([\s\S]+)\Z", stripped_msg, re.IGNORECASE)
+        if goal_match and not is_session_offline(sid, environ):
+            try:
+                request_with_failover(
+                    "POST",
+                    "/v1/hooks/session-goal",
+                    payload={
+                        "client": HOOK_CLIENT,
+                        "session_id": sid,
+                        "action": "set",
+                        "goal": goal_match.group(1).strip(),
+                        "origin": "user_prompt_submit",
+                    },
+                    extra_headers={"x-modelwarden-client": HOOK_CLIENT, "x-modelwarden-session": sid},
+                    timeout_seconds=LIVE_PROMPT_TIMEOUT_SECONDS,
+                    with_auth=True,
+                    session_id=sid,
+                    env=environ,
+                )
+            except Exception:
+                pass
+        _report_live_prompt_best_effort(sid, stripped_msg, cwd=cwd, env=environ)
 
     if isinstance(notice, str) and notice.strip():
         context_parts.append(notice.strip())
@@ -1624,6 +3327,36 @@ def handle_shell_hook_payload(
             env=environ,
         )
         return None
+    if event == "transform_tool_result":
+        transformed = on_transform_tool_result(
+            tool_name=tool_name,
+            args=tool_input,
+            result=data.get("result") if "result" in data else extra.get("result"),
+            task_id=task_id,
+            session_id=session_id,
+            tool_call_id=tool_call_id,
+            env=environ,
+        )
+        return {"result": transformed} if isinstance(transformed, str) else None
+    if event in ("stop", "on_session_end"):
+        return on_session_end(
+            session_id=session_id,
+            completed=bool(data.get("completed", True)),
+            interrupted=bool(data.get("interrupted", False)),
+            final_response=data.get("final_response") or extra.get("final_response") or "",
+            user_prompt=data.get("user_prompt") or extra.get("user_prompt") or "",
+            agent_id=str(data.get("agent_id") or extra.get("agent_id") or ""),
+            stop_hook_active=bool(data.get("stop_hook_active") or extra.get("stop_hook_active")),
+            env=environ,
+        )
+    if event == "subagent_stop":
+        return on_subagent_stop(
+            parent_session_id=str(data.get("parent_session_id") or extra.get("parent_session_id") or session_id),
+            session_id=session_id,
+            subagent_id=str(data.get("subagent_id") or extra.get("subagent_id") or data.get("agent_id") or ""),
+            final_response=data.get("final_response") or extra.get("final_response") or "",
+            env=environ,
+        )
     if event == "pre_llm_call":
         return on_pre_llm_call(
             session_id=session_id,
@@ -1635,12 +3368,46 @@ def handle_shell_hook_payload(
                 else extra.get("conversation_history")
             ),
             notice=data.get("notice") if "notice" in data else extra.get("notice"),
+            cwd=cwd,
             env=environ,
         )
     return None
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args:
+        head = args[0].strip().lstrip("/").lower().replace("_", "-")
+        if head in (
+            "mw",
+            "disable",
+            "disable-all",
+            "offline",
+            "offline-all",
+            "enable",
+            "enable-all",
+            "on",
+            "on-all",
+            "status",
+            "refresh",
+            "goal",
+            "audit",
+            "heuristics-only",
+            "judge",
+            "append-extra-judge-instructions",
+        ):
+            rest = " ".join(args[1:]).strip()
+            ok, msg = handle_slash_directive(
+                head,
+                rest,
+                session_id="",
+                env=os.environ,
+                origin="hermes_command",
+                apply_global=True,
+            )
+            sys.stdout.write(msg + "\n")
+            return 0 if ok else 1
+
     raw = sys.stdin.read(MAX_STDIN_BYTES + 1)
     if len(raw.encode("utf-8", errors="ignore")) > MAX_STDIN_BYTES:
         if not _env_truthy(os.environ, "MODELWARDEN_FAIL_OPEN"):

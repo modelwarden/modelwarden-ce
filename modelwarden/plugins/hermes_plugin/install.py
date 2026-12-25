@@ -35,6 +35,10 @@ PLUGIN_FILES = (
     "modelwarden_hermes.py",
     "README.md",
 )
+MODEL_PROVIDER_FILES = (
+    "plugin.yaml",
+    "__init__.py",
+)
 EXECUTABLE_FILES = frozenset({"modelwarden_hermes.py"})
 
 
@@ -268,6 +272,31 @@ def install_plugin(hermes_home: Path) -> int:
                 pass
             raise
 
+    provider_src = src / "model_provider"
+    provider_dest = hermes_home / "plugins" / "model-providers" / PLUGIN_NAME
+    if provider_src.is_dir():
+        provider_dest.mkdir(parents=True, exist_ok=True)
+        for rel in MODEL_PROVIDER_FILES:
+            src_file = provider_src / rel
+            if not src_file.is_file():
+                print(f"ERROR: missing model-provider file {src_file}", file=sys.stderr)
+                return 1
+            dst_file = provider_dest / rel
+            content = src_file.read_bytes()
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{rel}.", suffix=".tmp", dir=str(provider_dest))
+            try:
+                if sys.platform != "win32":
+                    os.fchmod(fd, 0o644)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(content)
+                os.replace(tmp_name, dst_file)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+
     config_path = hermes_home / "config.yaml"
     existing_text = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
     existing_mode = (config_path.stat().st_mode & 0o777) if config_path.is_file() else 0o600
@@ -276,6 +305,8 @@ def install_plugin(hermes_home: Path) -> int:
         _atomic_write_text(config_path, updated_text, mode=existing_mode)
 
     print(f"Installed ModelWarden Hermes plugin to {dest}")
+    if provider_src.is_dir():
+        print(f"Installed ModelWarden Hermes model-provider profile to {provider_dest}")
     print(f"Enabled '{PLUGIN_NAME}' in {config_path} (existing config, cli-config.yaml, and other plugins preserved)")
     return 0
 
@@ -290,6 +321,16 @@ def check_plugin(hermes_home: Path) -> int:
             p = dest / rel
             if not p.is_file():
                 problems.append(f"missing plugin file: {p}")
+
+    if (_source_dir() / "model_provider").is_dir():
+        provider_dest = hermes_home / "plugins" / "model-providers" / PLUGIN_NAME
+        if not provider_dest.is_dir():
+            problems.append(f"model-provider directory missing: {provider_dest}")
+        else:
+            for rel in MODEL_PROVIDER_FILES:
+                p = provider_dest / rel
+                if not p.is_file():
+                    problems.append(f"missing model-provider file: {p}")
 
     config_path = hermes_home / "config.yaml"
     is_enabled, is_disabled = _config_has_plugin_enabled(config_path)
@@ -311,6 +352,10 @@ def uninstall_plugin(hermes_home: Path) -> int:
     dest = hermes_home / "plugins" / PLUGIN_NAME
     if dest.exists():
         shutil.rmtree(dest)
+
+    provider_dest = hermes_home / "plugins" / "model-providers" / PLUGIN_NAME
+    if provider_dest.exists():
+        shutil.rmtree(provider_dest)
 
     config_path = hermes_home / "config.yaml"
     if config_path.is_file():

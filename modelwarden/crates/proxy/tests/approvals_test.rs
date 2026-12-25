@@ -250,8 +250,27 @@ async fn excess_concurrency_degrades_to_queue_keeping_same_token() {
 }
 
 // ---------------------------------------------------------------------------
-// Judge-context notice filter (T11.2)
+// Judge-context notice filter (T11.2 / J-2 Option A: commits 0931d6c1d & e2b3cc25a)
 // ---------------------------------------------------------------------------
+
+fn hook_judge_conversation(request_body: &serde_json::Value, limit: u32) -> String {
+    let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+    cfg.judge.context_messages = limit;
+    let call = mw_core::types::ToolCall {
+        provider: "hook:claude-code".into(),
+        call_id: "notice-filter-hook".into(),
+        name: "Bash".into(),
+        arguments: json!({"command": "ls"}),
+        index: Some(0),
+    };
+    let ctx = mw_proxy::judge_context::JudgeContext::from_request(&call, &cfg, Some(request_body));
+    mw_proxy::judge_context::build_judge_prompt(
+        &call,
+        &mw_core::types::HeuristicVerdict::Flag("notice-filter-test".into()),
+        &ctx,
+        &cfg,
+    )
+}
 
 #[tokio::test]
 async fn judge_context_drops_url_bearing_notice_keeps_real_messages() {
@@ -262,26 +281,43 @@ async fn judge_context_drops_url_bearing_notice_keeps_real_messages() {
             {"role": "user", "content": "what did that say?"}
         ]
     });
-    let prompt = mw_proxy::approvals_test_support::judge_prompt_with_context(
+    // Commits 0931d6c1d / e2b3cc25a (J-2 Option A): hook-gateway provenance
+    // drops `[ModelWarden]` notice messages, whereas the routed path keeps
+    // model/tool output visible to prevent evidence-hiding while demoting authority.
+    let hook_prompt = hook_judge_conversation(&request_body, 10);
+    assert!(
+        !hook_prompt.contains("abc-123"),
+        "URL-bearing approval notice must be absent from hook-gateway judge context: {hook_prompt}"
+    );
+    assert!(
+        !hook_prompt.contains("[ModelWarden]"),
+        "no notice marker may reach hook-gateway judge context: {hook_prompt}"
+    );
+    assert!(
+        hook_prompt.contains("please run cargo test"),
+        "earlier real messages are kept (keep-first): {hook_prompt}"
+    );
+    assert!(
+        hook_prompt.contains("what did that say?"),
+        "messages after the notice are kept: {hook_prompt}"
+    );
+
+    let routed_prompt = mw_proxy::approvals_test_support::judge_prompt_with_context(
         ProviderFormat::OpenAI,
         &request_body,
         10,
     );
     assert!(
-        !prompt.contains("abc-123"),
-        "URL-bearing approval notice must be absent from judge context: {prompt}"
+        routed_prompt.contains("[ModelWarden]"),
+        "routed J-2 Option A keeps model/tool output visible as non-authoritative evidence: {routed_prompt}"
     );
     assert!(
-        !prompt.contains("[ModelWarden]"),
-        "no notice marker may reach the judge (no-carry-forward / A3): {prompt}"
+        routed_prompt.contains("please run cargo test"),
+        "{routed_prompt}"
     );
     assert!(
-        prompt.contains("please run cargo test"),
-        "earlier real messages are kept (keep-first): {prompt}"
-    );
-    assert!(
-        prompt.contains("what did that say?"),
-        "messages after the notice are kept: {prompt}"
+        routed_prompt.contains("what did that say?"),
+        "{routed_prompt}"
     );
 }
 
@@ -296,14 +332,30 @@ async fn judge_context_drops_notice_shaped_segments_and_keeps_clean_segments() {
             {"role": "user", "content": "continue"}
         ]
     });
-    let prompt = mw_proxy::approvals_test_support::judge_prompt_with_context(
+    // Commits 0931d6c1d / e2b3cc25a (J-2 Option A): hook-gateway drops notice
+    // segments and preserves sibling clean text; routed keeps output visible.
+    let hook_prompt = hook_judge_conversation(&request_body, 10);
+    assert!(
+        !hook_prompt.contains("requires user confirmation"),
+        "{hook_prompt}"
+    );
+    assert!(hook_prompt.contains("genuine analysis"), "{hook_prompt}");
+    assert!(hook_prompt.contains("continue"), "{hook_prompt}");
+
+    let routed_prompt = mw_proxy::approvals_test_support::judge_prompt_with_context(
         ProviderFormat::Anthropic,
         &request_body,
         10,
     );
-    assert!(!prompt.contains("requires user confirmation"));
-    assert!(prompt.contains("genuine analysis"), "{prompt}");
-    assert!(prompt.contains("continue"), "{prompt}");
+    assert!(
+        routed_prompt.contains("requires user confirmation"),
+        "{routed_prompt}"
+    );
+    assert!(
+        routed_prompt.contains("genuine analysis"),
+        "{routed_prompt}"
+    );
+    assert!(routed_prompt.contains("continue"), "{routed_prompt}");
 }
 
 // ---------------------------------------------------------------------------

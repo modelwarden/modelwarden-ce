@@ -274,10 +274,13 @@ async fn i052_transport_preheader_failure_is_safe_across_all_protocols_and_strea
                 &endpoint,
                 &format!("{} stream={stream}", format.name),
             );
+            // Wave 10 (R26-M-1) blocks transparent stale-transport replay of
+            // unkeyed non-idempotent POST requests in `forward.rs`, so the peer
+            // receives 1 original + 2 reqwest protocol-NACK retries = 3.
             assert_eq!(
                 peer.calls.load(AtomicOrdering::SeqCst),
-                4,
-                "pre-header peer must receive the original {} request, one stale-transport retry in forward, and reqwest's protocol-NACK retries",
+                3,
+                "pre-header peer must receive the original {} request plus reqwest's two protocol-NACK retries (no unkeyed POST replay in forward)",
                 format.name
             );
             assert_failed_transport_projections(&proxy_url, &route_name, &endpoint, &log_dir).await;
