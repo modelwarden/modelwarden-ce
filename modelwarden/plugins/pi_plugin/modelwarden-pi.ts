@@ -1,6 +1,7 @@
 // ModelWarden plugin for pi — tool-call checks, dynamic model discovery and
 // session identity.
 //
+// Canonical source: modelwarden/crates/dashboard/assets/pi-plugin.ts.template.
 // The base-URL placeholder on the DEFAULT_BASE line below is substituted with
 // the serving listener's base URL at serve time (render_plugin_base replaces
 // the complete quoted literal). The golden asset and the standalone mirror
@@ -26,7 +27,7 @@
 //    This is the explicit conversation identity Smart Judge learning
 //    requires (same contract as the OpenCode plugin). Never invents an ID
 //    and never touches other providers' requests. With it go the
-//    display-only terminal headers for ModelWarden's audit log:
+//    display-only terminal headers for ModelWarden's Audit and Logs pages:
 //    `x-modelwarden-client: pi`, pi's working directory, this machine's
 //    host name and the session's name when the user gave it one
 //    (`x-modelwarden-terminal-name`, UTF-8 percent-encoded; opt out of the
@@ -100,7 +101,7 @@ function combineAbortSignals(signals: AbortSignal[]): { signal: AbortSignal; cle
 	return { signal: controller.signal, cleanup };
 }
 
-const PLUGIN_VERSION = "1.7.6";
+const PLUGIN_VERSION = "1.7.7";
 const DEFAULT_BASE = "http://127.0.0.1:3758/v1";
 const PROVIDER = "modelwarden";
 const API_KEY_COMMAND = '!printf "%s" "${MODELWARDEN_API_KEY:-modelwarden-local}"';
@@ -250,6 +251,17 @@ function markCatalogFailure(attempt: RefreshAttempt | undefined) {
 	if (attempt) attempt.catalogFailed = true;
 }
 
+// pi-ai's opt-in preserves Google's opaque tool-call signature in the
+// assistant message itself. ModelWarden routes need no name-based guessing:
+// routes that never receive Google's extra_content emit nothing new, and older
+// pi versions ignore this unknown compat field.
+function modelCompat(levels: ThinkingLevelMap | undefined) {
+	return {
+		supportsGoogleThoughtSignatures: true,
+		...(levels ? { supportsReasoningEffort: true } : {}),
+	};
+}
+
 function mapModel(m: ModelWardenModel) {
 	const capabilities = objectValue(m.capabilities);
 	const inputCapabilities = objectValue(capabilities?.input);
@@ -264,7 +276,8 @@ function mapModel(m: ModelWardenModel) {
 		id,
 		name: typeof m.name === "string" && m.name.trim().length > 0 ? m.name.trim() : id,
 		reasoning,
-		...(levels ? { thinkingLevelMap: levels, compat: { supportsReasoningEffort: true } } : {}),
+		...(levels ? { thinkingLevelMap: levels } : {}),
+		compat: modelCompat(levels),
 		input,
 		contextWindow: positiveInteger(limit?.context ?? m.context, 128000),
 		maxTokens: positiveInteger(limit?.output, 16384),
@@ -316,7 +329,8 @@ function storedModels(stored: unknown) {
 			name: item.name,
 			reasoning: item.reasoning,
 			baseUrl: item.baseUrl,
-			...(levels ? { thinkingLevelMap: levels, compat: { supportsReasoningEffort: true } } : {}),
+			...(levels ? { thinkingLevelMap: levels } : {}),
+			compat: modelCompat(levels),
 			input: input as ("text" | "image")[],
 			contextWindow: item.contextWindow as number,
 			maxTokens: item.maxTokens as number,
@@ -330,6 +344,13 @@ function storedModels(stored: unknown) {
 	}
 	return restored;
 }
+
+// Licence warnings (ModelWarden §10.7.1): a pi UI notice, at once for a new
+// condition and then at most hourly per session. Never a session message.
+const WARNING_CHECK_MS = 60_000;
+const WARNING_REPEAT_MS = 3_600_000;
+const warningChecks = new Map<string, number>();
+const shownWarnings = new Map<string, { id: string; at: number }>();
 
 // Where ModelWarden is and which key the plugin sends, as in the Claude Code
 // plugin (hooks/common.mjs: readDiscovery, resolveSettings, runKeyHelper) and
@@ -1935,12 +1956,54 @@ function providerApiKey(): string {
 	return found ? found.replace(/\$/g, "$$$$").replace(/^!/, "$!") : API_KEY_COMMAND;
 }
 
+async function fetchLicenseWarning() {
+	const { response } = await modelWardenFetch("/license-warning", { signal: AbortSignal.timeout(5000) });
+	if (!response.ok) return null;
+	const warning = ((await response.json()) as { warning?: unknown })?.warning as
+		| { message?: unknown; warning_id?: unknown }
+		| null
+		| undefined;
+	return warning && typeof warning.message === "string" && typeof warning.warning_id === "string"
+		? { message: warning.message, id: warning.warning_id }
+		: null;
+}
+
+async function notifyLicenseWarning(
+	sessionId: string,
+	notify: (message: string, level: "warning") => void,
+) {
+	const now = Date.now();
+	if (now - (warningChecks.get(sessionId) ?? 0) < WARNING_CHECK_MS) return;
+	warningChecks.set(sessionId, now);
+	const warning = await fetchLicenseWarning();
+	if (!warning) return;
+	const shown = shownWarnings.get(sessionId);
+	if (shown && shown.id === warning.id && now - shown.at < WARNING_REPEAT_MS) return;
+	shownWarnings.set(sessionId, { id: warning.id, at: now });
+	for (const map of [warningChecks, shownWarnings] as Map<string, unknown>[]) {
+		if (map.size > 256) map.delete(map.keys().next().value as string);
+	}
+	notify(warning.message, "warning");
+}
+
+// A warning a verdict carries: shown like the one above, without a fetch.
+function showVerdictWarning(sessionId: string, warning: unknown, notify: Notify) {
+	const item = objectValue(warning);
+	if (typeof item?.message !== "string" || typeof item.warning_id !== "string") return;
+	const now = Date.now();
+	const shown = shownWarnings.get(sessionId);
+	if (shown && shown.id === item.warning_id && now - shown.at < WARNING_REPEAT_MS) return;
+	shownWarnings.set(sessionId, { id: item.warning_id, at: now });
+	if (shownWarnings.size > 256) shownWarnings.delete(shownWarnings.keys().next().value as string);
+	notify(item.message, "warning");
+}
+
 // Tool-call checks: pi runs every extension's `tool_call` handler before a
 // tool runs, on every provider, and a handler can block the call. Each call
 // goes to ModelWarden (POST /v1/hooks/tool-call) first. "none" lets it run
 // under pi's own rules; any other answer blocks it, and the model reads the
 // reason as the tool's result. A call that needs confirmation is held on the
-// ModelWarden approvals CLI (mw-proxy approvals) and the proxy answers once it is decided or
+// dashboard's Approvals page and the proxy answers once it is decided or
 // expires. A call on a ModelWarden route was already checked while it
 // streamed: the proxy answers "none" without checking or auditing it again.
 // A call another tool makes (a codemode script) comes through here too.
@@ -2089,7 +2152,7 @@ function hookTimeoutMs(env: Record<string, string | undefined> = process.env, bu
 		judge + (configured ?? SERVER_HOLD_BUDGET_SECS) * 1000 + EXPIRY_GRACE_MS + NETWORK_GRACE_MS);
 }
 // A verdict slower than this shows one notice: the call may be waiting for a
-// decision on the approvals CLI (mw-proxy approvals).
+// decision on the Approvals page.
 const WAITING_NOTICE_MS = 15_000;
 const TRUE_VALUES = ["1", "true", "yes", "on"];
 // Without a valid licence the proxy refuses a call with one of these codes.
@@ -2842,6 +2905,7 @@ function rememberExpansion(event: { messageType?: unknown; prompt?: unknown } | 
 	if (!sessionId) return;
 	const prompt = typeof event.prompt === "string" ? event.prompt.trim() : "";
 	if (prompt === "") return;
+	void reportLivePromptBestEffort(sessionId, prompt).catch(() => {});
 	const last = lastInputs.get(sessionId);
 	let record: ContextExpansion | null = null;
 	if (last?.source === "extension") {
@@ -2856,7 +2920,51 @@ function rememberExpansion(event: { messageType?: unknown; prompt?: unknown } | 
 }
 
 const HEALTH_TIMEOUT_MS = 3000;
+const LIVE_PROMPT_HTTP_TIMEOUT_MS = 1_500;
+const LIVE_PROMPT_MAX_BYTES = 16 * 1024;
 const STOP_HTTP_TIMEOUT_MS = 10_000;
+
+function shouldSendLivePrompt(env: NodeJS.ProcessEnv = process.env): boolean {
+	if (contextOptedOut()) return false;
+	if (/^(1|true|yes|on)$/i.test(String(env?.MODELWARDEN_NO_CONTEXT ?? "").trim())) return false;
+	const flag = String(env?.MODELWARDEN_LIVE_PROMPT ?? "").trim();
+	if (/^(0|false|no|off)$/i.test(flag)) return false;
+	if (/^(1|true|yes|on)$/i.test(flag)) return true;
+	try {
+		const file = discoveryFilePath(env);
+		if (!file) return false;
+		const doc = JSON.parse(readOwnedFile(file)) as { version?: unknown; live_prompt_ping?: unknown };
+		return doc?.version === 1 && doc?.live_prompt_ping === true;
+	} catch {
+		return false;
+	}
+}
+
+async function reportLivePromptBestEffort(sessionId: string, prompt: string): Promise<void> {
+	try {
+		if (!sessionId || !prompt.trim() || prompt.trimStart().startsWith("/")) return;
+		if (!shouldSendLivePrompt(process.env)) return;
+		if (offlineGrant(offlineLedger(), sessionId)) return;
+		const body = {
+			client: HOOK_CLIENT,
+			session_id: sessionId,
+			prompt: truncateUtf8Bytes(prompt, LIVE_PROMPT_MAX_BYTES),
+		};
+		await modelWardenFetch(
+			"/hooks/live-prompt",
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/json", ...correlationHeaders(process.env) },
+				body: JSON.stringify(body),
+				signal: AbortSignal.timeout(LIVE_PROMPT_HTTP_TIMEOUT_MS),
+			},
+			resolveProxy(),
+			{ sessionId, maxBytes: MAX_HOOK_RESPONSE_BYTES },
+		);
+	} catch {
+		// Strictly non-blocking and fail-open.
+	}
+}
 const STOP_MAX_TIMEOUT_MS = 30_000;
 const STOP_FINAL_RESPONSE_MAX_BYTES = 16 * 1024;
 const stopHookActiveSessions = new Set<string>();
@@ -3106,14 +3214,14 @@ async function warnIfUnreachable(ctx: HookContext): Promise<void> {
 	notifier(ctx)(`ModelWarden is not reachable at ${displayOrigin(base)} (${detail}); ${consequence}.`, "warning");
 }
 
-// An ask in pi's own dialog AND on the ModelWarden approvals CLI (mw-proxy approvals), as Claude
+// An ask in pi's own dialog AND on the dashboard's Approvals page, as Claude
 // Code shows its permission dialog and holds the same call (plan
 // pi-plugin-hooks.md, row 6): the first answer wins.
 // - A terminal Yes or No drops the hold request, which withdraws the hold; the
 //   outcome (the call ran or failed, or "you said No") is reported afterwards
 //   so the audit links the user's choice to the ask.
-// - A proxy approval decision first dismisses the dialog: allow runs the call,
-//   deny blocks it.
+// - A dashboard decision first dismisses the dialog: allow runs the call, deny
+//   blocks it.
 // - Any doubt blocks, whatever the fail policy: a dialog that fails or answers
 //   nothing, a hold request that fails without a decision, no answer before the
 //   hold expires, a stopped turn. An ask never fails open.
@@ -3163,7 +3271,7 @@ function reportTerminalResult(event: { toolCallId?: unknown; isError?: unknown }
 	reportOutcome(resolveProxy(), asked.sessionId, toolUseId, asked.tool, event?.isError === true ? "failed" : "ran");
 }
 
-// Post-tool secret output redaction. Inert when off/absent.
+// Post-tool secret output redaction (`#29869` Phase 2). Inert when off/absent.
 async function handleToolResult(
 	event: {
 		toolCallId?: unknown;
@@ -3320,14 +3428,14 @@ async function handleToolResult(
 type AskAnswer =
 	| { from: "terminal"; yes: boolean; at: number }
 	| { from: "terminal-error" }
-	| { from: "proxy"; answer: string; reason?: unknown; at: number }
+	| { from: "dashboard"; answer: string; reason?: unknown; at: number }
 	| { from: "hold-error" }
 	| { from: "expired" };
 
-// A proxy `allow` may be trusted only from a loopback HTTP address or
+// A dashboard `allow` may be trusted only from a loopback HTTP address or
 // HTTPS (Claude Code's trustedForAllow): plain HTTP to another host could be
 // rewritten by a man in the middle.
-function trustedForProxyAllow(origin: string): boolean {
+function trustedForDashboardAllow(origin: string): boolean {
 	try {
 		const url = new URL(origin);
 		if (url.protocol === "https:") return true;
@@ -3358,12 +3466,12 @@ async function askFirstWins(
 	const safeOrigin = displayOrigin(proxy.origin);
 	const link = typeof auditUrl === "string" && AUDIT_PATH.test(auditUrl) ? safeOrigin + auditUrl : undefined;
 	const summary = explainDetails(verdict.details);
-	const trusted = trustedForProxyAllow(proxy.origin);
-	// Name the approvals CLI only when the proxy lists the call there and its
+	const trusted = trustedForDashboardAllow(proxy.origin);
+	// Name the Approvals page only when the proxy lists the call there and its
 	// answer can be trusted (loopback HTTP or HTTPS).
 	const listed = trusted && verdict.hold_listed !== false;
 	const message = [`${tool}: ${reason}`, summary, link ? `Details: ${link}` : undefined,
-		listed ? "You can also decide via the ModelWarden approvals CLI (mw-proxy approvals)." : undefined]
+		listed ? `You can also decide on ${safeOrigin}/admin/approvals.` : undefined]
 		.filter((line) => line !== undefined).join("\n");
 	const dialog = new AbortController();
 	const hold = new AbortController();
@@ -3375,10 +3483,10 @@ async function askFirstWins(
 	try {
 		if (ctx.signal?.aborted) return stopped();
 		// One deadline for the whole check: the dialog and the
-		// proxy hold end by the tool call's own deadline, never a fresh full
+		// dashboard hold end by the tool call's own deadline, never a fresh full
 		// TTL from the ask's arrival.
 		// The one cutoff, derived once from one clock read
-		// and never past the call's own deadline: the dialog, the proxy hold
+		// and never past the call's own deadline: the dialog, the dashboard hold
 		// and both waits end by it, and an allow or yes counts only strictly
 		// before it.
 		const asked = Date.now();
@@ -3397,7 +3505,7 @@ async function askFirstWins(
 		const stillInTime = () => Date.now() < deadline;
 		let queued = false;
 		const expiredBlock = (queued: boolean): Block => (queued
-			? { block: true, reason: "ModelWarden listed this tool call in the approvals CLI (mw-proxy approvals); approving it there "
+			? { block: true, reason: "ModelWarden listed this tool call on the Approvals page; approving it there "
 				+ "lets the identical call through once. It is blocked for now." }
 			// Claude Code's own expiry sentence (permission-request.mjs: EXPIRED):
 			// the call cannot be approved later, so the model must not retry it.
@@ -3417,7 +3525,7 @@ async function askFirstWins(
 		const holdSignal = combinedHold.signal;
 		cleanupHoldSignal = combinedHold.cleanup;
 		const holdExpired = new Error("the hold's cutoff passed");
-		const proxyHold: Promise<AskAnswer> = trusted
+		const dashboard: Promise<AskAnswer> = trusted
 			? modelWardenFetch("/hooks/permission-hold", () => {
 				// Checked on each send, after its key lookup: no hold starts past the cutoff.
 				if (Date.now() >= deadline) throw holdExpired;
@@ -3429,17 +3537,17 @@ async function askFirstWins(
 				};
 			}, proxy, {
 				sessionId,
-				filterEndpoint: (candidate) => trustedForProxyAllow(candidate.origin),
+				filterEndpoint: (candidate) => trustedForDashboardAllow(candidate.origin),
 			}).then(async ({ response }): Promise<AskAnswer> => {
 				const answer = objectValue(await response.json().catch(() => null));
 				return response.status === 200 && typeof answer?.answer === "string"
-					? { from: "proxy", answer: answer.answer, reason: answer.reason, at: Date.now() } : { from: "hold-error" };
+					? { from: "dashboard", answer: answer.answer, reason: answer.reason, at: Date.now() } : { from: "hold-error" };
 			}, (error): AskAnswer => (error === holdExpired || Date.now() >= deadline ? { from: "expired" } : { from: "hold-error" }))
 			: new Promise<AskAnswer>(() => {});
-		let first = await Promise.race([terminal, proxyHold, expired]);
+		let first = await Promise.race([terminal, dashboard, expired]);
 		if (ctx.signal?.aborted) return stopped();
 		if (late(first)) return expiredBlock(false);
-		if (first.from === "proxy") {
+		if (first.from === "dashboard") {
 			if (first.answer === "allow") return stillInTime() ? undefined : expiredBlock(false);
 			if (first.answer === "deny") {
 				const stated = typeof first.reason === "string" ? boundedReason(first.reason).replace(/^ModelWarden:\s*/, "") : "";
@@ -3578,15 +3686,15 @@ async function checkToolCallInner(
 		fitContextToBody(payload);
 	}
 	const proxy = resolveProxy();
-	const trusted = trustedForProxyAllow(proxy.origin);
+	const trusted = trustedForDashboardAllow(proxy.origin);
 	// With pi's own dialog available, an ask is shown there as well as on the
-	// approvals CLI (mw-proxy approvals) (askFirstWins); without it (print mode) the proxy holds it.
+	// Approvals page (askFirstWins); without it (print mode) the proxy holds it.
 	// From an untrusted plain-HTTP origin the proxy must not hold at all: only
 	// a dialog can decide, and without one the ask is refused. `can_ask` is the
 	// wire signal for that ask path.
 	const canAsk = ctx.hasUI !== false && typeof ctx.ui?.confirm === "function";
 	if (canAsk || !trusted) payload.can_ask = 1;
-	const proxyOrigin = displayOrigin(proxy.origin);
+	const dashboard = displayOrigin(proxy.origin);
 	const hookTimeout = hookTimeoutMs(process.env, lookupHookBudget(proxy.origin, parent ?? sessionId));
 	const deadline = Date.now() + hookTimeout;
 	const timeout = AbortSignal.timeout(hookTimeout);
@@ -3595,7 +3703,7 @@ async function checkToolCallInner(
 		: { signal: timeout, cleanup: () => {} };
 	const waiting = setTimeout(() => {
 		notify(trusted
-			? `ModelWarden is still checking a ${tool} call. If it needs your approval, decide via the ModelWarden approvals CLI (mw-proxy approvals).`
+			? `ModelWarden is still checking a ${tool} call. If it needs your approval, decide on ${dashboard}/admin/approvals.`
 			: `ModelWarden is still checking a ${tool} call.`, "info");
 	}, WAITING_NOTICE_MS);
 	let response: { status: number; body: string; proxy: Proxy };
@@ -3615,8 +3723,8 @@ async function checkToolCallInner(
 		cleanupSignal();
 	}
 	const activeProxy = response.proxy ?? proxy;
-	const activeProxyOrigin = displayOrigin(activeProxy.origin);
-	const activeTrusted = trustedForProxyAllow(activeProxy.origin);
+	const activeDashboard = displayOrigin(activeProxy.origin);
+	const activeTrusted = trustedForDashboardAllow(activeProxy.origin);
 	if (response.status === 401) {
 		return cannotCheck(`ModelWarden rejected the client key (HTTP 401); check ${KEY_SETTINGS}`, notify);
 	}
@@ -3648,6 +3756,7 @@ async function checkToolCallInner(
 			}
 		}
 	}
+	showVerdictWarning(sessionId, verdict.license_warning, notify);
 	if (verdict.decision === "deny" && LICENSE_REFUSAL_CODES.includes(verdict.code as string)) {
 		return { block: true, reason: typeof verdict.reason === "string" && verdict.reason.trim() !== ""
 			? verdict.reason : "ModelWarden needs a valid licence before it can check tool calls." };
@@ -3657,7 +3766,7 @@ async function checkToolCallInner(
 	const stated = typeof verdict.reason === "string" ? boundedReason(verdict.reason).replace(/^ModelWarden:\s*/, "") : "";
 	const reason = formatStructuredReason(verdict, stated !== "" ? stated : "ModelWarden safety policy");
 	const auditUrl = objectValue(verdict.details)?.audit_url;
-	const link = typeof auditUrl === "string" && AUDIT_PATH.test(auditUrl) ? activeProxyOrigin + auditUrl : null;
+	const link = typeof auditUrl === "string" && AUDIT_PATH.test(auditUrl) ? activeDashboard + auditUrl : null;
 	const explained = link ? `${reason} (details: ${link})` : reason;
 	switch (verdict.decision) {
 		case "none":
@@ -3866,7 +3975,7 @@ export default async function (pi: ExtensionAPI) {
 	// activity; the checks go to the local proxy regardless.
 	pi.on("tool_call", (event, ctx) => checkToolCall(event, ctx, host, sendNames));
 	// A call the user approved in pi's dialog: report that it ran (or failed),
-	// and apply opt-in post-tool secret output redaction.
+	// and apply opt-in post-tool secret output redaction (`#29869` Phase 2).
 	pi.on("tool_result", (event, ctx) => handleToolResult(event, ctx));
 	// Turn-end Completion Guard & file-lease release (honors MODELWARDEN_STOP_STRICT).
 	pi.on("agent_end", async (event, ctx) => {
@@ -4124,6 +4233,12 @@ export default async function (pi: ExtensionAPI) {
 				event.headers["x-modelwarden-terminal-name-source"] = TERMINAL_NAME_SOURCE;
 			}
 		}
+		// Never delays the request; a failed check only skips the notice.
+		if (!offline) {
+			void notifyLicenseWarning(sessionId, (message, level) =>
+				ctx.ui.notify(message, level),
+			).catch(() => {});
+		}
 	});
 }
 
@@ -4132,6 +4247,8 @@ export const _contract = {
 	inspectDestination,
 	displayOrigin,
 	escapeRecords,
+	mapModel,
+	storedModels,
 	readOwnedFile,
 	parseModeDuration,
 	parseJudgeDirective,
