@@ -1964,7 +1964,7 @@ fn validate_file_owner_and_mode(uid: u32, mode: u32, effective_uid: u32) -> io::
     if uid != effective_uid || mode & 0o7077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "protected file ownership or permissions are unsafe",
+            "protected file ownership or permissions are unsafe (fix: ensure the file is owned by the current user with mode 0600, e.g. `chmod 0600 <file>`, inside a private 0700 directory)",
         ));
     }
     Ok(())
@@ -2668,7 +2668,7 @@ pub(super) fn open_private_child_file(
     if !metadata.is_file() || metadata.uid() != effective_uid || metadata.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "protected child file ownership or permissions are unsafe",
+            "protected child file ownership or permissions are unsafe (fix: run `chmod 0600 <file>` and ensure the file is owned by the current user)",
         ));
     }
     if metadata.nlink() != 1 {
@@ -2762,7 +2762,7 @@ fn validate_private_directory_snapshot(
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "protected directory ownership or permissions are unsafe",
+            "protected directory ownership or permissions are unsafe (fix: run `chmod 0700 <dir>` and ensure the directory is owned by the current user)",
         ));
     }
     Ok(())

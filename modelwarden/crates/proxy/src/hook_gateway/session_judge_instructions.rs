@@ -272,7 +272,7 @@ async fn handle_inner(
         return refused(
             StatusCode::FORBIDDEN,
             "hook_auth_required",
-            "a configured API key is required to change session judge instructions",
+            "a configured API key is required to change session judge instructions. Configure a client API key, or set judge.session_instructions_require_api_key = false (or judge.session_instructions_require_api_key_by_client.<client> = false) in config.json.",
         );
     }
     if !super::is_client_label(&req.client) || !valid_hook_sji_session(&req.session_id) {

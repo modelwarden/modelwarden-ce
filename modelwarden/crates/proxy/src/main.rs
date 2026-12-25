@@ -566,7 +566,14 @@ async fn run() -> Result<(), String> {
         mw_proxy::migrate_before_load(&config_path)?;
         ConfigManager::load_with_snapshot(&config_path)
             .await
-            .map_err(|e| format!("failed to load config {}: {e}", config_path.display()))?
+            .map_err(|e| {
+                format!(
+                    "failed to load config {}: {e}. Run `mw-proxy doctor --check --config {}` to diagnose or `mw-proxy doctor --restore-latest-backup --config {}` to recover.",
+                    config_path.display(),
+                    config_path.display(),
+                    config_path.display()
+                )
+            })?
     } else {
         if args.init || args.config.is_none() {
             println!(
@@ -1583,8 +1590,10 @@ where
             other => return Err(format!("unknown storage argument: {other}")),
         }
     }
-    if !migrate {
-        return Err("storage command requires `migrate`".into());
+    if !migrate && !help {
+        return Err(
+            "storage command requires `migrate` (run `mw-proxy storage --help` for usage)".into(),
+        );
     }
     if !help && action.is_none() {
         return Err("storage migrate requires --plan or --apply".into());
@@ -1755,6 +1764,18 @@ where
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--help" | "-h" => {
+                return Ok(Args {
+                    command: Command::Serve,
+                    config: None,
+                    host: None,
+                    port: None,
+                    help: true,
+                    version: false,
+                    init: false,
+                    tui: false,
+                });
+            }
             "--config" | "-c" => config = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
             "--tool" => tool = Some(next_value(&mut iter, &arg)?),
             "--" => {
@@ -1803,12 +1824,36 @@ where
     let action = iter
         .next()
         .ok_or_else(|| "missing models-dev action; expected: models-dev import".to_string())?;
+    if matches!(action.as_str(), "--help" | "-h") {
+        return Ok(Args {
+            command: Command::Serve,
+            config: None,
+            host: None,
+            port: None,
+            help: true,
+            version: false,
+            init: false,
+            tui: false,
+        });
+    }
     if action != "import" {
         return Err(format!("unsupported models-dev action: {action}"));
     }
     let mut config = None;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--help" | "-h" => {
+                return Ok(Args {
+                    command: Command::Serve,
+                    config: None,
+                    host: None,
+                    port: None,
+                    help: true,
+                    version: false,
+                    init: false,
+                    tui: false,
+                });
+            }
             "--config" | "-c" => config = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
             other => return Err(format!("unknown models-dev import argument: {other}")),
         }
@@ -1853,6 +1898,18 @@ where
             continue;
         }
         match arg.as_str() {
+            "--help" | "-h" => {
+                return Ok(Args {
+                    command: Command::Serve,
+                    config: None,
+                    host: None,
+                    port: None,
+                    help: true,
+                    version: false,
+                    init: false,
+                    tui: false,
+                });
+            }
             "--" => after_dashdash = true,
             "--config" | "-c" => config = Some(PathBuf::from(next_value(&mut iter, &arg)?)),
             "--server" | "-s" => {
@@ -2616,6 +2673,18 @@ where
     let mut json = false;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--help" | "-h" => {
+                return Ok(Args {
+                    command: Command::Serve,
+                    config: None,
+                    host: None,
+                    port: None,
+                    help: true,
+                    version: false,
+                    init: false,
+                    tui: false,
+                });
+            }
             "--check" if action.is_none() => action = Some(mw_proxy::doctor::DoctorAction::Check),
             "--security" if action.is_none() => {
                 action = Some(mw_proxy::doctor::DoctorAction::Security)
