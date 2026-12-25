@@ -437,7 +437,7 @@ describe("pre-tool-use failure policy", () => {
     assert.equal(preToolUseDeadlineMs(resolveSettings(env)), PRE_TOOL_USE_HTTP_TIMEOUT_MS);
   });
 
-  test("onFailure: block is set on PreToolUse only, and the Codex hook document has none", () => {
+  test("onFailure: block is set on PreToolUse, PermissionRequest, and UserPromptExpansion (Wave 4 commit b2c3cf99), and the Codex hook document has none", () => {
     const hooks = JSON.parse(readFileSync(path.join(HOOKS, "hooks.json"), "utf8")).hooks;
     const withField = [];
     for (const [event, groups] of Object.entries(hooks)) {
@@ -447,7 +447,11 @@ describe("pre-tool-use failure policy", () => {
         }
       }
     }
-    assert.deepEqual(withField, [["PreToolUse", "block"]]);
+    assert.deepEqual(withField, [
+      ["PreToolUse", "block"],
+      ["PermissionRequest", "block"],
+      ["UserPromptExpansion", "block"],
+    ]);
     const codex = readFileSync(path.join(HOOKS, "codex-hooks.json"), "utf8");
     assert.doesNotMatch(codex, /onFailure/);
   });
@@ -994,7 +998,8 @@ describe("pre-tool-use conversation context", () => {
   function writeTranscript(lines) {
     const dir = mkdtempSync(path.join(tmpdir(), "mw-transcript-"));
     const file = path.join(dir, "session.jsonl");
-    writeFileSync(file, `${lines.join("\n")}\n`);
+    writeFileSync(file, `${lines.join("\n")}\n`, { mode: 0o600 });
+    if (process.platform !== "win32") chmodSync(file, 0o600);
     return { file, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   }
 
@@ -1569,6 +1574,7 @@ describe("pre-tool-use conversation context", () => {
       const noNewlineFile = path.join(noNewlineDir, "transcript.jsonl");
       try {
         writeFileSync(noNewlineFile, mixedLines.join("\n")); // intentionally no trailing '\n'
+        if (process.platform !== "win32") chmodSync(noNewlineFile, 0o600);
         const noNewlineTail = readTranscriptContext(noNewlineFile, { tailBytes: 24, scanBytes: 1024 * 1024 });
         assert.ok(noNewlineTail.some((m) => m.content === grantText), "tail with no newline keeps older grant");
         assert.ok(noNewlineTail.some((m) => m.content === newestText), "tail with no newline still keeps straddling newest line");

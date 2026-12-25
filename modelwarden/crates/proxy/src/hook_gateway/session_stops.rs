@@ -253,7 +253,9 @@ pub(super) async fn pre_approved_retry(
     }
     Some(
         Verdict::None {
-            notice: Some("ModelWarden: this call was approved in the dashboard"),
+            notice: Some(std::borrow::Cow::Borrowed(
+                "ModelWarden: this call was approved in the dashboard",
+            )),
         }
         .into_response(),
     )

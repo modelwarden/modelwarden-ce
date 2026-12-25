@@ -7,7 +7,7 @@
 // the proxy's judge budget decides what the judge reads. Only the hook request
 // stays under HOOK_BODY_MAX_BYTES, where the newest words are the last to go.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
@@ -46,7 +46,8 @@ function workspace() {
     file,
     write(lines, target = file) {
       mkdirSync(path.dirname(target), { recursive: true });
-      writeFileSync(target, `${lines.join("\n")}\n`);
+      writeFileSync(target, `${lines.join("\n")}\n`, { mode: 0o600 });
+      if (process.platform !== "win32") chmodSync(target, 0o600);
     },
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };

@@ -25,6 +25,7 @@ struct ItemUnderEvaluation<'a> {
     views: &'a builtin::ItemViews,
     item_done: bool,
     computer: Option<crate::computer_use::ComputerInput>,
+    computer_state: Option<crate::computer_use::ComputerUseSessionState>,
 }
 
 /// One item's evaluation, combined (see [`StreamPipeline::evaluate_item_views`]).
@@ -116,6 +117,7 @@ impl StreamPipeline {
             views,
             item_done,
             computer,
+            computer_state,
         } = item;
         if let Some(judge_concurrency) = &self.judge_concurrency {
             self.safety
@@ -149,6 +151,7 @@ impl StreamPipeline {
                 strengthen: views.precheck.clone(),
                 record: None,
                 computer,
+                computer_state,
             },
         );
         let mut timed_evaluations = Vec::with_capacity(views.calls.len());
@@ -374,11 +377,17 @@ impl StreamPipeline {
                 "the item has no built-in kind",
             ),
         };
-        // A `computer_call` carries its action and the text typed before it
-        // (§8); the stream's typed buffer then moves past this action.
-        let computer = (partial.builtin_kind == Some(builtin::ItemKind::Computer))
-            .then(|| self.computer_input(&item, &views, request_body))
-            .flatten();
+        // A `computer_call` carries its action, typed buffer, and NOCA
+        // observation state (§8, `#21`); the stream's state then moves past it.
+        let (computer, computer_state) =
+            if partial.builtin_kind == Some(builtin::ItemKind::Computer) {
+                match self.computer_input(&item, &views, request_body) {
+                    Some((input, state)) => (Some(input), Some(state)),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
 
         let Some(EvaluatedItem {
             disposition,
@@ -394,6 +403,7 @@ impl StreamPipeline {
                     views: &views,
                     item_done: partial.item_done,
                     computer,
+                    computer_state,
                 },
                 config,
                 request_body,
@@ -528,6 +538,7 @@ impl StreamPipeline {
                     views: &views,
                     item_done: partial.item_done,
                     computer: None,
+                    computer_state: None,
                 },
                 config,
                 request_body,
@@ -646,31 +657,43 @@ impl StreamPipeline {
         item: &Value,
         views: &builtin::ItemViews,
         request_body: Option<&Value>,
-    ) -> Option<crate::computer_use::ComputerInput> {
+    ) -> Option<(
+        crate::computer_use::ComputerInput,
+        crate::computer_use::ComputerUseSessionState,
+    )> {
         let explicit_session = self
             .allocation_session_explicit
             .then(|| self.session_id.clone());
-        let mut buffer = self.computer_buffer.take().unwrap_or_else(|| {
-            crate::computer_use::buffer_from_request(request_body, explicit_session.as_deref())
+        let mut state = self.computer_state.take().unwrap_or_else(|| {
+            crate::computer_use::session_state_from_request(
+                &mw_core::types::ProviderFormat::OpenAIResponses,
+                request_body,
+                None,
+                explicit_session.as_deref(),
+            )
         });
         let action = (views.parsed == builtin::Parsed::Ok)
             .then(|| crate::computer_use::openai_action(item).ok())
             .flatten();
         let input = action.map(|action| {
-            let before = buffer.clone();
-            buffer.apply(&action);
-            crate::computer_use::ComputerInput {
-                action,
-                buffer: before,
-            }
+            let before_state = state.clone();
+            let before_buffer = before_state.typed_buffer.clone();
+            state.apply_action(&action, false);
+            (
+                crate::computer_use::ComputerInput {
+                    action,
+                    buffer: before_buffer,
+                },
+                before_state,
+            )
         });
         if input.is_none() {
-            buffer = crate::computer_use::TypedBuffer::unknown();
+            state.typed_buffer = crate::computer_use::TypedBuffer::unknown();
         }
         if let Some(session) = &explicit_session {
-            crate::computer_use::remember(session, &buffer);
+            crate::computer_use::remember_session_state_scoped(None, session, &state);
         }
-        self.computer_buffer = Some(buffer);
+        self.computer_state = Some(state);
         input
     }
 

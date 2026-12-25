@@ -100,10 +100,23 @@ pub struct HeuristicsConfig {
     /// Bounded shell AST per-part breakdown for approvals and non-Allow audit events.
     #[serde(default, skip_serializing_if = "AstBreakdownConfig::is_default")]
     pub ast_breakdown: AstBreakdownConfig,
+    /// Enable path-scoped JIT ADR briefings on reads and one-time cold-edit
+    /// pauses on writes when workspace ADR/rule files exist (`#16b chochin`).
+    /// Default `true`.
+    #[serde(default = "default_adr_governance", skip_serializing_if = "is_true")]
+    pub adr_governance: bool,
 }
 
 fn default_incomplete_block_overrides_flag() -> bool {
     true
+}
+
+fn default_adr_governance() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl Default for HeuristicsConfig {
@@ -115,6 +128,7 @@ impl Default for HeuristicsConfig {
             non_runner_programs: Vec::new(),
             visible_command_programs: Vec::new(),
             ast_breakdown: AstBreakdownConfig::default(),
+            adr_governance: default_adr_governance(),
         }
     }
 }

@@ -111,6 +111,9 @@ pub enum Rule {
     /// RTK: global flags, its own builtins, command-carrying subcommands and
     /// passthrough to the program after the subcommand.
     Rtk,
+    /// Tokrim (`tkr`): global flags, its own builtins, and transparent
+    /// passthrough to the wrapped command.
+    Tkr,
     /// `sudo`/`doas`: `-s`/`-i` run a shell, `-e` edits.
     Sudo,
     /// `nice`: also `-N`.
@@ -524,6 +527,16 @@ pub const REGISTRY: &[WrapperSpec] = &[
         &[],
         &[],
         "proxy",
+    ),
+    row(
+        "tkr",
+        "tokrim global options, builtins and transparent command passthrough",
+        Transparent,
+        Rule::Tkr,
+        &[],
+        &[],
+        &[],
+        "",
     ),
     // Privilege and identity.
     row(
@@ -2157,6 +2170,74 @@ pub(crate) fn rtk_action(words: &[WordView], at: usize) -> RtkAction {
     RtkAction::Program { program: index }
 }
 
+/// Tokrim (`tkr`) subcommands that run no user command.
+const TKR_BUILTINS: &[&str] = &["init", "mcp", "audit", "doctor", "pipe"];
+
+/// Tokrim (`tkr`) global options that take no argument.
+fn tkr_global_flag(word: &str) -> bool {
+    matches!(
+        word,
+        "-v" | "--verbose" | "--raw" | "-q" | "--quiet" | "--no-color"
+    ) || (word.len() > 2
+        && word.starts_with('-')
+        && !word.starts_with("--")
+        && word[1..].bytes().all(|byte| byte == b'v'))
+}
+
+/// What Tokrim (`tkr`) runs for the words starting at a `tkr` word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TkrAction {
+    /// Tokrim runs no user command (a builtin, help, version or no subcommand).
+    Opaque,
+    /// The words cannot be resolved to the program Tokrim runs.
+    Incomplete(usize),
+    /// Tokrim runs the program at `program` with the rest of the words.
+    Program { program: usize },
+}
+
+pub(crate) fn tkr_action(words: &[WordView], at: usize) -> TkrAction {
+    let mut index = at + 1;
+    let mut saw_double_dash = false;
+    while let Some(word) = words.get(index) {
+        if !word.literal {
+            return TkrAction::Incomplete(index);
+        }
+        if word.value == "--" {
+            saw_double_dash = true;
+            index += 1;
+            break;
+        }
+        if matches!(word.value, "-h" | "--help" | "-V" | "--version") {
+            return TkrAction::Opaque;
+        }
+        if tkr_global_flag(word.value) {
+            index += 1;
+            continue;
+        }
+        if word.value.starts_with('-') {
+            return TkrAction::Incomplete(index);
+        }
+        break;
+    }
+    let Some(word) = words.get(index) else {
+        return if saw_double_dash {
+            TkrAction::Incomplete(index)
+        } else {
+            TkrAction::Opaque
+        };
+    };
+    if !word.literal {
+        return TkrAction::Incomplete(index);
+    }
+    if saw_double_dash && word.value.starts_with('-') {
+        return TkrAction::Incomplete(index);
+    }
+    if !saw_double_dash && TKR_BUILTINS.contains(&word.value) {
+        return TkrAction::Opaque;
+    }
+    TkrAction::Program { program: index }
+}
+
 /// A program word without zsh's `=`: zsh runs `=name` as the program `name`
 /// resolves to (option EQUALS, on by default); in bash it is a command not
 /// found. Reading it as `name` either way keeps every name rule on it (Reviewer,
@@ -2244,6 +2325,30 @@ pub fn resolve(words: &[WordView]) -> Resolution {
                 | RtkAction::Joined { .. }
                 | RtkAction::Run { .. }
                 | RtkAction::Program { .. } => rtk_depth += 1,
+            }
+        }
+        if spec.rule == Rule::Tkr {
+            if rtk_depth >= MAX_RTK_PREFIX_DEPTH {
+                return finish(
+                    hops,
+                    Payload::Incomplete {
+                        at: index,
+                        kind: GapKind::IncompleteWrapper,
+                    },
+                );
+            }
+            match tkr_action(words, index) {
+                TkrAction::Opaque => return finish(hops, Payload::Program(index)),
+                TkrAction::Incomplete(at) => {
+                    return finish(
+                        hops,
+                        Payload::Incomplete {
+                            at,
+                            kind: GapKind::IncompleteWrapper,
+                        },
+                    );
+                }
+                TkrAction::Program { .. } => rtk_depth += 1,
             }
         }
         hops.push(Hop {
@@ -2465,6 +2570,11 @@ fn step(spec: &WrapperSpec, words: &[WordView], at: usize) -> Step {
                     kind: GapKind::UnresolvedCommandString,
                 }),
             },
+        },
+        Rule::Tkr => match tkr_action(words, at) {
+            TkrAction::Opaque => incomplete(at),
+            TkrAction::Incomplete(index) => incomplete(index),
+            TkrAction::Program { program } => Step::Next(program),
         },
         Rule::Argv { positionals } => match scan(spec, words, start, positionals, false, false) {
             Ok(scan) => argv(&scan, words),

@@ -42,20 +42,38 @@ const ORIGINS: &[&str] = &[
     "user_prompt_submit",
     "opencode_command",
     "pi_command",
+    "hermes_command",
 ];
 /// The origins that belong to one plugin alone, so the audit row cannot misname
 /// which plugin's command switched the session.
-const PLUGIN_COMMAND_ORIGINS: &[(&str, &str)] =
-    &[("opencode_command", "opencode"), ("pi_command", "pi")];
+const PLUGIN_COMMAND_ORIGINS: &[(&str, &str)] = &[
+    ("opencode_command", "opencode"),
+    ("pi_command", "pi"),
+    ("hermes_command", "hermes"),
+];
 /// Harnesses whose plugins gained the Offline check later: their Offline is
 /// taken only from a plugin that says it reads grants (`plugin_offline: 1`).
 const OFFLINE_CAPABILITY_HARNESSES: &[&str] = &[
     "opencode",
     "pi",
+    super::PI_BOLT_CLIENT,
     super::ZCODE_CLIENT,
     super::ANTIGRAVITY_CLIENT,
     super::VIBE_CLIENT,
+    super::HERMES_CLIENT,
 ];
+
+fn origin_valid_for_client(origin: &str, client: &str) -> bool {
+    if !ORIGINS.contains(&origin) {
+        return false;
+    }
+    match origin {
+        "opencode_command" => client == "opencode",
+        "pi_command" => matches!(client, "pi" | "pi-bolt"),
+        "hermes_command" => client == "hermes",
+        _ => !matches!(client, "opencode" | "pi" | "pi-bolt"),
+    }
+}
 
 #[derive(Deserialize)]
 struct SessionModeRequest {
@@ -276,11 +294,8 @@ pub(crate) async fn handle_hook_session_mode(
         );
     }
     let origin = request.origin.as_deref().unwrap_or_default();
-    if !ORIGINS.contains(&origin)
-        || PLUGIN_COMMAND_ORIGINS
-            .iter()
-            .any(|(command, client)| (origin == *command) != (request.client == *client))
-    {
+    let _ = PLUGIN_COMMAND_ORIGINS;
+    if !origin_valid_for_client(origin, &request.client) {
         return refused(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_origin",

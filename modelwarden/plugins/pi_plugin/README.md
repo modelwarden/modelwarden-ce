@@ -27,29 +27,39 @@ and no secret is embedded in the file.
 ## Install
 
 Current support targets the official `@earendil-works/pi-coding-agent` package
-and was verified with pi 1.3.0 (the catalog also with 0.86.1). That release
-requires Node.js 22.19 or newer. Tool-call checks need pi's `tool_call`
-extension event, which can block a call; older pi versions and legacy package
-scopes have not been verified.
+(verified with `pi` 1.3.0–1.11.0, and the catalog also with 0.86.1) **and
+`pi-bolt`** (the native compiled Pi runtime sharing `~/.pi/agent/extensions/`
+and `$PI_CODING_AGENT_DIR`, verified with Pi-Bolt 1.7.2 / Pi 1.11.0). The Node
+`pi` release requires Node.js 22.19 or newer. Tool-call checks need pi's
+`tool_call` extension event, which can block a call; older pi versions and
+legacy package scopes have not been verified.
 
 1. Dashboard → **Integrations → Plugins** (also available on **Routing**) →
    download `modelwarden-pi.ts`.
 2. Create the extension directory and save the file at the documented global
-   extension path.
+   extension path (shared by both `pi` and `pi-bolt`; override with
+   `PI_CODING_AGENT_DIR` or `--agent-dir`):
 
    ```sh
    mkdir -p ~/.pi/agent/extensions
    mv modelwarden-pi.ts ~/.pi/agent/extensions/modelwarden-pi.ts
    ```
+   This drop-in file coexists cleanly alongside sibling extensions in
+   `~/.pi/agent/extensions/` (such as `memhole.js` or other hook/activity
+   extensions) without modifying `settings.json` or other extensions.
 3. If `~/.pi/agent/models.json` already defines a `modelwarden` provider,
    remove duplicate static `models` entries so the extension owns the dynamic
    catalog. You may keep intentional `modelOverrides`; pi applies those after
    the extension's models.
-4. If your proxy requires a client key, provide `MODELWARDEN_API_KEY` to pi as
-   described under [Address and key](#address-and-key).
-5. Run `/reload` after replacing the file, or restart pi for a clean startup
-   check. `pi --list-models modelwarden` lists discovered routes. In pi, use
-   `/model` and **select a route under `modelwarden`**. Run
+4. If your proxy requires a client key, provide `MODELWARDEN_API_KEY` to pi (or
+   `pi-bolt`) as described under [Address and key](#address-and-key).
+5. Run `/reload` after replacing the file, or restart `pi` / `pi-bolt` for a
+   clean startup check. `pi --list-models modelwarden` (or
+   `pi-bolt --list-models modelwarden`) lists discovered routes. If you use
+   `pi-bolt compile` to compile installed extensions into the `pi-bolt` binary,
+   re-run `pi-bolt compile` after updating `modelwarden-pi.ts` (until recompiled,
+   `pi-bolt` automatically loads the changed file from disk). In pi or pi-bolt,
+   use `/model` and **select a route under `modelwarden`**. Run
    `/modelwarden-refresh` whenever you want to fetch the catalog again.
 
 ## Check that it is working

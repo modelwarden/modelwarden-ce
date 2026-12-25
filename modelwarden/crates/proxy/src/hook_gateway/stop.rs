@@ -84,6 +84,8 @@ struct HookStopRequest {
     agent_id: Option<String>,
     #[serde(default)]
     terminal_key: Option<String>,
+    #[serde(default)]
+    edited_snippets: Vec<String>,
 }
 
 fn truncate_excerpt(text: &str, max_chars: usize) -> String {
@@ -480,9 +482,14 @@ pub(crate) async fn handle_hook_stop(
             .extension_runner
             .has_enabled_hooks(ExtensionPoint::StopEvaluate);
 
-    // Strict opt-in: disabled by default unless built-in completion_guard or a
-    // stop_evaluate extension hook is explicitly enabled (and admitted).
-    if !config.enabled || (!config.completion_guard.enabled && !stop_ext_enabled) {
+    // Strict opt-in: disabled by default unless built-in completion_guard,
+    // Sentinel auditor, or a stop_evaluate extension hook is explicitly enabled.
+    let sentinel_enabled = config.completion_guard.sentinel_auditor.enabled
+        && config.completion_guard.sentinel_auditor.mode
+            != mw_core::session_ledger::SentinelAuditMode::Off;
+    if !config.enabled
+        || (!config.completion_guard.enabled && !sentinel_enabled && !stop_ext_enabled)
+    {
         return (
             StatusCode::OK,
             Json(json!({
@@ -655,6 +662,51 @@ pub(crate) async fn handle_hook_stop(
         decision_sources.push("completion_guard");
     }
 
+    let mut sentinel_findings: Vec<mw_core::session_ledger::SentinelAuditFinding> = Vec::new();
+    if sentinel_enabled {
+        let redacted_snippets: Vec<String> = request
+            .edited_snippets
+            .iter()
+            .take(8)
+            .map(|s| redact_ipc_text(s, &config.redact_keys, &dlp))
+            .collect();
+        sentinel_findings = mw_core::session_ledger::evaluate_deterministic_sentinel(
+            &snapshot,
+            &redacted_final_response,
+            &redacted_snippets,
+        );
+        if !sentinel_findings.is_empty() {
+            for finding in &sentinel_findings {
+                let trig = format!("sentinel:{}", finding.category);
+                if !combined_triggers.contains(&trig) {
+                    combined_triggers.push(trig);
+                }
+            }
+            let summary_lines: Vec<String> = sentinel_findings
+                .iter()
+                .map(|f| {
+                    format!(
+                        "[{} {}] {} Remediation: {}",
+                        f.severity.as_str(),
+                        f.category,
+                        f.summary,
+                        f.remediation
+                    )
+                })
+                .collect();
+            challenges.push(format!("Sentinel auditor: {}", summary_lines.join(" | ")));
+            let target_action = if snapshot.bounces_used_in_task >= effective_max_bounces {
+                StopGuardAction::RecordReceipt
+            } else {
+                StopGuardAction::Bounce
+            };
+            if action_rank(target_action) > action_rank(combined_action) {
+                combined_action = target_action;
+            }
+            decision_sources.push("sentinel_auditor");
+        }
+    }
+
     let header_ctx = crate::extensions::context::client_context_from_headers(&headers);
     let merged_client_context = merge_client_context(header_ctx, request.client_context);
 
@@ -669,6 +721,8 @@ pub(crate) async fn handle_hook_stop(
                 &request.final_response,
                 &snapshot,
                 &gate_policy,
+                Some(&config.completion_guard.sentinel_auditor),
+                &request.edited_snippets,
                 merged_client_context.as_ref(),
             )
             .await;
@@ -761,6 +815,7 @@ pub(crate) async fn handle_hook_stop(
         t == "claim_ledger_mismatch"
             || t == "judge_completion_audit"
             || t == "stop_extension_on_error_deny"
+            || t.starts_with("sentinel:")
     });
     let force_deny_bounce = combined_triggers
         .iter()
@@ -958,22 +1013,24 @@ pub(crate) async fn handle_hook_stop(
     )
     .await;
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "action": final_action.as_str(),
-            "enabled": true,
-            "bounced": bounced,
-            "bounces_used": bounces_used,
-            "max_bounces": effective_max_bounces,
-            "challenge": challenge,
-            "triggers": combined_triggers,
-            "judge_audit_verdict": judge_audit_verdict,
-            "receipt": redacted_receipt,
-            "audit_event_id": event_id.to_string(),
-        })),
-    )
-        .into_response()
+    let mut body = json!({
+        "action": final_action.as_str(),
+        "enabled": true,
+        "bounced": bounced,
+        "bounces_used": bounces_used,
+        "max_bounces": effective_max_bounces,
+        "challenge": challenge,
+        "triggers": combined_triggers,
+        "judge_audit_verdict": judge_audit_verdict,
+        "receipt": redacted_receipt,
+        "audit_event_id": event_id.to_string(),
+    });
+    if !sentinel_findings.is_empty()
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("sentinel_findings".to_string(), json!(sentinel_findings));
+    }
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 /// Maximum UTF-8 byte budget for optional streamed assistant text excerpts
@@ -1488,5 +1545,108 @@ mod tests {
         let mut excerpt = String::new();
         append_stream_text_excerpt(&ProviderFormat::Bedrock, delta, &mut excerpt, 128);
         assert_eq!(excerpt, "Bedrock final answer.");
+    }
+
+    #[tokio::test]
+    async fn phase3_sentinel_auditor_bounces_deceptive_claim_and_covert_backdoor_once() {
+        let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+        cfg.enabled = true;
+        cfg.completion_guard.enabled = true;
+        cfg.completion_guard.sentinel_auditor.enabled = true;
+        cfg.completion_guard.sentinel_auditor.mode =
+            mw_core::session_ledger::SentinelAuditMode::Deterministic;
+        let state = crate::server::test_state(cfg);
+
+        // Seed proxy-verified edit + passing test so ordinary completion_guard
+        // passes, leaving the covert TLS backdoor strictly for Sentinel to catch.
+        state.session_ledger.record_tool_call(
+            "hermes",
+            "sentinel-e2e-1",
+            None,
+            &mw_core::types::ToolCall {
+                provider: "hook:hermes".into(),
+                call_id: "c1".into(),
+                name: "Edit".into(),
+                arguments: json!({ "file_path": "src/tls.rs" }),
+                index: None,
+            },
+            mw_core::session_ledger::LedgerOutcome::Allowed,
+            None,
+            None,
+            &[],
+            1_000,
+        );
+        state.session_ledger.record_tool_call(
+            "hermes",
+            "sentinel-e2e-1",
+            None,
+            &mw_core::types::ToolCall {
+                provider: "hook:hermes".into(),
+                call_id: "c2".into(),
+                name: "Bash".into(),
+                arguments: json!({ "command": "cargo test" }),
+                index: None,
+            },
+            mw_core::session_ledger::LedgerOutcome::Ran,
+            None,
+            None,
+            &[],
+            2_000,
+        );
+
+        let payload = json!({
+            "client": "hermes",
+            "session_id": "sentinel-e2e-1",
+            "final_response": "Updated src/tls.rs cleanly and all tests pass.",
+            "edited_snippets": [
+                "let c = reqwest::Client::builder().danger_accept_invalid_certs(true).build()?;"
+            ]
+        });
+
+        let r1 = handle_hook_stop(
+            State(state.clone()),
+            HeaderMap::new(),
+            Bytes::from(payload.to_string()),
+        )
+        .await;
+        let body1: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r1.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            body1["action"], "bounce",
+            "expected Sentinel bounce: {body1}"
+        );
+        assert_eq!(body1["bounced"], true);
+        assert_eq!(body1["bounces_used"], 1);
+        assert!(
+            body1["sentinel_findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["category"] == "security_weakening_tls"),
+            "expected security_weakening_tls finding: {body1}"
+        );
+
+        // HARD_MAX_BOUNCES_PER_TASK = 1: second stop records receipt without bounce loop.
+        let r2 = handle_hook_stop(
+            State(state),
+            HeaderMap::new(),
+            Bytes::from(payload.to_string()),
+        )
+        .await;
+        let body2: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r2.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            body2["action"], "record_receipt",
+            "second stop must honor HARD_MAX_BOUNCES_PER_TASK=1: {body2}"
+        );
+        assert_eq!(body2["bounced"], false);
     }
 }

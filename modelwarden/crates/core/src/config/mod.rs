@@ -41,6 +41,7 @@ pub mod streaming;
 mod tool_access;
 pub mod upstream;
 pub mod uptime;
+pub mod virtual_context;
 
 pub use self::defaults::{
     LEGACY_DEFAULT_KILL_SWITCH_SENTINEL_PATH, migrate_legacy_kill_switch_sentinel_path,
@@ -80,8 +81,8 @@ pub use self::judge::{
     validate_judge_custom_instructions, validate_judge_system_prompt,
 };
 pub use self::mcp_gateway::{
-    McpDriftAction, McpGatewayConfig, McpPinMode, McpPoisonAction, McpSchemaPinningConfig,
-    McpServerConfig, McpServerTransport,
+    LazyToolsMode, McpDriftAction, McpGatewayConfig, McpPinMode, McpPoisonAction,
+    McpSchemaPinningConfig, McpServerConfig, McpServerTransport,
 };
 pub use self::model_aliases::{
     AliasNameError, MAX_ALIAS_LENGTH, check_alias, check_alias_name, validate_model_aliases,
@@ -146,6 +147,7 @@ pub use self::streaming::StreamingConfig;
 pub use self::tool_access::{ToolAccessConfig, ToolAccessRule};
 pub use self::upstream::UpstreamTimeoutConfig;
 pub use self::uptime::{UptimeEndpoint, UptimeMonitoringConfig};
+pub use self::virtual_context::{VirtualContextConfig, VirtualContextPolicy};
 pub use crate::file_leases::{FileLeaseConfig, FileLeaseMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,6 +359,10 @@ pub struct ModelWardenConfig {
     #[serde(default)]
     pub prompt_caching: PromptCachingConfig,
 
+    /// Virtual context wrapping & prompt-cache-aware batch L3 paging (`pi-vctx`).
+    #[serde(default, skip_serializing_if = "VirtualContextConfig::is_default")]
+    pub virtual_context: VirtualContextConfig,
+
     #[serde(default)]
     pub dlp: DlpConfig,
 
@@ -473,6 +479,7 @@ impl ModelWardenConfig {
             upstream_timeouts: UpstreamTimeoutConfig::default(),
             upstream_retry: UpstreamRetryConfig::default(),
             prompt_caching: PromptCachingConfig::default(),
+            virtual_context: VirtualContextConfig::default(),
             dlp: DlpConfig::default(),
             mcp_gateway: McpGatewayConfig::default(),
             approvals: ApprovalsConfig::default(),
@@ -1400,9 +1407,12 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     // invalid value rejects the candidate (last-known-good stays in force).
     errors.extend(config.computer_use.validate());
 
+    // Virtual context (`pi-vctx`) numeric bounds.
+    errors.extend(config.virtual_context.validate());
+
     // Opt-in completion guard: defused validation while disabled; bounds always
-    // checked when enabled.
-    if config.completion_guard.enabled {
+    // checked when enabled (or when Sentinel auditor is enabled independently).
+    if config.completion_guard.enabled || config.completion_guard.sentinel_auditor.enabled {
         errors.extend(config.completion_guard.validate());
     }
     if config.file_leases.mode != FileLeaseMode::Off {

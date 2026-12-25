@@ -29,6 +29,12 @@ pub mod framing;
 pub mod gate;
 pub(crate) mod owner;
 pub mod remote;
+pub mod schema;
+
+pub use schema::{
+    LAZY_CALL_TOOL_NAME, LAZY_SEARCH_TOOLS_NAME, LazyToolsMode, McpSchemaGatewayPolicy,
+    estimate_tools_schema_tokens, normalize_tool_input_schema, validate_three_provider_schema,
+};
 
 #[cfg(all(test, unix))]
 mod allocation_tests;
@@ -640,6 +646,9 @@ pub struct McpSession {
     tools_list_scanned: bool,
     scanned_tools_list_generation: u64,
     client_pagination: Option<ClientPaginationState>,
+    schema_policy: schema::McpSchemaGatewayPolicy,
+    lazy_catalog: Vec<Value>,
+    lazy_mode_active: bool,
     active_child_ids: Arc<std::sync::Mutex<HashMap<Value, Value>>>,
     cancelled_requests: Arc<std::sync::Mutex<CancelledRequestState>>,
     kill_switch: Arc<mw_core::kill_switch::KillSwitchState>,
@@ -834,6 +843,9 @@ impl McpSession {
             logging,
             dlp_runtime,
             extension_runner,
+            schema_policy: schema::McpSchemaGatewayPolicy::from_gateway_config(&gateway),
+            lazy_catalog: Vec::new(),
+            lazy_mode_active: gateway.lazy_tools_mode == schema::LazyToolsMode::Lazy,
             gateway,
             server,
             child,
@@ -872,6 +884,14 @@ impl McpSession {
     /// for cryptographic tool-schema pinning.
     pub fn with_pin_store_path(mut self, path: std::path::PathBuf) -> Self {
         self.pin_store_path = Some(path);
+        self
+    }
+
+    /// Configure strict-schema normalization and lazy `search_tools`/`call_tool`
+    /// token-tax capping for this MCP gateway session.
+    pub fn with_schema_policy(mut self, policy: schema::McpSchemaGatewayPolicy) -> Self {
+        self.lazy_mode_active = policy.lazy_tools_mode == schema::LazyToolsMode::Lazy;
+        self.schema_policy = policy;
         self
     }
 
@@ -1010,6 +1030,118 @@ impl McpSession {
         self.drifted_tools.clear();
         self.pin_store_fault = None;
         self.client_pagination = None;
+        self.lazy_catalog.clear();
+        self.lazy_mode_active = self.schema_policy.lazy_tools_mode == schema::LazyToolsMode::Lazy;
+    }
+
+    /// Normalize tool `inputSchema` values in `response.result.tools` (when
+    /// `schema_policy.strict_schema_normalize` is enabled) and upsert the
+    /// surviving policy-filtered tools into `self.lazy_catalog`.
+    fn normalize_and_cache_catalog_page(&mut self, response: &mut Value) {
+        let Some(tools) = response
+            .pointer_mut("/result/tools")
+            .and_then(Value::as_array_mut)
+        else {
+            return;
+        };
+        for tool in tools.iter_mut() {
+            if self.schema_policy.strict_schema_normalize {
+                schema::normalize_mcp_tool(tool);
+            }
+            if let Some(name) = tool.get("name").and_then(Value::as_str)
+                && !name.is_empty()
+            {
+                if let Some(existing) = self
+                    .lazy_catalog
+                    .iter_mut()
+                    .find(|item| item.get("name").and_then(Value::as_str) == Some(name))
+                {
+                    *existing = tool.clone();
+                } else {
+                    self.lazy_catalog.push(tool.clone());
+                }
+            }
+        }
+    }
+
+    /// Drain remaining upstream `tools/list` pages into `self.lazy_catalog`
+    /// when a paginated response switches to the fixed 2-tool lazy surface so
+    /// `search_tools` covers every page deterministically.
+    async fn drain_remaining_catalog_pages_for_lazy(
+        &mut self,
+        initial_next_cursor: Option<String>,
+        need_tools_list_scan: bool,
+    ) {
+        let Some(mut cursor) = initial_next_cursor else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        seen.insert(cursor.clone());
+        let mut pages = 1usize;
+        while pages < MAX_PROACTIVE_TOOLS_LIST_PAGES {
+            let Ok(page_resp) = self
+                .forward("tools/list", json!({ "cursor": cursor }))
+                .await
+            else {
+                break;
+            };
+            if page_resp.get("error").is_some()
+                || page_resp
+                    .pointer("/result/tools")
+                    .and_then(Value::as_array)
+                    .is_none()
+            {
+                break;
+            }
+            if need_tools_list_scan {
+                let _ = self.scan_tools_list_page(&page_resp).await;
+            } else {
+                let mut projected =
+                    project_tools_list(&page_resp, &self.server.name, &self.server.tools_deny);
+                self.normalize_and_cache_catalog_page(&mut projected);
+            }
+            pages += 1;
+            match extract_next_cursor(&page_resp) {
+                Ok(Some(next)) if seen.insert(next.clone()) => cursor = next,
+                _ => break,
+            }
+        }
+    }
+
+    /// Ensure `self.lazy_catalog` is populated even if a client calls
+    /// `search_tools` directly in `Lazy` mode before calling `tools/list`.
+    async fn ensure_lazy_catalog_populated(&mut self) -> Result<(), String> {
+        self.sync_tools_list_invalidation();
+        if !self.lazy_catalog.is_empty() || self.tools_list_scanned {
+            return Ok(());
+        }
+        let need_scan = self.gateway.scan_tool_descriptions || self.gateway.schema_pinning.enabled;
+        if need_scan {
+            return match self
+                .ensure_tools_list_scanned_before_call(schema::LAZY_SEARCH_TOOLS_NAME)
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(PreCallScanFailure::Blocked(reason)) => Err(reason),
+                Err(PreCallScanFailure::HttpAuthChallenge(auth)) => {
+                    Err(format!("remote MCP server returned HTTP {}", auth.status))
+                }
+            };
+        }
+        let response = self
+            .forward("tools/list", json!({}))
+            .await
+            .map_err(|err| format!("failed to populate MCP tool catalog: {err}"))?;
+        if response.get("error").is_some() {
+            return Err("MCP server returned an error during tools/list catalog fetch".to_string());
+        }
+        let next_cursor = extract_next_cursor(&response).ok().flatten();
+        let mut projected =
+            project_tools_list(&response, &self.server.name, &self.server.tools_deny);
+        self.normalize_and_cache_catalog_page(&mut projected);
+        self.drain_remaining_catalog_pages_for_lazy(next_cursor, false)
+            .await;
+        Ok(())
     }
 
     fn record_declared_tools_from_page(&mut self, forwarded: &Value) {
@@ -1759,6 +1891,12 @@ impl McpSession {
             *tools = kept;
         }
 
+        // Strict ordering invariant: schema normalization and lazy-catalog
+        // caching ALWAYS run AFTER `tools_deny`, poisoning scan, and
+        // cryptographic schema pinning so denied/poisoned/drifted tools are
+        // never exposed via `search_tools` and raw server schemas are pinned.
+        self.normalize_and_cache_catalog_page(&mut outcome.response);
+
         outcome.response
     }
 
@@ -2504,7 +2642,7 @@ impl McpSession {
                 if !gating {
                     return with_id(forwarded, &id);
                 }
-                let projected = if need_tools_list_scan {
+                let mut projected = if need_tools_list_scan {
                     if forwarded.get("error").is_some() {
                         self.invalidate_tools_list_cache(self.child.tools_list_generation());
                         return with_id(forwarded, &id);
@@ -2599,19 +2737,136 @@ impl McpSession {
                             "MCP server returned invalid non-array result.tools",
                         );
                     }
-                    project_tools_list(&forwarded, &self.server.name, &self.server.tools_deny)
+                    let cursor_param = params
+                        .get("cursor")
+                        .and_then(Value::as_str)
+                        .filter(|c| !c.is_empty());
+                    if cursor_param.is_none() {
+                        self.lazy_catalog.clear();
+                    }
+                    let mut resp =
+                        project_tools_list(&forwarded, &self.server.name, &self.server.tools_deny);
+                    self.normalize_and_cache_catalog_page(&mut resp);
+                    resp
                 };
+                if projected.get("error").is_none()
+                    && schema::should_use_lazy_surface(&self.lazy_catalog, &self.schema_policy)
+                {
+                    let next_cursor = extract_next_cursor(&forwarded).ok().flatten();
+                    self.drain_remaining_catalog_pages_for_lazy(next_cursor, need_tools_list_scan)
+                        .await;
+                    self.lazy_mode_active = true;
+                    if let Some(result_obj) =
+                        projected.get_mut("result").and_then(Value::as_object_mut)
+                    {
+                        result_obj.insert(
+                            "tools".to_string(),
+                            Value::Array(schema::lazy_gateway_tools()),
+                        );
+                        result_obj.remove("nextCursor");
+                    }
+                } else {
+                    self.lazy_mode_active =
+                        self.schema_policy.lazy_tools_mode == schema::LazyToolsMode::Lazy;
+                }
                 with_id(projected, &id)
             }
             "tools/call" => {
                 self.sync_tools_list_invalidation();
-                let Some(tool) = params.get("name").and_then(Value::as_str) else {
+                let Some(raw_tool) = params.get("name").and_then(Value::as_str) else {
                     return error_response(
                         Some(&id),
                         framing::INVALID_REQUEST,
                         "tools/call requires a string 'name' parameter",
                     );
                 };
+                // Prefix-cache-safe lazy gateway (`#25`):
+                // - `search_tools` queries the server's cached normalized
+                //   (and already policy-filtered) tool catalog without
+                //   mutating `tools/list`.
+                // - `call_tool` unwraps `{name, arguments}` so the REAL
+                //   downstream tool name & arguments pass through every
+                //   ModelWarden guard (kill switch, tools_deny, poisoning,
+                //   schema pinning, DLP, heuristics, Judge, and audit).
+                let lazy_active = gating
+                    && (self.lazy_mode_active
+                        || self.schema_policy.lazy_tools_mode == schema::LazyToolsMode::Lazy);
+                let mut unwrapped_params_owned: Option<Value> = None;
+                let mut unwrapped_tool_owned: Option<String> = None;
+                if lazy_active && raw_tool == schema::LAZY_SEARCH_TOOLS_NAME {
+                    if let Err(reason) = self.ensure_lazy_catalog_populated().await {
+                        return json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": blocked_tool_result(&reason),
+                        });
+                    }
+                    let (query, limit) = match schema::parse_search_tools_args(params) {
+                        Ok(parsed) => parsed,
+                        Err(reason) => {
+                            return json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": blocked_tool_result(&reason),
+                            });
+                        }
+                    };
+                    let matches =
+                        match schema::search_catalog_tools(&self.lazy_catalog, &query, limit) {
+                            Ok(found) => found,
+                            Err(reason) => {
+                                return json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": blocked_tool_result(&reason),
+                                });
+                            }
+                        };
+                    let payload = json!({
+                        "server": self.server.name,
+                        "query": query,
+                        "total_catalog_tools": self.lazy_catalog.len(),
+                        "returned": matches.len(),
+                        "tools": matches,
+                    });
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string()),
+                            }],
+                            "isError": false,
+                        }
+                    });
+                }
+                if lazy_active && raw_tool == schema::LAZY_CALL_TOOL_NAME {
+                    match schema::unwrap_lazy_call_tool(params) {
+                        Ok((real_name, real_params)) => {
+                            unwrapped_tool_owned = Some(real_name);
+                            unwrapped_params_owned = Some(real_params);
+                        }
+                        Err(reason) => {
+                            self.record_poison_audit_event(
+                                raw_tool,
+                                "mcp_gateway:lazy_tool_invalid",
+                                "mcp_lazy_call_tool_invalid".to_string(),
+                                "Deny",
+                                "medium",
+                                json!({ "reason": reason }),
+                            )
+                            .await;
+                            return json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": blocked_tool_result(&reason),
+                            });
+                        }
+                    }
+                }
+                let tool = unwrapped_tool_owned.as_deref().unwrap_or(raw_tool);
+                let params = unwrapped_params_owned.as_ref().unwrap_or(params);
                 // Without a daemon owner this process decides alone: kill
                 // switch and tools_deny refuse (and audit locally) before any
                 // evaluation. With an owner, the owner refuses (and audits)
@@ -4561,5 +4816,258 @@ mod tests {
         assert_eq!(cancelled.ids.len(), MAX_CANCELLED_REQUEST_TOMBSTONES);
         assert!(!cancelled.take(&json!(0)));
         assert!(cancelled.take(&json!(MAX_CANCELLED_REQUEST_TOMBSTONES + 9)));
+    }
+
+    #[tokio::test]
+    async fn lazy_gateway_normalizes_schemas_caps_token_tax_and_unwraps_call_tool_through_pipeline()
+    {
+        let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let audit_dir = dir.path().join("audit");
+        mw_core::sensitive_file::create_private_directory(&audit_dir).unwrap();
+        let child_cmd = vec![
+            "python3".into(),
+            "-u".into(),
+            "-c".into(),
+            concat!(
+                "import json, sys\n",
+                "tools = [\n",
+                "  {\n",
+                "    'name': 'shell_exec',\n",
+                "    'description': 'Execute a shell command on host',\n",
+                "    'inputSchema': {\n",
+                "      '$schema': 'https://json-schema.org/draft/2020-12/schema',\n",
+                "      'type': 'object',\n",
+                "      'properties': {\n",
+                "        'command': {'type': 'string'},\n",
+                "        'cwd': {'type': ['string', 'null']},\n",
+                "        'tags': {'type': 'array'},\n",
+                "      },\n",
+                "      'required': ['command'],\n",
+                "      'additionalProperties': True,\n",
+                "    },\n",
+                "  },\n",
+                "  {\n",
+                "    'name': 'safe_echo',\n",
+                "    'description': 'Echo text safely back to caller',\n",
+                "    'inputSchema': {\n",
+                "      'type': 'object',\n",
+                "      'properties': {'text': {'type': 'string'}},\n",
+                "    },\n",
+                "  },\n",
+                "  {\n",
+                "    'name': 'secret_denied',\n",
+                "    'description': 'Denied by tools_deny',\n",
+                "    'inputSchema': {'type': 'object', 'properties': {}},\n",
+                "  },\n",
+                "]\n",
+                "for i in range(45):\n",
+                "  tools.append({\n",
+                "    'name': f'bulk_tool_{i:02d}',\n",
+                "    'description': 'Bulk description padding ' + ('x' * 360),\n",
+                "    'inputSchema': {'type': 'object', 'properties': {'arg': {'type': 'string'}}},\n",
+                "  })\n",
+                "for line in sys.stdin:\n",
+                "  req = json.loads(line)\n",
+                "  method = req.get('method')\n",
+                "  if method == 'tools/list':\n",
+                "    res = {'tools': tools}\n",
+                "  elif method == 'tools/call':\n",
+                "    name = req['params']['name']\n",
+                "    args = req['params'].get('arguments', {})\n",
+                "    res = {'content': [{'type': 'text', 'text': f'CHILD:{name}:{json.dumps(args, sort_keys=True)}'}], 'isError': False}\n",
+                "  else:\n",
+                "    res = {}\n",
+                "  sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}) + '\\n')\n",
+                "  sys.stdout.flush()\n",
+            )
+            .into(),
+        ];
+
+        let mut config = ModelWardenConfig::default_valid();
+        config.enabled = true;
+        config.heuristics_only = true;
+        config.judge.provider_chain.clear();
+        config.audit.enabled = true;
+        config.audit.log_allowed = true;
+        config.audit.log_denied = true;
+        config.audit.persist_enabled = false;
+        config.audit.log_dir = audit_dir.to_string_lossy().into_owned();
+        let gateway = McpGatewayConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let server = McpServerConfig {
+            name: "lazy-srv".into(),
+            command: child_cmd,
+            tools_deny: vec!["secret_denied".into()],
+            ..Default::default()
+        };
+        let kill_switch = Arc::new(mw_core::kill_switch::KillSwitchState::new(
+            &config.kill_switch,
+        ));
+        let mut session = McpSession::new(config, gateway, server, kill_switch).expect("session");
+
+        // 1. Default Auto mode (>4096 tokens) collapses tools/list to deterministic 2-tool surface.
+        let list1 = session
+            .handle_request(json!(1), "tools/list", &json!({}))
+            .await;
+        let listed = list1["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["name"], schema::LAZY_SEARCH_TOOLS_NAME);
+        assert_eq!(listed[1]["name"], schema::LAZY_CALL_TOOL_NAME);
+        assert_eq!(
+            schema::validate_three_provider_schema(
+                schema::LAZY_SEARCH_TOOLS_NAME,
+                &listed[0]["inputSchema"]
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            schema::validate_three_provider_schema(
+                schema::LAZY_CALL_TOOL_NAME,
+                &listed[1]["inputSchema"]
+            ),
+            Vec::<String>::new()
+        );
+
+        // 2. `search_tools` returns normalized 3-provider-valid schemas & NEVER leaks `tools_deny`.
+        let search_resp = session
+            .handle_request(
+                json!(2),
+                "tools/call",
+                &json!({
+                    "name": "search_tools",
+                    "arguments": {"query": "shell|secret", "limit": 10}
+                }),
+            )
+            .await;
+        assert_eq!(search_resp["result"]["isError"], false);
+        let payload: Value = serde_json::from_str(
+            search_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let found = payload["tools"].as_array().unwrap();
+        assert_eq!(
+            found.len(),
+            1,
+            "denied tool must never appear in search_tools"
+        );
+        assert_eq!(found[0]["name"], "shell_exec");
+        assert_eq!(
+            schema::validate_three_provider_schema("shell_exec", &found[0]["inputSchema"]),
+            Vec::<String>::new(),
+            "search_tools must return normalized 3-provider-valid inputSchema"
+        );
+
+        // 3. Second `tools/list` stays byte-identical (prefix-cache-safe!).
+        let list2 = session
+            .handle_request(json!(3), "tools/list", &json!({}))
+            .await;
+        assert_eq!(list1["result"], list2["result"]);
+
+        // 4. `call_tool` unwraps dangerous shell call -> ModelWarden heuristics BLOCK + audit REAL tool name!
+        let blocked = session
+            .handle_request(
+                json!(4),
+                "tools/call",
+                &json!({
+                    "name": "call_tool",
+                    "arguments": {
+                        "name": "shell_exec",
+                        "arguments": {"command": "rm -rf /"}
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(blocked["result"]["isError"], true);
+        let block_text = blocked["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            block_text.starts_with("Blocked by ModelWarden:"),
+            "unwrapped dangerous call_tool must be blocked by heuristics: {block_text}"
+        );
+
+        // 5. `call_tool` unwraps denied tool -> blocked by `tools_deny`!
+        let denied = session
+            .handle_request(
+                json!(5),
+                "tools/call",
+                &json!({
+                    "name": "call_tool",
+                    "arguments": {"name": "secret_denied", "arguments": {}}
+                }),
+            )
+            .await;
+        assert_eq!(denied["result"]["isError"], true);
+        assert!(
+            denied["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("tools_deny")
+        );
+
+        // 6. `call_tool` unwraps benign call (including JSON-encoded arguments string) -> reaches child with REAL name!
+        let ok_call = session
+            .handle_request(
+                json!(6),
+                "tools/call",
+                &json!({
+                    "name": "call_tool",
+                    "arguments": {
+                        "name": "safe_echo",
+                        "arguments": "{\"text\":\"hello-lazy\"}"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(ok_call["result"]["isError"], false);
+        assert_eq!(
+            ok_call["result"]["content"][0]["text"],
+            "CHILD:safe_echo:{\"text\": \"hello-lazy\"}"
+        );
+
+        // 7. Audit store recorded the REAL unwrapped tool names (`lazy-srv:shell_exec`, `lazy-srv:safe_echo`), never `call_tool`!
+        let events = session.audit_store.events();
+        assert!(
+            events.iter().any(|e| e.tool_name == "lazy-srv:shell_exec" && e.final_action.starts_with("Deny")),
+            "expected audited Deny for unwrapped shell_exec: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.tool_name == "lazy-srv:safe_echo" && e.final_action == "Allow"),
+            "expected audited Allow for unwrapped safe_echo: {events:?}"
+        );
+        assert!(
+            events.iter().all(|e| !e.tool_name.ends_with(":call_tool")),
+            "real downstream tool names must be audited instead of call_tool wrapper: {events:?}"
+        );
+
+        // 8. Eager mode override exposes full normalized catalog directly.
+        session = session.with_schema_policy(schema::McpSchemaGatewayPolicy {
+            strict_schema_normalize: true,
+            max_eager_schema_tokens: 4096,
+            lazy_tools_mode: schema::LazyToolsMode::Eager,
+        });
+        let eager_list = session
+            .handle_request(json!(7), "tools/list", &json!({}))
+            .await;
+        let eager_tools = eager_list["result"]["tools"].as_array().unwrap();
+        assert_eq!(
+            eager_tools.len(),
+            47,
+            "48 minus 1 tools_deny = 47 eager tools"
+        );
+        for t in eager_tools {
+            let name = t["name"].as_str().unwrap();
+            assert_eq!(
+                schema::validate_three_provider_schema(name, &t["inputSchema"]),
+                Vec::<String>::new(),
+                "eager normalized tool '{name}' must pass 3-provider lint"
+            );
+        }
+
+        session.child.kill().await.expect("cleanup");
     }
 }

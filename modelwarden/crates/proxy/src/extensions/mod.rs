@@ -1321,6 +1321,8 @@ impl ExtensionRunner {
         final_response: &str,
         ledger: &mw_core::session_ledger::SessionLedgerSnapshot,
         policy: &mw_core::session_ledger::CompletionGatePolicy,
+        sentinel_config: Option<&mw_core::session_ledger::SentinelAuditorConfig>,
+        edited_snippets: &[String],
         client_context: Option<&mw_core::types::ClientContext>,
     ) -> StopEvaluateRunOutcome {
         use mw_core::session_ledger::StopGuardAction;
@@ -1349,6 +1351,8 @@ impl ExtensionRunner {
             final_response,
             ledger,
             policy,
+            sentinel_config,
+            edited_snippets,
             client_context,
             &snap.redact_keys,
             &dlp,
@@ -1892,6 +1896,8 @@ mod tests {
                 "done",
                 &ledger,
                 &policy,
+                None,
+                &[],
                 None,
             )
             .await;

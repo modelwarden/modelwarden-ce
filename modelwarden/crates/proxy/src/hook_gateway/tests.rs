@@ -2324,6 +2324,7 @@ async fn codex_patch_views_keep_their_enforcement_provider() {
             strengthen: views.precheck.clone(),
             record: None,
             computer: None,
+            computer_state: None,
         },
     );
     let mut scope = pipeline.scope_builtin_items(directives);

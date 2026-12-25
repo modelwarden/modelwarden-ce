@@ -135,6 +135,7 @@ fn sanitize_owner_audit_decision_source(raw: &str) -> String {
             | "mcp_gateway:post_tool_result"
             | "mcp_gateway:schema_pin_drift"
             | "mcp_gateway:schema_pin_error"
+            | "mcp_gateway:lazy_tool_invalid"
     ) {
         return raw.to_string();
     }
@@ -322,6 +323,7 @@ impl OwnerRequest {
                                 | "mcp_gateway:post_tool_result"
                                 | "mcp_gateway:schema_pin_drift"
                                 | "mcp_gateway:schema_pin_error"
+                                | "mcp_gateway:lazy_tool_invalid"
                         ) || is_valid_extension_decision_source(
                             &report.decision_source,
                         ) || (report.decision_source.starts_with("extension:")

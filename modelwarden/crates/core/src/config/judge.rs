@@ -56,14 +56,16 @@ fn default_session_instructions_idle_ttl_secs() -> u64 {
 
 /// Normalize a hook client label for per-harness policy lookup: trim and
 /// lowercase, folding common aliases (`cc`, `claude_code` -> `claude-code`;
-/// `agy` -> `antigravity`). Supports all 7 built-in harnesses (`claude-code`,
-/// `codex`, `pi`, `opencode`, `zcode`, `antigravity`, `vibe`) and any custom
+/// `agy` -> `antigravity`; `pi_bolt` -> `pi-bolt`). Supports all 8 built-in
+/// harnesses plus `pi-bolt` (`claude-code`, `codex`, `pi`, `pi-bolt`,
+/// `opencode`, `zcode`, `antigravity`, `vibe`, `hermes`) and any custom
 /// `[a-z0-9_-]` label up to 64 bytes.
 pub fn normalize_hook_client_label(client: &str) -> String {
     let normalized = client.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "cc" | "claude_code" => "claude-code".to_string(),
         "agy" => "antigravity".to_string(),
+        "pi_bolt" => "pi-bolt".to_string(),
         _ => normalized,
     }
 }

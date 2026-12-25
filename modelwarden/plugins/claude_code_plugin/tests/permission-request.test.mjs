@@ -172,7 +172,8 @@ describe("ask markers", () => {
       /While this confirmation dialog is open, the same call is also listed in the ModelWarden approvals CLI \(mw-proxy approvals\); an unanswered dialog is denied after 4 minutes\. Without a dialog \(claude -p\) the call is refused and nothing waits for approval\.$/,
     );
     const root = markerRoot(envFor(dir));
-    const key = markerKey(SESSION, undefined, INPUT);
+    // Wave 4 hardening (commit b2c3cf99): markerKey binds toolName ("Bash").
+    const key = markerKey(SESSION, undefined, INPUT, "Bash");
     assert.deepEqual(readdirSync(path.join(root, key)), ["toolu_marker_1"]);
     // A later `none` for the same call clears its unclaimed marker.
     const srv = await startServer((_q, res) => json(res, 200, { decision: "none" }));
@@ -438,14 +439,15 @@ describe("permission-request hook", () => {
         holdTtlSecs: 20,
       });
       common.sweepAskMarkers(root);
-      const key = markerKey(SESSION, undefined, input);
+      // Wave 4 hardening (commit b2c3cf99): markerKey binds toolName ("Bash").
+      const key = markerKey(SESSION, undefined, input, "Bash");
       assert.deepEqual(readdirSync(path.join(root, key)), [`toolu_race_${n}`]);
     }
     // A marker being written (temporary name) is never claimed and is swept
     // only once older than the TTL; a half-written marker is not stale.
     const other = "5d0c6c5e-0000-4c55-9a55-3f1d4d7c2a10";
     const input = { command: "echo mw-race-temp" };
-    const key = markerKey(other, undefined, input);
+    const key = markerKey(other, undefined, input, "Bash");
     mkdirSync(path.join(root, key), { recursive: true, mode: 0o700 });
     writeFileSync(path.join(root, key, ".tmp-toolu_t-1-1"), "");
     writeFileSync(path.join(root, key, "toolu_half"), "");

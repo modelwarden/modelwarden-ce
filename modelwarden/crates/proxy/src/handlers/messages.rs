@@ -456,6 +456,8 @@ async fn messages_completion(
                 let request_body_value = request_body_value.clone();
                 let timeouts = config.upstream_timeouts.clone();
                 let prompt_caching = config.prompt_caching.clone();
+                let virtual_context = config.virtual_context.clone();
+                let vctx_session_id = session_id.clone();
                 let max_incomplete_event_bytes = config.streaming.max_incomplete_event_bytes;
                 let retry_policy = retry_policy.clone();
                 let retry_controller = retry_controller.clone();
@@ -483,6 +485,8 @@ async fn messages_completion(
                         &state,
                         &timeouts,
                         &prompt_caching,
+                        &virtual_context,
+                        &vctx_session_id,
                         max_incomplete_event_bytes,
                         config.enabled,
                         &retry_policy,
@@ -759,6 +763,8 @@ async fn try_messages_providers(
     state: &AppState,
     timeouts: &mw_core::config::UpstreamTimeoutConfig,
     prompt_caching: &mw_core::config::PromptCachingConfig,
+    virtual_context: &mw_core::config::VirtualContextPolicy,
+    session_id: &str,
     max_incomplete_event_bytes: usize,
     safety_enabled: bool,
     retry_policy: &crate::retry::RetryPolicy,
@@ -900,6 +906,11 @@ async fn try_messages_providers(
                         crate::forward::DispatchSettings {
                             support: &support,
                             prompt_caching: Some(prompt_caching),
+                            virtual_context: Some(crate::forward::VirtualContextDispatch {
+                                store: state.virtual_context.as_ref(),
+                                policy: virtual_context,
+                                session_key: session_id,
+                            }),
                             max_incomplete_event_bytes: Some(max_incomplete_event_bytes),
                         },
                         attempt_headers,

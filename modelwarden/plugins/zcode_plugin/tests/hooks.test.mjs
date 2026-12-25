@@ -699,7 +699,9 @@ const COMMANDS = {
   SessionStart: 'node "${ZCODE_PLUGIN_ROOT}/hooks/sync-models.mjs" || exit 0',
   UserPromptSubmit: 'node "${ZCODE_PLUGIN_ROOT}/hooks/user-prompt-submit.mjs" || exit 0',
   PreToolUse: 'node "${ZCODE_PLUGIN_ROOT}/hooks/pre-tool-use.mjs" || exit 2',
-  PermissionRequest: 'node "${ZCODE_PLUGIN_ROOT}/hooks/permission-request.mjs" || exit 0',
+  // Wave 4 hardening (commit b2c3cf99): PermissionRequest fails closed (`|| exit 2`)
+  // when Node.js is unavailable or the hook crashes.
+  PermissionRequest: 'node "${ZCODE_PLUGIN_ROOT}/hooks/permission-request.mjs" || exit 2',
   Stop: 'node "${ZCODE_PLUGIN_ROOT}/hooks/stop.mjs" || exit 0',
 };
 
@@ -774,8 +776,14 @@ describe("Command lines (sh and cmd.exe)", () => {
     assert.equal(result.stdout, "");
   });
 
-  test("the other hooks stay silent and exit 0 without Node.js", { skip: posixOnly }, async () => {
-    for (const event of ["SessionStart", "UserPromptSubmit", "PermissionRequest"]) {
+  test("PermissionRequest without Node.js: exit 2 (fail-closed, commit b2c3cf99)", { skip: posixOnly }, async () => {
+    const { code, stdout } = await shellHook("PermissionRequest", PLUGIN, zcodeInput("PermissionRequest"), env(home(), { PATH: "/nonexistent" }));
+    assert.equal(code, 2, "PermissionRequest must fail closed without Node.js");
+    assert.equal(stdout, "", "PermissionRequest");
+  });
+
+  test("the non-blocking hooks stay silent and exit 0 without Node.js", { skip: posixOnly }, async () => {
+    for (const event of ["SessionStart", "UserPromptSubmit", "Stop"]) {
       const { code, stdout } = await shellHook(event, PLUGIN, zcodeInput(event), env(home(), { PATH: "/nonexistent" }));
       assert.equal(code, 0, event);
       assert.equal(stdout, "", event);

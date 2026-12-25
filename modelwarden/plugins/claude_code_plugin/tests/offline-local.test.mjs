@@ -422,7 +422,9 @@ describe("native Windows stays closed", () => {
     const previous = process.cwd();
     process.chdir(dir);
     try {
-      const env = { MODELWARDEN_DISCOVERY_FILE: "client.json", HOME };
+      // Wave 4/5 R8-1 (commit b2c3cf99/b80c76642) rejects relative MODELWARDEN_DISCOVERY_FILE
+      // paths on POSIX; use an absolute path so the POSIX control passes while win32 stays closed.
+      const env = { MODELWARDEN_DISCOVERY_FILE: path.join(dir, "client.json"), HOME };
       if (!IS_WINDOWS) {
         assert.ok(readOfflinePolicy(env), "the same files pass on this platform");
         assert.equal(offlineInstanceAllows(policyDocument(), env), true, "the same files pass on this platform");

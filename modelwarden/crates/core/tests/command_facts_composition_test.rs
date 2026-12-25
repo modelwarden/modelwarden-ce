@@ -85,6 +85,7 @@ fn form(spec: &WrapperSpec, spelling: Spelling) -> Option<Form> {
         Rule::Argv { .. }
         | Rule::Env
         | Rule::Rtk
+        | Rule::Tkr
         | Rule::Sudo
         | Rule::Nice
         | Rule::Exec

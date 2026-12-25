@@ -64,6 +64,7 @@ fn every_row_resolves_its_minimal_form() {
             Rule::Argv { .. }
             | Rule::Env
             | Rule::Rtk
+            | Rule::Tkr
             | Rule::Sudo
             | Rule::Nice
             | Rule::Exec

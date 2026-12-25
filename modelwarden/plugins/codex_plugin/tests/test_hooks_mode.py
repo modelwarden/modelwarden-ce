@@ -964,12 +964,14 @@ class Controller(unittest.TestCase):
         patcher = mock.patch.object(controller, "_hooks_list_runner", fake_runner(STANDARD_ENTRIES))
         patcher.start()
         self.addCleanup(patcher.stop)
-        env = mock.patch.dict(os.environ, {"MODELWARDEN_CLIENT_API_KEY": "", "MODELWARDEN_CODEX_BIN": ""}, clear=False)
+        # Wave 4 hardening (commit b2c3cf99, R7-6): Codex binary comes from MODELWARDEN_CODEX_BIN / PATH,
+        # never caller-supplied `codex_bin`.
+        env = mock.patch.dict(os.environ, {"MODELWARDEN_CLIENT_API_KEY": "", "MODELWARDEN_CODEX_BIN": self.codex}, clear=False)
         env.start()
         self.addCleanup(env.stop)
 
     def enable(self, mode: str = "hooks", **kw):
-        return controller.hooks_mode(mode=mode, codex_bin=self.codex, codex_home=self.home.home, base_url="http://127.0.0.1:3758", **kw)
+        return controller.hooks_mode(mode=mode, codex_home=self.home.home, base_url="http://127.0.0.1:3758", **kw)
 
     def config(self) -> str:
         path = self.home.home / "config.toml"
@@ -1185,7 +1187,7 @@ class Controller(unittest.TestCase):
             parsed["hooks"]["state"],
             {PRE_KEY: {"trusted_hash": PRE_HASH}, POST_KEY: {"trusted_hash": POST_HASH}},
         )
-        status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+        status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual(
             (status["hooks_enabled"], status["trust_check"], status["stale_hooks"], status["trust_source"]),
             (True, "current", 0, "managed"),
@@ -1205,7 +1207,7 @@ class Controller(unittest.TestCase):
             {"trusted_hash": POST_HASH, "trusted_content_hash": POST_CONTENT_HASH},
         )
         with mock.patch.object(controller, "_hooks_list_runner", fake_runner(MODERN_ENTRIES)):
-            status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+            status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual(
             (status["hooks_enabled"], status["trust_check"], status["stale_hooks"], status["trust_source"]),
             (True, "current", 0, "managed"),
@@ -1217,7 +1219,7 @@ class Controller(unittest.TestCase):
             self.enable()
         changed = [hook_entry(PRE_KEY, "sha256:" + "6" * 64 + "/" + PRE_CONTENT_HASH, "preToolUse"), MODERN_ENTRIES[1]]
         with mock.patch.object(controller, "_hooks_list_runner", fake_runner(changed)):
-            status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+            status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual((status["hooks_enabled"], status["trust_check"], status["stale_hooks"]), (False, "stale", 1))
 
     @HOOKS_UNPROVEN
@@ -1226,14 +1228,14 @@ class Controller(unittest.TestCase):
             self.enable()
         changed = [hook_entry(PRE_KEY, PRE_HASH + "/sha256:" + "7" * 64, "preToolUse"), MODERN_ENTRIES[1]]
         with mock.patch.object(controller, "_hooks_list_runner", fake_runner(changed)):
-            status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+            status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual((status["hooks_enabled"], status["trust_check"], status["stale_hooks"]), (False, "stale", 1))
 
     @HOOKS_UNPROVEN
     def test_a_modern_hash_without_content_trust_is_stale(self):
         self.enable()                     # legacy config: trusted_hash only
         with mock.patch.object(controller, "_hooks_list_runner", fake_runner(MODERN_ENTRIES)):
-            status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+            status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual((status["hooks_enabled"], status["trust_check"], status["stale_hooks"]), (False, "stale", 2))
 
     @HOOKS_UNPROVEN
@@ -1242,7 +1244,7 @@ class Controller(unittest.TestCase):
             self.enable()
         bad = [hook_entry(PRE_KEY, PRE_HASH + "/", "preToolUse"), MODERN_ENTRIES[1]]
         with mock.patch.object(controller, "_hooks_list_runner", fake_runner(bad)):
-            status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+            status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual(
             (status["hooks_enabled"], status["trust_check"], status["trust_source"]),
             (False, "unavailable: hooks_invalid", "managed"),
@@ -1453,7 +1455,7 @@ class Controller(unittest.TestCase):
         self.assertFalse(result["native_config_changed"])
         self.assertNotIn(controller.HOOKS_BEGIN_MARKER, self.config())
         with mock.patch.object(controller, "_hooks_list_runner", fake_runner(listed)):
-            status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+            status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual(
             (status["hooks_enabled"], status["trust_block_present"], status["trust_check"], status["trust_source"]),
             (True, False, "current", "config"),
@@ -1503,7 +1505,7 @@ class Controller(unittest.TestCase):
         self.assertEqual((self.home.managed / "hooks.json").read_bytes(), state_bytes, "the hooks state is untouched")
         # Nothing was revoked: the modern report still finds the trust current.
         with mock.patch.object(controller, "_hooks_list_runner", fake_runner(MODERN_ENTRIES)):
-            status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+            status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual((status["hooks_enabled"], status["trust_check"]), (True, "current"))
         # Legacy-only hosts are unaffected: a legacy enable/re-enable stays idempotent.
         controller.hooks_mode(mode="proxy", codex_home=self.home.home)
@@ -1623,13 +1625,14 @@ class Controller(unittest.TestCase):
         before = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual((before["mode"], before["hooks_enabled"], before["state_present"]), ("proxy", False, False))
         self.enable("both")
-        status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+        status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual((status["mode"], status["hooks_enabled"], status["trust_block_present"], status["trust_check"]), ("both", True, True, "current"))
         stale = [hook_entry(PRE_KEY, "sha256:" + "e" * 64, "preToolUse"), hook_entry(POST_KEY, POST_HASH, "postToolUse")]
         with mock.patch.object(controller, "_hooks_list_runner", fake_runner(stale)):
-            status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+            status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual((status["hooks_enabled"], status["trust_check"], status["stale_hooks"]), (False, "stale", 1))
-        status = controller.hooks_mode(mode="status", codex_bin="relative/codex", codex_home=self.home.home)
+        with mock.patch.dict(os.environ, {"MODELWARDEN_CODEX_BIN": "relative/codex"}):
+            status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertTrue(status["trust_check"].startswith("unavailable"))
         self.assertFalse(status["hooks_enabled"])
 
@@ -1640,7 +1643,7 @@ class Controller(unittest.TestCase):
         write_private(self.home.home / "config.toml", hand, 0o600)
         self.enable()
         self.assertEqual(self.config(), hand, "hand-granted trust needs no managed block")
-        status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+        status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual(
             (status["hooks_enabled"], status["trust_block_present"], status["trust_check"], status["trust_source"]),
             (True, False, "current", "config"),
@@ -1648,26 +1651,33 @@ class Controller(unittest.TestCase):
         # A hand-trusted hook whose hash Codex now reports differently is stale, not enabled.
         stale = [hook_entry(PRE_KEY, "sha256:" + "e" * 64, "preToolUse"), hook_entry(POST_KEY, POST_HASH, "postToolUse")]
         with mock.patch.object(controller, "_hooks_list_runner", fake_runner(stale)):
-            status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+            status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertEqual((status["hooks_enabled"], status["trust_check"], status["stale_hooks"]), (False, "stale", 1))
         # Without a hooks-mode state the hand trust alone does not mean enabled.
         controller.hooks_mode(mode="proxy", codex_home=self.home.home)
-        status = controller.hooks_mode(mode="status", codex_bin=self.codex, codex_home=self.home.home)
+        status = controller.hooks_mode(mode="status", codex_home=self.home.home)
         self.assertFalse(status["hooks_enabled"])
 
     def test_invalid_arguments_and_proxy_addresses_are_refused(self):
-        for kwargs in ({"mode": "everything"}, {"mode": "hooks", "base_url": "ftp://x"}, {"mode": "hooks", "base_url": "http://u:p@127.0.0.1"}):
+        for kwargs in ({"mode": "everything"}, {"mode": "hooks", "base_url": "ftp://x"}, {"mode": "hooks", "base_url": "http://u:p@127.0.0.1"}, {"mode": "hooks", "codex_bin": self.codex}):
             with self.assertRaises(controller.ControllerError):
-                controller.hooks_mode(codex_bin=self.codex, codex_home=self.home.home, **kwargs)
+                controller.hooks_mode(codex_home=self.home.home, **kwargs)
         self.assertEqual(controller._validate_hooks_base_url("http://127.0.0.1:3758/v1/"), "http://127.0.0.1:3758")
 
     @HOOKS_UNPROVEN
     def test_the_codex_binary_must_be_an_absolute_executable(self):
-        for candidate in ("codex", "/nonexistent/codex", str(self.home.home)):
+        # Wave 4 hardening (commit b2c3cf99, R7-6): caller-supplied codex_bin is always refused.
+        for caller_arg in ("codex", self.codex):
             with self.assertRaises(controller.ControllerError) as raised:
-                controller._find_codex_binary(candidate)
+                controller._find_codex_binary(caller_arg)
+            self.assertEqual(raised.exception.code, "invalid_arguments")
+        for candidate in ("codex", "/nonexistent/codex", str(self.home.home)):
+            with mock.patch.dict(os.environ, {"MODELWARDEN_CODEX_BIN": candidate}):
+                with self.assertRaises(controller.ControllerError) as raised:
+                    controller._find_codex_binary(None)
             self.assertEqual(raised.exception.code, "codex_not_found")
-        self.assertEqual(controller._find_codex_binary(self.codex), self.codex)
+        with mock.patch.dict(os.environ, {"MODELWARDEN_CODEX_BIN": self.codex}):
+            self.assertEqual(controller._find_codex_binary(None), self.codex)
         with mock.patch.dict(os.environ, {"PATH": str(Path(self.codex).parent), "MODELWARDEN_CODEX_BIN": ""}):
             self.assertEqual(controller._find_codex_binary(None), self.codex)
         with mock.patch.dict(os.environ, {"PATH": "/nonexistent", "MODELWARDEN_CODEX_BIN": ""}):
@@ -1687,9 +1697,14 @@ class Controller(unittest.TestCase):
         probe.bind(("127.0.0.1", 0))
         closed = f"http://127.0.0.1:{probe.getsockname()[1]}"
         probe.close()
-        refused = subprocess.run([sys.executable, str(scripts / "modelwarden_codex.py"), "--base-url", closed, "hooks-mode", "--mode", "hooks", "--codex-bin", "relative"], env=env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(refused.returncode, 2)
-        self.assertEqual(json.loads(refused.stderr)["error"]["code"], "codex_not_found")
+        # Wave 4 R7-6 (commit b2c3cf99): --codex-bin is refused as invalid_arguments;
+        # a relative MODELWARDEN_CODEX_BIN is refused as codex_not_found.
+        refused_arg = subprocess.run([sys.executable, str(scripts / "modelwarden_codex.py"), "--base-url", closed, "hooks-mode", "--mode", "hooks", "--codex-bin", "relative"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(refused_arg.returncode, 2)
+        self.assertEqual(json.loads(refused_arg.stderr)["error"]["code"], "invalid_arguments")
+        refused_env = subprocess.run([sys.executable, str(scripts / "modelwarden_codex.py"), "--base-url", closed, "hooks-mode", "--mode", "hooks"], env={**env, "MODELWARDEN_CODEX_BIN": "relative"}, capture_output=True, text=True, timeout=30)
+        self.assertEqual(refused_env.returncode, 2)
+        self.assertEqual(json.loads(refused_env.stderr)["error"]["code"], "codex_not_found")
 
 
 FAKE_APP_SERVER = r'''#!/usr/bin/env python3
@@ -1819,8 +1834,8 @@ class AppServerProtocol(unittest.TestCase):
         (self.codex.parent / "mode").write_text("ok")
         root = install_fake_plugin(self.home.home)
         serve_plugin(self, {"plugin_version": FAKE_PLUGIN_VERSION, "files": controller._plugin_files(root)})
-        with mock.patch.dict(os.environ, {"MODELWARDEN_CODEX_BIN": ""}):
-            result = controller.hooks_mode(mode="hooks", codex_bin=str(self.codex), codex_home=self.home.home)
+        with mock.patch.dict(os.environ, {"MODELWARDEN_CODEX_BIN": str(self.codex)}):
+            result = controller.hooks_mode(mode="hooks", codex_home=self.home.home)
         self.assertEqual((result["ok"], result["trusted_hooks"]), (True, 2))
         self.assertIn(PRE_KEY, (self.home.home / "config.toml").read_text())
 
@@ -1846,7 +1861,7 @@ class McpTool(unittest.TestCase):
         patcher = mock.patch.object(controller, "_hooks_list_runner", fake_runner(STANDARD_ENTRIES))
         patcher.start()
         self.addCleanup(patcher.stop)
-        env = mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home.home), "MODELWARDEN_CODEX_HOME": str(self.home.home), "MODELWARDEN_BASE_URL": "http://127.0.0.1:3758", "MODELWARDEN_CLIENT_API_KEY": ""})
+        env = mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home.home), "MODELWARDEN_CODEX_HOME": str(self.home.home), "MODELWARDEN_BASE_URL": "http://127.0.0.1:3758", "MODELWARDEN_CLIENT_API_KEY": "", "MODELWARDEN_CODEX_BIN": self.codex})
         env.start()
         self.addCleanup(env.stop)
 
@@ -1865,20 +1880,21 @@ class McpTool(unittest.TestCase):
 
     @HOOKS_UNPROVEN
     def test_enable_status_and_disable_through_the_tool(self):
-        enabled = self.call({"mode": "hooks", "codex_bin": self.codex})
+        enabled = self.call({"mode": "hooks"})
         self.assertEqual((enabled["ok"], enabled["mode"], enabled["trusted_hooks"]), (True, "hooks", 2))
-        status = self.call({"mode": "status", "codex_bin": self.codex})
+        status = self.call({"mode": "status"})
         self.assertEqual((status["mode"], status["trust_check"]), ("hooks", "current"))
         state = json.loads((self.home.managed / "hooks.json").read_text())
         self.assertEqual((state["base_url"], state["fail_open"]), ("http://127.0.0.1:3758", False))
-        failing = self.call({"mode": "both", "codex_bin": self.codex, "fail_open": True})
+        failing = self.call({"mode": "both", "fail_open": True})
         self.assertTrue(failing["fail_open"])
         self.assertTrue(json.loads((self.home.managed / "hooks.json").read_text())["fail_open"])
         removed = self.call({"mode": "proxy"})
         self.assertEqual((removed["hooks_enabled"], removed["hooks_removed"]), (False, True))
 
     def test_invalid_arguments_are_rejected(self):
-        for arguments in ({}, {"mode": "everything"}, {"mode": 7}, {"mode": "hooks", "extra": 1}, {"mode": "hooks", "codex_bin": 5}, {"mode": "hooks", "fail_open": "yes"}):
+        # Wave 4 R7-6 (commit b2c3cf99): caller-supplied codex_bin is also rejected in MCP tool calls.
+        for arguments in ({}, {"mode": "everything"}, {"mode": 7}, {"mode": "hooks", "extra": 1}, {"mode": "hooks", "codex_bin": 5}, {"mode": "hooks", "codex_bin": self.codex}, {"mode": "hooks", "fail_open": "yes"}):
             with self.assertRaises(mcp.McpFailure) as raised:
                 self.call(arguments)
             self.assertEqual(raised.exception.code, "invalid_arguments", arguments)
@@ -1887,7 +1903,7 @@ class McpTool(unittest.TestCase):
     def test_controller_failures_surface_with_their_code(self):
         with mock.patch.object(controller, "_hooks_list_runner", fake_runner([])):
             with self.assertRaises(mcp.McpFailure) as raised:
-                self.call({"mode": "hooks", "codex_bin": self.codex})
+                self.call({"mode": "hooks"})
         self.assertEqual(raised.exception.code, "hooks_not_discovered")
 
 
@@ -1919,11 +1935,24 @@ class HookTranscriptContext(unittest.TestCase):
     def assistant(self, text):
         return self.message("assistant", text, ["unknown"])
 
-    def write(self, lines, name="rollout.jsonl", raw=None):
-        path = self.dir / name
+    def write(self, lines, name="rollout.jsonl", raw=None, directory: Path | None = None):
+        target_dir = directory or self.dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        path = target_dir / name
         body = raw if raw is not None else "".join((line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines)
         path.write_text(body, encoding="utf-8")
+        if os.name != "nt":
+            path.chmod(0o600)
         return path
+
+    def write_in_sessions(self, home: Home, lines, name="rollout.jsonl"):
+        # Wave 4/6 hardening (commit b2c3cf99/29c1ee116): Codex hook transcripts must live
+        # under $CODEX_HOME/sessions/ (_is_within_codex_session_root).
+        sessions_dir = home.home / "sessions"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            sessions_dir.chmod(0o700)
+        return self.write(lines, name=name, directory=sessions_dir)
 
     def rollout(self):
         """A realistic head: session_meta, task_started, developer text, injected user text,
@@ -2021,7 +2050,7 @@ class HookTranscriptContext(unittest.TestCase):
         proxy = Proxy(lambda h: reply(h, 200, {"decision": "none"}))
         self.addCleanup(proxy.close)
         home.enable(proxy.url)
-        rollout = self.write([self.user("tidy up"), self.call("function_call", name="exec_command", arguments='{"cmd": "echo hi"}', call_id="call_probe_1")])
+        rollout = self.write_in_sessions(home, [self.user("tidy up"), self.call("function_call", name="exec_command", arguments='{"cmd": "echo hi"}', call_id="call_probe_1")])
         run_hook("pre-tool-use", {**BASH_INPUT, "transcript_path": str(rollout)}, home.env())
         self.assertEqual([m["content"] for m in proxy.requests[0]["body"]["context"]["messages"]], ["tidy up"])
 
@@ -2196,6 +2225,8 @@ class HookTranscriptContext(unittest.TestCase):
         raw_bytes = b"\xff\xfe broken\n" + good.encode() + b"\n" + b"\xc3\x28\n"
         path = self.dir / "bytes.jsonl"
         path.write_bytes(raw_bytes)
+        if os.name != "nt":
+            os.chmod(path, 0o600)
         self.assertEqual(self.ctx(path), [{"role": "user", "content": "kept"}])
 
     def test_the_first_line_of_a_tail_window_is_dropped_as_partial(self):
@@ -2356,7 +2387,10 @@ class HookTranscriptContext(unittest.TestCase):
 
     def test_the_call_carries_context_and_never_the_transcript_path(self):
         home, proxy = self.enabled()
-        path = self.write(self.rollout())
+        # A transcript outside $CODEX_HOME/sessions/ is refused (sends no context).
+        outside = self.write(self.rollout())
+        self.assertNotIn("context", self.sent_body(home, proxy, {**BASH_INPUT, "transcript_path": str(outside)}))
+        path = self.write_in_sessions(home, self.rollout())
         body = self.sent_body(home, proxy, {**BASH_INPUT, "transcript_path": str(path)})
         # The earlier tool call goes as a record since 0.4.21; its output never does. The
         # records mark tells the proxy the plugin escaped every text itself, so it keeps the
@@ -2381,17 +2415,19 @@ class HookTranscriptContext(unittest.TestCase):
         self.assertEqual(len(proxy.requests), 4)
 
     def test_send_context_can_be_turned_off(self):
-        path = self.write(self.rollout())
-        payload = {**BASH_INPUT, "transcript_path": str(path)}
         home, proxy = self.enabled(send_context=False)
-        self.assertNotIn("context", self.sent_body(home, proxy, payload))
+        path = self.write_in_sessions(home, self.rollout())
+        self.assertNotIn("context", self.sent_body(home, proxy, {**BASH_INPUT, "transcript_path": str(path)}))
         home, proxy = self.enabled()
+        path = self.write_in_sessions(home, self.rollout())
+        payload = {**BASH_INPUT, "transcript_path": str(path)}
         for off in ("0", "false", "No", "OFF"):
             self.assertNotIn("context", self.sent_body(home, proxy, payload, MODELWARDEN_HOOKS_SEND_CONTEXT=off))
         # Anything else, and a non-boolean state value, leave it on.
         self.assertIn("context", self.sent_body(home, proxy, payload, MODELWARDEN_HOOKS_SEND_CONTEXT="1"))
         home, proxy = self.enabled(send_context="no")
-        self.assertIn("context", self.sent_body(home, proxy, payload))
+        path = self.write_in_sessions(home, self.rollout())
+        self.assertIn("context", self.sent_body(home, proxy, {**BASH_INPUT, "transcript_path": str(path)}))
 
 
 class HookTerminalName(unittest.TestCase):
@@ -2409,7 +2445,10 @@ class HookTerminalName(unittest.TestCase):
             document.update(state)
             write_private(path, json.dumps(document), 0o600)
         if index_lines is not None:
-            (home.home / "session_index.jsonl").write_text("".join(line + "\n" for line in index_lines))
+            idx_path = home.home / "session_index.jsonl"
+            idx_path.write_text("".join(line + "\n" for line in index_lines))
+            if os.name != "nt":
+                idx_path.chmod(0o600)
         return home, proxy
 
     def body(self, home, proxy, **env):
@@ -2851,6 +2890,66 @@ class ManagedFencePreservationTests(unittest.TestCase):
             {"command": "example-mcp", "args": ["--socket", "/run/example/control"]},
         )
         self.assertNotIn("model_providers", parsed_without)
+
+    def test_hooks_refresh_and_remove_preserve_third_party_hooks_state_and_plugins_coexistence(self):
+        mw_old_key = f"{controller.HOOKS_PLUGIN_ID}:hooks/hooks.json:pre_tool_use:0:0"
+        mw_new_key = f"{controller.HOOKS_PLUGIN_ID}:hooks/hooks.json:post_tool_use:0:0"
+        user_hooks_key = "/var/tmp/example-user/.codex/hooks.json:pre_tool_use:0:0"
+        memhole_key = "memhole@nanafy:hooks/hooks.json:pre_tool_use:0:0"
+        chochin_key = "chochin@local:hooks/hooks.json:stop:0:0"
+        digest_a = "sha256:" + "a" * 64
+        digest_b = "sha256:" + "b" * 64
+        digest_c = "sha256:" + "c" * 64
+        digest_d = "sha256:" + "d" * 64
+        digest_e = "sha256:" + "e" * 64
+
+        config_text = (
+            'model = "gpt-test"\n\n'
+            f'[hooks.state."{user_hooks_key}"]\n'
+            f'trusted_hash = "{digest_c}"\n\n'
+            f"{controller.HOOKS_BEGIN_MARKER}\n"
+            f'[hooks.state."{mw_old_key}"]\n'
+            f'trusted_hash = "{digest_a}"\n\n'
+            f'[hooks.state."{memhole_key}"]\n'
+            f'trusted_hash = "{digest_d}"\n\n'
+            f'[hooks.state."{chochin_key}"]\n'
+            f'trusted_hash = "{digest_e}"\n\n'
+            '[plugins."memhole@nanafy"]\n'
+            "enabled = true\n"
+            f"{controller.HOOKS_END_MARKER}\n"
+        )
+
+        # Refresh updates ModelWarden's trust entry while evacuating & preserving
+        # third-party hooks (user hooks.json, memhole, chochin) outside the fence.
+        refreshed = controller._render_hooks_config(config_text, [(mw_new_key, digest_b)])
+        parsed_refreshed = tomllib.loads(refreshed)
+        hooks_state = parsed_refreshed["hooks"]["state"]
+        self.assertEqual(hooks_state[mw_new_key], {"trusted_hash": digest_b})
+        self.assertNotIn(mw_old_key, hooks_state)
+        self.assertEqual(hooks_state[user_hooks_key], {"trusted_hash": digest_c})
+        self.assertEqual(hooks_state[memhole_key], {"trusted_hash": digest_d})
+        self.assertEqual(hooks_state[chochin_key], {"trusted_hash": digest_e})
+        self.assertEqual(parsed_refreshed["plugins"]["memhole@nanafy"], {"enabled": True})
+        begin_idx = refreshed.index(controller.HOOKS_BEGIN_MARKER)
+        end_idx = refreshed.index(controller.HOOKS_END_MARKER)
+        for foreign_marker in (memhole_key, chochin_key, 'plugins."memhole@nanafy"'):
+            pos = refreshed.index(foreign_marker)
+            self.assertTrue(pos < begin_idx or pos > end_idx, f"{foreign_marker} must sit outside fence")
+
+        # Disable/uninstall removes ONLY ModelWarden's trust entries, leaving all
+        # third-party hooks.state entries and sibling plugins untouched.
+        stripped, old_block = controller._split_hooks_block(config_text)
+        self.assertIsNotNone(old_block)
+        assert old_block is not None
+        self.assertNotIn(memhole_key, old_block)
+        self.assertNotIn(chochin_key, old_block)
+        parsed_stripped = tomllib.loads(stripped)
+        stripped_state = parsed_stripped["hooks"]["state"]
+        self.assertNotIn(mw_old_key, stripped_state)
+        self.assertEqual(stripped_state[user_hooks_key], {"trusted_hash": digest_c})
+        self.assertEqual(stripped_state[memhole_key], {"trusted_hash": digest_d})
+        self.assertEqual(stripped_state[chochin_key], {"trusted_hash": digest_e})
+        self.assertEqual(parsed_stripped["plugins"]["memhole@nanafy"], {"enabled": True})
 
 
 if __name__ == "__main__":

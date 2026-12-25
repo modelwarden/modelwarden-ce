@@ -60,8 +60,9 @@ Run one CLI or mix several coding agents behind the same `127.0.0.1:3758` rule s
 | Antigravity | `modelwarden/plugins/agy_plugin/` | [README](modelwarden/plugins/agy_plugin/README.md) |
 | Claude Code | `modelwarden/plugins/claude_code_plugin/` | [README](modelwarden/plugins/claude_code_plugin/README.md) |
 | OpenAI Codex CLI | `modelwarden/plugins/codex_plugin/` | [README](modelwarden/plugins/codex_plugin/README.md) |
+| Hermes Agent | `modelwarden/plugins/hermes_plugin/` | [README](modelwarden/plugins/hermes_plugin/README.md) |
 | OpenCode (1 & 2) | `modelwarden/plugins/opencode_plugin/` | [README](modelwarden/plugins/opencode_plugin/README.md) |
-| Pi | `modelwarden/plugins/pi_plugin/` | [README](modelwarden/plugins/pi_plugin/README.md) |
+| Pi / Pi-Bolt | `modelwarden/plugins/pi_plugin/` | [README](modelwarden/plugins/pi_plugin/README.md) |
 | Mistral Vibe | `modelwarden/plugins/vibe_plugin/` | [README](modelwarden/plugins/vibe_plugin/README.md) |
 | ZCode | `modelwarden/plugins/zcode_plugin/` | [README](modelwarden/plugins/zcode_plugin/README.md) |
 
@@ -78,9 +79,11 @@ For a local MCP server that needs no network, [opt into Linux isolation](docs/co
 to give it a private home and selected read-only files. Ordinary stdio inspects
 the MCP conversation while the server retains the OS user's access.
 
-- **Shell & Python AST checks (`mw-core`):** Parses POSIX/Bash pipelines, wrappers (`env`, `sudo`, `timeout`, `xargs`), heredocs, and inline Python without executing them—catching obfuscated commands (`r\m -r\f /`), destructive git/database ops (`git clean -fdx`, `git push --force`, `DROP TABLE`), credential deletions (`rm -rf ~/.ssh`), and covert `AGENTS.md` / `CLAUDE.md` edits.
+- **Shell & Python AST checks (`mw-core`):** Parses POSIX/Bash pipelines, wrappers (`env`, `sudo`, `timeout`, `xargs`, `rtk`, `tkr`), heredocs, and inline Python without executing them—catching obfuscated commands (`r\m -r\f /`), destructive git/database ops (`git clean -fdx`, `git push --force`, `DROP TABLE`), credential deletions (`rm -rf ~/.ssh`), and covert `AGENTS.md` / `CLAUDE.md` edits.
+- **Path-scoped JIT ADR governance (`heuristics.adr_governance`):** Discovers YAML-frontmatter Markdown rules across `docs/chochin/adr/`, `.agents/rules/`, and `.claude/rules/`, attaches concise one-line JIT ADR notices on reads, and pauses unread cold edits once with actionable remediation.
 - **Read-only script inspection & pre-`Allow` SHA-256 re-check (`mw-wrapper`):** Opens referenced local scripts read-only inside the workspace before execution for your BYO judge (Ollama or API, with customizable global `judge.system_prompt` and `judge.custom_instructions`, plus configurable local loopback auth via `judge.session_instructions_require_api_key` and `judge.session_instructions_require_api_key_by_client`), and re-hashes judged files right before releasing an `Allow` in case another agent edited them mid-review.
-- **MCP Gateway & schema pinning (`mw-proxy mcp`):** Blocks sensitive path traversal (`../.aws/credentials`), cloud metadata SSRF (`169.254.169.254`), tool-schema drift (`mw-proxy mcp pins`), and poisoned tool descriptions on `tools/list` and `tools/call`.
+- **MCP Gateway, strict 3-provider schema normalization & lazy discovery (`mw-proxy mcp`):** Blocks sensitive path traversal (`../.aws/credentials`), cloud metadata SSRF (`169.254.169.254`), tool-schema drift (`mw-proxy mcp pins`), and poisoned tool descriptions on `tools/list` and `tools/call`; normalizes tool schemas across OpenAI Strict, Gemini, and Claude, and caps large `tools/list` catalogs into a prefix-cache-safe lazy `[search_tools, call_tool]` surface while evaluating real unwrapped tool names through the full policy pipeline.
+- **Virtual Context (`virtual_context`), Computer-Use Observation Guards (`computer_use`) & Sentinel Auditor (`completion_guard.sentinel_auditor`):** Wraps silent empty tool results and pages cold bulky outputs to private `0600` session files using prompt-cache break-even math; guards GUI computer-use clicks against stale screenshots and blind uncertain-delivery replays; and audits end-of-turn responses for deceptive test claims or covert security weakening (`#[allow(unsafe_code)]`, disabled TLS verification, bypass tokens).
 - **Local approvals, loop protection & kill switch:** Resolve held `Ask` verdicts from a separate terminal (`mw-proxy approvals list`, `approve`, `deny`), break identical retry loops automatically, and halt every agent behind the proxy with one kill-switch file.
 - **Pure-Rust hybrid post-quantum TLS:** Runs on `rustls` (`ring` + `fips203`) with **FIPS 203 ML-KEM-768** (`X25519MLKEM768`) enabled by default, zero OpenSSL, and zero RSA key exchange.
 
@@ -99,7 +102,7 @@ Browse the [ModelWarden MCP Gateway listing on Glama](https://glama.ai/mcp/serve
 ## Architecture & Benchmarks
 
 ```text
-  Any Coding Agent (Claude Code, Codex, OpenCode, Pi, Vibe, ZCode, Antigravity, Cursor, ...)
+  Any Coding Agent (Claude Code, Codex, Hermes, OpenCode, Pi/Pi-Bolt, Vibe, ZCode, Antigravity, Cursor, ...)
         │
         ├── Model API (HTTP / SSE / WebSocket) ──┐
         ├── Host Hook (/v1/hooks/tool-call,      │
@@ -132,7 +135,7 @@ For crate boundaries and internal data flow, see [ARCHITECTURE.md](ARCHITECTURE.
 | Capability | Community (Source) | Free | Pro | Enterprise |
 | --- | :---: | :---: | :---: | :---: |
 | Linux, macOS, Windows binaries & multi-arch Docker | Linux x64 | ✓ | ✓ | ✓ |
-| AST rules, MCP gateway, 7 host plugins & CLI approvals | ✓ | ✓ | ✓ | ✓ |
+| AST rules, MCP gateway, 8 host plugins & CLI approvals | ✓ | ✓ | ✓ | ✓ |
 | Log & judge-prompt secret redaction + request blocking | ✓ | ✓ | ✓ | ✓ |
 | Embedded Web Dashboard & desktop approval cards | — | ✓ | ✓ | ✓ |
 | Outbound request-body redaction, PII & tool-result scan | — | — | ✓ | ✓ |

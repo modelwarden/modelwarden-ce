@@ -25,7 +25,7 @@ mod builtin_items;
 pub mod client_discovery;
 mod code_mode;
 pub mod command_check;
-mod computer_use;
+pub mod computer_use;
 mod config_application;
 mod config_file_status;
 mod config_pending;
@@ -123,6 +123,7 @@ mod token_usage;
 pub mod tool_def_inspect;
 mod tool_schema_compat;
 pub mod tui_config;
+pub mod virtual_context;
 #[cfg(windows)]
 pub mod windows_local_control;
 pub mod wrapper_client;

@@ -4,7 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::session_ledger::{CompletionGatePolicy, HARD_MAX_BOUNCES_PER_TASK};
+use crate::session_ledger::{
+    CompletionGatePolicy, HARD_MAX_BOUNCES_PER_TASK, SentinelAuditorConfig,
+};
 
 const fn default_true() -> bool {
     true
@@ -50,6 +52,12 @@ pub struct CompletionGuardConfig {
     /// this flag.
     #[serde(default)]
     pub emit_proxy_turn_receipts: bool,
+    /// Opt-in Sentinel output-deception & covert-backdoor auditor (`#8`).
+    /// Disabled by default; supports `deterministic` and `dual` (local/remote
+    /// OpenAI-compatible sidecar) modes while honoring read-only bypass,
+    /// `HARD_MAX_BOUNCES_PER_TASK = 1`, and the honesty escape hatch.
+    #[serde(default, skip_serializing_if = "SentinelAuditorConfig::is_default")]
+    pub sentinel_auditor: SentinelAuditorConfig,
 }
 
 impl Default for CompletionGuardConfig {
@@ -63,6 +71,7 @@ impl Default for CompletionGuardConfig {
             judge_audit_enabled: false,
             mid_context_saturation_pct: default_mid_context_saturation_pct(),
             emit_proxy_turn_receipts: false,
+            sentinel_auditor: SentinelAuditorConfig::default(),
         }
     }
 }
@@ -89,6 +98,7 @@ impl CompletionGuardConfig {
                 "completion_guard.mid_context_saturation_pct must be between 10 and 95".to_string(),
             );
         }
+        errors.extend(self.sentinel_auditor.validate());
         errors
     }
 }

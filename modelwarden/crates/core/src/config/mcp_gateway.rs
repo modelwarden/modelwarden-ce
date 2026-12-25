@@ -324,6 +324,43 @@ fn default_scan_tool_descriptions() -> bool {
 /// `tools/call` JSON-RPC result with `isError: true`; `"allow"` (fail
 /// transparent) surfaces a JSON-RPC error object describing the transport
 /// failure instead. Neither path ever crashes the session.
+/// Controls when `mcp_gateway` collapses a server's `tools/list` catalog into
+/// the prefix-cache-safe 2-tool lazy surface (`search_tools` + `call_tool`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LazyToolsMode {
+    /// Switch to `[search_tools, call_tool]` automatically when the projected
+    /// `tools/list` schema token estimate exceeds `max_eager_schema_tokens`.
+    #[default]
+    Auto,
+    /// Always expose all projected downstream tools directly in `tools/list`.
+    Eager,
+    /// Always expose the fixed 2-tool `[search_tools, call_tool]` surface.
+    Lazy,
+}
+
+impl LazyToolsMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn default_strict_schema_normalize() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn default_max_eager_schema_tokens() -> usize {
+    4096
+}
+
+fn is_default_max_eager_schema_tokens(value: &usize) -> bool {
+    *value == default_max_eager_schema_tokens()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpGatewayConfig {
@@ -355,6 +392,28 @@ pub struct McpGatewayConfig {
     /// Cryptographic MCP tool-schema pinning & rug-pull drift guard.
     #[serde(default, skip_serializing_if = "McpSchemaPinningConfig::is_default")]
     pub schema_pinning: McpSchemaPinningConfig,
+
+    /// Auto-normalize every tool's `inputSchema` so it satisfies OpenAI
+    /// `strict: true`, Gemini `functionDeclarations`, and Claude `input_schema`.
+    /// Default `true`.
+    #[serde(
+        default = "default_strict_schema_normalize",
+        skip_serializing_if = "is_true"
+    )]
+    pub strict_schema_normalize: bool,
+
+    /// Token-tax ceiling (`bytes / 4`) above which `LazyToolsMode::Auto`
+    /// switches `tools/list` to the deterministic 2-tool lazy surface.
+    /// Default `4096`.
+    #[serde(
+        default = "default_max_eager_schema_tokens",
+        skip_serializing_if = "is_default_max_eager_schema_tokens"
+    )]
+    pub max_eager_schema_tokens: usize,
+
+    /// Lazy-tool exposure mode (`auto`, `eager`, `lazy`). Default `auto`.
+    #[serde(default, skip_serializing_if = "LazyToolsMode::is_default")]
+    pub lazy_tools_mode: LazyToolsMode,
 }
 
 impl Default for McpGatewayConfig {
@@ -367,6 +426,9 @@ impl Default for McpGatewayConfig {
             scan_tool_descriptions: default_scan_tool_descriptions(),
             on_poisoned_tool: McpPoisonAction::default(),
             schema_pinning: McpSchemaPinningConfig::default(),
+            strict_schema_normalize: default_strict_schema_normalize(),
+            max_eager_schema_tokens: default_max_eager_schema_tokens(),
+            lazy_tools_mode: LazyToolsMode::Auto,
         }
     }
 }
@@ -379,6 +441,9 @@ impl McpGatewayConfig {
         }
         if self.request_timeout_secs == 0 {
             errors.push("mcp_gateway.request_timeout_secs must be greater than 0".to_string());
+        }
+        if self.max_eager_schema_tokens == 0 {
+            errors.push("mcp_gateway.max_eager_schema_tokens must be >= 1".to_string());
         }
         errors.extend(self.schema_pinning.validate());
         let mut seen_names = std::collections::BTreeSet::new();
@@ -620,6 +685,9 @@ mod tests {
                 detect_http_session_drift: false,
                 max_pinned_tools: 1024,
             },
+            strict_schema_normalize: false,
+            max_eager_schema_tokens: 2048,
+            lazy_tools_mode: LazyToolsMode::Lazy,
         };
         let serialized = serde_json::to_string(&original).unwrap();
         let deserialized: McpGatewayConfig = serde_json::from_str(&serialized).unwrap();

@@ -3284,6 +3284,22 @@ def _hooks_block(entries: list[tuple[str, str]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _is_managed_hooks_state_header(segs: tuple[str, ...]) -> bool:
+    """Return True only for ModelWarden's own `[hooks.state."..."]` trust tables.
+
+    Third-party hook trust entries (such as user `~/.codex/hooks.json:...`,
+    `memhole@nanafy:...`, `chochin@...`, or any other non-ModelWarden qualified
+    hook key) are evacuated outside the managed fence so refreshing, disabling,
+    or uninstalling ModelWarden hooks never clobbers sibling hooks.
+    """
+    if len(segs) != 3 or segs[0] != "hooks" or segs[1] != "state":
+        return False
+    key = segs[2]
+    if key.startswith(f"{HOOKS_PLUGIN_ID}:"):
+        return True
+    return not any(ch in key for ch in (":", "/", "\\", "@"))
+
+
 def _split_hooks_block(text: str) -> tuple[str, str | None]:
     """(text without the managed hooks block, the block or None). Refuses a damaged block."""
     lines = text.splitlines(keepends=True)
@@ -3298,7 +3314,7 @@ def _split_hooks_block(text: str) -> tuple[str, str | None]:
         "".join(lines[start : end + 1]),
         HOOKS_BEGIN_MARKER,
         HOOKS_END_MARKER,
-        lambda segs: len(segs) >= 2 and segs[0] == "hooks" and segs[1] == "state",
+        _is_managed_hooks_state_header,
     )
     # Drop one blank line that separated the block from the content above it.
     if start > 0 and lines[start - 1].strip() == "":
@@ -3768,7 +3784,14 @@ def _plugin_files(root: Path) -> dict[str, str]:
             path = here / name
             relative = path.relative_to(root).as_posix()
             # R8-47: single O_NOFOLLOW open + fstat instead of lstat-then-read_bytes race.
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            if not hasattr(os, "O_NOFOLLOW") and path.is_symlink():
+                raise _error("hooks_unverified", f"the installed plugin has a link: {relative}")
+            try:
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            except OSError as exc:
+                if exc.errno in {getattr(errno, "ELOOP", -1), getattr(errno, "EMLINK", -1), getattr(errno, "EFTYPE", -1)}:
+                    raise _error("hooks_unverified", f"the installed plugin has a link: {relative}") from exc
+                raise _error("hooks_unverified", f"the installed plugin file cannot be read safely: {relative}") from exc
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode):

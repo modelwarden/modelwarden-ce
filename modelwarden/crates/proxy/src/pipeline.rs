@@ -1442,6 +1442,8 @@ pub struct SafetyPipeline<
     /// computer use) of the current evaluation, keyed on the wire call
     /// (§8, S3b). They are ordinary calls: no grouping, no audit deferral.
     computer_calls: ComputerCalls,
+    /// Per-call NVIDIA/NOCA observation & delivery state snapshots (`#21`).
+    computer_states: ComputerStates,
     /// Audit rows of built-in item views, held until the item's views are
     /// combined; flushed with the item's stamp (§2D, M2).
     deferred_audit: Vec<DeferredAuditRow>,
@@ -1702,6 +1704,8 @@ pub(crate) struct BuiltinDirective {
     /// the `ComputerUse` directive is computed from it at the heuristic
     /// stage, as the worse of it and the engine verdict (M4).
     pub(crate) computer: Option<crate::computer_use::ComputerInput>,
+    /// Pre-action NOCA observation/delivery state for this `computer_call` (`#21`).
+    pub(crate) computer_state: Option<crate::computer_use::ComputerUseSessionState>,
 }
 
 impl BuiltinDirective {
@@ -1715,6 +1719,7 @@ impl BuiltinDirective {
                 strengthen: record.views.precheck.clone(),
                 record: Some(record),
                 computer: None,
+                computer_state: None,
             },
         )
     }
@@ -1725,6 +1730,10 @@ pub(crate) type BuiltinDirectives = std::collections::HashMap<(usize, String), B
 /// Provider computer calls of one evaluation, by wire key (S3b).
 pub(crate) type ComputerCalls =
     std::collections::HashMap<(usize, String), crate::computer_use::ProviderComputerCall>;
+
+/// Per-call NOCA observation/delivery states of one evaluation, by wire key (`#21`).
+pub(crate) type ComputerStates =
+    std::collections::HashMap<(usize, String), crate::computer_use::ComputerUseSessionState>;
 
 /// The inputs of one evaluation's judge stage (plan §6.4).
 struct JudgeStageInput<'a, C: ContextSinkCollector> {
@@ -1876,6 +1885,7 @@ where
     pipeline: &'a mut SafetyPipeline<H, J, A>,
     previous: BuiltinDirectives,
     previous_computer_calls: ComputerCalls,
+    previous_computer_states: ComputerStates,
     previous_defer_builtin_file_leases: bool,
 }
 
@@ -1912,6 +1922,7 @@ where
     fn drop(&mut self) {
         self.pipeline.builtin_directives = std::mem::take(&mut self.previous);
         self.pipeline.computer_calls = std::mem::take(&mut self.previous_computer_calls);
+        self.pipeline.computer_states = std::mem::take(&mut self.previous_computer_states);
         self.pipeline.defer_builtin_file_leases = self.previous_defer_builtin_file_leases;
         spawn_undelivered_audit_flush(std::mem::take(&mut self.pipeline.deferred_audit));
     }
@@ -2017,6 +2028,7 @@ impl SafetyPipeline {
             response_boundary: false,
             builtin_directives: BuiltinDirectives::new(),
             computer_calls: ComputerCalls::new(),
+            computer_states: ComputerStates::new(),
             deferred_audit: Vec::new(),
             client_context: None,
             extension_runner: None,
@@ -2095,6 +2107,7 @@ impl SafetyPipeline {
             response_boundary: false,
             builtin_directives: BuiltinDirectives::new(),
             computer_calls: ComputerCalls::new(),
+            computer_states: ComputerStates::new(),
             deferred_audit: Vec::new(),
             client_context: None,
             extension_runner: None,
@@ -2173,6 +2186,7 @@ impl SafetyPipeline {
             response_boundary: false,
             builtin_directives: BuiltinDirectives::new(),
             computer_calls: ComputerCalls::new(),
+            computer_states: ComputerStates::new(),
             deferred_audit: Vec::new(),
             client_context: None,
             extension_runner: None,
@@ -2391,7 +2405,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         &mut self,
         directives: BuiltinDirectives,
     ) -> BuiltinItemScope<'_, H, J, A> {
-        self.scope_items(directives, ComputerCalls::new())
+        self.scope_items(directives, ComputerCalls::new(), ComputerStates::new())
     }
 
     pub(crate) fn set_defer_builtin_file_leases(&mut self, defer: bool) {
@@ -2400,13 +2414,14 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
 
     /// Set the provider computer calls of one evaluation scope (S3b): the
     /// scope restores the previous ones, also when the evaluation is dropped.
-    pub(crate) fn scope_computer_calls(
+    pub(crate) fn scope_computer_calls_with_states(
         &mut self,
         computer_calls: ComputerCalls,
+        computer_states: ComputerStates,
     ) -> BuiltinItemScope<'_, H, J, A> {
         let directives = self.builtin_directives.clone();
         let current_defer = self.defer_builtin_file_leases;
-        let scope = self.scope_items(directives, computer_calls);
+        let scope = self.scope_items(directives, computer_calls, computer_states);
         scope.pipeline.defer_builtin_file_leases = current_defer;
         scope
     }
@@ -2415,15 +2430,19 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         &mut self,
         directives: BuiltinDirectives,
         computer_calls: ComputerCalls,
+        computer_states: ComputerStates,
     ) -> BuiltinItemScope<'_, H, J, A> {
         let previous = std::mem::replace(&mut self.builtin_directives, directives);
         let previous_computer_calls = std::mem::replace(&mut self.computer_calls, computer_calls);
+        let previous_computer_states =
+            std::mem::replace(&mut self.computer_states, computer_states);
         let previous_defer_builtin_file_leases =
             std::mem::replace(&mut self.defer_builtin_file_leases, false);
         BuiltinItemScope {
             pipeline: self,
             previous,
             previous_computer_calls,
+            previous_computer_states,
             previous_defer_builtin_file_leases,
         }
     }
@@ -3525,12 +3544,19 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         let mut body = response.body.clone();
         let mut removals = Vec::new();
         self.prepare_computer_inputs(session_id, request_body);
-        // Declared provider computer calls (S3b) for this response only.
-        self.computer_calls = crate::computer_use::provider_computer_calls(
-            &response.format,
-            &response.tool_calls,
-            request_body,
-        );
+        // Declared provider computer calls (S3b) + NOCA observation states (#21).
+        let explicit_session = self.allocation_session_explicit.then_some(session_id);
+        let principal = self.client_identity.as_deref().map(|id| id.client.as_str());
+        let (computer_calls, computer_states) =
+            crate::computer_use::provider_computer_calls_with_state(
+                &response.format,
+                &response.tool_calls,
+                request_body,
+                principal,
+                explicit_session,
+            );
+        self.computer_calls = computer_calls;
+        self.computer_states = computer_states;
 
         let pipeline_started_at = current_unix_ms();
         let pipeline_start = std::time::Instant::now();
@@ -3584,6 +3610,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             )
             .await;
             self.computer_calls.clear();
+            self.computer_states.clear();
             return PipelineResult { body, evaluations };
         }
         for evaluation in &mut evaluations {
@@ -3819,6 +3846,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         }
 
         self.computer_calls.clear();
+        self.computer_states.clear();
         PipelineResult { body, evaluations }
     }
 
@@ -5257,9 +5285,17 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                             &mw_core::command_facts::FactsCache::new(),
                         )
                     };
-                    let directive = crate::computer_use::directive(
+                    let guard_cfg = crate::computer_use::ComputerUseObservationGuardConfig {
+                        stale_observation_guard: config.computer_use.stale_observation_guard,
+                        uncertain_delivery_reconcile_guard: config
+                            .computer_use
+                            .uncertain_delivery_reconcile_guard,
+                    };
+                    let directive = crate::computer_use::directive_with_state_and_config(
                         input,
+                        self.computer_state(tool_call),
                         config.computer_use.strictness,
+                        &guard_cfg,
                         &engine,
                     );
                     let trusted =
@@ -7568,6 +7604,17 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         }
     }
 
+    fn computer_state(
+        &self,
+        tool_call: &ToolCall,
+    ) -> Option<&crate::computer_use::ComputerUseSessionState> {
+        if let Some(key) = self.builtin_key(tool_call) {
+            return self.builtin_directives.get(&key)?.computer_state.as_ref();
+        }
+        self.computer_states
+            .get(&(tool_call.index?, tool_call.call_id.clone()))
+    }
+
     /// A declared provider computer call whose action cannot be read.
     fn computer_unparsable(&self, tool_call: &ToolCall) -> bool {
         tool_call.index.is_some_and(|index| {
@@ -7611,7 +7658,8 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         keys.sort();
         let explicit_session = self.allocation_session_explicit.then_some(session_id);
         let principal = self.client_identity.as_deref().map(|id| id.client.as_str());
-        let mut buffer = crate::computer_use::buffer_from_request_scoped(
+        let mut state = crate::computer_use::session_state_from_request(
+            &mw_core::types::ProviderFormat::OpenAIResponses,
             request_body,
             principal,
             explicit_session,
@@ -7625,19 +7673,21 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             };
             match crate::computer_use::openai_action(&record.original_item) {
                 Ok(action) => {
-                    let before = buffer.clone();
-                    buffer.apply(&action);
+                    let before_state = state.clone();
+                    let before_buffer = before_state.typed_buffer.clone();
+                    state.apply_action(&action, false);
                     directive.computer = Some(crate::computer_use::ComputerInput {
                         action,
-                        buffer: before,
+                        buffer: before_buffer,
                     });
+                    directive.computer_state = Some(before_state);
                 }
-                Err(_) => buffer = crate::computer_use::TypedBuffer::unknown(),
+                Err(_) => state.typed_buffer = crate::computer_use::TypedBuffer::unknown(),
             }
         }
         if let Some(session) = explicit_session {
             let principal = self.client_identity.as_deref().map(|id| id.client.as_str());
-            crate::computer_use::remember_scoped(principal, session, &buffer);
+            crate::computer_use::remember_session_state_scoped(principal, session, &state);
         }
     }
 

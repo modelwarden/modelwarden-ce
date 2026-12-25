@@ -578,7 +578,11 @@ fn initialize_and_list_tools_config(config: &Value) -> (GatewayHandle, Value, Va
 
 #[test]
 fn huge_response_is_forwarded() {
-    let (_gateway, _init, tools) = initialize_and_list_tools(&[], "huge");
+    // Explicit `lazy_tools_mode: "eager"` exercises 3,000-tool framing without
+    // collapsing under the default 4,096-token Auto lazy cap.
+    let mut cfg = e2e_gateway_config("huge", &[], 60);
+    cfg["mcp_gateway"]["lazy_tools_mode"] = json!("eager");
+    let (_gateway, _init, tools) = initialize_and_list_tools_config(&cfg);
     let tools_list = tools["result"]["tools"].as_array().expect("huge tools");
     assert_eq!(tools_list.len(), 3000, "huge tools/list must be forwarded");
 }

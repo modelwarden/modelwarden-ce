@@ -7617,6 +7617,7 @@ fn exact_local_resolution_inner(
             hop.wrapper,
             "env"
                 | "rtk"
+                | "tkr"
                 | "sudo"
                 | "doas"
                 | "command"
@@ -8037,6 +8038,8 @@ pub(crate) fn normalize_program(value: &str) -> String {
     match base.as_str() {
         "pwsh.exe" => "pwsh".to_string(),
         "powershell.exe" => "powershell".to_string(),
+        "rtk.exe" => "rtk".to_string(),
+        "tkr.exe" => "tkr".to_string(),
         _ => base,
     }
 }

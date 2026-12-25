@@ -1314,7 +1314,7 @@ struct BridgeSafetyEngine<
     /// Whose an approval grant is (U10): explicit session, bound to the client's facts, or unbound.
     approval_scope: mw_core::approvals::ApprovalScope,
     /// Per-stream typed buffer for `computer_call` items (matches `StreamPipeline`).
-    computer_buffer: Option<crate::computer_use::TypedBuffer>,
+    computer_state: Option<crate::computer_use::ComputerUseSessionState>,
 }
 
 /// One parked bridge approval hold (C1).
@@ -1411,7 +1411,7 @@ impl BridgeSafetyEngine {
             client_identity: None,
             client_context: None,
             approval_scope: Default::default(),
-            computer_buffer: None,
+            computer_state: None,
         }
     }
 
@@ -1493,29 +1493,41 @@ where
         item: &serde_json::Value,
         views: &crate::builtin_items::ItemViews,
         request_body: Option<&serde_json::Value>,
-    ) -> Option<crate::computer_use::ComputerInput> {
+    ) -> Option<(
+        crate::computer_use::ComputerInput,
+        crate::computer_use::ComputerUseSessionState,
+    )> {
         let explicit_session = self.denial_is_explicit.then(|| self.session_id.clone());
-        let mut buffer = self.computer_buffer.take().unwrap_or_else(|| {
-            crate::computer_use::buffer_from_request(request_body, explicit_session.as_deref())
+        let mut state = self.computer_state.take().unwrap_or_else(|| {
+            crate::computer_use::session_state_from_request(
+                &mw_core::types::ProviderFormat::OpenAIResponses,
+                request_body,
+                None,
+                explicit_session.as_deref(),
+            )
         });
         let action = (views.parsed == crate::builtin_items::Parsed::Ok)
             .then(|| crate::computer_use::openai_action(item).ok())
             .flatten();
         let input = action.map(|action| {
-            let before = buffer.clone();
-            buffer.apply(&action);
-            crate::computer_use::ComputerInput {
-                action,
-                buffer: before,
-            }
+            let before_state = state.clone();
+            let before_buffer = before_state.typed_buffer.clone();
+            state.apply_action(&action, false);
+            (
+                crate::computer_use::ComputerInput {
+                    action,
+                    buffer: before_buffer,
+                },
+                before_state,
+            )
         });
         if input.is_none() {
-            buffer = crate::computer_use::TypedBuffer::unknown();
+            state.typed_buffer = crate::computer_use::TypedBuffer::unknown();
         }
         if let Some(session) = &explicit_session {
-            crate::computer_use::remember(session, &buffer);
+            crate::computer_use::remember_session_state_scoped(None, session, &state);
         }
-        self.computer_buffer = Some(buffer);
+        self.computer_state = Some(state);
         input
     }
 
@@ -1540,9 +1552,14 @@ where
             BridgeToolKind::FunctionCall => serde_json::Value::Null,
         };
         let views = builtin::item_views(item_kind, chat_index, &tool.call_id, &item);
-        let computer = (item_kind == ItemKind::Computer)
-            .then(|| self.computer_input(&item, &views, request_body))
-            .flatten();
+        let (computer, computer_state) = if item_kind == ItemKind::Computer {
+            match self.computer_input(&item, &views, request_body) {
+                Some((input, state)) => (Some(input), Some(state)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
 
         let (allocation_snapshot, allocation_permit) = match self.allocation_view.clone() {
             Some(view) => {
@@ -1567,6 +1584,7 @@ where
                 strengthen: views.precheck.clone(),
                 record: None,
                 computer,
+                computer_state,
             },
         );
         let mut timed_evaluations = Vec::with_capacity(views.calls.len());
@@ -7031,7 +7049,7 @@ mod tests {
             client_identity: None,
             client_context: None,
             approval_scope: Default::default(),
-            computer_buffer: None,
+            computer_state: None,
         };
 
         let tool = assembled_tool(0, "dangerous_tool", r#"{"secret":"data"}"#);
@@ -7256,7 +7274,7 @@ mod tests {
             client_identity: None,
             client_context: None,
             approval_scope: Default::default(),
-            computer_buffer: None,
+            computer_state: None,
         };
         let ask_tool = assembled_tool(0, "ask_tool", r#"{}"#);
         ask_engine
@@ -7407,7 +7425,7 @@ mod tests {
             client_identity: None,
             client_context: None,
             approval_scope: Default::default(),
-            computer_buffer: None,
+            computer_state: None,
         };
         let ask_tool = assembled_tool(0, "ask_tool", r#"{}"#);
         let result = ask_engine
@@ -7623,7 +7641,7 @@ mod tests {
             client_identity: None,
             client_context: None,
             approval_scope: Default::default(),
-            computer_buffer: None,
+            computer_state: None,
         };
         let mut ask_tool = assembled_tool(0, "ask_tool", r#"{"path":"x"}"#);
         ask_tool.thought_signature = Some("approved-signature".into());
@@ -7769,7 +7787,7 @@ mod tests {
             trace_id: "00000000-0000-0000-0000-000000000000".into(),
             session_id: "bridge-redact-reasoning".into(),
             index_map: HashMap::new(),
-            computer_buffer: None,
+            computer_state: None,
             completed_evaluations: Vec::new(),
             completed_trace_stages: Vec::new(),
             total_blocks: None,

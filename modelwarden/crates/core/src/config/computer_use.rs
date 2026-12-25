@@ -33,6 +33,14 @@ impl ComputerUseStrictness {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// Computer-use action policy configuration (`computer_use`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -44,6 +52,16 @@ pub struct ComputerUseConfig {
     pub judge_screenshots: bool,
     /// Reserved for S3c: screenshots above this size are omitted.
     pub judge_screenshot_max_bytes: u64,
+    /// Reject mutating GUI actions with a mismatched `expected_observation_hash`
+    /// or following a `changes_page` navigation without a fresh screenshot (`#21`).
+    /// Default `true`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub stale_observation_guard: bool,
+    /// Reject blind identical replays after an uncertain/error/missing GUI
+    /// action outcome until a fresh Passive screenshot reconciles screen state (`#21`).
+    /// Default `true`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub uncertain_delivery_reconcile_guard: bool,
 }
 
 impl Default for ComputerUseConfig {
@@ -52,6 +70,8 @@ impl Default for ComputerUseConfig {
             strictness: ComputerUseStrictness::default(),
             judge_screenshots: false,
             judge_screenshot_max_bytes: 1_500_000,
+            stale_observation_guard: true,
+            uncertain_delivery_reconcile_guard: true,
         }
     }
 }

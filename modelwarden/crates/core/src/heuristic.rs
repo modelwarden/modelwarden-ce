@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::command_ast::{CommandAst, Redirection, ShellWord, parse_command};
-use crate::command_facts::wrappers::{RtkAction, WordView, rtk_action};
+use crate::command_facts::wrappers::{RtkAction, TkrAction, WordView, rtk_action, tkr_action};
 use crate::command_normalizer::{CommandNormalization, CommandNormalizer, NormalizationFlag};
 use crate::python_hazards::{
     PythonAnalysisStatus, analyze_python_source, python_is_bounded_text_edit,
@@ -8067,6 +8067,21 @@ enum W5mRtk {
     Run { command: usize, string: usize },
 }
 
+fn w5m_tkr_action(tokens: &[String], at: usize, end: usize) -> W5mRtk {
+    let views: Vec<WordView> = tokens[at..end]
+        .iter()
+        .map(|token| WordView {
+            value: semantic_clean_word(token),
+            literal: !semantic_executable_word_is_unresolved(token),
+        })
+        .collect();
+    match tkr_action(&views, 0) {
+        TkrAction::Opaque => W5mRtk::Opaque,
+        TkrAction::Incomplete(_) => W5mRtk::Unresolved,
+        TkrAction::Program { program } => W5mRtk::Program(at + program),
+    }
+}
+
 fn w5m_rtk_action(tokens: &[String], at: usize, end: usize) -> W5mRtk {
     let views: Vec<WordView> = tokens[at..end]
         .iter()
@@ -8145,6 +8160,19 @@ fn shell_wrapper_script(
                 W5mRtk::Program(program) => {
                     index = program;
                     continue;
+                }
+            }
+        }
+        if command_name == "tkr" {
+            match w5m_tkr_action(tokens, index, end) {
+                W5mRtk::Opaque => return None,
+                W5mRtk::Unresolved => return Some(Err(ShellScriptUnresolved::Dynamic)),
+                W5mRtk::Program(program) => {
+                    index = program;
+                    continue;
+                }
+                W5mRtk::Joined { .. } | W5mRtk::Run { .. } => {
+                    return Some(Err(ShellScriptUnresolved::Dynamic));
                 }
             }
         }
@@ -9268,6 +9296,8 @@ fn semantic_token_name(token: &str) -> String {
     match base.as_str() {
         "pwsh.exe" => "pwsh".to_string(),
         "powershell.exe" => "powershell".to_string(),
+        "rtk.exe" => "rtk".to_string(),
+        "tkr.exe" => "tkr".to_string(),
         _ => base,
     }
 }
@@ -9964,6 +9994,21 @@ fn semantic_process_command(
                 W5mRtk::Program(program) => {
                     index = program;
                     continue;
+                }
+            }
+        }
+        if command_name == "tkr" {
+            match w5m_tkr_action(tokens, index, end) {
+                W5mRtk::Opaque => return None,
+                W5mRtk::Unresolved => {
+                    return Some((ProcessControlKind::Unresolved, index, false));
+                }
+                W5mRtk::Program(program) => {
+                    index = program;
+                    continue;
+                }
+                W5mRtk::Joined { .. } | W5mRtk::Run { .. } => {
+                    return Some((ProcessControlKind::Unresolved, index, false));
                 }
             }
         }
@@ -22129,6 +22174,7 @@ const RUNNER_WORDS: &[&str] = &[
     "systemd-run",
     // Command runners.
     "rtk",
+    "tkr",
     "env",
     "nohup",
     "setsid",
@@ -22350,8 +22396,13 @@ fn cargo_argv_is_data(argv: &[String]) -> bool {
 /// Whether `word` (a path's last part, any case) starts a command:
 /// [`RUNNER_WORDS`], or `python`/`pypy` with only a version after it.
 fn is_runner_word(word: &str) -> bool {
-    let base = word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase();
-    if RUNNER_WORDS.contains(&base.as_str()) {
+    let raw_base = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_ascii_lowercase();
+    let base = raw_base.strip_suffix(".exe").unwrap_or(&raw_base);
+    if RUNNER_WORDS.contains(&base) {
         return true;
     }
     ["python", "pypy"].iter().any(|prefix| {

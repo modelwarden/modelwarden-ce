@@ -2,7 +2,7 @@
 // Fixtures are retained; this packet never reaches the owner's listener.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -43,7 +43,9 @@ function fixture(destination, extraPorts = []) {
   const packageRoot = path.join(root, "package");
   cpSync(path.join(PACKAGE, "modelwarden-cc"), path.join(packageRoot, "modelwarden-cc"), { recursive: true });
   const hooks = path.join(packageRoot, "modelwarden-cc", "hooks");
-  writeFileSync(path.join(hooks, "defaults.json"), JSON.stringify({ proxy_url: destination.url }), { mode: 0o644 });
+  const defaultsFile = path.join(hooks, "defaults.json");
+  writeFileSync(defaultsFile, JSON.stringify({ proxy_url: destination.url }), { mode: 0o644 });
+  if (process.platform !== "win32") chmodSync(defaultsFile, 0o644);
   const env = { PATH: process.env.PATH, HOME: root,
     MODELWARDEN_DISCOVERY_FILE: path.join(root, "config", "missing-discovery.json"),
     MODELWARDEN_CLIENT_API_KEY: SECRET,
@@ -58,7 +60,8 @@ function fixture(destination, extraPorts = []) {
   const events = path.join(root, "transport.jsonl");
   const counter = path.join(root, "counter.cjs");
   const transcript = path.join(root, "transcript.jsonl");
-  writeFileSync(transcript, JSON.stringify({ type: "user", message: { role: "user", content: CALL_MARKER } }) + "\n");
+  writeFileSync(transcript, JSON.stringify({ type: "user", message: { role: "user", content: CALL_MARKER } }) + "\n", { mode: 0o600 });
+  if (process.platform !== "win32") chmodSync(transcript, 0o600);
   writeFileSync(counter, `const fs=require('node:fs'),http=require('node:http'),https=require('node:https'),net=require('node:net'),dns=require('node:dns');
 const stringify=JSON.stringify,append=fs.appendFileSync;
 const log=kind=>append(${JSON.stringify(events)},stringify({kind})+'\\n');
@@ -166,7 +169,8 @@ for (const row of [
       const f = fixture(destination);
       delete f.env.MODELWARDEN_CLIENT_API_KEY;
       const chosen = `${scheme}://${row.info}@127.0.0.1:${destination.port}`;
-      writeFileSync(path.join(f.hooks, "defaults.json"), JSON.stringify({ proxy_url: chosen }));
+      writeFileSync(path.join(f.hooks, "defaults.json"), JSON.stringify({ proxy_url: chosen }), { mode: 0o644 });
+      if (process.platform !== "win32") chmodSync(path.join(f.hooks, "defaults.json"), 0o644);
       await run(f, "session-start.mjs", "SessionStart");
       if (!row.decoded) {
         assert.equal(destination.counts.request, 1, "empty userinfo retains the ordinary keyless fallback");

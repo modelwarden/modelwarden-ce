@@ -5,7 +5,7 @@
 // an emoji at the per-message cap was cut inside the emoji, and that message
 // is sent with every check, so every tool call of the session was blocked.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
@@ -31,6 +31,7 @@ function contextOf(lines) {
   const dir = mkdtempSync(path.join(tmpdir(), "mw-wellformed-"));
   const file = path.join(dir, "5d0c6c5e-1b2f-4c55-9a55-3f1d4d7c2a10.jsonl");
   writeFileSync(file, `${lines.join("\n")}\n`);
+  if (process.platform !== "win32") chmodSync(file, 0o600);
   try {
     return readTranscriptContext(file);
   } finally {

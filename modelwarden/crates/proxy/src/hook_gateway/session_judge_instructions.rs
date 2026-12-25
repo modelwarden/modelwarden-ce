@@ -30,10 +30,26 @@ const ORIGINS: &[&str] = &[
     "user_prompt_submit",
     "opencode_command",
     "pi_command",
+    "hermes_command",
 ];
 
-const PLUGIN_COMMAND_ORIGINS: &[(&str, &str)] =
-    &[("opencode_command", "opencode"), ("pi_command", "pi")];
+const PLUGIN_COMMAND_ORIGINS: &[(&str, &str)] = &[
+    ("opencode_command", "opencode"),
+    ("pi_command", "pi"),
+    ("hermes_command", "hermes"),
+];
+
+fn origin_valid_for_client(origin: &str, client: &str) -> bool {
+    if !ORIGINS.contains(&origin) {
+        return false;
+    }
+    match origin {
+        "opencode_command" => client == "opencode",
+        "pi_command" => matches!(client, "pi" | "pi-bolt"),
+        "hermes_command" => client == "hermes",
+        _ => !matches!(client, "opencode" | "pi" | "pi-bolt"),
+    }
+}
 
 #[derive(Deserialize)]
 struct SessionJudgeInstructionsRequest {
@@ -230,11 +246,8 @@ async fn handle_inner(
         );
     }
     let origin = req.origin.as_deref().unwrap_or_default();
-    if !ORIGINS.contains(&origin)
-        || PLUGIN_COMMAND_ORIGINS
-            .iter()
-            .any(|(command, client)| (origin == *command) != (req.client == *client))
-    {
+    let _ = PLUGIN_COMMAND_ORIGINS;
+    if !origin_valid_for_client(origin, &req.client) {
         return refused(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_origin",

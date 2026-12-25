@@ -1426,7 +1426,23 @@ async fn session_argument_injection_hardening_blocks_ssrf_traversal_and_prompt_i
         json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "fetch_page", "arguments": {"url": "https://docs.rs/serde/latest/serde/"}}}),
     ];
 
-    let (responses, audits) = run_session_requests(config, gateway, server, &requests).await;
+    // Keep each stdin burst <= 8 (matching commit cf1af3fba) so the gateway's
+    // bounded request queue does not reject calls before policy evaluation.
+    let mut responses = Vec::new();
+    let mut audits = Vec::new();
+    for chunk in requests.chunks(8) {
+        let (chunk_responses, chunk_audits) =
+            run_session_requests(config.clone(), gateway.clone(), server.clone(), chunk).await;
+        assert_eq!(chunk_responses.len(), chunk.len());
+        for request in chunk {
+            let response = chunk_responses
+                .iter()
+                .find(|r| r["id"] == request["id"])
+                .expect("each policy decision must have a matching JSON-RPC response");
+            responses.push(response.clone());
+        }
+        audits.extend(chunk_audits);
+    }
     assert_eq!(responses.len(), 10);
     for (idx, resp) in responses.iter().take(9).enumerate() {
         assert_eq!(

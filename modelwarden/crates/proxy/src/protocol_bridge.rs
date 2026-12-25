@@ -213,6 +213,7 @@ pub(crate) async fn forward_protocol_request_with_support(
         crate::forward::DispatchSettings {
             support,
             prompt_caching: None,
+            virtual_context: None,
             max_incomplete_event_bytes: None,
         },
         headers,

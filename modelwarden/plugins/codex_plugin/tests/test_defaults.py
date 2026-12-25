@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,8 @@ class PackagedDefaultsTests(unittest.TestCase):
                 json.dumps({"schema_version": 1, "base_url": "https://proxy.example:43817"}),
                 encoding="utf-8",
             )
+            if os.name != "nt":
+                os.chmod(path, 0o644)
             with mock.patch.object(defaults, "DEFAULTS_PATH", path):
                 self.assertEqual(defaults.packaged_base_url(), "https://proxy.example:43817")
 

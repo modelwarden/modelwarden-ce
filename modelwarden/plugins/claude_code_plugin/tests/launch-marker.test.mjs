@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -89,6 +89,7 @@ describe("launch marker", () => {
       for (const source of ["startup", "resume", "clear", "compact"]) {
         const file = path.join(freshDir(), "env.sh");
         writeFileSync(file, "export MW_OTHER_HOOK=1"); // another hook's line, with no newline
+        if (!IS_WINDOWS) chmodSync(file, 0o600);
         const r = await sessionStart({ env: { MODELWARDEN_BASE_URL: proxy.url, CLAUDE_ENV_FILE: file },
           stdin: JSON.stringify(input({ source })) });
         assert.equal(r.code, 0, r.stderr);
@@ -103,6 +104,7 @@ describe("launch marker", () => {
   test("the written file sets both variables when a shell applies it", { skip: NO_POSIX_SH }, async () => {
     const file = path.join(freshDir(), "env.sh");
     writeFileSync(file, "export MW_OTHER_HOOK=1");
+    if (!IS_WINDOWS) chmodSync(file, 0o600);
     assert.equal(markLaunchedProcesses({ CLAUDE_ENV_FILE: file }), true);
     const seen = execFileSync(POSIX_SH, ["-c", '. "$1"; printf "%s|%s" "$MW_OTHER_HOOK" "$MODELWARDEN_LAUNCHED_BY"',
       "sh", file], { env: { ...SYSTEM_ENV, PATH: process.env.PATH }, encoding: "utf8" });

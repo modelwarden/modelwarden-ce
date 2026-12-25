@@ -219,7 +219,7 @@ test("PreToolUse: key helper caches token and refreshes once on HTTP 401", async
 
   try {
     await withMockProxy(
-      ({ req, res }) => {
+      ({ req, res, body }) => {
         if (req.headers.authorization === "Bearer fresh-token") {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ decision: "none" }));
@@ -383,7 +383,7 @@ test("SessionStart, PostToolUse, and PreInvocation session-mode switches work en
   if (process.platform !== "win32") chmodSync(tmp, 0o700);
   try {
     await withMockProxy(
-      ({ req, res }) => {
+      ({ req, res, body }) => {
         if (req.url === "/health") {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ status: "ok", hook_budget_ms: 510_000 }));
@@ -391,12 +391,24 @@ test("SessionStart, PostToolUse, and PreInvocation session-mode switches work en
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ recorded: true }));
         } else if (req.url === "/v1/hooks/session-mode") {
+          const startedAt = Math.floor(Date.now() / 1000);
+          const durationSecs = Number(body?.duration_secs) || 1800;
+          const mode = body?.mode || "audit";
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
               ok: true,
-              mode: "audit",
-              message: "ModelWarden: Audit mode enabled for 30m.",
+              mode,
+              // Wave 4 hardening (commit b2c3cf99, R6-7): proxy confirmation for
+              // offline/on transitions carries ended (on) or started_at/expires_at/grant_id (offline).
+              ...(mode === "on"
+                ? { ended: true }
+                : {
+                    started_at: startedAt,
+                    expires_at: startedAt + durationSecs,
+                    grant_id: `grant-${mode}-${startedAt}`,
+                  }),
+              message: `ModelWarden: ${mode === "audit" ? "Audit" : mode} mode enabled for 30m.`,
             }),
           );
         } else {
@@ -686,7 +698,7 @@ test("PreInvocation: /modelwarden-* slash commands and /modelwarden-status work 
   const tmp = mkdtempSync(path.join(os.tmpdir(), "mw-agy-slash-"));
   try {
     await withMockProxy(
-      ({ req, res }) => {
+      ({ req, res, body }) => {
         if (req.url === "/health") {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ status: "ok" }));
@@ -707,9 +719,18 @@ test("PreInvocation: /modelwarden-* slash commands and /modelwarden-status work 
           MODELWARDEN_BASE_URL: baseUrl,
           MODELWARDEN_CLIENT_API_KEY: "test-key",
         };
-        const statusRes = await runHook(
+        // Wave 4 hardening (commit b2c3cf99, R7-16): `/modelwarden-status` requires a
+        // verified fresh owner occurrence (executionId or transcript), never bare invocationNum=0.
+        const unverifiedStatus = await runHook(
           "pre-invocation.mjs",
           { conversationId: "conv-slash", invocationNum: 0, lastUserInput: "/modelwarden-status" },
+          env,
+        );
+        assert.deepEqual(JSON.parse(unverifiedStatus.stdout), {});
+
+        const statusRes = await runHook(
+          "pre-invocation.mjs",
+          { conversationId: "conv-slash", executionId: "owner-status-1", invocationNum: 0, lastUserInput: "/modelwarden-status" },
           env,
         );
         const statusOut = JSON.parse(statusRes.stdout);
@@ -727,7 +748,7 @@ test("PreInvocation: /modelwarden-* slash commands and /modelwarden-status work 
 
         const badStatus = await runHook(
           "pre-invocation.mjs",
-          { conversationId: "conv-slash", invocationNum: 0, lastUserInput: "/modelwarden-status extra" },
+          { conversationId: "conv-slash", executionId: "owner-status-2", invocationNum: 0, lastUserInput: "/modelwarden-status extra" },
           env,
         );
         assert.match(

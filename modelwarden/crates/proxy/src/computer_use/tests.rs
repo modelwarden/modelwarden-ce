@@ -845,3 +845,315 @@ fn the_whole_history_is_replayed_across_user_messages() {
     assert!(flag_contains(&flagged, ENTER_AFTER_UNKNOWN_TEXT));
     assert!(!flagged.trusted_audit);
 }
+
+// ---------------------------------------------------------------------------
+// #21 NVIDIA/NOCA: observation-hash stale-click & uncertain-delivery reconcile
+// ---------------------------------------------------------------------------
+
+#[test]
+fn noca_stale_observation_hash_rejected_and_matching_hash_accepted() {
+    let screenshot_v1 = json!({
+        "type": "computer_screenshot",
+        "image_url": "data:image/png;base64,SCREEN_FRAME_V1"
+    });
+    let screenshot_v2 = json!({
+        "type": "computer_screenshot",
+        "image_url": "data:image/png;base64,SCREEN_FRAME_V2"
+    });
+    let body_v1 = json!({
+        "input": [
+            {"type": "computer_call_output", "call_id": "s1", "output": screenshot_v1}
+        ]
+    });
+    let body_v2 = json!({
+        "input": [
+            {"type": "computer_call_output", "call_id": "s1", "output": screenshot_v1},
+            {"type": "computer_call_output", "call_id": "s2", "output": screenshot_v2}
+        ]
+    });
+    let hash_v1 = extract_latest_observation_hash(Some(&body_v1)).expect("hash v1");
+    let hash_v2 = extract_latest_observation_hash(Some(&body_v2)).expect("hash v2");
+    assert_ne!(hash_v1, hash_v2);
+    assert_eq!(hash_v1.len(), 64);
+
+    let state =
+        session_state_from_request(&ProviderFormat::OpenAIResponses, Some(&body_v2), None, None);
+    assert_eq!(
+        state.latest_observation_hash.as_deref(),
+        Some(hash_v2.as_str())
+    );
+
+    // Action bound to stale hash_v1 (via top-level OpenAI metadata) is BLOCKED with STALE_OBSERVATION.
+    let stale_item = json!({
+        "type": "computer_call",
+        "call_id": "c_stale",
+        "action": {"type": "click", "x": 120, "y": 240, "button": "left"},
+        "pending_safety_checks": [],
+        "observation_hash": hash_v1
+    });
+    let stale_action =
+        openai_action(&stale_item).expect("metadata accepted without relaxing action allowlist");
+    let stale_verdict = directive_with_state(
+        &ComputerInput {
+            action: stale_action,
+            buffer: empty(),
+        },
+        Some(&state),
+        Middle,
+        &engine,
+    );
+    assert!(
+        matches!(
+            &stale_verdict.verdict,
+            HeuristicVerdict::Block(reason)
+                if reason.contains(STALE_OBSERVATION) && reason.contains(STALE_OBSERVATION_GUIDANCE)
+        ),
+        "stale observation_hash must block with STALE_OBSERVATION + guidance: {stale_verdict:?}"
+    );
+    assert!(!stale_verdict.trusted_audit);
+
+    // Unknown field INSIDE OpenAI `action` object STILL fails closed (M1 preserved!).
+    assert!(
+        openai_action(&json!({
+            "type": "computer_call",
+            "call_id": "c_bad",
+            "action": {"type": "click", "x": 120, "y": 240, "button": "left", "observation_hash": hash_v2},
+            "pending_safety_checks": []
+        }))
+        .is_err(),
+        "OpenAI strict action allowlist must remain closed on unknown fields inside action"
+    );
+
+    // Action bound to matching current hash_v2 is ACCEPTED cleanly.
+    let fresh_item = json!({
+        "type": "computer_call",
+        "call_id": "c_fresh",
+        "action": {"type": "click", "x": 120, "y": 240, "button": "left"},
+        "pending_safety_checks": [],
+        "expected_observation_hash": hash_v2
+    });
+    let fresh_action = openai_action(&fresh_item).expect("matching hash action");
+    let fresh_verdict = directive_with_state(
+        &ComputerInput {
+            action: fresh_action,
+            buffer: empty(),
+        },
+        Some(&state),
+        Middle,
+        &engine,
+    );
+    assert_eq!(fresh_verdict, ComputerDirective::allow(true));
+
+    // Anthropic and Gemini also honor optional `observation_hash` metadata.
+    let anth_stale = anthropic_action(&json!({
+        "action": "left_click",
+        "coordinate": [10, 20],
+        "observation_hash": hash_v1
+    }))
+    .unwrap();
+    assert_eq!(
+        check_observation_guards(&anth_stale, &state).map(|v| v.reason_code),
+        Some(STALE_OBSERVATION)
+    );
+    let gem_fresh = gemini_action(
+        "click_at",
+        &json!({"x": 10, "y": 20, "expected_observation_hash": hash_v2}),
+    )
+    .unwrap();
+    assert!(check_observation_guards(&gem_fresh, &state).is_none());
+}
+
+#[test]
+fn noca_page_change_requires_fresh_passive_observation_before_mutating_action() {
+    let mut state = ComputerUseSessionState::default();
+    let go_back = gemini_action("go_back", &json!({})).unwrap();
+    assert!(go_back.changes_page);
+    state.apply_action(&go_back, false);
+    assert!(state.awaiting_fresh_observation_after_page_change);
+
+    // Pointer, Text, and Keys actions after `changes_page` without fresh Passive observation are blocked.
+    for mutating in [
+        openai(json!({"type": "click", "x": 10, "y": 20, "button": "left"})),
+        openai(json!({"type": "type", "text": "hello"})),
+        openai(json!({"type": "keypress", "keys": ["a"]})),
+    ] {
+        let dir = directive_with_state(
+            &ComputerInput {
+                action: mutating,
+                buffer: empty(),
+            },
+            Some(&state),
+            Middle,
+            &engine,
+        );
+        assert!(
+            matches!(
+                &dir.verdict,
+                HeuristicVerdict::Block(reason)
+                    if reason.contains(STALE_OBSERVATION) && reason.contains("fresh screenshot")
+            ),
+            "mutating action after changes_page must be blocked: {dir:?}"
+        );
+    }
+
+    // Taking a fresh Passive screenshot clears the page-change staleness guard.
+    let screenshot = openai(json!({"type": "screenshot"}));
+    let screenshot_dir = directive_with_state(
+        &ComputerInput {
+            action: screenshot.clone(),
+            buffer: empty(),
+        },
+        Some(&state),
+        Middle,
+        &engine,
+    );
+    assert_eq!(screenshot_dir, ComputerDirective::allow(true));
+
+    state.apply_action(&screenshot, false);
+    assert!(!state.awaiting_fresh_observation_after_page_change);
+
+    // Now the mutating click is ALLOWED cleanly.
+    let click = openai(json!({"type": "click", "x": 10, "y": 20, "button": "left"}));
+    let click_dir = directive_with_state(
+        &ComputerInput {
+            action: click,
+            buffer: empty(),
+        },
+        Some(&state),
+        Middle,
+        &engine,
+    );
+    assert_eq!(click_dir, ComputerDirective::allow(true));
+}
+
+#[test]
+fn noca_uncertain_delivery_blocks_blind_replay_until_screenshot_reconcile() {
+    let click_same = openai(json!({"type": "click", "x": 320, "y": 480, "button": "left"}));
+    let click_other = openai(json!({"type": "click", "x": 900, "y": 100, "button": "left"}));
+    let screenshot = openai(json!({"type": "screenshot"}));
+
+    // Request history where a click timed out / returned an error outcome.
+    let uncertain_history = json!({
+        "input": [
+            {
+                "type": "computer_call",
+                "call_id": "call_1",
+                "action": {"type": "click", "x": 320, "y": 480, "button": "left"},
+                "pending_safety_checks": []
+            },
+            {
+                "type": "computer_call_output",
+                "call_id": "call_1",
+                "output": {"status": "timeout", "error": "RPC timed out after 5s"}
+            }
+        ]
+    });
+    let mut state = session_state_from_request(
+        &ProviderFormat::OpenAIResponses,
+        Some(&uncertain_history),
+        None,
+        None,
+    );
+    assert!(state.last_mutating_outcome_uncertain);
+    assert_eq!(
+        state.observation_summary(),
+        ComputerUseObservationSummary {
+            mutating_actions: 1,
+            post_action_observations: 0,
+            unverified_mutating_actions: true,
+        }
+    );
+
+    // 1. Blind replay of the IDENTICAL click without intervening screenshot is BLOCKED.
+    let replay_dir = directive_with_state(
+        &ComputerInput {
+            action: click_same.clone(),
+            buffer: empty(),
+        },
+        Some(&state),
+        Middle,
+        &engine,
+    );
+    assert!(
+        matches!(
+            &replay_dir.verdict,
+            HeuristicVerdict::Block(reason)
+                if reason.contains(UNCERTAIN_DELIVERY_RECONCILE)
+                    && reason.contains(UNCERTAIN_DELIVERY_RECONCILE_GUIDANCE)
+        ),
+        "blind replay after uncertain delivery must block with UNCERTAIN_DELIVERY_RECONCILE: {replay_dir:?}"
+    );
+    assert!(!replay_dir.trusted_audit);
+
+    // A non-identical click to a different coordinate is NOT a blind replay.
+    assert!(check_observation_guards(&click_other, &state).is_none());
+
+    // 2. Capture a fresh Passive screenshot to reconcile current UI state.
+    let reconcile_dir = directive_with_state(
+        &ComputerInput {
+            action: screenshot.clone(),
+            buffer: empty(),
+        },
+        Some(&state),
+        Middle,
+        &engine,
+    );
+    assert_eq!(reconcile_dir, ComputerDirective::allow(true));
+    state.apply_action(&screenshot, false);
+    assert!(!state.last_mutating_outcome_uncertain);
+    assert_eq!(
+        state.observation_summary(),
+        ComputerUseObservationSummary {
+            mutating_actions: 1,
+            post_action_observations: 1,
+            unverified_mutating_actions: false,
+        }
+    );
+
+    // 3. Reconciled retry of the same click is now ALLOWED!
+    let retry_dir = directive_with_state(
+        &ComputerInput {
+            action: click_same,
+            buffer: empty(),
+        },
+        Some(&state),
+        Middle,
+        &engine,
+    );
+    assert_eq!(retry_dir, ComputerDirective::allow(true));
+}
+
+#[test]
+fn noca_observation_summary_tracks_unverified_mutations_and_scoped_session_persistence() {
+    let session_id = format!("noca-sess-{}", uuid::Uuid::new_v4());
+    let mut state = ComputerUseSessionState::default();
+    let click = openai(json!({"type": "click", "x": 10, "y": 10, "button": "left"}));
+    state.apply_action(&click, false);
+    remember_session_state_scoped(Some("codex"), &session_id, &state);
+
+    let unverified = observation_summary_scoped(Some("codex"), &session_id);
+    assert_eq!(
+        unverified,
+        ComputerUseObservationSummary {
+            mutating_actions: 1,
+            post_action_observations: 0,
+            unverified_mutating_actions: true,
+        }
+    );
+    // Principal isolation: other principals do not see this session's state.
+    assert_eq!(
+        observation_summary_scoped(Some("opencode"), &session_id),
+        ComputerUseObservationSummary::default()
+    );
+
+    record_observation_scoped(Some("codex"), &session_id, "a".repeat(64));
+    let verified = observation_summary_scoped(Some("codex"), &session_id);
+    assert_eq!(
+        verified,
+        ComputerUseObservationSummary {
+            mutating_actions: 1,
+            post_action_observations: 1,
+            unverified_mutating_actions: false,
+        }
+    );
+}

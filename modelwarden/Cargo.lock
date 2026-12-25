@@ -1520,9 +1520,14 @@ dependencies = [
 name = "mw-ext-completion-guard"
 version = "0.5.1"
 dependencies = [
+ "axum",
  "mw-core",
+ "reqwest",
  "serde",
  "serde_json",
+ "tokio",
+ "tower",
+ "url",
 ]
 
 [[package]]

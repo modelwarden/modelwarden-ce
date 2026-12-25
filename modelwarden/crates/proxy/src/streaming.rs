@@ -428,9 +428,9 @@ pub struct StreamPipeline {
     /// Codex `apply_patch`, S2): the terminal snapshot follows it, not the
     /// last view's own verdict.
     responses_item_actions: HashMap<(usize, String), FinalAction>,
-    /// The text typed by this stream's computer actions so far (§8), set on
-    /// the first `computer_call`.
-    computer_buffer: Option<crate::computer_use::TypedBuffer>,
+    /// The typed buffer and NOCA observation state of this stream's computer
+    /// actions so far (§8, `#21`), set on the first `computer_call`.
+    computer_state: Option<crate::computer_use::ComputerUseSessionState>,
     /// Declared provider computer calls finalized on this stream (S3b): a
     /// refusal gives their inert action, never a shell-shaped guess.
     computer_streamed: std::collections::HashSet<(usize, String)>,
@@ -970,7 +970,7 @@ impl StreamPipeline {
             responses_approved_calls: Default::default(),
             responses_disarmed_calls: HashMap::new(),
             responses_item_actions: HashMap::new(),
-            computer_buffer: None,
+            computer_state: None,
             computer_streamed: Default::default(),
             bedrock_converse_indexes: Default::default(),
             responses_judge_unavailable_pending: false,
@@ -3389,8 +3389,12 @@ impl StreamPipeline {
             .await;
         }
         // A declared Anthropic `computer` or Gemini computer-use call gets the
-        // computer-use directive (§8, S3b); it is otherwise an ordinary call.
-        let computer = self.provider_computer_call(index, &tool_call, request_body);
+        // computer-use directive (§8, S3b) and NOCA observation state (#21).
+        let (computer, computer_state) =
+            match self.provider_computer_call(index, &tool_call, request_body) {
+                Some((call, state)) => (Some(call), state),
+                None => (None, None),
+            };
         if let Some(judge_concurrency) = &self.judge_concurrency {
             self.safety
                 .as_mut()
@@ -3432,7 +3436,12 @@ impl StreamPipeline {
                 .map(|call| ((index, tool_call.call_id.clone()), call))
                 .into_iter()
                 .collect();
-            let mut scoped = scoped.scope_computer_calls(computer_calls);
+            let computer_states = computer_state
+                .map(|state| ((index, tool_call.call_id.clone()), state))
+                .into_iter()
+                .collect();
+            let mut scoped =
+                scoped.scope_computer_calls_with_states(computer_calls, computer_states);
             let timed = Box::pin(scoped.evaluate_with_context_timed(
                 &self.trace_id,
                 &self.session_id,

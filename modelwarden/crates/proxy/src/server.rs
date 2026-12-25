@@ -93,6 +93,10 @@ pub struct AppState {
     pub session_ledger: Arc<mw_core::session_ledger::SessionLedgerStore>,
     /// Cross-harness concurrent file-edit lease store (`file_leases`).
     pub file_leases: Arc<mw_core::file_leases::FileLeaseStore>,
+    /// Path-scoped JIT ADR briefing & cold-edit pause session tracker (`#16b chochin`).
+    pub adr_tracker: Arc<mw_core::adr_governance::AdrSessionTracker>,
+    /// Virtual context (`pi-vctx`) session-scoped private observation store (`#27`).
+    pub virtual_context: Arc<crate::virtual_context::VirtualContextStore>,
     pub(crate) repeat_floor: Option<Arc<mw_core::repeat_floor::RepeatFloor>>,
     pub(crate) behavioral: crate::behavioral_runtime::BehavioralState,
     pub(crate) output_leakage: crate::output_leakage::runtime::LeakageState,
@@ -1104,6 +1108,15 @@ fn build_router_inner(
         session_judge_instructions,
         session_ledger: session_ledger.clone(),
         file_leases: file_leases.clone(),
+        adr_tracker: Arc::new(mw_core::adr_governance::AdrSessionTracker::new()),
+        virtual_context: Arc::new(crate::virtual_context::VirtualContextStore::new_lazy(
+            install_dir
+                .as_deref()
+                .map(|dir| dir.join("virtual-context"))
+                .unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!("mw-virtual-context-{}", std::process::id()))
+                }),
+        )),
         repeat_floor,
         rate_limiter: Arc::new(RateLimiter::new()),
         judge_concurrency,
@@ -1743,6 +1756,12 @@ pub(crate) fn config_write_state(
         ),
     );
     let wrapper_snapshot = credentials.wrapper_credentials.snapshot();
+    let vctx_dir = config_file_path
+        .parent()
+        .map(|dir| dir.join("virtual-context"))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("mw-virtual-context-{}", std::process::id()))
+        });
     AppState {
         client_discovery: crate::client_discovery::ClientDiscovery::default(),
         allocations_runtime: crate::allocations_runtime::AllocationsRuntime::new(
@@ -1790,6 +1809,10 @@ pub(crate) fn config_write_state(
         session_judge_instructions,
         session_ledger,
         file_leases,
+        adr_tracker: Arc::new(mw_core::adr_governance::AdrSessionTracker::new()),
+        virtual_context: Arc::new(crate::virtual_context::VirtualContextStore::new_lazy(
+            vctx_dir,
+        )),
         repeat_floor,
         audit_store: audit_store.clone(),
         health_history,

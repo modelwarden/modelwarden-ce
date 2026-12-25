@@ -559,9 +559,17 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch(
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct VirtualContextDispatch<'a> {
+    pub store: &'a crate::virtual_context::VirtualContextStore,
+    pub policy: &'a mw_core::config::VirtualContextPolicy,
+    pub session_key: &'a str,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct DispatchSettings<'a> {
     pub support: &'a BindingParameterSupport,
     pub prompt_caching: Option<&'a mw_core::config::PromptCachingConfig>,
+    pub virtual_context: Option<VirtualContextDispatch<'a>>,
     pub max_incomplete_event_bytes: Option<usize>,
 }
 
@@ -587,6 +595,7 @@ pub(crate) async fn forward_response_with_timeouts_on_dispatch_with_support(
         DispatchSettings {
             support,
             prompt_caching: None,
+            virtual_context: None,
             max_incomplete_event_bytes: None,
         },
         method,
@@ -1303,6 +1312,7 @@ pub async fn forward_request_with_timeouts(
         DispatchSettings {
             support: &BindingParameterSupport::default(),
             prompt_caching: None,
+            virtual_context: None,
             max_incomplete_event_bytes: None,
         },
         method,
@@ -1485,6 +1495,39 @@ async fn send_request(
         settings.prompt_caching,
         body,
     );
+    // Virtual context (`pi-vctx`): wrap silent empty tool results and apply
+    // monotonic warm-prefix L3 paging when break-even / local-KV limits fire.
+    // Returns the original body bytes untouched when nothing changed.
+    let body = if let Some(vctx) = settings.virtual_context {
+        if (vctx.policy.empty_result_wrapping || vctx.policy.paging_enabled)
+            && let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&body)
+        {
+            let lower_name = entry.name.to_ascii_lowercase();
+            let is_local_fixed_kv = matches!(entry.format, mw_core::types::ProviderFormat::Ollama)
+                || lower_name.contains("ollama")
+                || lower_name.contains("llama")
+                || lower_name.contains("vllm");
+            let stats = vctx.store.apply_to_request(
+                vctx.session_key,
+                &mut parsed,
+                entry.format.clone(),
+                is_local_fixed_kv,
+                vctx.policy,
+            );
+            if stats.empty_results_wrapped > 0
+                || stats.previously_paged_reapplied > 0
+                || stats.newly_evicted_refs > 0
+            {
+                serde_json::to_vec(&parsed).unwrap_or(body)
+            } else {
+                body
+            }
+        } else {
+            body
+        }
+    } else {
+        body
+    };
     let method = reqwest::Method::from_bytes(method.as_str().as_bytes()).map_err(|error| {
         capture_forward_error(error_sink, &entry.name, &format!("invalid method: {error}"));
         format!("invalid method: {error}")

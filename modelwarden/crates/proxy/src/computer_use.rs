@@ -24,7 +24,9 @@ use std::sync::{Mutex, OnceLock};
 use mw_core::config::ComputerUseStrictness;
 use mw_core::heuristic::COMMAND_ANALYSIS_INCOMPLETE;
 use mw_core::types::HeuristicVerdict;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 /// The most typed text tracked per buffer; beyond it the buffer is unknown.
 pub(crate) const MAX_BUFFER_BYTES: usize = 8 * 1024;
@@ -39,12 +41,75 @@ pub(crate) const JUDGE_ALL: &str = "computer_use:judge_all";
 pub(crate) const PENDING_SAFETY_CHECKS: &str = "computer_use:pending_safety_checks";
 pub(crate) const ENTER_AFTER_COMMAND_TEXT: &str = "computer_use:enter_after_command_text";
 pub(crate) const ENTER_AFTER_UNKNOWN_TEXT: &str = "computer_use:enter_after_unknown_text";
+/// NOCA stale-observation guard reason code (`#21`).
+pub const STALE_OBSERVATION: &str = "computer_use:stale_observation";
+/// NOCA uncertain-delivery blind-replay guard reason code (`#21`).
+pub const UNCERTAIN_DELIVERY_RECONCILE: &str = "computer_use:uncertain_delivery_reconcile";
+/// Remediation guidance emitted with [`STALE_OBSERVATION`].
+pub const STALE_OBSERVATION_GUIDANCE: &str = "Screen observation is stale or changed since this action was planned; take a fresh screenshot to verify current UI state before clicking or typing.";
+/// Remediation guidance emitted with [`UNCERTAIN_DELIVERY_RECONCILE`].
+pub const UNCERTAIN_DELIVERY_RECONCILE_GUIDANCE: &str = "Previous GUI action outcome was uncertain; capture a screenshot to reconcile current state instead of replaying the click/keystroke.";
 const RISKY_KEYS: &str = "computer_use:risky_keys";
 const RISKY_URL: &str = "computer_use:risky_url";
 
+fn default_true() -> bool {
+    true
+}
+
+/// Optional configuration toggles for NOCA observation-hash and reconcile
+/// guards so coordinator can wire them directly into `ComputerUseConfig`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerUseObservationGuardConfig {
+    /// Reject mutating GUI actions with a mismatched `expected_observation_hash`
+    /// or following a `changes_page` navigation without a fresh screenshot.
+    #[serde(default = "default_true")]
+    pub stale_observation_guard: bool,
+    /// Reject blind identical replays after an uncertain/error/missing GUI
+    /// action outcome until a fresh Passive screenshot reconciles screen state.
+    #[serde(default = "default_true")]
+    pub uncertain_delivery_reconcile_guard: bool,
+}
+
+impl Default for ComputerUseObservationGuardConfig {
+    fn default() -> Self {
+        Self {
+            stale_observation_guard: true,
+            uncertain_delivery_reconcile_guard: true,
+        }
+    }
+}
+
+impl ComputerUseObservationGuardConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Summary of GUI mutations vs post-action screen observations exposed for
+/// `completion_guard` verification (`#21`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerUseObservationSummary {
+    pub mutating_actions: u32,
+    pub post_action_observations: u32,
+    pub unverified_mutating_actions: bool,
+}
+
+/// Violation returned by [`check_observation_guards`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObservationGuardViolation {
+    pub reason_code: &'static str,
+    pub guidance: &'static str,
+}
+
+impl ObservationGuardViolation {
+    pub fn formatted_reason(self) -> String {
+        format!("{}: {}", self.reason_code, self.guidance)
+    }
+}
+
 /// The action classes of §8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ActionClass {
+pub enum ActionClass {
     /// Looks or waits: screenshot, wait, move, scroll, zoom, hover, back.
     Passive,
     /// Clicks and drags (they also move the focus).
@@ -59,22 +124,28 @@ pub(crate) enum ActionClass {
 
 /// One computer action, normalized from any vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ComputerAction {
-    pub(crate) class: ActionClass,
+pub struct ComputerAction {
+    pub class: ActionClass,
     /// The typed text ([`ActionClass::Text`]).
-    pub(crate) text: Option<String>,
+    pub text: Option<String>,
     /// Gemini `type_text_at.press_enter`: the text is submitted.
-    pub(crate) press_enter: bool,
+    pub press_enter: bool,
     /// Normalized key names, one combo ([`ActionClass::Keys`]).
-    pub(crate) keys: Vec<String>,
+    pub keys: Vec<String>,
     /// The URL to open ([`ActionClass::Navigate`]).
-    pub(crate) url: Option<String>,
+    pub url: Option<String>,
     /// OpenAI `pending_safety_checks` non-empty, or a Gemini
     /// `safety_decision`: the provider itself asks for confirmation.
-    pub(crate) safety_checks: bool,
+    pub safety_checks: bool,
     /// A passive action that still loads another page (Gemini `go_back`,
     /// `go_forward`): the focused field, if any, is a different one.
-    pub(crate) changes_page: bool,
+    pub changes_page: bool,
+    /// Optional SHA-256 screen observation hash bound by a controller
+    /// (`expected_observation_hash` or `observation_hash` metadata).
+    pub expected_observation_hash: Option<String>,
+    /// Canonical SHA-256 digest of the action payload (including coordinates
+    /// and button/text/keys) for blind-replay detection after uncertain delivery.
+    pub action_digest: Option<String>,
 }
 
 impl ComputerAction {
@@ -87,8 +158,84 @@ impl ComputerAction {
             url: None,
             safety_checks: false,
             changes_page: false,
+            expected_observation_hash: None,
+            action_digest: None,
         }
     }
+
+    /// True for mutating GUI input actions (`Pointer`, `Text`, `Keys`).
+    pub fn is_mutating(&self) -> bool {
+        matches!(
+            self.class,
+            ActionClass::Pointer | ActionClass::Text | ActionClass::Keys
+        )
+    }
+
+    /// Deterministic SHA-256 digest representing this action for blind-replay
+    /// detection. Uses the raw canonical wire payload digest when parsed from a
+    /// provider action, falling back to normalized fields otherwise.
+    pub fn canonical_action_digest(&self) -> String {
+        if let Some(digest) = &self.action_digest {
+            return digest.clone();
+        }
+        let payload = serde_json::json!({
+            "class": format!("{:?}", self.class),
+            "text": self.text,
+            "press_enter": self.press_enter,
+            "keys": self.keys,
+            "url": self.url,
+            "changes_page": self.changes_page,
+        });
+        canonical_sha256_hex(&payload)
+    }
+}
+
+fn canonical_sha256_hex(value: &Value) -> String {
+    let canonical = crate::builtin_items::canonical_json(value);
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn extract_optional_observation_hash(container: &Value) -> Result<Option<String>, String> {
+    let candidate = container
+        .get("expected_observation_hash")
+        .or_else(|| container.get("observation_hash"))
+        .or_else(|| container.pointer("/metadata/expected_observation_hash"))
+        .or_else(|| container.pointer("/metadata/observation_hash"));
+    match candidate {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+                return Err("observation_hash metadata must be a non-empty safe string".into());
+            }
+            Ok(Some(trimmed.to_ascii_lowercase()))
+        }
+        Some(_) => Err("observation_hash metadata must be a string or null".into()),
+    }
+}
+
+fn strip_observation_metadata(value: &Value) -> Value {
+    let Some(obj) = value.as_object() else {
+        return value.clone();
+    };
+    let mut cleaned = Map::new();
+    for (k, v) in obj {
+        if matches!(
+            k.as_str(),
+            "observation_hash" | "expected_observation_hash" | "safety_decision" | "metadata"
+        ) {
+            continue;
+        }
+        cleaned.insert(k.clone(), v.clone());
+    }
+    Value::Object(cleaned)
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +336,8 @@ pub(crate) fn openai_action(item: &Value) -> Result<ComputerAction, String> {
         _ => unreachable!("the allowlist lists every handled type"),
     };
     normalized.safety_checks = safety_checks;
+    normalized.expected_observation_hash = extract_optional_observation_hash(item)?;
+    normalized.action_digest = Some(canonical_sha256_hex(&Value::Object(action.clone())));
     Ok(normalized)
 }
 
@@ -199,7 +348,7 @@ pub(crate) fn anthropic_action(input: &Value) -> Result<ComputerAction, String> 
         .get("action")
         .and_then(Value::as_str)
         .ok_or("computer input has no action")?;
-    Ok(match action {
+    let mut normalized = match action {
         "screenshot" | "cursor_position" | "wait" | "zoom" | "mouse_move" | "scroll" => {
             ComputerAction::of(ActionClass::Passive)
         }
@@ -233,7 +382,10 @@ pub(crate) fn anthropic_action(input: &Value) -> Result<ComputerAction, String> 
                 other.chars().take(64).collect::<String>()
             ));
         }
-    })
+    };
+    normalized.expected_observation_hash = extract_optional_observation_hash(input)?;
+    normalized.action_digest = Some(canonical_sha256_hex(&strip_observation_metadata(input)));
+    Ok(normalized)
 }
 
 /// A Gemini predefined computer-use function call (`name`, `args`).
@@ -287,6 +439,12 @@ pub(crate) fn gemini_action(name: &str, args: &Value) -> Result<ComputerAction, 
     normalized.safety_checks = args
         .get("safety_decision")
         .is_some_and(|decision| !decision.is_null());
+    normalized.expected_observation_hash = extract_optional_observation_hash(args)?;
+    let digest_input = serde_json::json!({
+        "name": name,
+        "args": strip_observation_metadata(args),
+    });
+    normalized.action_digest = Some(canonical_sha256_hex(&digest_input));
     Ok(normalized)
 }
 
@@ -442,6 +600,7 @@ pub(crate) fn provider_action(
 /// Anthropic: assistant `tool_use` blocks of a declared computer tool.
 /// Gemini: model `functionCall` parts (native `contents`) or assistant
 /// `tool_calls` (Chat-shaped `messages`) naming a computer-use function.
+#[cfg(test)]
 pub(crate) fn provider_history_buffer(
     format: &mw_core::types::ProviderFormat,
     request_body: Option<&Value>,
@@ -545,6 +704,7 @@ pub(crate) fn provider_history_buffer(
 
 /// The provider computer calls of one buffered response, in output order:
 /// each readable action carries the text typed before it, and updates it.
+#[cfg(test)]
 pub(crate) fn provider_computer_calls(
     format: &mw_core::types::ProviderFormat,
     tool_calls: &[mw_core::types::ToolCall],
@@ -579,6 +739,57 @@ pub(crate) fn provider_computer_calls(
         directives.insert((index, call.call_id.clone()), directive);
     }
     directives
+}
+
+pub(crate) type ProviderComputerCallMap = HashMap<(usize, String), ProviderComputerCall>;
+pub(crate) type ProviderComputerStateMap = HashMap<(usize, String), ComputerUseSessionState>;
+
+/// Build provider computer calls and per-call [`ComputerUseSessionState`]
+/// snapshots for NVIDIA/NOCA observation-hash and uncertain-delivery reconcile
+/// guards (`#21`), persisting updated state for explicit sessions.
+pub(crate) fn provider_computer_calls_with_state(
+    format: &mw_core::types::ProviderFormat,
+    tool_calls: &[mw_core::types::ToolCall],
+    request_body: Option<&Value>,
+    principal: Option<&str>,
+    explicit_session: Option<&str>,
+) -> (ProviderComputerCallMap, ProviderComputerStateMap) {
+    let mut calls = tool_calls
+        .iter()
+        .filter(|call| is_provider_computer_call(format, &call.name, request_body))
+        .filter_map(|call| Some((call.index?, call)))
+        .collect::<Vec<_>>();
+    let mut directives = HashMap::new();
+    let mut states = HashMap::new();
+    if calls.is_empty() {
+        return (directives, states);
+    }
+    calls.sort_by_key(|(index, _)| *index);
+    let mut state = session_state_from_request(format, request_body, principal, explicit_session);
+    for (index, call) in calls {
+        let key = (index, call.call_id.clone());
+        let directive = match provider_action(format, &call.name, &call.arguments) {
+            Ok(action) => {
+                let before_state = state.clone();
+                let before_buffer = before_state.typed_buffer.clone();
+                state.apply_action(&action, false);
+                states.insert(key.clone(), before_state);
+                ProviderComputerCall::Action(ComputerInput {
+                    action,
+                    buffer: before_buffer,
+                })
+            }
+            Err(detail) => {
+                state.typed_buffer = TypedBuffer::unknown();
+                ProviderComputerCall::Unparsable(detail)
+            }
+        };
+        directives.insert(key, directive);
+    }
+    if let Some(session) = explicit_session {
+        remember_session_state_scoped(principal, session, &state);
+    }
+    (directives, states)
 }
 
 // ---------------------------------------------------------------------------
@@ -703,7 +914,7 @@ fn printable(keys: &[String]) -> Option<String> {
 /// rebuilt from the whole request history; only computer actions change it
 /// (user messages and tool results do not touch the screen).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TypedBuffer {
+pub enum TypedBuffer {
     Known(String),
     Unknown(String),
 }
@@ -808,6 +1019,7 @@ impl TypedBuffer {
 /// Enter must not make the Enter look empty). With `previous_response_id` the
 /// history is incomplete, so the session tracker stands in when the session
 /// is explicit; otherwise it is unknown.
+#[cfg(test)]
 pub(crate) fn buffer_from_request(
     request_body: Option<&Value>,
     explicit_session: Option<&str>,
@@ -818,6 +1030,7 @@ pub(crate) fn buffer_from_request(
 }
 
 /// R8-A2-04: principal-scoped variant of [`buffer_from_request`].
+#[cfg(test)]
 pub(crate) fn buffer_from_request_scoped(
     request_body: Option<&Value>,
     principal: Option<&str>,
@@ -851,12 +1064,670 @@ pub(crate) fn buffer_from_request_scoped(
 }
 
 // ---------------------------------------------------------------------------
-// Session tracker (fallback when the history is incomplete)
+// Session tracker & NOCA observation-hash / reconcile state (#21)
 // ---------------------------------------------------------------------------
+
+/// Per-session computer-use state stored inside the bounded LRU tracker
+/// (`MAX_TRACKED_SESSIONS = 1024`, `MAX_TRACKER_BYTES = 4 MiB`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComputerUseSessionState {
+    pub typed_buffer: TypedBuffer,
+    /// SHA-256 hex digest of the most recent valid screen observation /
+    /// screenshot observed in this session.
+    pub latest_observation_hash: Option<String>,
+    /// True after a `changes_page` / `Navigate` action until an intervening
+    /// fresh `Passive` observation or screenshot arrives.
+    pub awaiting_fresh_observation_after_page_change: bool,
+    /// Canonical SHA-256 digest of the most recent mutating action
+    /// (`Pointer`, `Text`, `Keys`).
+    pub last_mutating_action_digest: Option<String>,
+    /// True when the last mutating action's delivery/tool outcome was
+    /// uncertain (error, timeout, or missing output) and has not yet been
+    /// reconciled by a fresh `Passive` screenshot observation.
+    pub last_mutating_outcome_uncertain: bool,
+    pub mutating_actions: u32,
+    pub post_action_observations: u32,
+    pub unverified_mutating_actions: bool,
+}
+
+impl ComputerUseSessionState {
+    fn byte_len(&self) -> usize {
+        self.typed_buffer.byte_len()
+            + self.latest_observation_hash.as_ref().map_or(0, String::len)
+            + self
+                .last_mutating_action_digest
+                .as_ref()
+                .map_or(0, String::len)
+    }
+
+    /// Expose post-action verification counts for `completion_guard`.
+    pub fn observation_summary(&self) -> ComputerUseObservationSummary {
+        ComputerUseObservationSummary {
+            mutating_actions: self.mutating_actions,
+            post_action_observations: self.post_action_observations,
+            unverified_mutating_actions: self.unverified_mutating_actions,
+        }
+    }
+
+    /// Record a fresh non-error screenshot/screen observation hash.
+    pub fn record_observation_hash(&mut self, observation_hash: impl Into<String>) {
+        self.latest_observation_hash = Some(observation_hash.into());
+        self.record_passive_observation();
+    }
+
+    /// Record a fresh `Passive` screen observation / screenshot, clearing
+    /// pending page-change staleness and uncertain-delivery replay locks.
+    pub fn record_passive_observation(&mut self) {
+        self.awaiting_fresh_observation_after_page_change = false;
+        self.last_mutating_outcome_uncertain = false;
+        if self.unverified_mutating_actions {
+            self.post_action_observations = self.post_action_observations.saturating_add(1);
+            self.unverified_mutating_actions = false;
+        }
+    }
+
+    /// Advance session state after `action` ran with known (`false`) or
+    /// uncertain/error/missing (`true`) delivery outcome.
+    pub fn apply_action(&mut self, action: &ComputerAction, outcome_uncertain: bool) {
+        self.typed_buffer.apply(action);
+        if action.changes_page || action.class == ActionClass::Navigate {
+            self.awaiting_fresh_observation_after_page_change = true;
+            self.last_mutating_outcome_uncertain = false;
+            self.last_mutating_action_digest = None;
+            if action.class == ActionClass::Navigate {
+                self.mutating_actions = self.mutating_actions.saturating_add(1);
+                self.unverified_mutating_actions = true;
+            }
+        } else if action.class == ActionClass::Passive {
+            if !outcome_uncertain {
+                self.record_passive_observation();
+            }
+        } else {
+            self.mutating_actions = self.mutating_actions.saturating_add(1);
+            self.unverified_mutating_actions = true;
+            self.last_mutating_action_digest = Some(action.canonical_action_digest());
+            self.last_mutating_outcome_uncertain = outcome_uncertain;
+        }
+    }
+}
+
+/// Evaluate NVIDIA/NOCA observation-hash stale-click and uncertain-delivery
+/// reconcile-over-replay guards against `state` (`#21`).
+pub fn check_observation_guards(
+    action: &ComputerAction,
+    state: &ComputerUseSessionState,
+) -> Option<ObservationGuardViolation> {
+    check_observation_guards_with_config(
+        action,
+        state,
+        &ComputerUseObservationGuardConfig::default(),
+    )
+}
+
+/// Configurable variant of [`check_observation_guards`] honoring
+/// `ComputerUseObservationGuardConfig` toggles (`#21`).
+pub fn check_observation_guards_with_config(
+    action: &ComputerAction,
+    state: &ComputerUseSessionState,
+    guard_config: &ComputerUseObservationGuardConfig,
+) -> Option<ObservationGuardViolation> {
+    if guard_config.stale_observation_guard {
+        // 1. Explicit `expected_observation_hash` mismatch against latest screen hash.
+        if let (Some(expected), Some(latest)) = (
+            action.expected_observation_hash.as_deref(),
+            state.latest_observation_hash.as_deref(),
+        ) && !expected.eq_ignore_ascii_case(latest)
+        {
+            return Some(ObservationGuardViolation {
+                reason_code: STALE_OBSERVATION,
+                guidance: STALE_OBSERVATION_GUIDANCE,
+            });
+        }
+
+        // 2. Mutating action (`Pointer`, `Text`, `Keys`) after `changes_page`
+        //    navigation without an intervening fresh `Passive` observation.
+        if action.is_mutating() && state.awaiting_fresh_observation_after_page_change {
+            return Some(ObservationGuardViolation {
+                reason_code: STALE_OBSERVATION,
+                guidance: STALE_OBSERVATION_GUIDANCE,
+            });
+        }
+    }
+
+    if guard_config.uncertain_delivery_reconcile_guard {
+        // 3. Blind identical replay of a mutating action whose previous delivery
+        //    outcome was uncertain (error/timeout/missing) without an intervening
+        //    `Passive` screenshot observation.
+        if action.is_mutating()
+            && state.last_mutating_outcome_uncertain
+            && state
+                .last_mutating_action_digest
+                .as_deref()
+                .is_some_and(|prev| prev == action.canonical_action_digest())
+        {
+            return Some(ObservationGuardViolation {
+                reason_code: UNCERTAIN_DELIVERY_RECONCILE,
+                guidance: UNCERTAIN_DELIVERY_RECONCILE_GUIDANCE,
+            });
+        }
+    }
+
+    None
+}
+
+/// Inspect a tool output / `computer_call_output` / `functionResponse` value
+/// and determine whether it indicates an uncertain delivery (error, timeout,
+/// empty/failed outcome).
+fn output_looks_uncertain(value: &Value, explicit_is_error: bool) -> bool {
+    if explicit_is_error || value.is_null() {
+        return true;
+    }
+    match value {
+        Value::Null => true,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return true;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("delivery uncertain")
+                || lower.starts_with("error:")
+                || lower.contains("\"error\"")
+        }
+        Value::Object(map) => {
+            if map.get("is_error").and_then(Value::as_bool) == Some(true)
+                || map.get("isError").and_then(Value::as_bool) == Some(true)
+                || map
+                    .get("error")
+                    .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+            {
+                return true;
+            }
+            if let Some(status) = map.get("status").and_then(Value::as_str)
+                && matches!(
+                    status.to_ascii_lowercase().as_str(),
+                    "error" | "failed" | "timeout" | "timed_out" | "uncertain"
+                )
+            {
+                return true;
+            }
+            false
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return true;
+            }
+            items.iter().all(|item| {
+                item.get("type").and_then(Value::as_str) == Some("text")
+                    && item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| output_looks_uncertain(&Value::String(t.into()), false))
+            })
+        }
+        Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn is_non_empty_valid_output(value: &Value) -> bool {
+    !output_looks_uncertain(value, false) && !value.as_object().is_some_and(Map::is_empty)
+}
+
+/// Extract a canonical SHA-256 observation hash from a single screenshot /
+/// screen-observation payload when present and non-error.
+fn observation_hash_from_payload(value: &Value) -> Option<String> {
+    if output_looks_uncertain(value, false) {
+        return None;
+    }
+    match value {
+        Value::Object(map) => {
+            let looks_like_observation = map.contains_key("image_url")
+                || map.contains_key("screenshot")
+                || map.contains_key("image")
+                || map.contains_key("inlineData")
+                || map.contains_key("inline_data")
+                || map.contains_key("fileData")
+                || map.contains_key("file_data")
+                || map.get("type").and_then(Value::as_str).is_some_and(|t| {
+                    matches!(
+                        t,
+                        "computer_screenshot" | "image" | "image_url" | "input_image"
+                    )
+                });
+            if looks_like_observation {
+                Some(canonical_sha256_hex(value))
+            } else {
+                None
+            }
+        }
+        Value::Array(items) => {
+            let has_visual = items.iter().any(|item| {
+                observation_hash_from_payload(item).is_some()
+                    || item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.contains("data:image/"))
+            });
+            if has_visual {
+                Some(canonical_sha256_hex(value))
+            } else {
+                None
+            }
+        }
+        Value::String(s) => {
+            if s.contains("data:image/") {
+                Some(canonical_sha256_hex(value))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Compute the canonical SHA-256 observation hash of the latest screenshot /
+/// screen observation tool output present in a conversation request body
+/// (OpenAI Responses `computer_call_output` / `function_call_output`,
+/// Anthropic `tool_result` image/computer output, Gemini `inlineData` /
+/// `functionResponse`, or OpenAI Chat `tool`/`user` image payload).
+pub fn extract_latest_observation_hash(request_body: Option<&Value>) -> Option<String> {
+    let body = request_body?;
+    let mut latest: Option<String> = None;
+
+    // 1. OpenAI Responses (`input[]`).
+    if let Some(items) = body.get("input").and_then(Value::as_array) {
+        for item in items {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+            if item_type == "computer_call_output" {
+                let output = item.get("output").unwrap_or(&Value::Null);
+                if is_non_empty_valid_output(output) {
+                    latest = Some(canonical_sha256_hex(output));
+                }
+            } else if item_type == "function_call_output" {
+                if let Some(output) = item.get("output")
+                    && let Some(hash) = observation_hash_from_payload(output)
+                {
+                    latest = Some(hash);
+                }
+            } else if let Some(content) = item.get("content")
+                && let Some(hash) = observation_hash_from_payload(content)
+            {
+                latest = Some(hash);
+            }
+        }
+    }
+
+    // 2. Anthropic Messages & OpenAI Chat (`messages[]`).
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        let computer_tool_names = anthropic_computer_tools(Some(body));
+        let mut computer_call_ids: Vec<String> = Vec::new();
+        for msg in messages {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
+            if role == "assistant"
+                && let Some(blocks) = msg.get("content").and_then(Value::as_array)
+            {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| computer_tool_names.iter().any(|c| c == n))
+                        && let Some(id) = block.get("id").and_then(Value::as_str)
+                    {
+                        computer_call_ids.push(id.to_string());
+                    }
+                }
+            } else if role == "user"
+                && let Some(blocks) = msg.get("content").and_then(Value::as_array)
+            {
+                for block in blocks {
+                    let btype = block
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if btype == "tool_result" {
+                        let is_err = block
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let content = block.get("content").unwrap_or(&Value::Null);
+                        if output_looks_uncertain(content, is_err) {
+                            continue;
+                        }
+                        let is_computer_result = block
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| computer_call_ids.iter().any(|cid| cid == id));
+                        if let Some(hash) = observation_hash_from_payload(content) {
+                            latest = Some(hash);
+                        } else if is_computer_result && !content.is_null() {
+                            latest = Some(canonical_sha256_hex(content));
+                        }
+                    } else if let Some(hash) = observation_hash_from_payload(block) {
+                        latest = Some(hash);
+                    }
+                }
+            } else if role == "tool"
+                && let Some(content) = msg.get("content")
+                && let Some(hash) = observation_hash_from_payload(content)
+            {
+                latest = Some(hash);
+            }
+        }
+    }
+
+    // 3. Gemini native (`contents[]`).
+    if let Some(contents) = body.get("contents").and_then(Value::as_array) {
+        for content in contents {
+            for part in content
+                .get("parts")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                if let Some(hash) = observation_hash_from_payload(part) {
+                    latest = Some(hash);
+                } else if let Some(fr) = part
+                    .get("functionResponse")
+                    .or_else(|| part.get("function_response"))
+                {
+                    let resp = fr.get("response").unwrap_or(&Value::Null);
+                    if let Some(hash) = observation_hash_from_payload(resp) {
+                        latest = Some(hash);
+                    } else if let Some(name) = fr.get("name").and_then(Value::as_str)
+                        && is_provider_computer_call(
+                            &mw_core::types::ProviderFormat::Gemini,
+                            name,
+                            Some(body),
+                        )
+                        && is_non_empty_valid_output(resp)
+                    {
+                        latest = Some(canonical_sha256_hex(resp));
+                    }
+                }
+            }
+        }
+    }
+
+    latest
+}
+
+/// Rebuild a full [`ComputerUseSessionState`] (typed buffer + NOCA observation
+/// hash, page-change staleness, uncertain-delivery tracking, and post-action
+/// observation counters) from conversation history and/or the bounded LRU
+/// session tracker.
+pub fn session_state_from_request(
+    format: &mw_core::types::ProviderFormat,
+    request_body: Option<&Value>,
+    principal: Option<&str>,
+    explicit_session: Option<&str>,
+) -> ComputerUseSessionState {
+    let stateful = request_body
+        .and_then(|body| body.get("previous_response_id"))
+        .is_some_and(|id| !id.is_null());
+    let mut state = if stateful {
+        explicit_session
+            .and_then(|session| remembered_session_state_scoped(principal, session))
+            .unwrap_or_else(|| ComputerUseSessionState {
+                typed_buffer: TypedBuffer::unknown(),
+                ..ComputerUseSessionState::default()
+            })
+    } else {
+        ComputerUseSessionState::default()
+    };
+
+    let Some(body) = request_body else {
+        return state;
+    };
+
+    match format {
+        mw_core::types::ProviderFormat::OpenAIResponses
+        | mw_core::types::ProviderFormat::OpenAI => {
+            if let Some(items) = body.get("input").and_then(Value::as_array) {
+                let mut outputs_by_call_id: HashMap<&str, &Value> = HashMap::new();
+                for item in items {
+                    if item.get("type").and_then(Value::as_str) == Some("computer_call_output")
+                        && let Some(call_id) = item.get("call_id").and_then(Value::as_str)
+                    {
+                        outputs_by_call_id
+                            .insert(call_id, item.get("output").unwrap_or(&Value::Null));
+                    }
+                }
+                for item in items {
+                    let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+                    if item_type == "computer_call" {
+                        let call_id = item.get("call_id").and_then(Value::as_str);
+                        let matched_output =
+                            call_id.and_then(|id| outputs_by_call_id.get(id).copied());
+                        let uncertain = match matched_output {
+                            Some(out) => output_looks_uncertain(out, false),
+                            None => true,
+                        };
+                        match openai_action(item) {
+                            Ok(action) => state.apply_action(&action, uncertain),
+                            Err(_) => state.typed_buffer = TypedBuffer::unknown(),
+                        }
+                    } else if item_type == "computer_call_output" {
+                        let output = item.get("output").unwrap_or(&Value::Null);
+                        if is_non_empty_valid_output(output) {
+                            let hash = canonical_sha256_hex(output);
+                            // Always record latest screenshot hash; only treat
+                            // a visual screenshot payload as a passive screen
+                            // reconciliation when the preceding action wasn't
+                            // purely a page-change awaiting a fresh screenshot.
+                            state.latest_observation_hash = Some(hash);
+                            if observation_hash_from_payload(output).is_some() {
+                                state.record_passive_observation();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mw_core::types::ProviderFormat::Anthropic => {
+            let names = anthropic_computer_tools(Some(body));
+            if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+                let mut results_by_id: HashMap<&str, (&Value, bool)> = HashMap::new();
+                for msg in messages {
+                    if msg.get("role").and_then(Value::as_str) != Some("user") {
+                        continue;
+                    }
+                    for block in msg
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                    {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                            && let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
+                        {
+                            let is_err = block
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            results_by_id
+                                .insert(id, (block.get("content").unwrap_or(&Value::Null), is_err));
+                        }
+                    }
+                }
+                for msg in messages {
+                    let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
+                    let blocks = msg
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    if role == "assistant" {
+                        for block in blocks {
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if block.get("type").and_then(Value::as_str) == Some("tool_use")
+                                && names.iter().any(|declared| declared == name)
+                            {
+                                let call_id = block.get("id").and_then(Value::as_str);
+                                let uncertain =
+                                    match call_id.and_then(|id| results_by_id.get(id).copied()) {
+                                        Some((content, is_err)) => {
+                                            output_looks_uncertain(content, is_err)
+                                        }
+                                        None => true,
+                                    };
+                                match anthropic_action(block.get("input").unwrap_or(&Value::Null)) {
+                                    Ok(action) => state.apply_action(&action, uncertain),
+                                    Err(_) => state.typed_buffer = TypedBuffer::unknown(),
+                                }
+                            }
+                        }
+                    } else if role == "user" {
+                        for block in blocks {
+                            if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                let is_err = block
+                                    .get("is_error")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let content = block.get("content").unwrap_or(&Value::Null);
+                                if !output_looks_uncertain(content, is_err)
+                                    && let Some(hash) = observation_hash_from_payload(content)
+                                {
+                                    state.record_observation_hash(hash);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mw_core::types::ProviderFormat::Gemini => {
+            if let Some(contents) = body.get("contents").and_then(Value::as_array) {
+                for (c_idx, content) in contents.iter().enumerate() {
+                    let role = content
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let parts = content
+                        .get("parts")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    if role == "model" {
+                        let next_parts = contents
+                            .get(c_idx + 1)
+                            .and_then(|next| next.get("parts"))
+                            .and_then(Value::as_array)
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
+                        for part in parts {
+                            let Some(call) = part
+                                .get("functionCall")
+                                .or_else(|| part.get("function_call"))
+                            else {
+                                continue;
+                            };
+                            let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+                            if !is_provider_computer_call(format, name, Some(body)) {
+                                continue;
+                            }
+                            let matched_resp = next_parts.iter().find_map(|p| {
+                                let fr = p
+                                    .get("functionResponse")
+                                    .or_else(|| p.get("function_response"))?;
+                                (fr.get("name").and_then(Value::as_str) == Some(name))
+                                    .then(|| fr.get("response").unwrap_or(&Value::Null))
+                            });
+                            let uncertain = match matched_resp {
+                                Some(resp) => output_looks_uncertain(resp, false),
+                                None => true,
+                            };
+                            match gemini_action(name, call.get("args").unwrap_or(&Value::Null)) {
+                                Ok(action) => state.apply_action(&action, uncertain),
+                                Err(_) => state.typed_buffer = TypedBuffer::unknown(),
+                            }
+                        }
+                    } else {
+                        for part in parts {
+                            if let Some(hash) = observation_hash_from_payload(part) {
+                                state.record_observation_hash(hash);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+                let mut tool_results_by_id: HashMap<&str, &Value> = HashMap::new();
+                for msg in messages {
+                    if msg.get("role").and_then(Value::as_str) == Some("tool")
+                        && let Some(id) = msg.get("tool_call_id").and_then(Value::as_str)
+                    {
+                        tool_results_by_id.insert(id, msg.get("content").unwrap_or(&Value::Null));
+                    }
+                }
+                for msg in messages {
+                    let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
+                    if role == "tool" {
+                        let content = msg.get("content").unwrap_or(&Value::Null);
+                        if !output_looks_uncertain(content, false)
+                            && let Some(hash) = observation_hash_from_payload(content)
+                        {
+                            state.record_observation_hash(hash);
+                        }
+                        continue;
+                    }
+                    for call in msg
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                    {
+                        let name = call
+                            .pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if !is_provider_computer_call(format, name, Some(body)) {
+                            continue;
+                        }
+                        let call_id = call.get("id").and_then(Value::as_str);
+                        let uncertain = match call_id.and_then(|id| tool_results_by_id.get(id)) {
+                            Some(content) => output_looks_uncertain(content, false),
+                            None => true,
+                        };
+                        let arguments = call
+                            .pointer("/function/arguments")
+                            .and_then(Value::as_str)
+                            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                            .unwrap_or(Value::Null);
+                        match gemini_action(name, &arguments) {
+                            Ok(action) => state.apply_action(&action, uncertain),
+                            Err(_) => state.typed_buffer = TypedBuffer::unknown(),
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(latest_hash) = extract_latest_observation_hash(Some(body)) {
+        state.latest_observation_hash = Some(latest_hash);
+    }
+
+    state
+}
+
+/// Stateless summary of mutating GUI actions vs post-action observations from a
+/// request body, ready for `completion_guard` checks.
+pub fn observation_summary_from_request(
+    format: &mw_core::types::ProviderFormat,
+    request_body: Option<&Value>,
+) -> ComputerUseObservationSummary {
+    session_state_from_request(format, request_body, None, None).observation_summary()
+}
 
 #[derive(Default)]
 struct Tracker {
-    buffers: HashMap<String, TypedBuffer>,
+    sessions: HashMap<String, ComputerUseSessionState>,
     order: VecDeque<String>,
     total_bytes: usize,
 }
@@ -876,13 +1747,90 @@ fn scoped_tracker_key(principal: Option<&str>, session: &str) -> String {
     }
 }
 
+fn upsert_tracker_session(key: String, state: ComputerUseSessionState) {
+    let mut tracker = tracker();
+    if let Some(prev) = tracker.sessions.remove(&key) {
+        tracker.total_bytes = tracker.total_bytes.saturating_sub(prev.byte_len());
+    }
+    tracker.order.retain(|known| known != &key);
+    tracker.order.push_back(key.clone());
+    tracker.total_bytes = tracker.total_bytes.saturating_add(state.byte_len());
+    tracker.sessions.insert(key, state);
+    while tracker.order.len() > MAX_TRACKED_SESSIONS
+        || (tracker.total_bytes > MAX_TRACKER_BYTES && tracker.order.len() > 1)
+    {
+        if let Some(oldest) = tracker.order.pop_front()
+            && let Some(removed) = tracker.sessions.remove(&oldest)
+        {
+            tracker.total_bytes = tracker.total_bytes.saturating_sub(removed.byte_len());
+        }
+    }
+}
+
 /// R8-A2-04: principal-scoped lookup of a session's remembered typed buffer.
+#[cfg(test)]
 pub(crate) fn remembered_scoped(principal: Option<&str>, session: &str) -> Option<TypedBuffer> {
     let key = scoped_tracker_key(principal, session);
-    tracker().buffers.get(&key).cloned()
+    tracker()
+        .sessions
+        .get(&key)
+        .map(|state| state.typed_buffer.clone())
+}
+
+/// Principal-scoped lookup of the full [`ComputerUseSessionState`].
+pub fn remembered_session_state_scoped(
+    principal: Option<&str>,
+    session: &str,
+) -> Option<ComputerUseSessionState> {
+    let key = scoped_tracker_key(principal, session);
+    tracker().sessions.get(&key).cloned()
+}
+
+/// Remember the full [`ComputerUseSessionState`] for `(principal, session)`.
+pub fn remember_session_state_scoped(
+    principal: Option<&str>,
+    session: &str,
+    state: &ComputerUseSessionState,
+) {
+    if session.is_empty() {
+        return;
+    }
+    let key = scoped_tracker_key(principal, session);
+    upsert_tracker_session(key, state.clone());
+}
+
+/// Record a fresh screen observation hash for `(principal, session)`.
+pub fn record_observation_scoped(
+    principal: Option<&str>,
+    session: &str,
+    observation_hash: impl Into<String>,
+) {
+    if session.is_empty() {
+        return;
+    }
+    let key = scoped_tracker_key(principal, session);
+    let mut state = tracker().sessions.get(&key).cloned().unwrap_or_default();
+    state.record_observation_hash(observation_hash);
+    upsert_tracker_session(key, state);
+}
+
+/// Return [`ComputerUseObservationSummary`] for `(principal, session)`.
+pub fn observation_summary_scoped(
+    principal: Option<&str>,
+    session: &str,
+) -> ComputerUseObservationSummary {
+    remembered_session_state_scoped(principal, session)
+        .map(|state| state.observation_summary())
+        .unwrap_or_default()
+}
+
+/// Return [`ComputerUseObservationSummary`] for an unscoped session ID.
+pub fn observation_summary(session: &str) -> ComputerUseObservationSummary {
+    observation_summary_scoped(None, session)
 }
 
 /// Remember the buffer after a computer action of an explicit session.
+#[cfg(test)]
 pub(crate) fn remember(session: &str, buffer: &TypedBuffer) {
     remember_scoped(None, session, buffer);
 }
@@ -890,28 +1838,15 @@ pub(crate) fn remember(session: &str, buffer: &TypedBuffer) {
 /// R8-A2-04: namespace tracked computer-use buffers by `(principal, session)`
 /// so two principals sharing a session label cannot leak or overwrite typed
 /// command buffers.
+#[cfg(test)]
 pub(crate) fn remember_scoped(principal: Option<&str>, session: &str, buffer: &TypedBuffer) {
     if session.is_empty() {
         return;
     }
     let key = scoped_tracker_key(principal, session);
-    let mut tracker = tracker();
-    if let Some(prev) = tracker.buffers.remove(&key) {
-        tracker.total_bytes = tracker.total_bytes.saturating_sub(prev.byte_len());
-    }
-    tracker.order.retain(|known| known != &key);
-    tracker.order.push_back(key.clone());
-    tracker.total_bytes = tracker.total_bytes.saturating_add(buffer.byte_len());
-    tracker.buffers.insert(key, buffer.clone());
-    while tracker.order.len() > MAX_TRACKED_SESSIONS
-        || (tracker.total_bytes > MAX_TRACKER_BYTES && tracker.order.len() > 1)
-    {
-        if let Some(oldest) = tracker.order.pop_front()
-            && let Some(removed) = tracker.buffers.remove(&oldest)
-        {
-            tracker.total_bytes = tracker.total_bytes.saturating_sub(removed.byte_len());
-        }
-    }
+    let mut state = tracker().sessions.get(&key).cloned().unwrap_or_default();
+    state.typed_buffer = buffer.clone();
+    upsert_tracker_session(key, state);
 }
 
 // ---------------------------------------------------------------------------
@@ -921,18 +1856,18 @@ pub(crate) fn remember_scoped(principal: Option<&str>, session: &str, buffer: &T
 /// One computer view's directive input: the normalized action and the text
 /// typed before it. Keyed on the wire item, never on arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ComputerInput {
-    pub(crate) action: ComputerAction,
-    pub(crate) buffer: TypedBuffer,
+pub struct ComputerInput {
+    pub action: ComputerAction,
+    pub buffer: TypedBuffer,
 }
 
 /// The `ComputerUse` verdict of one action. `trusted_audit` asks the
 /// pipeline to skip the default-review Flag, which it honours only when the
 /// engine itself said Allow (M4).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ComputerDirective {
-    pub(crate) verdict: HeuristicVerdict,
-    pub(crate) trusted_audit: bool,
+pub struct ComputerDirective {
+    pub verdict: HeuristicVerdict,
+    pub trusted_audit: bool,
 }
 
 impl ComputerDirective {
@@ -958,10 +1893,55 @@ impl ComputerDirective {
     }
 }
 
+/// Evaluate [`directive`] strengthened by NVIDIA/NOCA observation-hash and
+/// uncertain-delivery reconcile guards (`#21`).
+pub fn directive_with_state(
+    input: &ComputerInput,
+    state: Option<&ComputerUseSessionState>,
+    strictness: ComputerUseStrictness,
+    engine: &dyn Fn(&str) -> HeuristicVerdict,
+) -> ComputerDirective {
+    directive_with_state_and_config(
+        input,
+        state,
+        strictness,
+        &ComputerUseObservationGuardConfig::default(),
+        engine,
+    )
+}
+
+/// Evaluate [`directive`] strengthened by configurable NVIDIA/NOCA
+/// observation-hash and uncertain-delivery reconcile guards (`#21`).
+pub fn directive_with_state_and_config(
+    input: &ComputerInput,
+    state: Option<&ComputerUseSessionState>,
+    strictness: ComputerUseStrictness,
+    guard_config: &ComputerUseObservationGuardConfig,
+    engine: &dyn Fn(&str) -> HeuristicVerdict,
+) -> ComputerDirective {
+    let base = directive(input, strictness, engine);
+    match strictness {
+        ComputerUseStrictness::AuditOnly | ComputerUseStrictness::Remove => base,
+        ComputerUseStrictness::Middle | ComputerUseStrictness::JudgeAll => {
+            if let Some(session_state) = state
+                && let Some(violation) =
+                    check_observation_guards_with_config(&input.action, session_state, guard_config)
+            {
+                base.worse(ComputerDirective {
+                    verdict: HeuristicVerdict::Block(violation.formatted_reason()),
+                    trusted_audit: false,
+                })
+            } else {
+                base
+            }
+        }
+    }
+}
+
 /// The directive of one action (§8 table). `engine` is the raw heuristic
 /// verdict of a text evaluated as an `exec_command`; the D7 downgrade (an
 /// incomplete-analysis Flag counts as Allow) applies only before an Enter.
-pub(crate) fn directive(
+pub fn directive(
     input: &ComputerInput,
     strictness: ComputerUseStrictness,
     engine: &dyn Fn(&str) -> HeuristicVerdict,
@@ -1182,6 +2162,8 @@ mod scoped_tracker_tests {
             url: None,
             safety_checks: false,
             changes_page: false,
+            expected_observation_hash: None,
+            action_digest: None,
         });
         let mut buf_b = TypedBuffer::default();
         buf_b.apply(&ComputerAction {
@@ -1192,6 +2174,8 @@ mod scoped_tracker_tests {
             url: None,
             safety_checks: false,
             changes_page: false,
+            expected_observation_hash: None,
+            action_digest: None,
         });
         remember_scoped(Some("codex"), &session, &buf_a);
         remember_scoped(Some("opencode"), &session, &buf_b);
@@ -1212,6 +2196,8 @@ mod scoped_tracker_tests {
             url: None,
             safety_checks: false,
             changes_page: false,
+            expected_observation_hash: None,
+            action_digest: None,
         });
         assert!(
             matches!(&buf, TypedBuffer::Unknown(s) if s.len() == MAX_BUFFER_BYTES),
@@ -1226,6 +2212,8 @@ mod scoped_tracker_tests {
                 url: None,
                 safety_checks: false,
                 changes_page: false,
+                expected_observation_hash: None,
+                action_digest: None,
             },
             buffer: buf,
         };

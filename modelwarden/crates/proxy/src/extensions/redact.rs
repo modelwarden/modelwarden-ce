@@ -527,6 +527,8 @@ pub fn build_stop_evaluate_payload(
     final_response: &str,
     ledger: &mw_core::session_ledger::SessionLedgerSnapshot,
     policy: &mw_core::session_ledger::CompletionGatePolicy,
+    sentinel_config: Option<&mw_core::session_ledger::SentinelAuditorConfig>,
+    edited_snippets: &[String],
     client_context: Option<&ClientContext>,
     redact_keys: &[String],
     dlp: &DlpEngine,
@@ -536,7 +538,12 @@ pub fn build_stop_evaluate_payload(
     let redacted_prompt = user_prompt.map(|p| redact_ipc_text(p, redact_keys, dlp));
     let redacted_response = redact_ipc_text(final_response, redact_keys, dlp);
     let redacted_client_context = redact_client_context(client_context, redact_keys, dlp);
-    json!({
+    let redacted_snippets: Vec<String> = edited_snippets
+        .iter()
+        .take(8)
+        .map(|s| redact_ipc_text(s, redact_keys, dlp))
+        .collect();
+    let mut payload = json!({
         "client": redact_ipc_text(client, redact_keys, dlp),
         "session_id": redact_ipc_text(session_id, redact_keys, dlp),
         "user_prompt": redacted_prompt,
@@ -544,7 +551,20 @@ pub fn build_stop_evaluate_payload(
         "ledger": redacted_ledger,
         "policy": policy,
         "client_context": redacted_client_context,
-    })
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(cfg) = sentinel_config
+            && cfg.enabled
+            && cfg.mode != mw_core::session_ledger::SentinelAuditMode::Off
+            && let Ok(val) = serde_json::to_value(cfg)
+        {
+            obj.insert("sentinel_config".to_string(), val);
+        }
+        if !redacted_snippets.is_empty() {
+            obj.insert("edited_snippets".to_string(), json!(redacted_snippets));
+        }
+    }
+    payload
 }
 
 /// Build the strictly redacted `params` object for a `session_health`

@@ -543,6 +543,81 @@ fn rtk_prefix_action(tokens: &[String], index: usize) -> RtkPrefixAction {
     }
 }
 
+const TKR_BUILTINS: &[&str] = &["init", "mcp", "audit", "doctor", "pipe"];
+
+fn is_tkr_program(token: &str) -> bool {
+    crate::command_normalizer::normalize_program_head(token) == "tkr"
+}
+
+fn tkr_global_flag(token: &str) -> bool {
+    matches!(
+        token,
+        "-v" | "--verbose" | "--raw" | "-q" | "--quiet" | "--no-color"
+    ) || (token.len() > 2
+        && token.starts_with('-')
+        && !token.starts_with("--")
+        && token[1..].bytes().all(|byte| byte == b'v'))
+}
+
+fn tkr_prefix_action(tokens: &[String], index: usize) -> RtkPrefixAction {
+    let Some(token) = tokens.get(index) else {
+        return RtkPrefixAction::NotRtk;
+    };
+    if !is_tkr_program(token) {
+        return RtkPrefixAction::NotRtk;
+    }
+
+    let mut cursor = index + 1;
+    let mut saw_double_dash = false;
+    while let Some(arg) = tokens.get(cursor) {
+        if arg == "--" {
+            saw_double_dash = true;
+            cursor += 1;
+            break;
+        }
+        if matches!(arg.as_str(), "-h" | "--help" | "-V" | "--version") {
+            return RtkPrefixAction::Builtin;
+        }
+        if tkr_global_flag(arg) {
+            cursor += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return RtkPrefixAction::Incomplete;
+        }
+        break;
+    }
+
+    let Some(next) = tokens.get(cursor) else {
+        return if saw_double_dash {
+            RtkPrefixAction::Incomplete
+        } else {
+            RtkPrefixAction::Builtin
+        };
+    };
+    if !is_rtk_command_operand(next) {
+        return RtkPrefixAction::Incomplete;
+    }
+    if !saw_double_dash && TKR_BUILTINS.contains(&next.as_str()) {
+        return RtkPrefixAction::Builtin;
+    }
+    RtkPrefixAction::Unwrap(cursor - index)
+}
+
+fn try_skip_tkr_prefix<I>(tokens: &mut std::iter::Peekable<I>) -> RtkPrefixAction
+where
+    I: Iterator<Item = String> + Clone,
+{
+    let snapshot = tokens.clone().collect::<Vec<_>>();
+    let action = tkr_prefix_action(&snapshot, 0);
+    if let RtkPrefixAction::Unwrap(count) = action {
+        for _ in 0..count {
+            tokens.next();
+        }
+    }
+    action
+}
+
 fn try_skip_rtk_prefix<I>(tokens: &mut std::iter::Peekable<I>) -> RtkPrefixAction
 where
     I: Iterator<Item = String> + Clone,
@@ -784,6 +859,23 @@ fn check_is_interpreter_segment(tokens: &[String]) -> bool {
                 return false;
             }
             match try_skip_rtk_prefix(&mut iter) {
+                RtkPrefixAction::Unwrap(_) => {
+                    rtk_depth += 1;
+                    transparent_depth += 1;
+                    continue;
+                }
+                RtkPrefixAction::NotRtk
+                | RtkPrefixAction::Builtin
+                | RtkPrefixAction::Incomplete => return false,
+            }
+        }
+        if is_tkr_program(&t) {
+            if rtk_depth >= MAX_RTK_PREFIX_DEPTH
+                || transparent_depth >= MAX_TRANSPARENT_PREFIX_DEPTH
+            {
+                return false;
+            }
+            match try_skip_tkr_prefix(&mut iter) {
                 RtkPrefixAction::Unwrap(_) => {
                     rtk_depth += 1;
                     transparent_depth += 1;
@@ -1368,6 +1460,24 @@ fn python_stdin_heredoc_segment_status(tokens: &[String]) -> PythonHeredocHeader
                 }
             }
         }
+        if is_tkr_program(&head) {
+            if rtk_depth >= MAX_RTK_PREFIX_DEPTH
+                || transparent_depth >= MAX_TRANSPARENT_PREFIX_DEPTH
+            {
+                return PythonHeredocHeaderStatus::Incomplete;
+            }
+            match try_skip_tkr_prefix(&mut iter) {
+                RtkPrefixAction::Unwrap(_) => {
+                    rtk_depth += 1;
+                    transparent_depth += 1;
+                    continue;
+                }
+                RtkPrefixAction::Builtin => return PythonHeredocHeaderStatus::OtherCommand,
+                RtkPrefixAction::NotRtk | RtkPrefixAction::Incomplete => {
+                    return PythonHeredocHeaderStatus::Incomplete;
+                }
+            }
+        }
         if basename == "exec" {
             if transparent_depth >= MAX_TRANSPARENT_PREFIX_DEPTH {
                 return PythonHeredocHeaderStatus::Incomplete;
@@ -1801,11 +1911,21 @@ pub fn first_command_token(command: &str) -> Option<String> {
                 continue;
             }
         }
+        if tokens.peek().is_some_and(|token| is_tkr_program(token)) {
+            if rtk_depth >= MAX_RTK_PREFIX_DEPTH {
+                break;
+            }
+            if matches!(try_skip_tkr_prefix(&mut tokens), RtkPrefixAction::Unwrap(_)) {
+                rtk_depth += 1;
+                transparent_depth += 1;
+                continue;
+            }
+        }
         break;
     }
 
     if tokens.peek().is_some_and(|token| {
-        token.rsplit('/').next().unwrap_or(token) == "rtk"
+        (token.rsplit('/').next().unwrap_or(token) == "rtk" || is_tkr_program(token))
             && (rtk_depth >= MAX_RTK_PREFIX_DEPTH
                 || transparent_depth >= MAX_TRANSPARENT_PREFIX_DEPTH)
     }) {
@@ -1839,6 +1959,19 @@ pub fn first_command_token_strict(command: &str) -> Option<String> {
                 return Some(WRAPPER_ANALYSIS_INCOMPLETE_COMMAND.to_string());
             }
             if matches!(try_skip_rtk_prefix(&mut tokens), RtkPrefixAction::Unwrap(_)) {
+                rtk_depth += 1;
+                transparent_depth += 1;
+                continue;
+            }
+            break;
+        }
+        if basename == "tkr" {
+            if rtk_depth >= MAX_RTK_PREFIX_DEPTH
+                || transparent_depth >= MAX_TRANSPARENT_PREFIX_DEPTH
+            {
+                return Some(WRAPPER_ANALYSIS_INCOMPLETE_COMMAND.to_string());
+            }
+            if matches!(try_skip_tkr_prefix(&mut tokens), RtkPrefixAction::Unwrap(_)) {
                 rtk_depth += 1;
                 transparent_depth += 1;
                 continue;
@@ -2305,6 +2438,31 @@ fn all_command_tokens_depth(command: &str, depth: usize) -> Vec<String> {
             if basename == "rtk" && rtk_prefix_depth >= MAX_RTK_PREFIX_DEPTH {
                 if !commands.iter().any(|command| command == "rtk") {
                     commands.push("rtk".to_string());
+                }
+                if !commands
+                    .iter()
+                    .any(|command| command == WRAPPER_ANALYSIS_INCOMPLETE_COMMAND)
+                {
+                    commands.push(WRAPPER_ANALYSIS_INCOMPLETE_COMMAND.to_string());
+                }
+                at_command_position = false;
+                i += 1;
+                continue;
+            }
+            if is_tkr_program(t)
+                && rtk_prefix_depth < MAX_RTK_PREFIX_DEPTH
+                && let RtkPrefixAction::Unwrap(consumed) = tkr_prefix_action(&tokens, i)
+            {
+                if !commands.iter().any(|command| command == "tkr") {
+                    commands.push("tkr".to_string());
+                }
+                rtk_prefix_depth += 1;
+                i += consumed;
+                continue;
+            }
+            if is_tkr_program(t) && rtk_prefix_depth >= MAX_RTK_PREFIX_DEPTH {
+                if !commands.iter().any(|command| command == "tkr") {
+                    commands.push("tkr".to_string());
                 }
                 if !commands
                     .iter()

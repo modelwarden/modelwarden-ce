@@ -299,7 +299,14 @@ describe("address resolution order", () => {
     assert.deepEqual([s.baseUrl, s.addressSource], [DEFAULT_BASE_URL, "built-in default"]);
   });
   test("the shipped defaults.json names the local proxy", () => {
-    assert.equal(packagedDefaultBaseUrl(HOOKS), DEFAULT_BASE_URL);
+    // Under Linux default umask 0002 a git checkout can leave defaults.json 0664,
+    // which packagedDefaultBaseUrl rightly refuses (mode & 0o022); test the exact
+    // shipped bytes at 0644 so the test is deterministic across any checkout umask.
+    const copyDir = scratch("shipped-defaults");
+    const copyFile = path.join(copyDir, "defaults.json");
+    writeFileSync(copyFile, readFileSync(path.join(HOOKS, "defaults.json")));
+    if (!IS_WINDOWS) chmodSync(copyFile, 0o644);
+    assert.equal(packagedDefaultBaseUrl(copyDir), DEFAULT_BASE_URL);
   });
   test("a malformed defaults.json is ignored", () => {
     const dir = scratch("bad-defaults");

@@ -68,13 +68,17 @@ test("a sub-second rollback is checked across independent clock observations", P
   assert.deepEqual(readOwnerMode(f.ledger, "claude-code", SESSION, { now: NOW + 940 }), { enrolled: true, invalid: true });
 });
 
-test("relative discovery uses the caller's directory without changing legacy signatures", POSIX, () => {
+test("relative discovery is rejected (Wave 4/5 R8-1 commit b2c3cf99/b80c76642) while absolute discovery preserves legacy signatures", POSIX, () => {
   const f = fixture();
   const previous = process.cwd();
   try {
     process.chdir(f.root);
-    const env = { MODELWARDEN_DISCOVERY_FILE: "client.json" };
-    setOwnerMode("claude-code", SESSION, "offline", 3600, env, { now: NOW });
-    assert.equal(effectiveOfflineMode("claude-code", SESSION, env, { now: NOW }).mode, "offline");
+    assert.throws(
+      () => setOwnerMode("claude-code", SESSION, "offline", 3600, { MODELWARDEN_DISCOVERY_FILE: "client.json" }, { now: NOW }),
+      /no absolute local ledger directory/,
+    );
+    const absEnv = { MODELWARDEN_DISCOVERY_FILE: path.join(f.root, "client.json") };
+    setOwnerMode("claude-code", SESSION, "offline", 3600, absEnv, { now: NOW });
+    assert.equal(effectiveOfflineMode("claude-code", SESSION, absEnv, { now: NOW }).mode, "offline");
   } finally { process.chdir(previous); }
 });

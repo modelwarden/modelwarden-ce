@@ -69,22 +69,26 @@ pub const HARNESSES: &[&str] = &[
     "codex",
     "opencode",
     "pi",
+    "pi-bolt",
     "zcode",
     "antigravity",
     "vibe",
+    "hermes",
 ];
-/// Harnesses whose plugin can read Offline grants. The OpenCode, pi, ZCode,
-/// Antigravity and Vibe plugins declare `plugin_offline: 1` when switching
-/// Offline, so an older plugin never shows "Offline" on the dashboard while
-/// still checking every call.
+/// Harnesses whose plugin can read Offline grants. The OpenCode, pi, pi-bolt,
+/// ZCode, Antigravity, Vibe, and Hermes plugins declare `plugin_offline: 1`
+/// when switching Offline, so an older plugin never shows "Offline" on the
+/// dashboard while still checking every call.
 pub const OFFLINE_HARNESSES: &[&str] = &[
     "claude-code",
     "codex",
     "opencode",
     "pi",
+    "pi-bolt",
     "zcode",
     "antigravity",
     "vibe",
+    "hermes",
 ];
 /// Active modes kept at once; a new one beyond this is refused.
 pub const MAX_ACTIVE: usize = 64;

@@ -6,19 +6,21 @@
 //! only their evaluation gets the computer-use directive, and a refusal gives
 //! the inert action of §6 instead of a shell-shaped guess.
 use super::*;
-use crate::computer_use::{self, ComputerInput, ProviderComputerCall, TypedBuffer};
+use crate::computer_use::{
+    self, ComputerInput, ComputerUseSessionState, ProviderComputerCall, TypedBuffer,
+};
 
 impl StreamPipeline {
-    /// The computer-use input of a finalized call when the client declared it
-    /// as the provider's computer tool, else `None` (an ordinary call). The
-    /// stream's typed buffer starts from the request history and follows
-    /// each computer action.
+    /// The computer-use input and NOCA observation state of a finalized call
+    /// when the client declared it as the provider's computer tool, else `None`
+    /// (an ordinary call). The stream's session state starts from the request
+    /// history and follows each computer action.
     pub(super) fn provider_computer_call(
         &mut self,
         index: usize,
         tool_call: &ToolCall,
         request_body: Option<&Value>,
-    ) -> Option<ProviderComputerCall> {
+    ) -> Option<(ProviderComputerCall, Option<ComputerUseSessionState>)> {
         if !matches!(
             self.format,
             ProviderFormat::Anthropic | ProviderFormat::Gemini
@@ -29,32 +31,46 @@ impl StreamPipeline {
         ) {
             return None;
         }
-        let mut buffer = self
-            .computer_buffer
-            .take()
-            .unwrap_or_else(|| computer_use::provider_history_buffer(&self.format, request_body));
-        let call = match computer_use::provider_action(
+        let explicit_session = self
+            .allocation_session_explicit
+            .then(|| self.session_id.clone());
+        let mut state = self.computer_state.take().unwrap_or_else(|| {
+            computer_use::session_state_from_request(
+                &self.format,
+                request_body,
+                None,
+                explicit_session.as_deref(),
+            )
+        });
+        let (call, pre_state) = match computer_use::provider_action(
             &self.format,
             &tool_call.name,
             &tool_call.arguments,
         ) {
             Ok(action) => {
-                let before = buffer.clone();
-                buffer.apply(&action);
-                ProviderComputerCall::Action(ComputerInput {
-                    action,
-                    buffer: before,
-                })
+                let before_state = state.clone();
+                let before_buffer = before_state.typed_buffer.clone();
+                state.apply_action(&action, false);
+                (
+                    ProviderComputerCall::Action(ComputerInput {
+                        action,
+                        buffer: before_buffer,
+                    }),
+                    Some(before_state),
+                )
             }
             Err(detail) => {
-                buffer = TypedBuffer::unknown();
-                ProviderComputerCall::Unparsable(detail)
+                state.typed_buffer = TypedBuffer::unknown();
+                (ProviderComputerCall::Unparsable(detail), None)
             }
         };
-        self.computer_buffer = Some(buffer);
+        if let Some(session) = &explicit_session {
+            computer_use::remember_session_state_scoped(None, session, &state);
+        }
+        self.computer_state = Some(state);
         self.computer_streamed
             .insert((index, tool_call.call_id.clone()));
-        Some(call)
+        Some((call, pre_state))
     }
 
     /// The refusal of a declared provider computer call (§6). Anthropic: the

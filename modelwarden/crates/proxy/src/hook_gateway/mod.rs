@@ -318,11 +318,19 @@ const OPENCODE_HOOK_BUDGET_SECS: u64 = 300;
 /// pi's extension (`tool_call`): tool names and inputs are pi's own, as on the
 /// proxy path for its ModelWarden routes.
 const PI_CLIENT: &str = "pi";
+/// Bun-compiled `pi-bolt` extension client (`tool_call`): shares pi's tool shapes
+/// and dialog/hold semantics.
+pub(crate) const PI_BOLT_CLIENT: &str = "pi-bolt";
 /// Longest a pi ask waits for the operator. pi waits for its extension's
 /// handler without a timeout of its own (a 330 s handler ran to the end); the
 /// extension's deadline is 600 s, which covers the evaluation budget
 /// (`HOOK_END_TO_END_BUDGET`, 240 s) plus this hold and its 5 s grace.
 const PI_HOOK_BUDGET_SECS: u64 = 300;
+/// Hermes Agent's plugin (`pre_tool_call` / `pre_llm_call` hooks): canonicalized
+/// tool names (`Bash`/`Read`/`Write`/`Edit`/`mcp__*`), held approval wait on ask.
+pub(crate) const HERMES_CLIENT: &str = "hermes";
+/// Longest a Hermes ask waits for the operator inside `/v1/hooks/tool-call`.
+const HERMES_HOOK_BUDGET_SECS: u64 = 300;
 /// Mistral Vibe's plugin (`pre_tool` hook): tool names and inputs are Vibe's own
 /// model-facing names, as on the proxy path.
 const VIBE_CLIENT: &str = "vibe";
@@ -534,7 +542,9 @@ struct HookToolCall {
 }
 
 enum Verdict {
-    None { notice: Option<&'static str> },
+    None {
+        notice: Option<std::borrow::Cow<'static, str>>,
+    },
     Deny(String),
     Ask(String),
 }
@@ -713,7 +723,10 @@ fn parse_request(body: &[u8]) -> Result<HookToolCall, &'static str> {
     // OpenCode with a terminal (`can_ask: 1`) asks in OpenCode's own permission
     // prompt, as pi asks in its dialog (owner, Reviewer/pi-plugin #2299).
     let dialog_ask = permission_hold::is_dialog_hold_client(&client)
-        || (matches!(client.as_str(), PI_CLIENT | OPENCODE_CLIENT) && request.can_ask == Some(1));
+        || (matches!(
+            client.as_str(),
+            PI_CLIENT | PI_BOLT_CLIENT | OPENCODE_CLIENT
+        ) && request.can_ask == Some(1));
     let call_id = match request.tool_use_id {
         Some(id) if is_label(&id, MAX_TOOL_USE_ID_BYTES) => id,
         Some(_) => return Err("tool_use_id must be a short ASCII identifier"),
@@ -1480,7 +1493,7 @@ async fn decide_hook_tool_call(
     if hook.explicit_tool_use_id
         && matches!(
             hook.client.as_str(),
-            CODEX_CLIENT | OPENCODE_CLIENT | PI_CLIENT | ZCODE_CLIENT
+            CODEX_CLIENT | OPENCODE_CLIENT | PI_CLIENT | PI_BOLT_CLIENT | ZCODE_CLIENT
         )
     {
         let dedupe_principal = hook.client.as_str();
@@ -2522,6 +2535,7 @@ async fn evaluate(
                 strengthen: views.precheck.clone(),
                 record: None,
                 computer: None,
+                computer_state: None,
             },
         );
         let mut scope = scoped.scope_builtin_items(directives);
@@ -2659,6 +2673,7 @@ async fn evaluate(
                 strengthen: Some(mw_core::types::HeuristicVerdict::Flag(unmapped_reason)),
                 record: None,
                 computer: None,
+                computer_state: None,
             },
         );
         let mut scope = scoped.scope_builtin_items(directives);
@@ -2817,12 +2832,86 @@ async fn evaluate(
         action => verdict_for_with_notice(
             action,
             config.approvals.mode != ApprovalsMode::Off,
-            fail_open_notice,
+            fail_open_notice.map(std::borrow::Cow::Borrowed),
         ),
     };
-    if matches!(verdict, Verdict::None { .. }) {
+    if let Verdict::None { notice } = verdict {
+        let mut final_notice = notice;
+        if config.enabled
+            && !config.audit_only
+            && config.heuristics.adr_governance
+            && let Some(adr_root) = adr_workspace_root(&hook)
+            && let Some((is_write, target_paths)) =
+                adr_tool_kind_and_paths(&hook.tool_call.name, &hook.tool_call.arguments)
+        {
+            if is_write {
+                if let mw_core::adr_governance::AdrWriteDecision::PauseColdEdit { adrs, message } =
+                    state
+                        .adr_tracker
+                        .evaluate_write(&hook.session_id, &adr_root, &target_paths)
+                {
+                    let event = mw_core::types::AuditEvent {
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        event_id: Uuid::new_v4(),
+                        trace_id: Some(trace_id),
+                        session_id: hook.session_id.clone(),
+                        provider: hook.tool_call.provider.clone(),
+                        tool_name: hook.tool_call.name.clone(),
+                        call_id: Some(hook.tool_call.call_id.clone()),
+                        tool_args_redacted: json!({
+                            "adr_paths": adrs.iter().map(|a| &a.relative_path).collect::<Vec<_>>(),
+                            "target_paths": target_paths,
+                        }),
+                        wire_format: AUDIT_WIRE_LABEL.to_string(),
+                        client_identity: Some(Box::new(hook.identity.as_ref().clone())),
+                        client_context: hook.client_context.clone(),
+                        heuristic_result: "adr_cold_edit_pause".to_string(),
+                        final_action: "Deny (ADR cold-edit pause)".to_string(),
+                        decision_source: "hook_gateway:adr_cold_edit_pause".to_string(),
+                        risk_level: "low".to_string(),
+                        judge_reasoning: Some(message.clone()),
+                        ..mw_core::types::AuditEvent::default()
+                    };
+                    let details = VerdictDetails {
+                        audit_event_id: Some(event.event_id),
+                        ..VerdictDetails::default()
+                    };
+                    session_stops::record_event_detached(
+                        state,
+                        Some(&config),
+                        event,
+                        "hook_adr_cold_edit_pause",
+                    );
+                    return attach_file_lease_warning_header(
+                        verdict_response(Verdict::Deny(message), Some(&details)),
+                        file_lease_warning.as_deref(),
+                    );
+                }
+            } else {
+                let briefings =
+                    state
+                        .adr_tracker
+                        .record_read(&hook.session_id, &adr_root, &target_paths);
+                if !briefings.is_empty() {
+                    let adr_line = briefings
+                        .iter()
+                        .map(|b| b.one_line.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    final_notice = Some(match final_notice {
+                        Some(existing) => {
+                            std::borrow::Cow::Owned(format!("{existing} | {adr_line}"))
+                        }
+                        None => std::borrow::Cow::Owned(adr_line),
+                    });
+                }
+            }
+        }
         return attach_file_lease_warning_header(
-            verdict.into_response(),
+            Verdict::None {
+                notice: final_notice,
+            }
+            .into_response(),
             file_lease_warning.as_deref(),
         );
     }
@@ -3051,9 +3140,10 @@ pub(super) fn hold_budget_secs(client: &str) -> Option<u64> {
     match client {
         CODEX_CLIENT => Some(CODEX_HOOK_BUDGET_SECS),
         OPENCODE_CLIENT => Some(OPENCODE_HOOK_BUDGET_SECS),
-        PI_CLIENT => Some(PI_HOOK_BUDGET_SECS),
+        PI_CLIENT | PI_BOLT_CLIENT => Some(PI_HOOK_BUDGET_SECS),
         VIBE_CLIENT => Some(VIBE_HOOK_BUDGET_SECS),
         ANTIGRAVITY_CLIENT => Some(ANTIGRAVITY_HOOK_BUDGET_SECS),
+        HERMES_CLIENT => Some(HERMES_HOOK_BUDGET_SECS),
         _ => None,
     }
 }
@@ -3074,8 +3164,10 @@ pub(super) fn client_hold_ttl(
     budget: u64,
 ) -> u64 {
     let mut ttl = configured.min(budget);
-    if matches!(client, OPENCODE_CLIENT | PI_CLIENT | ANTIGRAVITY_CLIENT)
-        && let Some(requested) = requested
+    if matches!(
+        client,
+        OPENCODE_CLIENT | PI_CLIENT | PI_BOLT_CLIENT | ANTIGRAVITY_CLIENT | HERMES_CLIENT
+    ) && let Some(requested) = requested
     {
         ttl = ttl.min(requested.clamp(REQUESTED_HOLD_MIN_SECS, REQUESTED_HOLD_MAX_SECS));
     }
@@ -3155,7 +3247,9 @@ async fn held_approval(
         )
     {
         let mut response = Verdict::None {
-            notice: Some("ModelWarden: this call was approved in the dashboard"),
+            notice: Some(std::borrow::Cow::Borrowed(
+                "ModelWarden: this call was approved in the dashboard",
+            )),
         }
         .into_response();
         response.extensions_mut().insert(consumption);
@@ -3302,7 +3396,9 @@ async fn held_approval(
                 return Verdict::None { notice: None }.into_response();
             }
             return Verdict::None {
-                notice: Some("ModelWarden: this call was approved by the operator"),
+                notice: Some(std::borrow::Cow::Borrowed(
+                    "ModelWarden: this call was approved by the operator",
+                )),
             }
             .into_response();
         }
@@ -3617,7 +3713,7 @@ fn high_risk_judge_allow_requires_ask(evaluation: &mw_core::types::Evaluation) -
 fn verdict_for_with_notice(
     action: FinalAction,
     approvals_active: bool,
-    notice: Option<&'static str>,
+    notice: Option<std::borrow::Cow<'static, str>>,
 ) -> Verdict {
     match action {
         FinalAction::Allow => Verdict::None { notice },
@@ -3625,6 +3721,132 @@ fn verdict_for_with_notice(
         FinalAction::Ask if approvals_active => Verdict::Ask(ASK_REASON.into()),
         FinalAction::Ask => Verdict::Deny(ASK_FOLDED_REASON.into()),
     }
+}
+
+/// Resolve the local workspace root directory for path-scoped ADR governance
+/// (`#16b chochin`): prefers validated `project_dir`, then `cwd`, then `hook.root`.
+fn adr_workspace_root(hook: &HookToolCall) -> Option<std::path::PathBuf> {
+    for candidate in [
+        hook.identity.project_dir.as_deref(),
+        hook.identity.cwd.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = std::path::Path::new(trimmed);
+        if path.is_absolute() && path.is_dir() {
+            return Some(path.to_path_buf());
+        }
+    }
+    hook.root
+        .boundary()
+        .filter(|p| p.is_dir())
+        .map(std::path::Path::to_path_buf)
+}
+
+/// Classify a hook tool call into `(is_write, target_paths)` for path-scoped
+/// ADR governance (`record_read` vs `evaluate_write`).
+fn adr_tool_kind_and_paths(tool_name: &str, args: &Value) -> Option<(bool, Vec<String>)> {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let is_write = match lower.as_str() {
+        "read" | "read_file" | "view_file" => false,
+        "write"
+        | "write_file"
+        | "write_to_file"
+        | "edit"
+        | "edit_file"
+        | "multiedit"
+        | "multi_edit"
+        | "notebookedit"
+        | "str_replace"
+        | "str_replace_editor"
+        | "patch"
+        | "replace"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "update"
+        | "search_replace"
+        | "apply_patch"
+        | "applypatch" => true,
+        _ => return None,
+    };
+
+    let mut paths = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !paths.iter().any(|existing| existing == trimmed) {
+            paths.push(trimmed.to_string());
+        }
+    };
+
+    match args {
+        Value::String(patch_text) if matches!(lower.as_str(), "apply_patch" | "applypatch") => {
+            for line in patch_text.lines() {
+                for prefix in [
+                    "*** Update File: ",
+                    "*** Add File: ",
+                    "*** Delete File: ",
+                    "*** Move to: ",
+                ] {
+                    if let Some(rest) = line.strip_prefix(prefix) {
+                        push_unique(rest);
+                    }
+                }
+            }
+        }
+        Value::Object(map) => {
+            for key in [
+                "file_path",
+                "path",
+                "absolute_path",
+                "target_file",
+                "filename",
+                "file",
+                "notebook_path",
+                "target_path",
+                "AbsolutePath",
+                "TargetFile",
+            ] {
+                if let Some(val) = map.get(key).and_then(Value::as_str) {
+                    push_unique(val);
+                }
+            }
+            if let Some(Value::Array(items)) = map.get("paths") {
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        push_unique(s);
+                    }
+                }
+            }
+            if matches!(lower.as_str(), "apply_patch" | "applypatch")
+                && let Some(patch_text) = map
+                    .get("patch_text")
+                    .or_else(|| map.get("patch"))
+                    .or_else(|| map.get("command"))
+                    .and_then(Value::as_str)
+            {
+                for line in patch_text.lines() {
+                    for prefix in [
+                        "*** Update File: ",
+                        "*** Add File: ",
+                        "*** Delete File: ",
+                        "*** Move to: ",
+                    ] {
+                        if let Some(rest) = line.strip_prefix(prefix) {
+                            push_unique(rest);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    (!paths.is_empty()).then_some((is_write, paths))
 }
 
 // Judge concurrency S4: licence slots, session gates and the hook budget.
@@ -3784,7 +4006,9 @@ mod judge_fail_open_hardening_tests {
         let fail_open = verdict_for_with_notice(
             FinalAction::Allow,
             false,
-            Some(crate::pipeline::JUDGE_UNAVAILABLE_NOTICE),
+            Some(std::borrow::Cow::Borrowed(
+                crate::pipeline::JUDGE_UNAVAILABLE_NOTICE,
+            )),
         )
         .into_response();
         let bytes = axum::body::to_bytes(fail_open.into_body(), 1024 * 1024)
@@ -3801,6 +4025,133 @@ mod judge_fail_open_hardening_tests {
         let clean_json: serde_json::Value = serde_json::from_slice(&clean_bytes).unwrap();
         assert_eq!(clean_json["decision"], "none");
         assert!(clean_json.get("notice").is_none());
+    }
+
+    #[tokio::test]
+    async fn phase3_adr_governance_jit_notice_and_cold_edit_pause_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docs/chochin/adr")).unwrap();
+        std::fs::create_dir_all(root.join("src/tls")).unwrap();
+        std::fs::write(
+            root.join("docs/chochin/adr/0001-tls.md"),
+            "---\nid: adr-tls\ntitle: Pure-Rust TLS\nstatus: active\nsummary: Never add OpenSSL crates.\npaths: [\"src/tls/**\"]\n---\nDetails\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/tls/mod.rs"), "pub fn init() {}\n").unwrap();
+
+        let mut cfg = mw_core::config::ModelWardenConfig::default_valid();
+        cfg.enabled = true;
+        cfg.heuristics_only = true;
+        cfg.judge.provider_chain.clear();
+        cfg.heuristics.adr_governance = true;
+        let state = crate::server::test_state(cfg);
+        let root_str = root.to_string_lossy().into_owned();
+        let target_file = root.join("src/tls/mod.rs").to_string_lossy().into_owned();
+
+        let post = |body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let resp = handle_hook_tool_call(
+                    State(state),
+                    None,
+                    HeaderMap::new(),
+                    Bytes::from(body.to_string()),
+                )
+                .await;
+                let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        // 1. Read triggers 1-line JIT ADR notice once, then deduplicates.
+        let r1 = post(json!({
+            "client": "hermes",
+            "session_id": "adr-read-sess",
+            "tool_name": "Read",
+            "tool_input": { "file_path": target_file },
+            "cwd": root_str,
+            "project_dir": root_str,
+        }))
+        .await;
+        assert_eq!(r1["decision"], "none");
+        assert!(
+            r1["notice"]
+                .as_str()
+                .unwrap_or("")
+                .contains("docs/chochin/adr/0001-tls.md"),
+            "expected JIT ADR notice on first read: {r1}"
+        );
+
+        let r2 = post(json!({
+            "client": "hermes",
+            "session_id": "adr-read-sess",
+            "tool_name": "Read",
+            "tool_input": { "file_path": target_file },
+            "cwd": root_str,
+            "project_dir": root_str,
+        }))
+        .await;
+        assert_eq!(r2["decision"], "none");
+        assert!(
+            r2.get("notice").is_none(),
+            "second read must not repeat unchanged ADR notice: {r2}"
+        );
+
+        // 2. Cold edit in a fresh session pauses once with ADR path & remediation, then allows retry.
+        let w1 = post(json!({
+            "client": "pi-bolt",
+            "session_id": "adr-cold-sess",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": target_file, "old_string": "init", "new_string": "start" },
+            "cwd": root_str,
+            "project_dir": root_str,
+        }))
+        .await;
+        assert_eq!(w1["decision"], "deny", "cold edit must pause once: {w1}");
+        assert!(
+            w1["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("docs/chochin/adr/0001-tls.md"),
+            "cold-edit pause must cite matching ADR path: {w1}"
+        );
+
+        let w2 = post(json!({
+            "client": "pi-bolt",
+            "session_id": "adr-cold-sess",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": target_file, "old_string": "init", "new_string": "start" },
+            "cwd": root_str,
+            "project_dir": root_str,
+        }))
+        .await;
+        assert_eq!(
+            w2["decision"], "none",
+            "informed retry after cold-edit pause must be allowed: {w2}"
+        );
+    }
+
+    #[test]
+    fn phase3_hermes_and_pi_bolt_recognition_and_hold_budgets() {
+        assert_eq!(
+            mw_core::config::normalize_hook_client_label("hermes"),
+            "hermes"
+        );
+        assert_eq!(
+            mw_core::config::normalize_hook_client_label("pi_bolt"),
+            "pi-bolt"
+        );
+        assert_eq!(
+            mw_core::config::normalize_hook_client_label("PI-BOLT"),
+            "pi-bolt"
+        );
+        assert!(hold_budget_secs(HERMES_CLIENT).is_some());
+        assert!(hold_budget_secs(PI_BOLT_CLIENT).is_some());
+        assert!(mw_core::session_modes::HARNESSES.contains(&"hermes"));
+        assert!(mw_core::session_modes::HARNESSES.contains(&"pi-bolt"));
     }
 
     #[test]

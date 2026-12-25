@@ -1,6 +1,7 @@
 //! mw-core: shared types, config, heuristics, audit, circuit breaker,
 //! and rate-limit primitives for ModelWarden.
 
+pub mod adr_governance;
 pub mod allocations;
 pub mod approvals;
 pub mod arbitration;
