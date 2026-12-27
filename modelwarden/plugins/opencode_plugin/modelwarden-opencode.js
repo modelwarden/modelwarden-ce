@@ -1041,6 +1041,7 @@ function readDiscovery(env) {
             priority: ep.priority,
             caCert: ep.caCert ?? topCaCert,
             clientKey: ep.keySpec ?? clientKey,
+            hasExplicitKey: Boolean(ep.keySpec),
         }));
         return {
             origin: endpoints[0].origin,
@@ -1136,6 +1137,7 @@ function resolveProxy(env = process.env) {
             discovery: {},
             caCert: ep.caCert ?? globalCaCert,
             keySpec: ep.keySpec ?? inheritedSettingsKey,
+            hasExplicitKeySpec: Boolean(ep.keySpec),
         }));
     } else if (Array.isArray(discovery.endpoints) && discovery.endpoints.length > 0) {
         endpoints = discovery.endpoints.map((ep) => ({
@@ -1146,7 +1148,8 @@ function resolveProxy(env = process.env) {
             source: "discovery",
             discovery: { origin: ep.origin, rawOrigin: ep.rawOrigin, clientKey: ep.clientKey },
             caCert: ep.caCert ?? globalCaCert,
-            keySpec: null,
+            keySpec: ep.hasExplicitKey ? ep.clientKey : null,
+            hasExplicitKeySpec: Boolean(ep.hasExplicitKey),
         }));
     } else if (discovery.origin) {
         endpoints = [{
@@ -1237,34 +1240,54 @@ function keyHelperInvocation(platform, command, comspec) {
 // non-empty line of its output). Its output is never shown.
 function runKeyHelper(command) {
     return new Promise((resolve, reject) => {
+        const isPosix = process.platform !== "win32";
         const invocation = keyHelperInvocation(process.platform, command, process.env.ComSpec);
         let child;
         try {
-            child = spawn(invocation.shell, invocation.args,
-                { env: process.env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true, ...invocation.options });
+            child = spawn(invocation.shell, invocation.args, {
+                env: process.env,
+                stdio: ["ignore", "pipe", "ignore"],
+                windowsHide: true,
+                detached: isPosix,
+                ...invocation.options,
+            });
         } catch (error) {
             reject(keyFailure(`the client key helper could not start (${error.code ?? error.message})`));
             return;
         }
-        let output = "";
+        const chunks = [];
+        let outputBytes = 0;
         let settled = false;
+        const killHelper = () => {
+            if (isPosix && Number.isInteger(child.pid) && child.pid > 0) {
+                try { process.kill(-child.pid, "SIGKILL"); } catch { /* ESRCH or already exited */ }
+            }
+            try { child.kill("SIGKILL"); } catch { /* best effort */ }
+        };
         const finish = (error, value) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            try { child.stdout?.destroy(); } catch { /* best effort */ }
+            try { child.unref?.(); } catch { /* best effort */ }
             if (error) reject(error);
             else resolve(value);
         };
         const timer = setTimeout(() => {
-            child.kill("SIGKILL");
+            killHelper();
             finish(keyFailure(`the client key helper did not finish within ${KEY_HELPER_TIMEOUT_MS / 1000} s`));
         }, KEY_HELPER_TIMEOUT_MS);
         child.stdout.on("data", (chunk) => {
-            output += chunk;
-            if (output.length > KEY_HELPER_OUTPUT_MAX) {
-                child.kill("SIGKILL");
+            if (settled) return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+            if (outputBytes + buf.length > KEY_HELPER_OUTPUT_MAX) {
+                killHelper();
+                chunks.length = 0;
                 finish(keyFailure("the client key helper printed too much output"));
+                return;
             }
+            outputBytes += buf.length;
+            chunks.push(buf);
         });
         child.on("error", (error) =>
             finish(keyFailure(`the client key helper could not start (${error.code ?? error.message})`)));
@@ -1273,6 +1296,7 @@ function runKeyHelper(command) {
                 finish(keyFailure(`the client key helper exited with ${signal ?? `status ${code}`}`));
                 return;
             }
+            const output = Buffer.concat(chunks).toString("utf8");
             const token = output.split(/\r?\n/).map((line) => line.trim()).find((line) => line !== "");
             if (!token) finish(keyFailure("the client key helper printed no key"));
             else if (/[\u0000-\u001f\u007f]/.test(token)) finish(keyFailure("the client key helper printed an invalid key"));
@@ -1292,9 +1316,17 @@ async function helperKey(command, refresh) {
 }
 
 // The key for one request to `proxy`: { value, source }; value "" sends none.
+// Explicit per-endpoint keySpec takes precedence over global env/helper credentials
+// so failover endpoints never receive another endpoint's global bearer token.
 // A providerEntryKey from opencode.json is strictly bound to its configured
 // origin so it never leaks to a different MODELWARDEN_BASE_URL or client.json.
 async function keyFor(proxy, refresh = false) {
+    if (proxy?.keySpec && proxy.hasExplicitKeySpec !== false && proxy.source !== "discovery") {
+        return { value: discoveryKey({ clientKey: proxy.keySpec }), source: "provider" };
+    }
+    if (proxy?.hasExplicitKeySpec && proxy?.keySpec) {
+        return { value: discoveryKey({ clientKey: proxy.keySpec }), source: "discovery" };
+    }
     if (providerEntryKey && providerEntryOrigin !== null && providerEntryOrigin === proxy.origin) {
         return { value: providerEntryKey, source: "provider" };
     }
@@ -1750,15 +1782,27 @@ async function modelWardenFetch(path, init = {}, proxy = resolveProxy(), retryOp
         || path === "/hooks/tool-outcome"
         || path === "/hooks/stop";
 
+    const abortErrorFor = (sig) => (sig?.reason instanceof Error
+        ? sig.reason
+        : Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+    const initSignal = typeof init === "object" && init !== null ? init.signal : undefined;
+    let lastAttemptSignal = initSignal;
+    const currentSignal = (override) => signal ?? override ?? initSignal ?? lastAttemptSignal;
+
     const sendTo = async (candidate, refresh) => {
         // R8-30 / H7-02: refuse plaintext remote HTTP responses for tool-call,
         // tool-outcome (redaction), and stop (Completion Guard) hook calls.
         if (requiresTrustedTransport && !trustedForAllow(candidate.origin)) {
             throw destinationFailure("ModelWarden endpoint refused by transport trust policy (HTTPS or loopback HTTP required).");
         }
+        const preSignal = currentSignal();
+        if (preSignal?.aborted) throw abortErrorFor(preSignal);
         const key = withAuth ? await keyFor(candidate, refresh) : { value: "", source: "none" };
         validateDestination(candidate, { credential: Boolean(key.value) });
         const options = typeof init === "function" ? init() : init;
+        const effectiveSignal = signal ?? options?.signal;
+        if (effectiveSignal) lastAttemptSignal = effectiveSignal;
+        if (effectiveSignal?.aborted) throw abortErrorFor(effectiveSignal);
         const headers = { ...(hookHeaders || {}), ...(options.headers || {}) };
         if (key.value) headers.Authorization = "Bearer " + key.value;
         // R8-34: construct target URL safely via URL API rather than raw concatenation.
@@ -1773,19 +1817,21 @@ async function modelWardenFetch(path, init = {}, proxy = resolveProxy(), retryOp
             { ...options, headers },
             { maxBytes, connectTimeoutMs, caCert: candidate.caCert },
         );
-        return { key, response };
+        return { key, response, effectiveSignal };
     };
 
     if (endpoints.length <= 1) {
         const candidate = endpoints[0];
-        let { key, response } = softRestartRetry
+        let { key, response, effectiveSignal } = softRestartRetry
             ? await withSoftRestartRetry(() => sendTo(candidate, false), {
                 deadline,
                 env,
-                shouldContinue: () => !signal?.aborted,
+                shouldContinue: () => !currentSignal()?.aborted,
             })
             : await sendTo(candidate, false);
         if (withAuth && response.status === 401 && key.source === "helper") {
+            const retrySignal = currentSignal(effectiveSignal);
+            if (retrySignal?.aborted) throw abortErrorFor(retrySignal);
             helperCache = null;
             ({ response } = await sendTo(candidate, true));
         }
@@ -1803,14 +1849,15 @@ async function modelWardenFetch(path, init = {}, proxy = resolveProxy(), retryOp
     let lastError;
     let lastResult;
     for (const candidate of ordered) {
-        if (signal?.aborted) {
-            throw signal.reason instanceof Error
-                ? signal.reason
-                : Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+        const loopSignal = currentSignal();
+        if (loopSignal?.aborted) {
+            throw abortErrorFor(loopSignal);
         }
         try {
-            let { key, response } = await sendTo(candidate, false);
+            let { key, response, effectiveSignal } = await sendTo(candidate, false);
             if (withAuth && response.status === 401 && key.source === "helper") {
+                const retrySignal = currentSignal(effectiveSignal);
+                if (retrySignal?.aborted) throw abortErrorFor(retrySignal);
                 helperCache = null;
                 ({ response } = await sendTo(candidate, true));
             }
@@ -2346,7 +2393,25 @@ async function switchSessionMode(client, sessionID, mode, args) {
     if (typeof sessionID !== "string" || sessionID === "") {
         return { ok: false, message: "ModelWarden: OpenCode sent no session id, so the mode was not changed." };
     }
+    const cachedInfo = sessionInfos.get(sessionID);
+    if (typeof cachedInfo?.parentID === "string" && cachedInfo.parentID !== "") {
+        return { ok: false, message: "ModelWarden: subagent sessions cannot change the session mode; run this command in the root session." };
+    }
+    const hasSessionApi = typeof client?.session?.get === "function";
+    const info = cachedInfo
+        ?? (hasSessionApi
+            ? await byDeadline(sessionInfoOf(client, sessionID), Date.now() + ROOT_LOOKUP_MS)
+            : null);
+    if (typeof info?.parentID === "string" && info.parentID !== "") {
+        return { ok: false, message: "ModelWarden: subagent sessions cannot change the session mode; run this command in the root session." };
+    }
+    if (hasSessionApi && !info) {
+        return { ok: false, message: "ModelWarden: could not verify whether this session is a subagent, so the mode was not changed." };
+    }
     const root = await rootSessionOf(client, sessionID);
+    if (root !== sessionID) {
+        return { ok: false, message: "ModelWarden: subagent sessions cannot change the session mode; run this command in the root session." };
+    }
     const body = { client: HOOK_CLIENT, session_id: root, mode, origin: "opencode_command" };
     // This plugin checks Offline grants; the proxy grants Offline only to a
     // plugin that says so.
@@ -4179,7 +4244,10 @@ async function requestOutputRedaction(sessionID, toolCallID, toolName, payload, 
             : { action: "allow" };
     }
     const proxy = resolveProxy();
-    const safeSession = typeof sessionID === "string" && sessionID !== "" ? sessionID : "opencode-session";
+    const resolvedSession = typeof sessionID === "string" && sessionID !== ""
+        ? (cachedRootSession(sessionID) ?? sessionID)
+        : "opencode-session";
+    const safeSession = resolvedSession;
     const safeCallId = sanitizeLabel(toolCallID, 256);
     const safeTool = typeof toolName === "string" && toolName !== "" ? toolName : undefined;
     let res;
@@ -4248,7 +4316,7 @@ async function requestOutputRedaction(sessionID, toolCallID, toolName, payload, 
         : { action: "allow" };
 }
 
-async function handleToolExecuteAfterV1(_context, input, output) {
+async function handleToolExecuteAfterV1(context, input, output) {
     const redaction = lookupOutputRedaction(resolveProxy().origin, input?.sessionID);
     if (!redaction || !output || typeof output !== "object") return;
     const failClosed = redaction.fail_policy === "fail_closed";
@@ -4258,7 +4326,10 @@ async function handleToolExecuteAfterV1(_context, input, output) {
         if (output.metadata !== undefined) payload.metadata = output.metadata;
         if (Object.keys(payload).length === 0) return;
         const outcome = input?.isError === true || input?.status === "error" || input?.status === "failed" ? "failed" : "ran";
-        const verdict = await requestOutputRedaction(input?.sessionID, input?.callID, input?.tool, payload, redaction, outcome);
+        const wireSession = typeof input?.sessionID === "string" && input.sessionID !== ""
+            ? (cachedRootSession(input.sessionID) ?? await rootSessionOf(context?.client, input.sessionID))
+            : input?.sessionID;
+        const verdict = await requestOutputRedaction(wireSession, input?.callID, input?.tool, payload, redaction, outcome);
         if (verdict.action === "block") {
             output.output = verdict.reason;
             if (output.metadata !== undefined) output.metadata = {};
@@ -4286,7 +4357,7 @@ async function handleToolExecuteAfterV1(_context, input, output) {
     }
 }
 
-async function handleToolExecuteAfterV2(_context, event) {
+async function handleToolExecuteAfterV2(context, event) {
     const redaction = lookupOutputRedaction(resolveProxy().origin, event?.sessionID);
     if (!redaction || !event || typeof event !== "object") return;
     const failClosed = redaction.fail_policy === "fail_closed";
@@ -4316,7 +4387,10 @@ async function handleToolExecuteAfterV2(_context, event) {
         }
         if (hasStringError) payload.error = event.error;
         if (Object.keys(payload).length === 0) return;
-        const verdict = await requestOutputRedaction(event.sessionID, event.id, event.tool, payload, redaction, outcome);
+        const wireSession = typeof event.sessionID === "string" && event.sessionID !== ""
+            ? (cachedRootSession(event.sessionID) ?? await rootSessionOf(context?.client, event.sessionID))
+            : event.sessionID;
+        const verdict = await requestOutputRedaction(wireSession, event.id, event.tool, payload, redaction, outcome);
         if (verdict.action === "block") {
             if (result) {
                 result.output = verdict.reason;
@@ -4383,8 +4457,10 @@ ModelWardenPlugin._contract = {
     escapeRecords,
     readOwnedFile,
     parseModeDuration,
+    switchSessionMode,
     parseJudgeDirective,
     updateJudgeInstructions,
+    keyFor,
     rememberOutputRedaction,
     lookupOutputRedaction,
     rememberHookBudget,

@@ -56,6 +56,8 @@ pub struct AppState {
     pub client_discovery: crate::client_discovery::ClientDiscovery,
     pub allocations_runtime: crate::allocations_runtime::AllocationsRuntime,
     pub authentication: crate::operator_auth::OperatorAuthState,
+    pub(crate) operator_sessions: crate::operator_api::sessions::OperatorSessionStore,
+    pub(crate) operator_login_limiter: crate::operator_api::sessions::OperatorLoginRateLimiter,
     pub(crate) operator_interaction_writes: Arc<tokio::sync::Mutex<()>>,
     pub client_key: mw_core::client_credentials::ClientKeyState,
     pub provider_credentials: mw_core::provider_credentials::ProviderCredentialState,
@@ -659,11 +661,21 @@ pub fn build_router_with_config_path_and_listener(
     build_router_with_config_path_inner(config, config_file_path, Some(listen_host))
 }
 
-/// R19-L-1: authenticate HTTP POST requests to `/v1/chat/completions`,
+/// H685-03: attach `X-Content-Type-Options: nosniff` on `/v1/*` proxy API
+/// responses (which share an origin with `/admin/*`) without altering
+/// upstream `Content-Type` (`text/event-stream`, `application/json`, etc.).
+async fn attach_proxy_nosniff_header(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| axum::http::HeaderValue::from_static("nosniff"));
+    response
+}
+
+/// R19-L-1 / H271-02: authenticate HTTP POST requests to `/v1/chat/completions`,
 /// `/v1/messages`, `/v1/messages/count_tokens`, and `/v1/responses` (and check
-/// the kill switch) before handler `Bytes` extractors buffer up to 10 MiB.
-/// `GET /v1/responses` WebSocket upgrades pass straight through so origin
-/// verification continues to run before API-key validation there.
+/// the kill switch) before handler `Bytes` extractors buffer up to 10 MiB,
+/// reading `(config, client_key)` lock-free of `config_write_lock`.
 async fn require_model_route_auth(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -673,27 +685,16 @@ async fn require_model_route_auth(
         return next.run(request).await;
     }
     let path = request.uri().path();
-    let (protocol, uses_model_client_key, lock_config_writer) = if path == "/v1/messages" {
-        (crate::protocol_bridge::WireProtocol::Messages, true, true)
-    } else if path == "/v1/messages/count_tokens" {
-        (crate::protocol_bridge::WireProtocol::Messages, true, false)
-    } else if path == "/v1/responses" {
-        (crate::protocol_bridge::WireProtocol::Responses, false, true)
-    } else {
-        (
-            crate::protocol_bridge::WireProtocol::ChatCompletions,
-            false,
-            true,
-        )
+    let (protocol, uses_model_client_key) = match path {
+        "/v1/messages" | "/v1/messages/count_tokens" => {
+            (crate::protocol_bridge::WireProtocol::Messages, true)
+        }
+        "/v1/responses" => (crate::protocol_bridge::WireProtocol::Responses, false),
+        _ => (crate::protocol_bridge::WireProtocol::ChatCompletions, false),
     };
     if state.kill_switch.is_active().await {
         return crate::response::kill_switch_response(protocol);
     }
-    let _writer = if lock_config_writer {
-        Some(state.config_write_lock.lock().await)
-    } else {
-        None
-    };
     let config = state.config.read().await;
     let client_key = state.client_key.snapshot();
     let authorized = if uses_model_client_key {
@@ -702,7 +703,6 @@ async fn require_model_route_auth(
         crate::auth::validate_api_key(request.headers(), &config, &client_key)
     };
     drop(config);
-    drop(_writer);
     if !authorized {
         return axum::response::IntoResponse::into_response((
             axum::http::StatusCode::UNAUTHORIZED,
@@ -1078,6 +1078,8 @@ fn build_router_inner(
         behavioral: behavioral.clone(),
         output_leakage,
         authentication: credentials.dashboard_auth,
+        operator_sessions: crate::operator_api::sessions::OperatorSessionStore::default(),
+        operator_login_limiter: crate::operator_api::sessions::OperatorLoginRateLimiter::default(),
         operator_interaction_writes: Arc::new(tokio::sync::Mutex::new(())),
         client_key: credentials.client_key,
         provider_credentials: credentials.provider_credentials,
@@ -1383,9 +1385,8 @@ fn build_router_inner(
         )
         .route("/admin/api/v1/models-dev", get(handle_models_dev_status));
 
-    let router = Router::new()
+    let proxy_api_routes = Router::new()
         .merge(model_routes)
-        .merge(crate::peer_cluster::routes())
         .route("/v1/models", get(handle_list_models))
         .route(
             ServedEndpoint::HookToolCall.key(),
@@ -1436,6 +1437,11 @@ fn build_router_inner(
             post(crate::virtual_context::handle_hook_virtual_context_read_ref)
                 .layer(DefaultBodyLimit::max(64 * 1024)),
         )
+        .route_layer(middleware::map_response(attach_proxy_nosniff_header));
+
+    let router = Router::new()
+        .merge(proxy_api_routes)
+        .merge(crate::peer_cluster::routes())
         .route("/health", get(handle_health));
 
     let provider_health = state.provider_health.clone();
@@ -1779,6 +1785,8 @@ pub(crate) fn config_write_state(
         behavioral: behavioral.clone(),
         output_leakage,
         authentication: credentials.dashboard_auth,
+        operator_sessions: crate::operator_api::sessions::OperatorSessionStore::default(),
+        operator_login_limiter: crate::operator_api::sessions::OperatorLoginRateLimiter::default(),
         operator_interaction_writes: Arc::new(tokio::sync::Mutex::new(())),
         client_key: credentials.client_key,
         provider_credentials: credentials.provider_credentials,

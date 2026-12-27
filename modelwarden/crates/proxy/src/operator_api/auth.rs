@@ -1,25 +1,58 @@
 //! Request authentication and the headless operator session protocol.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::{
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::{Instant, SystemTime},
+};
 
 use crate::{
-    operator_auth::{AuthVia, OperatorAuthGrant},
+    operator_auth::{AuthVia, OperatorAuthGrant, PasswordCheck},
+    response::PeerConnectAddr,
     server::AppState,
 };
 use axum::{
     Form, Json,
-    extract::{FromRequest, Request, State},
-    http::{HeaderMap, Method, StatusCode, header, uri::Authority},
+    extract::{ConnectInfo, FromRequest, OriginalUri, Request, State},
+    http::{
+        Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version, header,
+        uri::Authority,
+    },
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use mw_core::config::{ModelWardenConfig, dashboard_allowed_host_error};
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::RwLock;
+
+use super::sessions::verify_csrf_token;
 
 /// The validated session identifier in authenticated request extensions.
 #[derive(Clone)]
 #[allow(dead_code)]
 pub struct SessionId(pub String);
+
+/// Per-session synchronizer CSRF request/response header (`X-MW-CSRF`).
+pub const CSRF_HEADER: &str = "x-mw-csrf";
+
+/// Machine-readable error code when an agent-readable Bearer attempts a
+/// control-plane mutation outside [`BEARER_WRITE_ALLOWLIST`].
+pub const OPERATOR_SESSION_REQUIRED_CODE: &str = "operator_session_required";
+
+/// Explicit, audited compile-time allowlist of non-safe (`POST`/`PUT`/`PATCH`/`DELETE`)
+/// operator paths (normalized below `/admin`) that an agent-readable administrator
+/// bearer token (`AuthVia::Bearer`) may invoke.
+///
+/// SECURITY INVARIANT: Every entry MUST be side-effect-free with respect to
+/// safety posture, heuristics, judge chain, settings, allocations, approvals,
+/// session modes, session stops, kill-switch, credentials, and providers.
+/// All other mutating `/admin/*` endpoints fail closed (`403 Forbidden`,
+/// `code = "operator_session_required"`) for `AuthVia::Bearer`.
+pub const BEARER_WRITE_ALLOWLIST: &[(&str, &str)] = &[
+    ("DELETE", "/api/v1/learned-transports"),
+    ("DELETE", "/api/v1/model-facts"),
+];
 
 tokio::task_local! {
     /// Scope the original grant to the admitted handler future. A detached
@@ -28,28 +61,269 @@ tokio::task_local! {
     static ADMITTED_AUTH: OperatorAuthGrant;
 }
 
-/// Apply the existing operator authentication and Origin guard to each
+/// Strictly percent-decode and normalize an admin URL path (rejecting invalid
+/// percent encodings, double-encoding, backslashes, control bytes, and
+/// traversal above root) before stripping the `/admin` segment prefix.
+fn normalize_admin_path_str(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = if bytes[i] == b'%' {
+            let hi = *bytes.get(i + 1)?;
+            let lo = *bytes.get(i + 2)?;
+            let hi = (hi as char).to_digit(16)? as u8;
+            let lo = (lo as char).to_digit(16)? as u8;
+            i += 3;
+            let value = (hi << 4) | lo;
+            if value == b'%' {
+                return None;
+            }
+            value
+        } else {
+            i += 1;
+            bytes[i - 1]
+        };
+        if byte == 0 || byte < 0x20 || byte == 0x7f || byte == b'\\' {
+            return None;
+        }
+        decoded.push(byte);
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    let mut segments = Vec::new();
+    for segment in decoded.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => {
+                segments.pop()?;
+            }
+            other => segments.push(other),
+        }
+    }
+    let canonical = if segments.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", segments.join("/"))
+    };
+    let stripped = if canonical == "/admin" {
+        "/"
+    } else if canonical.starts_with("/admin/") {
+        &canonical[6..]
+    } else {
+        canonical.as_str()
+    };
+    Some(stripped.to_owned())
+}
+
+fn normalized_admin_path(request: &Request) -> Option<String> {
+    let raw = request
+        .extensions()
+        .get::<OriginalUri>()
+        .map(|original| original.0.path())
+        .unwrap_or_else(|| request.uri().path());
+    normalize_admin_path_str(raw)
+}
+
+/// Whether `(method, path)` is explicitly permitted for an agent-readable
+/// `AuthVia::Bearer` token.
+pub fn bearer_write_allowed(method: &Method, path: &str) -> bool {
+    let Some(normalized) = normalize_admin_path_str(path) else {
+        return false;
+    };
+    BEARER_WRITE_ALLOWLIST
+        .iter()
+        .any(|(allowed_method, allowed_path)| {
+            method.as_str().eq_ignore_ascii_case(allowed_method) && normalized == *allowed_path
+        })
+}
+
+/// Fail-closed 403 refusal when an agent-readable Bearer attempts a
+/// control-plane mutation outside [`BEARER_WRITE_ALLOWLIST`].
+pub(crate) fn bearer_mutation_refused() -> Response {
+    no_store(
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "status": OPERATOR_SESSION_REQUIRED_CODE,
+                "code": OPERATOR_SESSION_REQUIRED_CODE,
+                "error": OPERATOR_SESSION_REQUIRED_CODE,
+                "message": "Control-plane mutations require a signed-in operator session. The read-only admin bearer token cannot modify safety policy, allocations, kill-switch, session controls, or provider health.",
+            })),
+        )
+            .into_response(),
+    )
+}
+
+fn invalid_path_response() -> Response {
+    no_store(
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "code": "invalid_path",
+                "error": "invalid_path",
+                "message": "Request path contains invalid encoding or traversal segments.",
+            })),
+        )
+            .into_response(),
+    )
+}
+
+fn unsupported_media_type(message: &'static str) -> Response {
+    no_store(
+        (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({
+                "code": "unsupported_media_type",
+                "error": "unsupported_media_type",
+                "message": message,
+            })),
+        )
+            .into_response(),
+    )
+}
+
+fn media_type(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return Some(String::new());
+    }
+    first
+        .to_str()
+        .ok()
+        .and_then(|value| value.split(';').next())
+        .map(|value| value.trim().to_ascii_lowercase())
+}
+
+fn peer_ip_from_extensions(extensions: &Extensions) -> Option<IpAddr> {
+    if let Some(ConnectInfo(PeerConnectAddr(addr))) =
+        extensions.get::<ConnectInfo<PeerConnectAddr>>()
+    {
+        return Some(addr.ip().to_canonical());
+    }
+    if let Some(PeerConnectAddr(addr)) = extensions.get::<PeerConnectAddr>() {
+        return Some(addr.ip().to_canonical());
+    }
+    if let Some(ConnectInfo(addr)) = extensions.get::<ConnectInfo<SocketAddr>>() {
+        return Some(addr.ip().to_canonical());
+    }
+    None
+}
+
+fn peer_loopback_from_extensions(extensions: &Extensions) -> Option<bool> {
+    peer_ip_from_extensions(extensions).map(|ip| ip.is_loopback())
+}
+
+async fn should_require_https_origin(state: &AppState, extensions: &Extensions) -> bool {
+    extensions
+        .get::<crate::peer_cluster::InboundTlsTransport>()
+        .is_some_and(|tls| tls.0)
+        || state.config.read().await.dashboard.secure_cookies
+}
+
+fn has_valid_csrf_header(headers: &HeaderMap, expected: &str) -> bool {
+    let mut values = headers.get_all(CSRF_HEADER).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    first
+        .to_str()
+        .ok()
+        .is_some_and(|presented| verify_csrf_token(expected, presented.trim()))
+}
+
+/// Apply the existing operator authentication, Origin/CSRF, `Content-Type`,
+/// `BEARER_WRITE_ALLOWLIST`, and server-side session registry checks to each
 /// protected route. The login endpoint runs outside this layer.
 pub async fn require_session(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let headers = request.headers();
     let mutating = !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
     );
-    if mutating && let Err(error) = verify_loopback_origin(headers) {
+    let require_https = should_require_https_origin(&state, request.extensions()).await;
+    if mutating
+        && let Err(error) = verify_loopback_origin_with_https(request.headers(), require_https)
+    {
         return csrf_refusal(error);
     }
-    let Some(grant) = state.authentication.authenticate(headers) else {
+    let Some(grant) = state.authentication.authenticate(request.headers()) else {
         return unauthenticated_response();
     };
-    // The client-key fallback reads only; so does an API with no credential
-    // configured at all (finding 3), whatever the caller presents.
-    if mutating && grant.is_read_only() {
+    // Uninitialized read-only access is strictly loopback-only so a remote
+    // peer can never read config/audit routes on first run.
+    let peer_loopback = peer_loopback_from_extensions(request.extensions());
+    if grant.via() == AuthVia::Uninitialized && peer_loopback == Some(false) {
         return AuthenticationRequired::ClientKeyFallback.into_response();
+    }
+    let Some(normalized_path) = normalized_admin_path(&request) else {
+        return invalid_path_response();
+    };
+    let validated_session = if grant.via() == AuthVia::Session {
+        let Some(session) = state.operator_sessions.validate_cookie_at(
+            request.headers(),
+            &grant,
+            SystemTime::now(),
+        ) else {
+            return unauthenticated_response();
+        };
+        Some(session)
+    } else {
+        None
+    };
+    // The client-key fallback reads only; so does an API with no credential
+    // configured at all (finding 3), whatever the caller presents. Allow
+    // read-only fallback sessions to sign out cleanly via POST /admin/logout.
+    if mutating && grant.is_read_only() && normalized_path != "/logout" {
+        return AuthenticationRequired::ClientKeyFallback.into_response();
+    }
+    // Agent-readable Bearer tokens are refused on all mutating routes except
+    // the audited BEARER_WRITE_ALLOWLIST.
+    if mutating
+        && grant.via() == AuthVia::Bearer
+        && !bearer_write_allowed(request.method(), &normalized_path)
+    {
+        return bearer_mutation_refused();
+    }
+    // Cookie-authenticated mutations require JSON Content-Type (unless the
+    // request carries no body at all, e.g. POST /admin/logout) and a valid
+    // per-session synchronizer X-MW-CSRF header.
+    if mutating && grant.via() == AuthVia::Session {
+        let headers = request.headers();
+        match media_type(headers).as_deref() {
+            Some("application/json") => {}
+            Some(_) => {
+                return unsupported_media_type(
+                    "Operator API mutations require Content-Type: application/json.",
+                );
+            }
+            None => {
+                let has_chunked_or_transfer = headers.contains_key(header::TRANSFER_ENCODING);
+                let non_empty_length = headers
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|len| len > 0);
+                if has_chunked_or_transfer || non_empty_length {
+                    return unsupported_media_type(
+                        "Operator API mutations with a request body require Content-Type: application/json.",
+                    );
+                }
+            }
+        }
+        let expected_csrf = validated_session
+            .as_ref()
+            .map(|session| session.csrf_token.as_str())
+            .unwrap_or("");
+        if expected_csrf.is_empty() || !has_valid_csrf_header(headers, expected_csrf) {
+            return csrf_refusal((StatusCode::FORBIDDEN, "missing or invalid CSRF token"));
+        }
     }
     if let Some(session_id) = grant.session_id() {
         request
@@ -81,11 +355,13 @@ fn unauthenticated_response() -> Response {
 }
 
 fn csrf_refusal((status, message): (StatusCode, &'static str)) -> Response {
-    (
-        status,
-        Json(json!({"error": "csrf_rejected", "message": message})),
+    no_store(
+        (
+            status,
+            Json(json!({"error": "csrf_rejected", "message": message})),
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
 /// Correlate with the validated cookie at admission even when the same
@@ -201,6 +477,18 @@ fn require_mutation_grant(
     let grant = grant
         .filter(|grant| state.authentication.is_current_grant(grant))
         .ok_or(AuthenticationRequired::StaleOrMissing)?;
+    if grant.via() == AuthVia::Session {
+        let active = grant.session_id().is_some_and(|session_id| {
+            state.operator_sessions.is_session_active_at(
+                session_id,
+                grant.generation(),
+                SystemTime::now(),
+            )
+        });
+        if !active {
+            return Err(AuthenticationRequired::StaleOrMissing);
+        }
+    }
     // Every mutation handler admits here, so a direct handler call with a
     // read-only grant (the fallback, or no credential at all: finding 3) is
     // refused too, the configuration write that would set a first password
@@ -211,14 +499,16 @@ fn require_mutation_grant(
     Ok(grant)
 }
 
-/// The listener's effective host is fixed at assembly. Request metadata
-/// cannot extend this allowlist.
+/// The listener's effective host is fixed at assembly; `dashboard.allowed_hosts`
+/// comes from live configuration. Request metadata cannot extend this allowlist.
 #[derive(Clone)]
 pub(crate) struct OperatorHostPolicy {
     listener: Option<OperatorHost>,
+    allowed: Vec<OperatorHost>,
+    config: Option<Arc<RwLock<ModelWardenConfig>>>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum OperatorHost {
     Address(IpAddr),
     Name(String),
@@ -226,15 +516,17 @@ enum OperatorHost {
 
 impl OperatorHost {
     fn parse(value: &str) -> Option<Self> {
-        if let Some(bracketed) = value.strip_prefix('[') {
+        let normalized = value.strip_suffix('.').unwrap_or(value);
+        if let Some(bracketed) = normalized.strip_prefix('[') {
             let address = bracketed.strip_suffix(']')?.parse::<Ipv6Addr>().ok()?;
             return Some(Self::Address(IpAddr::V6(address)));
         }
-        if let Ok(address) = value.parse::<IpAddr>() {
+        if let Ok(address) = normalized.parse::<IpAddr>() {
             return Some(Self::Address(address));
         }
-        let name = value.strip_suffix('.').unwrap_or(value);
-        if name.len() > 253
+        let name = normalized;
+        if name.is_empty()
+            || name.len() > 253
             || !name.split('.').all(|label| {
                 let label = label.as_bytes();
                 label.len() <= 63
@@ -258,33 +550,115 @@ impl OperatorHost {
     }
 }
 
+fn allowed_hosts(entries: &[String]) -> Vec<OperatorHost> {
+    entries
+        .iter()
+        .filter(|entry| dashboard_allowed_host_error(entry).is_none())
+        .filter_map(|entry| OperatorHost::parse(entry))
+        .collect()
+}
+
 impl OperatorHostPolicy {
     pub(crate) fn new(effective_listener_host: &str) -> Self {
+        // An unspecified bind (`0.0.0.0`, `::`) names no host and must never
+        // join the allow-list.
         Self {
-            listener: OperatorHost::parse(effective_listener_host),
+            listener: OperatorHost::parse(effective_listener_host.trim()).filter(
+                |host| !matches!(host, OperatorHost::Address(address) if address.is_unspecified()),
+            ),
+            allowed: Vec::new(),
+            config: None,
         }
     }
 
-    fn allows(&self, headers: &HeaderMap) -> bool {
-        let values = headers.get_all(header::HOST);
-        let mut values = values.iter();
-        let Some(value) = values.next().and_then(|value| value.to_str().ok()) else {
-            return false;
-        };
-        if values.next().is_some() || value.contains('@') {
+    pub(crate) fn with_config(mut self, config: Arc<RwLock<ModelWardenConfig>>) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    #[cfg(test)]
+    fn allows(&self, version: Version, uri: &Uri, headers: &HeaderMap) -> bool {
+        self.allows_with_peer(version, uri, headers, &[], None)
+    }
+
+    /// When both `Host` and a URI authority (absolute form, HTTP/2) are
+    /// present, both must be allowed. A confirmed non-loopback TCP peer
+    /// (`Some(false)`) can never claim a loopback host authority.
+    fn allows_with_peer(
+        &self,
+        version: Version,
+        uri: &Uri,
+        headers: &HeaderMap,
+        live: &[OperatorHost],
+        peer_loopback: Option<bool>,
+    ) -> bool {
+        let mut hosts = headers.get_all(header::HOST).iter();
+        let host = hosts.next();
+        if hosts.next().is_some() {
             return false;
         }
-        let Ok(authority) = value.parse::<Authority>() else {
+        match (host, uri.authority()) {
+            (Some(host), authority) => {
+                host.to_str()
+                    .is_ok_and(|host| self.allows_authority_text(host, live, peer_loopback))
+                    && authority.is_none_or(|authority| {
+                        self.allows_authority(authority, live, peer_loopback)
+                    })
+            }
+            // HTTP/1.x must carry Host; only HTTP/2 and later name the target
+            // in `:authority` alone.
+            (None, Some(authority)) if version >= Version::HTTP_2 => {
+                self.allows_authority(authority, live, peer_loopback)
+            }
+            (None, _) => false,
+        }
+    }
+
+    fn allows_authority_text(
+        &self,
+        value: &str,
+        live: &[OperatorHost],
+        peer_loopback: Option<bool>,
+    ) -> bool {
+        if value.contains('@') {
             return false;
-        };
+        }
+        value
+            .parse::<Authority>()
+            .is_ok_and(|authority| self.allows_authority(&authority, live, peer_loopback))
+    }
+
+    fn allows_authority(
+        &self,
+        authority: &Authority,
+        live: &[OperatorHost],
+        peer_loopback: Option<bool>,
+    ) -> bool {
+        if authority.as_str().contains('@') {
+            return false;
+        }
         let host = authority.host();
         if (host.contains(':') && !host.starts_with('['))
             || (authority.as_str().len() != host.len() && authority.port_u16().is_none())
         {
             return false;
         }
-        OperatorHost::parse(host)
-            .is_some_and(|host| host.is_loopback() || self.listener.as_ref() == Some(&host))
+        OperatorHost::parse(host).is_some_and(|host| {
+            // A real non-loopback peer claiming a loopback Host is always spoofed.
+            if host.is_loopback() {
+                return peer_loopback != Some(false);
+            }
+            self.listener.as_ref() == Some(&host)
+                || self.allowed.contains(&host)
+                || live.contains(&host)
+        })
+    }
+
+    async fn live_hosts(&self) -> Vec<OperatorHost> {
+        match &self.config {
+            Some(config) => allowed_hosts(&config.read().await.dashboard.allowed_hosts),
+            None => Vec::new(),
+        }
     }
 }
 
@@ -293,7 +667,15 @@ pub(crate) async fn require_operator_host(
     request: Request,
     next: Next,
 ) -> Response {
-    if !policy.allows(request.headers()) {
+    let live = policy.live_hosts().await;
+    let peer_loopback = peer_loopback_from_extensions(request.extensions());
+    if !policy.allows_with_peer(
+        request.version(),
+        request.uri(),
+        request.headers(),
+        &live,
+        peer_loopback,
+    ) {
         return no_store(
             (
                 StatusCode::FORBIDDEN,
@@ -314,23 +696,35 @@ pub(crate) fn cross_origin(headers: &HeaderMap) -> bool {
 }
 
 pub fn verify_loopback_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+    verify_loopback_origin_with_https(headers, false)
+}
+
+pub fn verify_loopback_origin_with_https(
+    headers: &HeaderMap,
+    require_https_origin: bool,
+) -> Result<(), (StatusCode, &'static str)> {
     let rejected = (StatusCode::FORBIDDEN, "cross-origin action rejected");
     // Fetch Metadata is browser-controlled and distinguishes scheme/port as
     // well as hostname. Same-site is insufficient for a cookie-authenticated
     // admin action (another localhost port is still another origin).
-    if headers
-        .get("sec-fetch-site")
-        .is_some_and(|value| value != "same-origin" && value != "none")
+    let mut fetch_sites = headers.get_all("sec-fetch-site").iter();
+    if let Some(first) = fetch_sites.next()
+        && (fetch_sites.next().is_some() || (first != "same-origin" && first != "none"))
     {
         return Err(rejected);
     }
-    if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if let Some(origin) = origins.next() {
+        if origins.next().is_some() {
+            return Err(rejected);
+        }
         let origin = origin
             .to_str()
             .ok()
             .and_then(|value| reqwest::Url::parse(value).ok())
             .ok_or(rejected)?;
         if !matches!(origin.scheme(), "http" | "https")
+            || (require_https_origin && origin.scheme() != "https")
             || !origin.username().is_empty()
             || origin.password().is_some()
             || origin.path() != "/"
@@ -339,14 +733,20 @@ pub fn verify_loopback_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'
         {
             return Err(rejected);
         }
-        let authority = headers
-            .get(axum::http::header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|value| value.parse::<axum::http::uri::Authority>().ok())
+        let mut hosts = headers.get_all(header::HOST).iter();
+        let host = hosts.next().ok_or(rejected)?;
+        if hosts.next().is_some() {
+            return Err(rejected);
+        }
+        let authority = host
+            .to_str()
+            .ok()
+            .filter(|value| !value.contains('@'))
+            .and_then(|value| value.parse::<Authority>().ok())
             .ok_or(rejected)?;
-        // No X-Forwarded-* header is trusted here. HTTPS is supported for
-        // TLS-terminated dashboards; browser Fetch Metadata above enforces
-        // its scheme boundary. Non-browser clients may omit Origin.
+        // No X-Forwarded-* header is trusted here. HTTPS is enforced whenever
+        // `dashboard.secure_cookies` or the direct TLS listener extension is
+        // active; non-browser clients may omit Origin.
         let target = reqwest::Url::parse(&format!("{}://{authority}", origin.scheme()))
             .map_err(|_| rejected)?;
         if target.username() != ""
@@ -365,11 +765,58 @@ struct LoginRequest {
     password: String,
 }
 
-/// Issue the same session cookie for JSON clients and existing form clients.
-/// Login always returns data and ignores any legacy page destination.
+fn rate_limited_response(retry_after_secs: u64) -> Response {
+    let mut response = no_store(
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "rate_limited",
+                "message": "Too many failed sign-in attempts. Wait before trying again.",
+            })),
+        )
+            .into_response(),
+    );
+    if let Ok(value) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+fn login_busy_response() -> Response {
+    let mut response = no_store(
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "busy",
+                "message": "The server is checking other passwords right now. Try again in a moment.",
+            })),
+        )
+            .into_response(),
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+/// Issue an expiring, server-tracked session cookie + per-session `X-MW-CSRF`
+/// header for JSON and form clients. Rate-limited per peer IP and globally.
 pub async fn post_login(State(state): State<AppState>, request: Request) -> Response {
-    if let Err(error) = verify_loopback_origin(request.headers()) {
+    let require_https = should_require_https_origin(&state, request.extensions()).await;
+    if let Err(error) = verify_loopback_origin_with_https(request.headers(), require_https) {
         return no_store(csrf_refusal(error));
+    }
+    let peer_ip = peer_ip_from_extensions(request.extensions());
+    if let Some(wait_secs) = state
+        .operator_login_limiter
+        .check_retry_after_for_ip(peer_ip, Instant::now())
+    {
+        tracing::warn!(
+            event = "operator_login_rate_limited",
+            retry_after_secs = wait_secs,
+            "operator sign-in rate-limited"
+        );
+        return rate_limited_response(wait_secs);
     }
     let is_form = request
         .headers()
@@ -400,31 +847,96 @@ pub async fn post_login(State(state): State<AppState>, request: Request) -> Resp
             );
         }
     };
-    let Some(cookie) = state.authentication.login(login.password).await else {
-        return no_store(
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "invalid_password"})),
-            )
-                .into_response(),
-        );
+
+    match state
+        .authentication
+        .check_current_password(login.password.clone())
+        .await
+    {
+        PasswordCheck::Verified => {}
+        PasswordCheck::Busy => {
+            tracing::warn!(
+                event = "operator_login_busy",
+                "operator sign-in verification slots saturated"
+            );
+            return login_busy_response();
+        }
+        PasswordCheck::Wrong => {
+            state
+                .operator_login_limiter
+                .record_failure_for_ip(peer_ip, Instant::now());
+            tracing::warn!(event = "operator_login_failed", "operator sign-in rejected");
+            return no_store(
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "invalid_password"})),
+                )
+                    .into_response(),
+            );
+        }
+    }
+
+    let Some(mut cookie) = state.authentication.login(login.password).await else {
+        return login_busy_response();
     };
+    let generation = state.authentication.generation();
+    let Some(csrf_token) =
+        state
+            .operator_sessions
+            .register_at(&cookie, generation, SystemTime::now())
+    else {
+        return login_busy_response();
+    };
+    state.operator_login_limiter.record_success_for_ip(peer_ip);
+    if state.config.read().await.dashboard.secure_cookies
+        && !cookie
+            .split(';')
+            .skip(1)
+            .any(|part| part.trim().eq_ignore_ascii_case("secure"))
+    {
+        cookie.push_str("; Secure");
+    }
 
     let mut response = session_success();
-    let mut cookie = header::HeaderValue::from_str(&cookie)
+    let mut cookie_value = header::HeaderValue::from_str(&cookie)
         .expect("the authentication backend issues a valid cookie");
-    cookie.set_sensitive(true);
-    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    cookie_value.set_sensitive(true);
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, cookie_value);
+    if let Ok(mut csrf_value) = header::HeaderValue::from_str(&csrf_token) {
+        csrf_value.set_sensitive(true);
+        response.headers_mut().insert(CSRF_HEADER, csrf_value);
+    }
     response
 }
 
-/// Expire the client cookie through the protected legacy GET route.
-pub async fn get_logout() -> Response {
+/// Revoke the active server-side session and expire the client cookie via
+/// `POST /admin/logout` (protected by Origin + `X-MW-CSRF`).
+pub async fn post_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    grant: Option<axum::Extension<OperatorAuthGrant>>,
+) -> Response {
+    let session_id = grant
+        .as_ref()
+        .and_then(|axum::Extension(grant)| grant.session_id())
+        .map(str::to_owned)
+        .or_else(|| state.authentication.session_id(&headers));
+    state
+        .operator_sessions
+        .revoke(&headers, session_id.as_deref());
+    let mut cookie = "mw_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/admin".to_owned();
+    if state.config.read().await.dashboard.secure_cookies {
+        cookie.push_str("; Secure");
+    }
     let mut response = session_success();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        header::HeaderValue::from_static("mw_session=; Max-Age=0; Path=/admin"),
-    );
+    let mut header_value =
+        header::HeaderValue::from_str(&cookie).expect("logout cookie header is ASCII");
+    header_value.set_sensitive(true);
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, header_value);
     response
 }
 
@@ -438,6 +950,19 @@ fn no_store(mut response: Response) -> Response {
         header::HeaderValue::from_static("no-store"),
     );
     response
+}
+
+#[cfg(test)]
+pub(crate) async fn test_login_session(
+    state: &AppState,
+    password: &str,
+) -> Option<(String, String)> {
+    let cookie = state.authentication.login(password.to_owned()).await?;
+    let generation = state.authentication.generation();
+    let csrf = state
+        .operator_sessions
+        .register_at(&cookie, generation, SystemTime::now())?;
+    Some((cookie, csrf))
 }
 
 #[cfg(test)]

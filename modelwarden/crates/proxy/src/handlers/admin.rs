@@ -30,8 +30,8 @@ pub(crate) const CLIENT_AUTH_HEADER: &str = "x-modelwarden-client-auth";
 /// wrong key fails here (401) rather than only at the first turn.
 pub async fn handle_list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let key_required = {
-        // Match publisher lock ordering and admit local keys with this config.
-        let _writer = state.config_write_lock.lock().await;
+        // H685-04: read `(config, client_key)` snapshot without acquiring the
+        // global `config_write_lock` pre-auth.
         let config = state.config.read().await;
         let client_key = state.client_key.snapshot();
         let presented = headers.contains_key(header::AUTHORIZATION)

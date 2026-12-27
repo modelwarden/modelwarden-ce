@@ -66,19 +66,31 @@ async function main() {
     return;
   }
   // Never later than the hook's own budget, whatever happens below.
+  const holdDeadline = Date.now() + HOLD_REMAINING_MS;
   setTimeout(() => process.exit(0), HOLD_REMAINING_MS + HOLD_HTTP_GRACE_MS + 5_000).unref();
   let answer;
   try {
     const { response } = await requestWithFailover(settings, "POST", "/v1/hooks/permission-hold", {
-      body: {
-        client: CLIENT,
-        session_id: sessionId,
-        tool_use_id: callIdOf(input),
-        tool_name: toolName,
-        tool_input: field(input, "tool_input", "toolInput") ?? null,
-        remaining_ms: HOLD_REMAINING_MS,
+      buildBody: (reqTimeoutMs) => {
+        const fromReq = Number.isFinite(reqTimeoutMs)
+          ? Math.floor(reqTimeoutMs - HOLD_HTTP_GRACE_MS)
+          : HOLD_REMAINING_MS;
+        const fromClock = Math.floor(holdDeadline - Date.now());
+        const remainingMs = Math.max(0, Math.min(HOLD_REMAINING_MS, fromReq, fromClock));
+        if (remainingMs < 1_000) {
+          throw new Error("no time was left within the hold's deadline");
+        }
+        return {
+          client: CLIENT,
+          session_id: sessionId,
+          tool_use_id: callIdOf(input),
+          tool_name: toolName,
+          tool_input: field(input, "tool_input", "toolInput") ?? null,
+          remaining_ms: remainingMs,
+        };
       },
       sessionId,
+      deadline: holdDeadline + HOLD_HTTP_GRACE_MS,
       timeoutMs: HOLD_REMAINING_MS + HOLD_HTTP_GRACE_MS,
       headers: correlationHeaders(process.env),
       filterEndpoint: (ep) => trustedForAllow(ep.baseUrl),

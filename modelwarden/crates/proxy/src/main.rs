@@ -756,6 +756,7 @@ async fn run() -> Result<(), String> {
     let addr = listener
         .local_addr()
         .map_err(|error| format!("failed to read the bound listener address: {error}"))?;
+    mw_core::egress::register_self_listener(addr);
     let acceptor = if config.proxy.tls.enabled {
         Some(tls_acceptor(&config.proxy.tls).await?)
     } else {
@@ -801,6 +802,7 @@ async fn run() -> Result<(), String> {
         tracing::info!(%addr, "mw-proxy listening with TLS");
         let (shutdown_started, shutdown_observer) = oneshot::channel();
         let shutdown = shutdown_signal(shutdown_started);
+        use axum::serve::ListenerExt as _;
         let tls_listener = mw_proxy::tls_listener::TlsListener::new(
             listener,
             dynamic_acceptor,
@@ -808,17 +810,23 @@ async fn run() -> Result<(), String> {
             mw_proxy::tls_listener::MAX_CONCURRENT_TLS_HANDSHAKES,
         )
         .map_err(|error| format!("failed to initialize TLS listener: {error}"))?;
-        let server = axum::serve(tls_listener, app)
-            .with_graceful_shutdown(shutdown)
-            .into_future();
+        let server = axum::serve(
+            tls_listener.tap_io(|_| {}),
+            app.into_make_service_with_connect_info::<mw_proxy::response::PeerConnectAddr>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .into_future();
         await_bounded_server_drain(server, shutdown_observer, SERVER_DRAIN_TIMEOUT).await
     } else {
         tracing::info!(%addr, "mw-proxy listening");
         let (shutdown_started, shutdown_observer) = oneshot::channel();
         let shutdown = shutdown_signal(shutdown_started);
-        let server = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .into_future();
+        let server = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<mw_proxy::response::PeerConnectAddr>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .into_future();
         await_bounded_server_drain(server, shutdown_observer, SERVER_DRAIN_TIMEOUT).await
     };
 

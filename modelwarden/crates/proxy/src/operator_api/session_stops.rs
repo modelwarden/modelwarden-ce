@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::{
     Extension, Json, Router,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -70,6 +70,16 @@ pub(crate) async fn post_lift(
 ) -> Response {
     if auth::cross_origin(&headers) {
         return json_error(StatusCode::FORBIDDEN, "cross-origin request rejected");
+    }
+    if headers.contains_key(header::AUTHORIZATION) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "status": "bearer_refused",
+                "error": "A stopped session can be lifted only from a signed-in dashboard session; an API token cannot lift it."
+            })),
+        )
+            .into_response();
     }
     let _config_guard = state.config_write_lock.lock_owned().await;
     let Ok(grant) = auth::require_current_authentication(&headers, &state) else {

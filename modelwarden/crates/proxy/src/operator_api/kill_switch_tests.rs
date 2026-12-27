@@ -27,9 +27,13 @@ use tokio::sync::RwLock;
 use tower::ServiceExt;
 
 use crate::{
-    operator_api::{auth::SESSION_EXPIRED_CODE, router},
+    operator_api::{
+        auth::{
+            CSRF_HEADER, OPERATOR_SESSION_REQUIRED_CODE, SESSION_EXPIRED_CODE, test_login_session,
+        },
+        router,
+    },
     operator_auth::{AuthVia, OperatorAuthState, legacy_password_hash},
-    owner_only::OWNER_ONLY_CODE,
     server::{AppState, config_write_state},
     step_up::{STEP_UP_HEADER, StepUpAction},
 };
@@ -65,9 +69,9 @@ fn protected_fixture(directory: &Path, picked: &[StepUpAction]) -> AppState {
     state
 }
 
-async fn session_cookie(state: &AppState) -> String {
-    let set_cookie = state.authentication.login(PASSWORD.into()).await.unwrap();
-    set_cookie.split(';').next().unwrap().to_owned()
+async fn session_creds(state: &AppState) -> (String, String) {
+    let (set_cookie, csrf) = test_login_session(state, PASSWORD).await.unwrap();
+    (set_cookie.split(';').next().unwrap().to_owned(), csrf)
 }
 
 fn get_status(headers: &[(&str, &str)]) -> Request {
@@ -147,7 +151,7 @@ async fn poll_pending<F: Future>(mut request: Pin<&mut F>) {
 async fn protected_status_and_toggle_keep_session_and_bearer_boundaries() {
     let directory = private_test_tempdir().unwrap();
     let state = protected_fixture(directory.path(), &[]);
-    let cookie = session_cookie(&state).await;
+    let (cookie, csrf) = session_creds(&state).await;
     let app = router(state.clone(), "127.0.0.1");
     for request in [get_status(&[]), toggle(&[], true)] {
         let (status, body) = send(&app, request).await;
@@ -167,17 +171,21 @@ async fn protected_status_and_toggle_keep_session_and_bearer_boundaries() {
         vec![
             ("authorization", authorization.as_str()),
             ("cookie", cookie.as_str()),
+            (CSRF_HEADER, csrf.as_str()),
         ],
     ] {
         let (status, body) = send(&app, toggle(&headers, true)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(body["code"], OWNER_ONLY_CODE);
-        assert_eq!(body["settings"], json!(["kill_switch"]));
+        assert_eq!(body["code"], OPERATOR_SESSION_REQUIRED_CODE);
         assert!(!state.kill_switch.is_active().await);
     }
 
     assert_eq!(
-        send(&app, toggle(&[("cookie", &cookie)], true)).await,
+        send(
+            &app,
+            toggle(&[("cookie", &cookie), (CSRF_HEADER, &csrf)], true)
+        )
+        .await,
         (StatusCode::OK, expected_status(&["dashboard"])),
     );
     assert_eq!(
@@ -259,11 +267,11 @@ async fn legacy_session_keeps_its_existing_step_up_treatment() {
     let state = fixture(directory.path(), config);
     assert!(state.authentication.is_enabled());
     assert!(!state.authentication.is_protected());
-    let cookie = session_cookie(&state).await;
+    let (cookie, csrf) = session_creds(&state).await;
     assert_eq!(
         send(
             &router(state, "127.0.0.1"),
-            toggle(&[("cookie", &cookie)], true)
+            toggle(&[("cookie", &cookie), (CSRF_HEADER, &csrf)], true)
         )
         .await,
         (StatusCode::OK, expected_status(&["dashboard"])),
@@ -276,13 +284,14 @@ async fn origin_rejection_keeps_every_source_unchanged() {
     let mut config = ModelWardenConfig::default_valid();
     config.dashboard.password = PASSWORD.into();
     let state = fixture(directory.path(), config);
-    let cookie = session_cookie(&state).await;
+    let (cookie, csrf) = session_creds(&state).await;
     let app = router(state.clone(), "127.0.0.1");
     let before = state.kill_switch.source_status().await;
     let writer = state.config_write_lock.lock_owned().await;
     for fetch_site in [Some("same-site"), None] {
         let mut headers = vec![
             ("cookie", cookie.as_str()),
+            (CSRF_HEADER, csrf.as_str()),
             ("host", "localhost:3758"),
             ("origin", "http://localhost:9999"),
         ];
@@ -299,6 +308,7 @@ async fn origin_rejection_keeps_every_source_unchanged() {
     drop(writer);
     let headers = [
         ("cookie", cookie.as_str()),
+        (CSRF_HEADER, csrf.as_str()),
         ("host", "localhost:3758"),
         ("origin", "http://localhost:3758"),
         ("sec-fetch-site", "same-origin"),
@@ -358,7 +368,7 @@ async fn queued_toggle_reads_current_step_up_policy_and_spends_one_matching_proo
     let directory = private_test_tempdir().unwrap();
     let state = protected_fixture(directory.path(), &[StepUpAction::OwnerOnlySettings]);
     let auth = &state.authentication;
-    let cookie = session_cookie(&state).await;
+    let (cookie, csrf) = session_creds(&state).await;
     let mut cookie_headers = HeaderMap::new();
     cookie_headers.insert(header::COOKIE, cookie.parse().unwrap());
     let grant = auth.authenticate(&cookie_headers).unwrap();
@@ -374,10 +384,14 @@ async fn queued_toggle_reads_current_step_up_policy_and_spends_one_matching_proo
     let app = router(state.clone(), "127.0.0.1");
 
     let writer = state.config_write_lock.lock_owned().await;
-    let mut pending = std::pin::pin!(
-        app.clone()
-            .oneshot(toggle(&[("cookie", &cookie), (STEP_UP_HEADER, &old)], true,))
-    );
+    let mut pending = std::pin::pin!(app.clone().oneshot(toggle(
+        &[
+            ("cookie", &cookie),
+            (CSRF_HEADER, &csrf),
+            (STEP_UP_HEADER, &old),
+        ],
+        true,
+    )));
     poll_pending(pending.as_mut()).await;
     assert_eq!(
         store.outstanding(),
@@ -407,9 +421,10 @@ async fn queued_toggle_reads_current_step_up_policy_and_spends_one_matching_proo
     assert!(!state.kill_switch.is_active().await);
 
     for headers in [
-        vec![("cookie", cookie.as_str())],
+        vec![("cookie", cookie.as_str()), (CSRF_HEADER, csrf.as_str())],
         vec![
             ("cookie", cookie.as_str()),
+            (CSRF_HEADER, csrf.as_str()),
             (STEP_UP_HEADER, "invalid-proof"),
         ],
     ] {
@@ -419,7 +434,7 @@ async fn queued_toggle_reads_current_step_up_policy_and_spends_one_matching_proo
         assert_eq!(body["action"], "kill_switch");
     }
 
-    let other_cookie = session_cookie(&state).await;
+    let (other_cookie, other_csrf) = session_creds(&state).await;
     let wrong_session = store.issue_at(
         session_id,
         StepUpAction::KillSwitch,
@@ -431,6 +446,7 @@ async fn queued_toggle_reads_current_step_up_policy_and_spends_one_matching_proo
         toggle(
             &[
                 ("cookie", other_cookie.as_str()),
+                (CSRF_HEADER, other_csrf.as_str()),
                 (STEP_UP_HEADER, wrong_session.as_str()),
             ],
             true,
@@ -453,6 +469,7 @@ async fn queued_toggle_reads_current_step_up_policy_and_spends_one_matching_proo
         toggle(
             &[
                 ("cookie", &cookie),
+                (CSRF_HEADER, &csrf),
                 ("authorization", "Bearer fixture-unrecognized"),
                 (STEP_UP_HEADER, &fresh),
             ],
@@ -468,6 +485,7 @@ async fn queued_toggle_reads_current_step_up_policy_and_spends_one_matching_proo
 
     let headers = [
         ("cookie", cookie.as_str()),
+        (CSRF_HEADER, csrf.as_str()),
         (STEP_UP_HEADER, fresh.as_str()),
     ];
     assert_eq!(
@@ -521,7 +539,7 @@ async fn fallback_toggle_becomes_available_only_through_protected_owner_and_step
     let state = fixture(directory.path(), config.clone());
     let auth = &state.authentication;
     let app = router(state.clone(), "127.0.0.1");
-    let fallback_cookie = auth.login(CLIENT_KEY.into()).await.unwrap();
+    let (fallback_cookie, _fallback_csrf) = test_login_session(&state, CLIENT_KEY).await.unwrap();
     let fallback_cookie = fallback_cookie.split(';').next().unwrap();
     assert_eq!(
         send(&app, get_status(&[("cookie", fallback_cookie)])).await,
@@ -564,10 +582,14 @@ async fn fallback_toggle_becomes_available_only_through_protected_owner_and_step
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], OWNER_ONLY_CODE);
+    assert_eq!(body["code"], OPERATOR_SESSION_REQUIRED_CODE);
 
-    let cookie = session_cookie(&state).await;
-    let (status, body) = send(&app, toggle(&[("cookie", &cookie)], true)).await;
+    let (cookie, csrf) = session_creds(&state).await;
+    let (status, body) = send(
+        &app,
+        toggle(&[("cookie", &cookie), (CSRF_HEADER, &csrf)], true),
+    )
+    .await;
     assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
     assert_eq!(body["status"], "step_up_required");
     assert!(!state.kill_switch.is_active().await);
@@ -583,7 +605,14 @@ async fn fallback_toggle_becomes_available_only_through_protected_owner_and_step
     assert_eq!(
         send(
             &app,
-            toggle(&[("cookie", &cookie), (STEP_UP_HEADER, &proof)], true)
+            toggle(
+                &[
+                    ("cookie", &cookie),
+                    (CSRF_HEADER, &csrf),
+                    (STEP_UP_HEADER, &proof),
+                ],
+                true
+            )
         )
         .await,
         (StatusCode::OK, expected_status(&["dashboard"])),

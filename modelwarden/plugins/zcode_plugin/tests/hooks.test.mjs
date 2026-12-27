@@ -1339,14 +1339,16 @@ describe("PermissionRequest", () => {
     const sent = lastRequest();
     assert.equal(sent.url, "/v1/hooks/permission-hold");
     assert.equal(sent.headers.authorization, `Bearer ${CLIENT_KEY}`);
-    assert.deepEqual(sent.body, {
+    const { remaining_ms: remainingMs, ...sentRest } = sent.body;
+    assert.deepEqual(sentRest, {
       client: "zcode",
       session_id: SESSION,
       tool_use_id: "call_zc_1",
       tool_name: "Bash",
       tool_input: { command: "echo mw-zcode-placeholder", description: "Print a placeholder" },
-      remaining_ms: common.HOLD_REMAINING_MS,
     });
+    assert.equal(Number.isInteger(remainingMs), true);
+    assert.ok(remainingMs > 0 && remainingMs <= common.HOLD_REMAINING_MS, `unexpected remaining_ms=${remainingMs}`);
   });
 
   test("deny on an operator denial or the hold's expiry", async () => {

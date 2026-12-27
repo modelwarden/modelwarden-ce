@@ -612,21 +612,47 @@ impl AuditDayFile {
             DayEncoding::Plain => {
                 Box::new(BufReader::with_capacity(IO_BUFFER, self.handle.into_file()))
             }
-            DayEncoding::Gzip => {
-                let stored_limit = stream_output_limit(self.stored_len().unwrap_or(0));
-                let limit = match self.layout() {
-                    Ok(Layout::Blocks { len, .. }) => (*len).min(stored_limit),
-                    Ok(Layout::Stream) | Err(_) => stored_limit,
-                };
-                let decoder = flate2::bufread::MultiGzDecoder::new(BufReader::with_capacity(
-                    IO_BUFFER,
-                    self.handle.into_file(),
-                ));
-                Box::new(BufReader::with_capacity(
-                    IO_BUFFER,
-                    BoundedDecompressReader::new(decoder, limit),
-                ))
-            }
+            DayEncoding::Gzip => match self.layout() {
+                Ok(Layout::Blocks { members, .. }) => {
+                    let members = members.clone();
+                    Box::new(BufReader::with_capacity(
+                        IO_BUFFER,
+                        OwnedMemberReader {
+                            day: self,
+                            members,
+                            index: 0,
+                            block: None,
+                            position: 0,
+                        },
+                    ))
+                }
+                Ok(Layout::Stream) => {
+                    let stored_limit = match self.stored_len() {
+                        Ok(len) => stream_output_limit(len),
+                        Err(error) => {
+                            return Box::new(BufReader::with_capacity(
+                                IO_BUFFER,
+                                ErrorReader { error: Some(error) },
+                            ));
+                        }
+                    };
+                    let decoder = flate2::bufread::MultiGzDecoder::new(BufReader::with_capacity(
+                        IO_BUFFER,
+                        self.handle.into_file(),
+                    ));
+                    Box::new(BufReader::with_capacity(
+                        IO_BUFFER,
+                        BoundedDecompressReader::new(decoder, stored_limit),
+                    ))
+                }
+                Err(error) => {
+                    let error = io::Error::new(error.kind(), error.to_string());
+                    Box::new(BufReader::with_capacity(
+                        IO_BUFFER,
+                        ErrorReader { error: Some(error) },
+                    ))
+                }
+            },
         }
     }
 
@@ -706,6 +732,54 @@ impl Read for MemberReader<'_> {
             };
             self.block = Some(self.day.member(self.index, member)?);
         }
+    }
+}
+
+/// Owned equivalent of [`MemberReader`] for [`AuditDayFile::into_reader`],
+/// verifying each `Layout::Blocks` member's exact header length and CRC32
+/// without applying the legacy `Layout::Stream` compression-ratio cap (`DE702-01`).
+struct OwnedMemberReader {
+    day: AuditDayFile,
+    members: Vec<Member>,
+    index: usize,
+    block: Option<Block>,
+    position: usize,
+}
+
+impl Read for OwnedMemberReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(block) = &self.block {
+                if self.position < block.len() {
+                    let count = buffer.len().min(block.len() - self.position);
+                    buffer[..count].copy_from_slice(&block[self.position..self.position + count]);
+                    self.position += count;
+                    return Ok(count);
+                }
+                self.block = None;
+                self.index += 1;
+                self.position = 0;
+            }
+            let Some(member) = self.members.get(self.index) else {
+                return Ok(0);
+            };
+            self.block = Some(self.day.member(self.index, member)?);
+        }
+    }
+}
+
+/// Fails closed when `into_reader` encounters an invalid gzip layout or
+/// unreadable metadata (`DE702-01`).
+struct ErrorReader {
+    error: Option<io::Error>,
+}
+
+impl Read for ErrorReader {
+    fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+        Err(self
+            .error
+            .take()
+            .unwrap_or_else(|| invalid_data("compressed audit day could not be read")))
     }
 }
 
@@ -1712,5 +1786,34 @@ mod stream_limit_tests {
         let mut out = Vec::new();
         valid_day.into_reader().read_to_end(&mut out).unwrap();
         assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn de702_01_high_ratio_valid_block_day_reads_completely_via_into_reader() {
+        let dir = crate::sensitive_file::private_test_tempdir().unwrap();
+        let path = dir.path().join("audit-2026-01-04.jsonl.gz");
+        // >16 MiB highly repetitive JSONL compresses well past 64:1; Layout::Blocks
+        // verifies each member's header length & CRC32 and must not trip stream_output_limit.
+        let line = b"{\"seq\":1,\"action\":\"allow\",\"payload\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n";
+        let repeats = (17 * 1024 * 1024) / line.len() + 1;
+        let expected_len = (repeats * line.len()) as u64;
+        let mut source = Vec::with_capacity(expected_len as usize);
+        for _ in 0..repeats {
+            source.extend_from_slice(line);
+        }
+        let summary = {
+            let mut file = File::create(&path).unwrap();
+            write_block_gzip(&mut io::Cursor::new(&source), &mut file).unwrap()
+        };
+        assert!(summary.len > STREAM_RATIO_MIN_BYTES);
+        assert!(
+            summary.len > stream_output_limit(summary.stored_len),
+            "fixture must exceed stream_output_limit to exercise DE702-01"
+        );
+
+        let day = AuditDayFile::open_path(&path, OpenMode::Plain).unwrap();
+        let mut reader = day.into_reader();
+        let read_len = io::copy(&mut reader, &mut io::sink()).unwrap();
+        assert_eq!(read_len, expected_len);
     }
 }

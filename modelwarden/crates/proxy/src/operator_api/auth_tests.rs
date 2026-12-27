@@ -117,7 +117,7 @@ async fn assert_expired(response: Response) {
 }
 
 #[tokio::test]
-async fn protected_login_json_and_form_keep_cookie_and_legacy_logout() {
+async fn protected_login_json_and_form_keep_cookie_and_post_logout_revokes_session() {
     let directory = private_test_tempdir().unwrap();
     let state = protected_fixture(directory.path());
     let auth = state.authentication.clone();
@@ -145,6 +145,9 @@ async fn protected_login_json_and_form_keep_cookie_and_legacy_logout() {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert!(response.headers()[header::SET_COOKIE].is_sensitive());
+        let csrf = response.headers()[CSRF_HEADER].to_str().unwrap().to_owned();
+        assert!(!csrf.is_empty());
+        assert!(response.headers()[CSRF_HEADER].is_sensitive());
         let cookie = session_cookie(&response);
         assert!(cookie.starts_with("mw_session=v2."));
         assert!(cookie.contains("; HttpOnly"));
@@ -159,19 +162,45 @@ async fn protected_login_json_and_form_keep_cookie_and_legacy_logout() {
                 .status(),
             StatusCode::OK
         );
+        // GET /admin/logout is rejected (H228-03: logout CSRF eliminated).
+        assert_eq!(
+            call(&app, Method::GET, LOGOUT, &signed_in, Body::empty())
+                .await
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        // POST /admin/logout without X-MW-CSRF is rejected.
+        assert_eq!(
+            call(&app, Method::POST, LOGOUT, &signed_in, Body::empty())
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
         let generation = auth.generation();
-        let logout = call(&app, Method::GET, LOGOUT, &signed_in, Body::empty()).await;
+        let logout = call(
+            &app,
+            Method::POST,
+            LOGOUT,
+            &[
+                ("cookie", cookie_pair(&cookie)),
+                (CSRF_HEADER, csrf.as_str()),
+            ],
+            Body::empty(),
+        )
+        .await;
         assert_eq!(logout.status(), StatusCode::OK);
         assert_eq!(logout.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(
             session_cookie(&logout),
-            "mw_session=; Max-Age=0; Path=/admin"
+            "mw_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/admin"
         );
         assert_eq!(json_body(logout).await, json!({"ok": true}));
         assert_eq!(auth.generation(), generation);
+        // H228-03: reusing the revoked cookie immediately fails server-side!
+        assert_expired(call(&app, Method::GET, AUDIT, &signed_in, Body::empty()).await).await;
         assert_expired(call(&app, Method::GET, AUDIT, &[], Body::empty()).await).await;
     }
-    assert_expired(call(&app, Method::GET, LOGOUT, &[], Body::empty()).await).await;
+    assert_expired(call(&app, Method::POST, LOGOUT, &[], Body::empty()).await).await;
     assert_eq!(
         call(&app, Method::GET, LOGIN, &[], Body::empty())
             .await
@@ -189,7 +218,7 @@ async fn protected_login_json_and_form_keep_cookie_and_legacy_logout() {
         )
         .await
         .status(),
-        StatusCode::METHOD_NOT_ALLOWED
+        StatusCode::FORBIDDEN
     );
 }
 
@@ -244,7 +273,7 @@ async fn protected_operator_bearer_and_cookie_modes_share_admission_without_clie
     let state = protected_fixture(directory.path());
     let bearer = format!("Bearer {ADMIN_BEARER}");
     let client = format!("Bearer {CLIENT_KEY}");
-    let cookie = state.authentication.login(PASSWORD.into()).await.unwrap();
+    let (cookie, _csrf) = test_login_session(&state, PASSWORD).await.unwrap();
     let app = operator_router(state.clone());
     assert_eq!(
         call(
@@ -398,7 +427,7 @@ async fn expired_cookie_has_the_stable_json_response_after_restart_and_rotation(
     config.dashboard.password = PASSWORD.into();
     let state = fixture(directory.path(), config.clone());
     let hmac_fresh = fixture(directory.path(), config);
-    let cookie = state.authentication.login(PASSWORD.into()).await.unwrap();
+    let (cookie, _csrf) = test_login_session(&state, PASSWORD).await.unwrap();
     let headers = [("cookie", cookie_pair(&cookie)), ("accept", "text/html")];
     let app = operator_router(state.clone());
     assert_eq!(
@@ -427,40 +456,45 @@ async fn queued_mutations_recheck_original_grant_after_writer_and_a_b_a_rotation
         config.dashboard.password = PASSWORD.into();
         let digest = legacy_password_hash(&config).unwrap();
         let state = fixture(directory.path(), config);
-        let cookie = state.authentication.login(PASSWORD.into()).await.unwrap();
+        let (cookie, csrf) = test_login_session(&state, PASSWORD).await.unwrap();
         let mut headers = HeaderMap::new();
-        if use_cookie {
+        let (method, route_path) = if use_cookie {
             headers.insert(header::COOKIE, cookie_pair(&cookie).parse().unwrap());
+            headers.insert(CSRF_HEADER, csrf.parse().unwrap());
+            (Method::PUT, "/write")
         } else {
             headers.insert(
                 header::AUTHORIZATION,
                 format!("Bearer {digest}").parse().unwrap(),
             );
-        }
+            (Method::DELETE, "/admin/api/v1/learned-transports")
+        };
         let guard = state.config_write_lock.lock_owned().await;
         let entered = Arc::new(Notify::new());
         let signal = entered.clone();
         let mutations = Arc::new(AtomicUsize::new(0));
         let observed = mutations.clone();
-        let app = Router::new()
-            .route(
-                "/write",
-                put(move |State(state): State<AppState>, headers: HeaderMap| {
-                    let signal = signal.clone();
-                    let observed = observed.clone();
-                    async move {
-                        assert!(require_current_authentication(&headers, &state).is_ok());
-                        signal.notify_one();
-                        let _writer = state.config_write_lock.lock_owned().await;
-                        match require_current_authentication(&headers, &state) {
-                            Ok(_) => {
-                                observed.fetch_add(1, Ordering::SeqCst);
-                                StatusCode::NO_CONTENT.into_response()
-                            }
-                            Err(error) => error.into_response(),
-                        }
+        let handler = move |State(state): State<AppState>, headers: HeaderMap| {
+            let signal = signal.clone();
+            let observed = observed.clone();
+            async move {
+                assert!(require_current_authentication(&headers, &state).is_ok());
+                signal.notify_one();
+                let _writer = state.config_write_lock.lock_owned().await;
+                match require_current_authentication(&headers, &state) {
+                    Ok(_) => {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NO_CONTENT.into_response()
                     }
-                }),
+                    Err(error) => error.into_response(),
+                }
+            }
+        };
+        let app = Router::new()
+            .route("/write", put(handler.clone()))
+            .route(
+                "/admin/api/v1/learned-transports",
+                axum::routing::delete(handler),
             )
             .route_layer(middleware::from_fn_with_state(
                 state.clone(),
@@ -468,8 +502,8 @@ async fn queued_mutations_recheck_original_grant_after_writer_and_a_b_a_rotation
             ))
             .with_state(state.clone());
         let mut request = Request::builder()
-            .method(Method::PUT)
-            .uri("/write")
+            .method(method)
+            .uri(route_path)
             .body(Body::empty())
             .unwrap();
         *request.headers_mut() = headers.clone();
@@ -510,12 +544,8 @@ async fn only_the_admitting_state_supplies_session_correlation() {
     config.dashboard.password = PASSWORD.into();
     let state = fixture(directory.path(), config.clone());
     let separate = fixture(directory.path(), config);
-    let cookie = state.authentication.login(PASSWORD.into()).await.unwrap();
-    let separate_cookie = separate
-        .authentication
-        .login(PASSWORD.into())
-        .await
-        .unwrap();
+    let (cookie, _csrf) = test_login_session(&state, PASSWORD).await.unwrap();
+    let (separate_cookie, _separate_csrf) = test_login_session(&separate, PASSWORD).await.unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, cookie_pair(&cookie).parse().unwrap());
     let grant = require_current_authentication(&headers, &state)
@@ -551,44 +581,76 @@ async fn only_the_admitting_state_supplies_session_correlation() {
 }
 
 #[tokio::test]
-async fn session_middleware_rejects_cross_port_forms_before_mutation() {
+async fn session_middleware_rejects_cross_port_forms_and_missing_csrf_before_mutation() {
     let directory = private_test_tempdir().unwrap();
     let mut config = ModelWardenConfig::default_valid();
     config.dashboard.password = PASSWORD.into();
     let state = fixture(directory.path(), config);
-    let signed = state.authentication.login(PASSWORD.into()).await.unwrap();
+    let (signed, csrf) = test_login_session(&state, PASSWORD).await.unwrap();
     let cookie = cookie_pair(&signed);
     let mutations = Arc::new(AtomicUsize::new(0));
     let observed = mutations.clone();
     let app = Router::new()
         .route(
             "/protected",
-            get(|| async { StatusCode::OK }).post(
-                move |Form(form): Form<std::collections::HashMap<String, String>>| {
-                    let observed = observed.clone();
-                    async move {
-                        assert_eq!(form.get("value").map(String::as_str), Some("enabled"));
-                        observed.fetch_add(1, Ordering::SeqCst);
-                        StatusCode::NO_CONTENT
-                    }
-                },
-            ),
+            get(|| async { StatusCode::OK }).post(move |Json(value): Json<Value>| {
+                let observed = observed.clone();
+                async move {
+                    assert_eq!(value["value"], "enabled");
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_session,
         ));
-    for (origin, fetch_site, expected, count) in [
+    // Form-encoded body is refused 415 on headless JSON operator API.
+    let form_resp = call(
+        &app,
+        Method::POST,
+        "/protected",
+        &[
+            ("host", "localhost:3758"),
+            ("origin", "http://localhost:3758"),
+            ("sec-fetch-site", "same-origin"),
+            ("cookie", cookie),
+            (CSRF_HEADER, csrf.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        "value=enabled",
+    )
+    .await;
+    assert_eq!(form_resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(mutations.load(Ordering::SeqCst), 0);
+
+    for (origin, fetch_site, send_csrf, expected, count) in [
         (
             "http://localhost:9999",
             Some("same-site"),
+            true,
             StatusCode::FORBIDDEN,
             0,
         ),
-        ("http://localhost:9999", None, StatusCode::FORBIDDEN, 0),
+        (
+            "http://localhost:9999",
+            None,
+            true,
+            StatusCode::FORBIDDEN,
+            0,
+        ),
         (
             "http://localhost:3758",
             Some("same-origin"),
+            false,
+            StatusCode::FORBIDDEN,
+            0,
+        ),
+        (
+            "http://localhost:3758",
+            Some("same-origin"),
+            true,
             StatusCode::NO_CONTENT,
             1,
         ),
@@ -597,13 +659,26 @@ async fn session_middleware_rejects_cross_port_forms_before_mutation() {
             ("host", "localhost:3758"),
             ("origin", origin),
             ("cookie", cookie),
-            ("content-type", "application/x-www-form-urlencoded"),
+            ("content-type", "application/json"),
         ];
+        if send_csrf {
+            headers.push((CSRF_HEADER, csrf.as_str()));
+        }
         if let Some(fetch_site) = fetch_site {
             headers.push(("sec-fetch-site", fetch_site));
         }
-        let response = call(&app, Method::POST, "/protected", &headers, "value=enabled").await;
+        let response = call(
+            &app,
+            Method::POST,
+            "/protected",
+            &headers,
+            r#"{"value":"enabled"}"#,
+        )
+        .await;
         assert_eq!(response.status(), expected);
+        if expected == StatusCode::FORBIDDEN {
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
         assert_eq!(mutations.load(Ordering::SeqCst), count);
     }
     assert_eq!(
@@ -625,6 +700,7 @@ async fn session_middleware_rejects_cross_port_forms_before_mutation() {
         ("origin", "http://localhost:9999"),
         ("sec-fetch-site", "same-site"),
         ("cookie", cookie),
+        (CSRF_HEADER, csrf.as_str()),
         ("content-type", "application/json"),
     ];
     for (method, path, body) in [
@@ -637,6 +713,7 @@ async fn session_middleware_rejects_cross_port_forms_before_mutation() {
     ] {
         let response = call(&app, method, path, &headers, body).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert!(response.headers().get(header::SET_COOKIE).is_none());
         assert_eq!(json_body(response).await["error"], "csrf_rejected");
     }
@@ -760,26 +837,30 @@ async fn only_listener_tls_adds_secure_to_login_and_logout() {
         assert_eq!(response.status(), StatusCode::OK);
 
         let set_cookie = session_cookie(&response);
+        let csrf = response.headers()[CSRF_HEADER].to_str().unwrap().to_owned();
         let expected_secure_attributes = if use_secure { 1 } else { 0 };
         assert_eq!(secure_count(&set_cookie), expected_secure_attributes);
         assert!(set_cookie.contains("; HttpOnly; SameSite=Strict; Path=/admin"));
         assert!(response.headers()[header::SET_COOKIE].is_sensitive());
         let response = call(
             app,
-            Method::GET,
+            Method::POST,
             LOGOUT,
             &[
                 ("host", host),
                 ("x-forwarded-proto", proto),
                 ("forwarded", forwarded.as_str()),
                 ("cookie", cookie_pair(&set_cookie)),
+                (CSRF_HEADER, csrf.as_str()),
             ],
             Body::empty(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         let expiry = session_cookie(&response);
-        assert!(expiry.starts_with("mw_session=; Max-Age=0; Path=/admin"));
+        assert!(
+            expiry.starts_with("mw_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/admin")
+        );
         assert_eq!(secure_count(&expiry), expected_secure_attributes);
     }
 }
@@ -975,8 +1056,8 @@ fn mounted_routes() -> impl Iterator<Item = RouteCase> {
             StatusCode::OK,
             JSON,
         ),
-        (Method::GET, LOGOUT, "", StatusCode::OK, JSON),
         (Method::POST, LOGIN, "", StatusCode::OK, JSON),
+        (Method::POST, LOGOUT, "", StatusCode::OK, JSON),
     ]
     .into_iter()
     .map(|(method, path, body, status, content_type)| RouteCase {
@@ -1001,7 +1082,7 @@ fn assert_no_cors(response: &Response) {
 async fn mounted_operator_routes_use_json_or_json_sse_and_deny_the_client_key() {
     let directory = private_test_tempdir().unwrap();
     let state = protected_fixture(directory.path());
-    let cookie = state.authentication.login(PASSWORD.into()).await.unwrap();
+    let (cookie, csrf) = test_login_session(&state, PASSWORD).await.unwrap();
     let client_bearer = format!("Bearer {CLIENT_KEY}");
     let app = operator_router(state);
     let valid_login = json!({"password": PASSWORD}).to_string();
@@ -1015,7 +1096,11 @@ async fn mounted_operator_routes_use_json_or_json_sse_and_deny_the_client_key() 
         content_type,
     } in mounted_routes()
     {
-        let credentials = [("cookie", cookie_pair(&cookie)), ("content-type", JSON)];
+        let credentials = [
+            ("cookie", cookie_pair(&cookie)),
+            (CSRF_HEADER, csrf.as_str()),
+            ("content-type", JSON),
+        ];
         let good = call(
             &app,
             method.clone(),
@@ -1068,6 +1153,7 @@ async fn mounted_operator_routes_use_json_or_json_sse_and_deny_the_client_key() 
             path,
             &[
                 ("cookie", cookie_pair(&cookie)),
+                (CSRF_HEADER, csrf.as_str()),
                 ("content-type", JSON),
                 ("origin", "https://other.example.test"),
             ],
@@ -1117,7 +1203,7 @@ async fn fallback_reads_keep_cookie_and_digest_but_all_current_operator_writes_a
     config.api_key = CLIENT_KEY.into();
     let authorization = format!("Bearer {}", legacy_password_hash(&config).unwrap());
     let state = fixture(directory.path(), config.clone());
-    let cookie = state.authentication.login(CLIENT_KEY.into()).await.unwrap();
+    let (cookie, _csrf) = test_login_session(&state, CLIENT_KEY).await.unwrap();
     let app = operator_router(state.clone());
 
     for credentials in [
@@ -1270,6 +1356,7 @@ async fn real_provider_refresh_uses_the_fallback_and_protected_admission_layers(
     let protected_dir = private_test_tempdir().unwrap();
     let protected = protected_fixture(protected_dir.path());
     install_dormant_provider_monitor(&protected);
+    let (cookie, csrf) = test_login_session(&protected, PASSWORD).await.unwrap();
     let app = operator_router(protected);
     let bad = format!("Bearer {CLIENT_KEY}");
     assert_expired(
@@ -1284,11 +1371,27 @@ async fn real_provider_refresh_uses_the_fallback_and_protected_admission_layers(
     )
     .await;
     let admin = format!("Bearer {ADMIN_BEARER}");
-    let accepted = call(
+    let bearer_refused = call(
         &app,
         Method::POST,
         REFRESH,
         &[("authorization", &admin)],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(bearer_refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(bearer_refused).await["error"],
+        OPERATOR_SESSION_REQUIRED_CODE
+    );
+    let accepted = call(
+        &app,
+        Method::POST,
+        REFRESH,
+        &[
+            ("cookie", cookie_pair(&cookie)),
+            (CSRF_HEADER, csrf.as_str()),
+        ],
         Body::empty(),
     )
     .await;
@@ -1393,4 +1496,278 @@ async fn direct_host_policy_covers_all_methods_and_auth_modes() {
             "operator_host_rejected"
         );
     }
+}
+
+#[tokio::test]
+async fn c685_01_operator_host_policy_enforces_peer_loopback_unspecified_uri_authority_and_live_hosts()
+ {
+    // Unspecified bind addresses never join the allowlist (DE711-03).
+    for bind in ["0.0.0.0", "::", "[::]"] {
+        let policy = OperatorHostPolicy::new(bind);
+        let uri: Uri = AUDIT.parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "0.0.0.0:3758".parse().unwrap());
+        assert!(!policy.allows(Version::HTTP_11, &uri, &h));
+        h.insert(header::HOST, "[::]:3758".parse().unwrap());
+        assert!(!policy.allows(Version::HTTP_11, &uri, &h));
+        h.insert(header::HOST, "localhost:3758".parse().unwrap());
+        assert!(policy.allows(Version::HTTP_11, &uri, &h));
+    }
+
+    // URI authority must agree with Host; HTTP/2 :authority stands alone only on HTTP/2+.
+    let policy = OperatorHostPolicy::new("127.0.0.1");
+    let bad_uri: Uri = "http://attacker.example.test/admin/api/v1/audit"
+        .parse()
+        .unwrap();
+    let ok_uri: Uri = "http://localhost:3758/admin/api/v1/audit".parse().unwrap();
+    let mut loopback_host = HeaderMap::new();
+    loopback_host.insert(header::HOST, "localhost:3758".parse().unwrap());
+    assert!(!policy.allows(Version::HTTP_11, &bad_uri, &loopback_host));
+    assert!(policy.allows(Version::HTTP_11, &ok_uri, &loopback_host));
+    assert!(!policy.allows(Version::HTTP_11, &ok_uri, &HeaderMap::new()));
+    assert!(policy.allows(Version::HTTP_2, &ok_uri, &HeaderMap::new()));
+    assert!(!policy.allows(Version::HTTP_2, &bad_uri, &HeaderMap::new()));
+
+    // Non-loopback TCP peer cannot spoof Host: 127.0.0.1/localhost/[::1] (C685-01 / H685-01).
+    let directory = private_test_tempdir().unwrap();
+    let state = protected_fixture(directory.path());
+    state.config.write().await.dashboard.allowed_hosts = vec!["nas.example.test".into()];
+    let app = crate::operator_api::router(state, "0.0.0.0");
+    let bearer = format!("Bearer {ADMIN_BEARER}");
+    for spoofed in ["127.0.0.1:3758", "localhost:3758", "[::1]:3758"] {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(AUDIT)
+            .header(header::HOST, spoofed)
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(PeerConnectAddr(
+            "192.0.2.42:54321".parse().unwrap(),
+        )));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{spoofed}");
+        assert_eq!(json_body(resp).await["error"], "operator_host_rejected");
+    }
+
+    // Live dashboard.allowed_hosts permits explicit non-loopback hostname for non-loopback peer.
+    let mut allowed_req = Request::builder()
+        .method(Method::GET)
+        .uri(AUDIT)
+        .header(header::HOST, "nas.example.test:3758")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())
+        .unwrap();
+    allowed_req
+        .extensions_mut()
+        .insert(ConnectInfo(PeerConnectAddr(
+            "192.0.2.42:54321".parse().unwrap(),
+        )));
+    assert_eq!(
+        app.clone().oneshot(allowed_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // True loopback peer still reaches localhost.
+    let mut loopback_req = Request::builder()
+        .method(Method::GET)
+        .uri(AUDIT)
+        .header(header::HOST, "127.0.0.1:3758")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())
+        .unwrap();
+    loopback_req
+        .extensions_mut()
+        .insert(ConnectInfo(PeerConnectAddr(
+            "127.0.0.1:54321".parse().unwrap(),
+        )));
+    assert_eq!(
+        app.oneshot(loopback_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn h165_01_login_rate_limiting_per_ip_and_global_with_retry_after() {
+    let directory = private_test_tempdir().unwrap();
+    let state = protected_fixture(directory.path());
+    state.config.write().await.dashboard.allowed_hosts = vec!["operator.example.test".into()];
+    let app = operator_router(state);
+    let peer_a: SocketAddr = "198.51.100.10:40001".parse().unwrap();
+    let peer_b: SocketAddr = "198.51.100.20:40002".parse().unwrap();
+
+    for _ in 0..crate::operator_api::sessions::LOGIN_BACKOFF_THRESHOLD {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(LOGIN)
+            .header(header::HOST, "operator.example.test:3758")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"password":"wrong"}"#))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(PeerConnectAddr(peer_a)));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // Next attempt from peer A is rate-limited with 429 + Retry-After + no-store.
+    let mut limited_req = Request::builder()
+        .method(Method::POST)
+        .uri(LOGIN)
+        .header(header::HOST, "operator.example.test:3758")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"password": PASSWORD}).to_string()))
+        .unwrap();
+    limited_req
+        .extensions_mut()
+        .insert(ConnectInfo(PeerConnectAddr(peer_a)));
+    let limited = app.clone().oneshot(limited_req).await.unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(
+        limited.headers()[header::RETRY_AFTER]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            >= 1
+    );
+    assert_eq!(json_body(limited).await["error"], "rate_limited");
+
+    // Independent peer B is not blocked by peer A's bucket.
+    let mut peer_b_req = Request::builder()
+        .method(Method::POST)
+        .uri(LOGIN)
+        .header(header::HOST, "operator.example.test:3758")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"password": PASSWORD}).to_string()))
+        .unwrap();
+    peer_b_req
+        .extensions_mut()
+        .insert(ConnectInfo(PeerConnectAddr(peer_b)));
+    let ok = app.oneshot(peer_b_req).await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn h228_03_session_ttl_future_skew_and_max_sessions_eviction_fail_closed() {
+    let directory = private_test_tempdir().unwrap();
+    let state = protected_fixture(directory.path());
+    let app = operator_router(state.clone());
+
+    // Expired session cookie (> 30d) is rejected immediately.
+    let expired_cookie = state.authentication.login(PASSWORD.into()).await.unwrap();
+    let past = SystemTime::now() - Duration::from_secs(60);
+    state
+        .operator_sessions
+        .register_with_timestamps_for_tests(
+            &expired_cookie,
+            state.authentication.generation(),
+            past - Duration::from_secs(120),
+            past,
+        )
+        .unwrap();
+    assert_expired(
+        call(
+            &app,
+            Method::GET,
+            AUDIT,
+            &[("cookie", cookie_pair(&expired_cookie))],
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+
+    // Future-skewed issued_at (> +60s) is rejected immediately.
+    let future_cookie = state.authentication.login(PASSWORD.into()).await.unwrap();
+    let future = SystemTime::now() + Duration::from_secs(3600);
+    state
+        .operator_sessions
+        .register_with_timestamps_for_tests(
+            &future_cookie,
+            state.authentication.generation(),
+            future,
+            future + crate::operator_api::sessions::SESSION_TTL,
+        )
+        .unwrap();
+    assert_expired(
+        call(
+            &app,
+            Method::GET,
+            AUDIT,
+            &[("cookie", cookie_pair(&future_cookie))],
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+
+    // Filling MAX_SESSIONS + 1 evicts and revokes the oldest session.
+    let (oldest_cookie, _) = test_login_session(&state, PASSWORD).await.unwrap();
+    for _ in 0..crate::operator_api::sessions::MAX_SESSIONS {
+        let _ = test_login_session(&state, PASSWORD).await.unwrap();
+    }
+    assert_eq!(
+        state.operator_sessions.active_len(),
+        crate::operator_api::sessions::MAX_SESSIONS
+    );
+    assert_expired(
+        call(
+            &app,
+            Method::GET,
+            AUDIT,
+            &[("cookie", cookie_pair(&oldest_cookie))],
+            Body::empty(),
+        )
+        .await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn h256_05_and_de711_03_security_headers_https_origin_and_duplicate_headers() {
+    let directory = private_test_tempdir().unwrap();
+    let state = protected_fixture(directory.path());
+    let app = operator_router(state.clone());
+
+    let response = call(&app, Method::GET, "/admin/nonexistent", &[], Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.headers()["content-security-policy"],
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    );
+
+    // Duplicate Origin, Sec-Fetch-Site, Host, and @ in Host are rejected.
+    let mut dup_origin = HeaderMap::new();
+    dup_origin.insert(header::HOST, "localhost:3758".parse().unwrap());
+    dup_origin.append(header::ORIGIN, "http://localhost:3758".parse().unwrap());
+    dup_origin.append(header::ORIGIN, "http://localhost:3758".parse().unwrap());
+    assert!(verify_loopback_origin(&dup_origin).is_err());
+
+    let mut dup_fetch = HeaderMap::new();
+    dup_fetch.append("sec-fetch-site", "same-origin".parse().unwrap());
+    dup_fetch.append("sec-fetch-site", "same-origin".parse().unwrap());
+    assert!(verify_loopback_origin(&dup_fetch).is_err());
+
+    let mut at_host = HeaderMap::new();
+    at_host.insert(header::HOST, "user@localhost:3758".parse().unwrap());
+    at_host.insert(header::ORIGIN, "http://localhost:3758".parse().unwrap());
+    assert!(verify_loopback_origin(&at_host).is_err());
+
+    // HTTPS Origin enforcement when InboundTlsTransport(true) or secure_cookies is active.
+    let mut http_origin = HeaderMap::new();
+    http_origin.insert(header::HOST, "localhost:3758".parse().unwrap());
+    http_origin.insert(header::ORIGIN, "http://localhost:3758".parse().unwrap());
+    assert!(verify_loopback_origin_with_https(&http_origin, false).is_ok());
+    assert!(verify_loopback_origin_with_https(&http_origin, true).is_err());
+    http_origin.insert(header::ORIGIN, "https://localhost:3758".parse().unwrap());
+    assert!(verify_loopback_origin_with_https(&http_origin, true).is_ok());
 }

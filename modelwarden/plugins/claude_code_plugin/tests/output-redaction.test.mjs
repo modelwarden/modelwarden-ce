@@ -299,4 +299,38 @@ describe("claude-code PostToolUse output redaction", () => {
       await srv.close();
     }
   });
+
+  test("H312-02: fail_closed output redaction blocks on malformed JSON or oversize stdin", async () => {
+    const dataDir = mkdtempSync(path.join(TMP, "h312-02-"));
+    const env = baseEnv("http://127.0.0.1:1", dataDir);
+    assert.equal(common.writeOutputRedaction("ses-h312", {
+      mode: "redact",
+      fail_policy: "fail_closed",
+      codex_block_on_secret_leak: true,
+    }, env), true);
+
+    const runRaw = (rawStdin) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [OUTCOME_SCRIPT], {
+        env: { ...process.env, ...env },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("timed out")); }, 8000);
+      child.stdout.on("data", (c) => { stdout += c; });
+      child.stderr.on("data", (c) => { stderr += c; });
+      child.on("error", (err) => { clearTimeout(timer); reject(err); });
+      child.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+      child.stdin.on("error", () => {});
+      child.stdin.end(rawStdin);
+    });
+
+    const badJson = await runRaw("{not-valid-json");
+    assert.equal(badJson.status, 0);
+    assert.equal(JSON.parse(badJson.stdout).decision, "block");
+
+    const oversize = await runRaw(Buffer.alloc(common.MAX_STDIN_BYTES + 128, 0x61));
+    assert.equal(oversize.status, 0);
+    assert.equal(JSON.parse(oversize.stdout).decision, "block");
+  });
 });

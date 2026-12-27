@@ -69,9 +69,9 @@ fn protected_fixture(directory: &Path) -> AppState {
     state
 }
 
-async fn session_cookie(state: &AppState) -> String {
-    let cookie = state.authentication.login(PASSWORD.into()).await.unwrap();
-    cookie.split(';').next().unwrap().to_owned()
+async fn session_creds(state: &AppState) -> (String, String) {
+    let (cookie, csrf) = auth::test_login_session(state, PASSWORD).await.unwrap();
+    (cookie.split(';').next().unwrap().to_owned(), csrf)
 }
 
 fn now_unix() -> u64 {
@@ -166,8 +166,11 @@ async fn modes_feed_end_and_repeated_end_use_the_shared_ledger() {
         )
         .unwrap();
     let files = ProxySessionModes::new(state.clone()).protected_files();
-    let cookie = session_cookie(&state).await;
-    let owner = [("cookie", cookie.as_str())];
+    let (cookie, csrf) = session_creds(&state).await;
+    let owner = [
+        ("cookie", cookie.as_str()),
+        (auth::CSRF_HEADER, csrf.as_str()),
+    ];
     let bearer = format!("Bearer {ADMIN_BEARER}");
     let app = router(state.clone(), "127.0.0.1");
 
@@ -192,20 +195,34 @@ async fn modes_feed_end_and_repeated_end_use_the_shared_ledger() {
     }
 
     let body = end_body();
-    for headers in [
-        vec![("authorization", bearer.as_str())],
-        vec![
-            ("authorization", bearer.as_str()),
-            ("cookie", cookie.as_str()),
-        ],
-        vec![
-            ("authorization", "Bearer fixture-unrecognized"),
-            ("cookie", cookie.as_str()),
-        ],
+    for (headers, expected_status, expected_code) in [
+        (
+            vec![("authorization", bearer.as_str())],
+            StatusCode::FORBIDDEN,
+            auth::OPERATOR_SESSION_REQUIRED_CODE,
+        ),
+        (
+            vec![
+                ("authorization", bearer.as_str()),
+                ("cookie", cookie.as_str()),
+                (auth::CSRF_HEADER, csrf.as_str()),
+            ],
+            StatusCode::FORBIDDEN,
+            auth::OPERATOR_SESSION_REQUIRED_CODE,
+        ),
+        (
+            vec![
+                ("authorization", "Bearer fixture-unrecognized"),
+                ("cookie", cookie.as_str()),
+                (auth::CSRF_HEADER, csrf.as_str()),
+            ],
+            StatusCode::UNAUTHORIZED,
+            "bearer_refused",
+        ),
     ] {
         let (status, response) = send(&app, Method::POST, END, &headers, &body).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(response["status"], "bearer_refused");
+        assert_eq!(status, expected_status);
+        assert_eq!(response["status"], expected_code);
         assert_eq!(
             state.session_modes.active("claude-code", SESSION, now),
             Some(Mode::Audit)
@@ -216,6 +233,7 @@ async fn modes_feed_end_and_repeated_end_use_the_shared_ledger() {
     assert_eq!(response["error"], auth::SESSION_EXPIRED_CODE);
     let cross_port = [
         owner[0],
+        owner[1],
         ("host", "localhost:3758"),
         ("origin", "http://localhost:9999"),
     ];
@@ -267,22 +285,34 @@ async fn end_all_keeps_the_authorization_header_refusal_and_audits_each_ended_mo
             .set(harness, session, mode, 7200, "fixture", now)
             .unwrap();
     }
-    let cookie = session_cookie(&state).await;
+    let (cookie, csrf) = session_creds(&state).await;
     let bearer = format!("Bearer {ADMIN_BEARER}");
     let app = router(state.clone(), "127.0.0.1");
-    for headers in [
-        vec![("authorization", bearer.as_str())],
-        vec![
-            ("authorization", "Bearer fixture-unrecognized"),
-            ("cookie", cookie.as_str()),
-        ],
+    for (headers, expected_status, expected_code) in [
+        (
+            vec![("authorization", bearer.as_str())],
+            StatusCode::FORBIDDEN,
+            auth::OPERATOR_SESSION_REQUIRED_CODE,
+        ),
+        (
+            vec![
+                ("authorization", "Bearer fixture-unrecognized"),
+                ("cookie", cookie.as_str()),
+                (auth::CSRF_HEADER, csrf.as_str()),
+            ],
+            StatusCode::UNAUTHORIZED,
+            "bearer_refused",
+        ),
     ] {
         let (status, body) = send(&app, Method::POST, END_ALL, &headers, "").await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body["status"], "bearer_refused");
+        assert_eq!(status, expected_status);
+        assert_eq!(body["status"], expected_code);
         assert_eq!(state.session_modes.list(now).len(), entries.len());
     }
-    let owner = [("cookie", cookie.as_str())];
+    let owner = [
+        ("cookie", cookie.as_str()),
+        (auth::CSRF_HEADER, csrf.as_str()),
+    ];
     assert_eq!(
         send(&app, Method::POST, END_ALL, &owner, "").await,
         (StatusCode::OK, json!({"ended": 3}))
@@ -322,11 +352,14 @@ async fn stopped_feed_redacts_identity_and_reasons_and_lift_keeps_the_mixed_sess
         ..Default::default()
     });
 
-    let cookie = session_cookie(&state).await;
+    let (cookie, csrf) = session_creds(&state).await;
     let authorization = format!("Bearer {ADMIN_BEARER}");
-    let owner = [("cookie", cookie.as_str())];
+    let owner = [
+        ("cookie", cookie.as_str()),
+        (auth::CSRF_HEADER, csrf.as_str()),
+    ];
     let bearer = [("authorization", authorization.as_str())];
-    let mixed = [owner[0], bearer[0]];
+    let mixed = [owner[0], owner[1], bearer[0]];
     let app = router(state.clone(), "127.0.0.1");
     let (status, listed) = send(&app, Method::GET, STOPPED, &bearer, "").await;
     assert_eq!(status, StatusCode::OK);
@@ -354,8 +387,24 @@ async fn stopped_feed_redacts_identity_and_reasons_and_lift_keeps_the_mixed_sess
     let (status, body) = send(&app, Method::POST, LIFT, &bearer, "").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["status"], "operator_session_required");
+    // Unrecognized Authorization header beside session cookie is refused by post_lift (DE688-05).
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        LIFT,
+        &[
+            owner[0],
+            owner[1],
+            ("authorization", "Bearer fixture-unrecognized"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["status"], "bearer_refused");
     let cross_port = [
         owner[0],
+        owner[1],
         ("host", "localhost:3758"),
         ("origin", "http://localhost:9999"),
     ];
@@ -408,12 +457,17 @@ async fn disabled_auth_and_legacy_cookies_do_not_authorize_end_or_lift() {
             .set("claude-code", SESSION, Mode::Audit, 7200, "fixture", now)
             .unwrap();
         seed_stop(&state);
-        let cookie = if legacy {
-            Some(session_cookie(&state).await)
+        let creds = if legacy {
+            Some(session_creds(&state).await)
         } else {
             None
         };
-        let headers = cookie.as_deref().map(|value| [("cookie", value)]);
+        let headers = creds.as_ref().map(|(cookie, csrf)| {
+            [
+                ("cookie", cookie.as_str()),
+                (auth::CSRF_HEADER, csrf.as_str()),
+            ]
+        });
         let headers = headers
             .as_ref()
             .map_or(&[][..], |headers| headers.as_slice());
@@ -446,11 +500,15 @@ async fn queued_lift_rejects_the_original_grant_after_rotation_away_and_back() {
     let directory = private_test_tempdir().unwrap();
     let state = protected_fixture(directory.path());
     seed_stop(&state);
-    let cookie = session_cookie(&state).await;
+    let (cookie, csrf) = session_creds(&state).await;
     let authorization = format!("Bearer {ADMIN_BEARER}");
-    let owner_headers = [("cookie", cookie.as_str())];
+    let owner_headers = [
+        ("cookie", cookie.as_str()),
+        (auth::CSRF_HEADER, csrf.as_str()),
+    ];
     let mixed_headers = [
         ("cookie", cookie.as_str()),
+        (auth::CSRF_HEADER, csrf.as_str()),
         ("authorization", authorization.as_str()),
     ];
     let mixed_req = request(Method::POST, LIFT, &mixed_headers, "");
@@ -504,10 +562,64 @@ async fn queued_lift_rejects_the_original_grant_after_rotation_away_and_back() {
     assert_eq!(body, json!({"error": "session required"}));
     assert!(state.session_denial_tracker.is_dropped(SESSION, true));
     assert_eq!(audit_count(&state, SESSION, "session_stop_lifted"), 0);
-    let fresh = session_cookie(&state).await;
+    let (fresh, fresh_csrf) = session_creds(&state).await;
     assert_eq!(
-        send(&app, Method::POST, LIFT, &[("cookie", &fresh)], "").await,
+        send(
+            &app,
+            Method::POST,
+            LIFT,
+            &[("cookie", &fresh), (auth::CSRF_HEADER, &fresh_csrf)],
+            ""
+        )
+        .await,
         (StatusCode::OK, json!({"lifted": true})),
+    );
+}
+
+#[tokio::test]
+async fn session_modes_end_waits_for_config_write_lock_and_rechecks_grant() {
+    let directory = private_test_tempdir().unwrap();
+    let mut state = protected_fixture(directory.path());
+    let now = now_unix();
+    state.session_modes = Arc::new(SessionModes::open(directory.path(), true, now));
+    state
+        .session_modes
+        .set("claude-code", SESSION, Mode::Audit, 7200, "fixture", now)
+        .unwrap();
+    let (cookie, csrf) = session_creds(&state).await;
+    let headers = [
+        ("cookie", cookie.as_str()),
+        (auth::CSRF_HEADER, csrf.as_str()),
+    ];
+    let config = state.config.read().await.clone();
+    let restored = state.authentication.prepare_config(&config).await.unwrap();
+    let app = router(state.clone(), "127.0.0.1");
+    let writer = state.config_write_lock.lock_owned().await;
+    let mut pending =
+        std::pin::pin!(
+            app.clone()
+                .oneshot(request(Method::POST, END, &headers, &end_body()))
+        );
+    poll_fn(|cx| {
+        assert!(
+            Future::poll(pending.as_mut(), cx).is_pending(),
+            "session-modes/end must wait for config_write_lock"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    state
+        .authentication
+        .apply(OperatorAuthState::prepare_legacy(None));
+    state.authentication.apply(restored);
+    drop(writer);
+    let (status, body) =
+        json_response(tokio::time::timeout(WAIT, pending).await.unwrap().unwrap()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["status"], "session_required");
+    assert_eq!(
+        state.session_modes.active("claude-code", SESSION, now),
+        Some(Mode::Audit)
     );
 }
 
@@ -515,8 +627,11 @@ async fn queued_lift_rejects_the_original_grant_after_rotation_away_and_back() {
 async fn absent_session_callbacks_keep_the_dormant_route_responses() {
     let directory = private_test_tempdir().unwrap();
     let state = protected_fixture(directory.path());
-    let cookie = session_cookie(&state).await;
-    let headers = [("cookie", cookie.as_str())];
+    let (cookie, csrf) = session_creds(&state).await;
+    let headers = [
+        ("cookie", cookie.as_str()),
+        (auth::CSRF_HEADER, csrf.as_str()),
+    ];
     let app = Router::new()
         .route(MODES, get(super::get_modes_json))
         .route(END, post(super::post_end))

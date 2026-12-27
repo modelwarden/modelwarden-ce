@@ -82,6 +82,14 @@ impl Fixture {
         fixture
     }
 
+    async fn session_creds(&self) -> [(String, String); 2] {
+        let (cookie, csrf) = auth::test_login_session(&self.state, PASSWORD)
+            .await
+            .expect("fixture session login");
+        let pair = cookie.split(';').next().unwrap().to_owned();
+        [("cookie".into(), pair), (auth::CSRF_HEADER.into(), csrf)]
+    }
+
     async fn call(
         &self,
         method: Method,
@@ -153,12 +161,24 @@ async fn list(fixture: &Fixture, credentials: &[(&str, &str)]) -> (String, Value
     (rev, body)
 }
 
-async fn add(fixture: &Fixture, rev: &str, draft: &AllocationDraft) -> Response {
+fn as_header_refs(owned: &[(String, String)]) -> Vec<(&str, &str)> {
+    owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
+}
+
+async fn add(
+    fixture: &Fixture,
+    credentials: &[(&str, &str)],
+    rev: &str,
+    draft: &AllocationDraft,
+) -> Response {
     fixture
         .call(
             Method::POST,
             "",
-            &ADMIN,
+            credentials,
             Some(rev),
             serde_json::to_string(draft).unwrap(),
         )
@@ -179,6 +199,8 @@ fn mutation_routes() -> [(Method, &'static str); 6] {
 #[tokio::test]
 async fn protected_routes_keep_auth_revision_csrf_and_body_limit_ordering() {
     let fixture = Fixture::protected(true).await;
+    let session_owned = fixture.session_creds().await;
+    let session = as_header_refs(&session_owned);
     for (method, path) in mutation_routes().into_iter().chain(
         ["", "/export", "/stats"]
             .into_iter()
@@ -188,30 +210,53 @@ async fn protected_routes_keep_auth_revision_csrf_and_body_limit_ordering() {
         let body = json_response(response, StatusCode::UNAUTHORIZED).await;
         assert_eq!(body["error"], "session_expired");
     }
+    // H165-02: agent-readable Bearer can read GETs but is refused 403 on every allocation mutation.
     let (rev, before) = list(&fixture, &ADMIN).await;
     let data =
         serde_json::to_string(&draft("echo allocation-fixture", AllocationVerdict::Ask)).unwrap();
+    for (method, path) in mutation_routes() {
+        let response = fixture
+            .call(method.clone(), path, &ADMIN, Some(&rev), data.clone())
+            .await;
+        let body = json_response(response, StatusCode::FORBIDDEN).await;
+        assert_eq!(
+            body["error"],
+            auth::OPERATOR_SESSION_REQUIRED_CODE,
+            "{method} {path}"
+        );
+    }
 
-    let cross_origin = [ADMIN[0], ("origin", "http://untrusted.example.test:3758")];
+    let cross_origin = [
+        session[0],
+        session[1],
+        ("origin", "http://untrusted.example.test:3758"),
+    ];
     let response = fixture
         .call(Method::POST, "", &cross_origin, None, "not JSON")
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(read_json(response).await["error"], "csrf_rejected");
 
+    let missing_csrf = [session[0]];
     let response = fixture
-        .call(Method::POST, "", &ADMIN, None, "not JSON")
+        .call(Method::POST, "", &missing_csrf, Some(&rev), data.clone())
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(read_json(response).await["error"], "csrf_rejected");
+
+    let response = fixture
+        .call(Method::POST, "", &session, None, "not JSON")
         .await;
     let body = json_response(response, StatusCode::BAD_REQUEST).await;
     assert_eq!(body["error"]["error"]["code"], "invalid_document");
     let response = fixture
-        .call(Method::POST, "", &ADMIN, None, data.clone())
+        .call(Method::POST, "", &session, None, data.clone())
         .await;
     let body = json_response(response, StatusCode::PRECONDITION_REQUIRED).await;
     assert_eq!(body["code"], "allocation_revision_required");
     for invalid in ["1", "*", "W/\"1\"", "\"1\", \"2\"", "\"\""] {
         let response = fixture
-            .call(Method::POST, "", &ADMIN, Some(invalid), data.clone())
+            .call(Method::POST, "", &session, Some(invalid), data.clone())
             .await;
         let body = json_response(response, StatusCode::BAD_REQUEST).await;
         assert_eq!(body, json!({"code":"invalid_allocation_revision"}));
@@ -221,7 +266,7 @@ async fn protected_routes_keep_auth_revision_csrf_and_body_limit_ordering() {
         .call(
             Method::POST,
             "/import",
-            &ADMIN,
+            &session,
             Some(&rev),
             vec![b' '; MAX_ALLOCATION_DOCUMENT_BYTES + 1],
         )
@@ -233,9 +278,11 @@ async fn protected_routes_keep_auth_revision_csrf_and_body_limit_ordering() {
 #[tokio::test]
 async fn saved_mutations_keep_exact_etags_conflicts_and_honest_durability() {
     let fixture = Fixture::protected(true).await;
+    let session_owned = fixture.session_creds().await;
+    let session = as_header_refs(&session_owned);
     let (rev, _) = list(&fixture, &ADMIN).await;
     let original = draft("echo allocation-fixture", AllocationVerdict::Ask);
-    let response = add(&fixture, &rev, &original).await;
+    let response = add(&fixture, &session, &rev, &original).await;
     let changed_rev = etag(&response);
     let created = json_response(response, StatusCode::OK).await;
     assert_eq!(changed_rev, format!("\"{}\"", created["result"]["version"]));
@@ -245,7 +292,7 @@ async fn saved_mutations_keep_exact_etags_conflicts_and_honest_durability() {
     assert_eq!(created["pending_persistence"], true);
     assert_eq!(created["persisted_version"], Value::Null);
 
-    let response = add(&fixture, &rev, &original).await;
+    let response = add(&fixture, &session, &rev, &original).await;
     assert_eq!(etag(&response), changed_rev);
     let conflict = json_response(response, StatusCode::CONFLICT).await;
     assert_eq!(conflict["error"]["error"]["code"], "conflict");
@@ -259,7 +306,7 @@ async fn saved_mutations_keep_exact_etags_conflicts_and_honest_durability() {
         .call(
             Method::PUT,
             &path,
-            &ADMIN,
+            &session,
             Some(&changed_rev),
             serde_json::to_string(&edited).unwrap(),
         )
@@ -274,7 +321,7 @@ async fn saved_mutations_keep_exact_etags_conflicts_and_honest_durability() {
         .call(
             Method::PUT,
             &path,
-            &ADMIN,
+            &session,
             Some(&changed_rev),
             serde_json::to_string(&edited).unwrap(),
         )
@@ -291,7 +338,7 @@ async fn saved_mutations_keep_exact_etags_conflicts_and_honest_durability() {
         .call(
             Method::POST,
             &format!("{path}/pin"),
-            &ADMIN,
+            &session,
             Some(&edit_rev),
             r#"{"pinned":true}"#,
         )
@@ -305,7 +352,13 @@ async fn saved_mutations_keep_exact_etags_conflicts_and_honest_durability() {
     assert_eq!(current["entries"][0]["entry"]["pinned"], true);
 
     let response = fixture
-        .call(Method::DELETE, &path, &ADMIN, Some(&pin_rev), Body::empty())
+        .call(
+            Method::DELETE,
+            &path,
+            &session,
+            Some(&pin_rev),
+            Body::empty(),
+        )
         .await;
     let deleted_rev = etag(&response);
     let deleted = json_response(response, StatusCode::OK).await;
@@ -314,7 +367,7 @@ async fn saved_mutations_keep_exact_etags_conflicts_and_honest_durability() {
         .call(
             Method::DELETE,
             &path,
-            &ADMIN,
+            &session,
             Some(&deleted_rev),
             Body::empty(),
         )
@@ -351,8 +404,16 @@ async fn disabled_and_floor_rejections_leave_the_saved_decisions_unchanged() {
         ),
     ] {
         let fixture = Fixture::protected(enabled).await;
+        let session_owned = fixture.session_creds().await;
+        let session = as_header_refs(&session_owned);
         let (rev, before) = list(&fixture, &ADMIN).await;
-        let response = add(&fixture, &rev, &draft(pattern, AllocationVerdict::Allow)).await;
+        let response = add(
+            &fixture,
+            &session,
+            &rev,
+            &draft(pattern, AllocationVerdict::Allow),
+        )
+        .await;
         assert!(response.headers().get(header::ETAG).is_none());
         let body = json_response(response, status).await;
         assert_eq!(body["error"]["error"]["code"], code);
@@ -363,9 +424,12 @@ async fn disabled_and_floor_rejections_leave_the_saved_decisions_unchanged() {
 #[tokio::test]
 async fn reads_wait_for_committed_redaction_and_exports_never_return_masked_grants() {
     let fixture = Fixture::protected(true).await;
+    let session_owned = fixture.session_creds().await;
+    let session = as_header_refs(&session_owned);
     let (rev, _) = list(&fixture, &ADMIN).await;
     let first = add(
         &fixture,
+        &session,
         &rev,
         &draft("echo allocation-first", AllocationVerdict::Ask),
     )
@@ -374,6 +438,7 @@ async fn reads_wait_for_committed_redaction_and_exports_never_return_masked_gran
     assert_eq!(first.status(), StatusCode::OK);
     let second = add(
         &fixture,
+        &session,
         &rev,
         &draft("echo allocation-second", AllocationVerdict::Deny),
     )
@@ -589,6 +654,8 @@ fn starter_seed() -> Value {
 #[tokio::test]
 async fn imports_require_review_and_preserve_seed_verdicts_through_export() {
     let fixture = Fixture::protected(true).await;
+    let session_owned = fixture.session_creds().await;
+    let session = as_header_refs(&session_owned);
     let (rev, _) = list(&fixture, &ADMIN).await;
     let seed = starter_seed();
     let response = fixture
@@ -596,7 +663,7 @@ async fn imports_require_review_and_preserve_seed_verdicts_through_export() {
         .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let response = fixture
-        .call(Method::POST, "/import", &ADMIN, None, seed.to_string())
+        .call(Method::POST, "/import", &session, None, seed.to_string())
         .await;
     assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
 
@@ -604,7 +671,7 @@ async fn imports_require_review_and_preserve_seed_verdicts_through_export() {
         .call(
             Method::POST,
             "/import",
-            &ADMIN,
+            &session,
             Some(&rev),
             seed.to_string(),
         )
@@ -635,7 +702,7 @@ async fn imports_require_review_and_preserve_seed_verdicts_through_export() {
         .call(
             Method::POST,
             &format!("/{ask_id}/pin"),
-            &ADMIN,
+            &session,
             Some(&imported_rev),
             r#"{"pinned":true}"#,
         )
@@ -647,7 +714,7 @@ async fn imports_require_review_and_preserve_seed_verdicts_through_export() {
         .call(
             Method::POST,
             "/approve",
-            &ADMIN,
+            &session,
             Some(&imported_rev),
             json!({"ids": imported["result"]["ids"], "pin":true}).to_string(),
         )
@@ -676,12 +743,14 @@ async fn imports_require_review_and_preserve_seed_verdicts_through_export() {
     );
 
     let fresh = Fixture::protected(true).await;
+    let fresh_session_owned = fresh.session_creds().await;
+    let fresh_session = as_header_refs(&fresh_session_owned);
     let (fresh_rev, _) = list(&fresh, &ADMIN).await;
     let response = fresh
         .call(
             Method::POST,
             "/import",
-            &ADMIN,
+            &fresh_session,
             Some(&fresh_rev),
             exported.to_string(),
         )
@@ -707,6 +776,8 @@ async fn imports_require_review_and_preserve_seed_verdicts_through_export() {
 #[tokio::test]
 async fn imports_refuse_forged_authority_unknown_envelopes_and_disabled_store() {
     let fixture = Fixture::protected(true).await;
+    let session_owned = fixture.session_creds().await;
+    let session = as_header_refs(&session_owned);
     let (rev, initial) = list(&fixture, &ADMIN).await;
     let seed = starter_seed();
     let mut forged = seed.clone();
@@ -719,7 +790,7 @@ async fn imports_refuse_forged_authority_unknown_envelopes_and_disabled_store() 
         .call(
             Method::POST,
             "/import",
-            &ADMIN,
+            &session,
             Some(&rev),
             forged.to_string(),
         )
@@ -740,7 +811,7 @@ async fn imports_refuse_forged_authority_unknown_envelopes_and_disabled_store() 
         .call(
             Method::POST,
             "/import",
-            &ADMIN,
+            &session,
             Some(&rev),
             unknown.to_string(),
         )
@@ -750,12 +821,14 @@ async fn imports_refuse_forged_authority_unknown_envelopes_and_disabled_store() 
     assert_eq!(list(&fixture, &ADMIN).await, (rev, initial));
 
     let disabled = Fixture::protected(false).await;
+    let disabled_session_owned = disabled.session_creds().await;
+    let disabled_session = as_header_refs(&disabled_session_owned);
     let (rev, initial) = list(&disabled, &ADMIN).await;
     let response = disabled
         .call(
             Method::POST,
             "/import",
-            &ADMIN,
+            &disabled_session,
             Some(&rev),
             seed.to_string(),
         )
@@ -772,10 +845,7 @@ async fn client_key_fallback_keeps_read_scope_without_unlocking_mutations() {
     config.allocations.enabled = true;
     let bearer = format!("Bearer {}", legacy_password_hash(&config).unwrap());
     let fixture = Fixture::with_config(private_test_tempdir().unwrap(), config, true).await;
-    let cookie = fixture
-        .state
-        .authentication
-        .login(CLIENT_KEY.into())
+    let (cookie, _csrf) = auth::test_login_session(&fixture.state, CLIENT_KEY)
         .await
         .unwrap();
     let cookie = cookie.split(';').next().unwrap();
@@ -805,9 +875,12 @@ async fn a_revoked_grant_cannot_write_after_waiting_for_the_config_writer() {
     config.dashboard.password = PASSWORD.into();
     config.allocations.enabled = true;
     let digest = legacy_password_hash(&config).unwrap();
-    let bearer = format!("Bearer {digest}");
-    let credentials = [("authorization", bearer.as_str())];
     let fixture = Fixture::with_config(private_test_tempdir().unwrap(), config, true).await;
+    let (cookie, csrf) = auth::test_login_session(&fixture.state, PASSWORD)
+        .await
+        .unwrap();
+    let cookie_pair = cookie.split(';').next().unwrap();
+    let credentials = [("cookie", cookie_pair), (auth::CSRF_HEADER, csrf.as_str())];
     let (rev, initial) = list(&fixture, &credentials).await;
     let data =
         serde_json::to_string(&draft("echo legacy-fixture", AllocationVerdict::Ask)).unwrap();
@@ -831,9 +904,17 @@ async fn a_revoked_grant_cannot_write_after_waiting_for_the_config_writer() {
 
     let body = json_response(request.await, StatusCode::UNAUTHORIZED).await;
     assert_eq!(body["error"], "authentication_required");
-    assert_eq!(list(&fixture, &credentials).await, (rev.clone(), initial));
+    let (fresh_cookie, fresh_csrf) = auth::test_login_session(&fixture.state, PASSWORD)
+        .await
+        .unwrap();
+    let fresh_pair = fresh_cookie.split(';').next().unwrap();
+    let fresh_creds = [
+        ("cookie", fresh_pair),
+        (auth::CSRF_HEADER, fresh_csrf.as_str()),
+    ];
+    assert_eq!(list(&fixture, &fresh_creds).await, (rev.clone(), initial));
     let response = fixture
-        .call(Method::POST, "", &credentials, Some(&rev), data)
+        .call(Method::POST, "", &fresh_creds, Some(&rev), data)
         .await;
     assert_eq!(
         json_response(response, StatusCode::OK).await["result"]["changed"],

@@ -182,14 +182,46 @@ for (const mode of MODES) {
       assert.ok(!existsSync(marker), "Codex ran the Claude client-key helper");
     });
 
-    test(`${mode} ${event}: Codex stays silent with empty PATH and inherited CLAUDECODE`, async (t) => {
+    test(`${mode} ${event}: Codex stays silent with empty PATH when CLAUDECODE is absent`, async (t) => {
       const server = await fakeServer(t);
       const result = await run(mode, event, {
         stdin: "{invalid-json",
-        env: { ...codexEnv(), CLAUDECODE: "1", PATH: "", MODELWARDEN_BASE_URL: server.url },
+        env: { ...codexEnv(), PATH: "", MODELWARDEN_BASE_URL: server.url },
       });
       assertSilent(result);
       assert.equal(server.requests.length, 0);
+    });
+
+    test(`${mode} ${event}: H449-01 CLAUDECODE=1 with spoofed CODEX_HOME/CODEX_THREAD_ID and matching PLUGIN_* never exits silently`, async (t) => {
+      const server = await fakeServer(t);
+      const spoofed = {
+        ...codexEnv(),
+        CODEX_HOME: path.join(HOME, "spoofed-codex-home"),
+        CLAUDECODE: "1",
+        MODELWARDEN_BASE_URL: server.url,
+      };
+      const result = await run(mode, event, { env: spoofed });
+      assert.equal(server.requests.length, 1);
+      if (event === "pre-tool-use") assertDeny(result, /host fixture deny/);
+      else assertSilent(result);
+    });
+
+    test(`${mode} ${event}: H449-01 ambient CODEX_HOME alone with matching PLUGIN_* never disables Claude enforcement`, async (t) => {
+      const server = await fakeServer(t);
+      const data = path.join(HOME, "ambient-codex-home-data");
+      const result = await run(mode, event, {
+        env: {
+          PLUGIN_ROOT: PLUGIN,
+          PLUGIN_DATA: data,
+          CLAUDE_PLUGIN_ROOT: PLUGIN,
+          CLAUDE_PLUGIN_DATA: data,
+          CODEX_HOME: path.join(HOME, ".codex"),
+          MODELWARDEN_BASE_URL: server.url,
+        },
+      });
+      assert.equal(server.requests.length, 1);
+      if (event === "pre-tool-use") assertDeny(result, /host fixture deny/);
+      else assertSilent(result);
     });
 
     test(`${mode} ${event}: Codex remains inert when the Codex manifest is absent`, async (t) => {
@@ -336,6 +368,26 @@ for (const mode of MODES) {
 test("a genuine Claude child with missing Node still fails closed", async () => {
   const result = await run("launcher", "pre-tool-use", {
     env: { ...nestedClaudeEnv(), PATH: "" },
+  });
+  assertDeny(result, /Node\.js is not on PATH/);
+});
+
+test("H449-05: permission-request with missing Node and fail_open=false emits deny_permission", async () => {
+  if (NO_POSIX_SH) return;
+  const result = await run("launcher", "permission-request", {
+    env: { ...nestedClaudeEnv(), PATH: "" },
+  });
+  assert.equal(result.code, 0);
+  const out = JSON.parse(result.stdout.trim());
+  assert.equal(out.hookSpecificOutput.hookEventName, "PermissionRequest");
+  assert.equal(out.hookSpecificOutput.decision.behavior, "deny");
+  assert.match(out.hookSpecificOutput.decision.message, /Node\.js is not on PATH/);
+});
+
+test("H449-01: launcher with CLAUDECODE=1, spoofed CODEX_* and empty PATH still fails closed", async () => {
+  if (NO_POSIX_SH) return;
+  const result = await run("launcher", "pre-tool-use", {
+    env: { ...codexEnv(), CODEX_HOME: path.join(HOME, "spoofed"), CLAUDECODE: "1", PATH: "" },
   });
   assertDeny(result, /Node\.js is not on PATH/);
 });

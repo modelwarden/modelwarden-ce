@@ -303,6 +303,7 @@ export function markLaunchedProcesses(env = process.env) {
  * Claude fail policy.
  */
 export function isCodexHook(env = process.env) {
+  if (typeof env.CLAUDECODE === "string" && env.CLAUDECODE !== "") return false;
   if (typeof env.PLUGIN_ROOT !== "string" || env.PLUGIN_ROOT === "") return false;
   if (
     typeof env.PLUGIN_DATA !== "string" || env.PLUGIN_DATA === "" ||
@@ -311,11 +312,8 @@ export function isCodexHook(env = process.env) {
   ) return false;
   const hasCodexMarker =
     (typeof env.CODEX_THREAD_ID === "string" && env.CODEX_THREAD_ID !== "") ||
-    (typeof env.CODEX_HOME === "string" && env.CODEX_HOME !== "") ||
     (typeof env.CODEX_SANDBOX === "string" && env.CODEX_SANDBOX !== "") ||
-    (typeof env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE === "string" && env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE !== "") ||
-    (typeof env.CODEX_CI === "string" && env.CODEX_CI !== "") ||
-    (typeof env.CODEX_MANAGED_BY_NPM === "string" && env.CODEX_MANAGED_BY_NPM !== "");
+    (typeof env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE === "string" && env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE !== "");
   if (!hasCodexMarker) return false;
   const root = path.resolve(env.PLUGIN_ROOT);
   return (
@@ -1970,13 +1968,18 @@ export function dropHelperCache(keySource) {
 /** Run the key helper once. Resolves the first non-empty stdout line. */
 export function runKeyHelper(command, { timeoutMs = KEY_HELPER_TIMEOUT_MS, env = process.env, platform = process.platform } = {}) {
   return new Promise((resolve, reject) => {
-    const [shell, args] =
-      platform === "win32"
-        ? [env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command]]
-        : ["/bin/sh", ["-c", command]];
+    const isPosix = platform !== "win32";
+    const [shell, args] = isPosix
+      ? ["/bin/sh", ["-c", command]]
+      : [env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command]];
     let child;
     try {
-      child = spawn(shell, args, { env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+      child = spawn(shell, args, {
+        env,
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+        detached: isPosix,
+      });
     } catch (error) {
       reject(new Error(`client key helper could not start (${error.code ?? error.message})`));
       return;
@@ -1984,22 +1987,30 @@ export function runKeyHelper(command, { timeoutMs = KEY_HELPER_TIMEOUT_MS, env =
     const chunks = [];
     let stdoutBytes = 0;
     let settled = false;
+    const killHelper = () => {
+      if (isPosix && Number.isInteger(child.pid) && child.pid > 0) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { /* ESRCH or already exited */ }
+      }
+      try { child.kill("SIGKILL"); } catch { /* best effort */ }
+    };
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      try { child.stdout?.destroy(); } catch { /* best effort */ }
+      try { child.unref?.(); } catch { /* best effort */ }
       if (error) reject(error);
       else resolve(value);
     };
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      killHelper();
       finish(new Error(`client key helper did not finish within ${timeoutMs} ms`));
     }, timeoutMs);
     child.stdout.on("data", (chunk) => {
       if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
       if (stdoutBytes + buf.length > MAX_HELPER_OUTPUT_BYTES) {
-        child.kill("SIGKILL");
+        killHelper();
         chunks.length = 0;
         finish(new Error("client key helper printed too much output"));
         return;
@@ -3935,26 +3946,61 @@ export function readOutputRedaction(sessionId, env = process.env, platform = pro
   return readOutputRedactionState(sessionId, env, platform).policy;
 }
 
-function readOutputRedactionAt(file, platform) {
+function readOutputRedactionStateAt(file, platform) {
   let fd;
   try {
     fd = openSync(file, fsConstants.O_RDONLY | (platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : 0));
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (error?.code === "ENOENT") return { state: "absent", policy: undefined };
+    return { state: "error", policy: undefined };
   }
   try {
     const before = fstatSync(fd, { bigint: true });
-    if (!before.isFile() || before.size > BigInt(OUTPUT_REDACTION_FILE_MAX_BYTES)) return undefined;
+    if (!before.isFile() || before.size > BigInt(OUTPUT_REDACTION_FILE_MAX_BYTES)) return { state: "error", policy: undefined };
     if (platform !== "win32" && typeof process.getuid === "function") {
-      if (before.uid !== BigInt(process.getuid()) || (before.mode & 0o777n) !== 0o600n) return undefined;
+      if (before.uid !== BigInt(process.getuid()) || (before.mode & 0o777n) !== 0o600n) return { state: "error", policy: undefined };
     }
     const raw = readVerifiedRegularFile(fd, before, OUTPUT_REDACTION_FILE_MAX_BYTES);
-    return normalizeOutputRedaction(JSON.parse(raw.toString("utf8")));
+    const parsed = normalizeOutputRedaction(JSON.parse(raw.toString("utf8")));
+    if (!parsed) return { state: "error", policy: undefined };
+    return { state: "present", policy: parsed };
   } catch {
-    return undefined;
+    return { state: "error", policy: undefined };
   } finally {
     closeSync(fd);
   }
+}
+
+export function hasAnyFailClosedOutputRedaction(env = process.env, platform = process.platform) {
+  const root = stateRoot(env, platform);
+  if (!root) return false;
+  const dir = stateFile(root, OUTPUT_REDACTION_DIR, platform);
+  let folder;
+  try {
+    folder = opendirSync(dir);
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    return true;
+  }
+  try {
+    if (!isPrivateOwnedEntry(dir, platform, { directory: true })) return true;
+    let seen = 0;
+    for (let entry = folder.readSync(); entry !== null && seen < MARKER_MAX_DIR_ENTRIES; entry = folder.readSync()) {
+      seen += 1;
+      if (!entry.name.endsWith(".json")) continue;
+      const state = readOutputRedactionStateAt(stateFile(dir, entry.name, platform), platform);
+      if (state.state === "error" || state.policy?.fail_policy === "fail_closed") return true;
+    }
+    return false;
+  } catch {
+    return true;
+  } finally {
+    try { folder.closeSync(); } catch { /* already closed */ }
+  }
+}
+
+function readOutputRedactionAt(file, platform) {
+  return readOutputRedactionStateAt(file, platform).policy;
 }
 
 export function writeOutputRedactionFile(dir, name, rawValue, { platform = process.platform, now = Date.now(), sweep = true } = {}) {
@@ -4130,9 +4176,11 @@ export function writeAskMarker(
     throw new Error("the call has no usable tool_use_id");
   }
   const dir = path.join(root, markerKey(sessionId, agentId, toolInput, toolName));
+  const normalizedAgentId = typeof agentId === "string" && agentId !== "" ? agentId : null;
   const body = JSON.stringify({
     created: now,
     session_id: sessionId,
+    agent_id: normalizedAgentId,
     tool_name: toolName,
     ...(Number.isInteger(holdTtlSecs) && holdTtlSecs > 0 ? { hold_ttl_secs: holdTtlSecs } : {}),
   });
@@ -4231,6 +4279,8 @@ function listDir(dir) {
  */
 export function claimAskMarker(root, { sessionId, agentId, toolName, toolInput, now = Date.now() }) {
   if (!root) return undefined;
+  const normalizedAgentId = typeof agentId === "string" && agentId !== "" ? agentId : null;
+  const markerAgentId = (marker) => (typeof marker?.agent_id === "string" && marker.agent_id !== "" ? marker.agent_id : null);
   const dir = path.join(root, markerKey(sessionId, agentId, toolInput, toolName));
   const candidates = listDir(dir)
     .filter((name) => MARKER_NAME.test(name) && !name.includes(CLAIMED_SUFFIX))
@@ -4238,6 +4288,7 @@ export function claimAskMarker(root, { sessionId, agentId, toolName, toolInput, 
     .filter(({ marker }) => (
       marker
       && marker.session_id === sessionId
+      && markerAgentId(marker) === normalizedAgentId
       && marker.tool_name === toolName
       && now - marker.created >= 0
       && now - marker.created <= MARKER_TTL_MS
@@ -4258,6 +4309,7 @@ export function claimAskMarker(root, { sessionId, agentId, toolName, toolInput, 
       if (
         marker &&
         marker.session_id === sessionId &&
+        markerAgentId(marker) === normalizedAgentId &&
         marker.tool_name === toolName &&
         now - marker.created >= 0 &&
         now - marker.created < UNMATCHED_MARKER_MS

@@ -87,6 +87,26 @@ fn request(
     request.body(Body::empty()).unwrap()
 }
 
+async fn session_request(
+    state: &AppState,
+    method: Method,
+    path: &str,
+    origin: Option<&str>,
+) -> Request<Body> {
+    let (cookie, csrf) = auth::test_login_session(state, PASSWORD).await.unwrap();
+    let pair = cookie.split(';').next().unwrap();
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, pair)
+        .header(auth::CSRF_HEADER, csrf);
+    if let Some(origin) = origin {
+        request = request.header(header::ORIGIN, origin);
+    }
+    request.body(Body::empty()).unwrap()
+}
+
 async fn call(app: &Router, method: Method, path: &str, bearer: Option<&str>) -> Response {
     app.clone()
         .oneshot(request(method, path, HOST, bearer, None))
@@ -269,7 +289,7 @@ async fn provider_reads_keep_the_wire_shape_and_exclude_credential_and_catalog_d
 async fn routes_share_operator_auth_host_origin_and_one_refresh_generation() {
     let directory = private_test_tempdir().unwrap();
     let state = fixture(directory.path(), protected_config(directory.path()), true);
-    let app = protected_router(state);
+    let app = protected_router(state.clone());
     for (method, path) in [
         (Method::GET, PROVIDERS),
         (Method::GET, HEALTH),
@@ -313,9 +333,27 @@ async fn routes_share_operator_auth_host_origin_and_one_refresh_generation() {
     let wrong_method = call(&app, Method::GET, REFRESH, Some(ADMIN_BEARER)).await;
     assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-    // The configured inventory is empty. Workers cannot contact an upstream.
+    // H165-02: agent-readable Bearer cannot trigger provider health refresh.
+    let bearer_refused = call(&app, Method::POST, REFRESH, Some(ADMIN_BEARER)).await;
+    assert_eq!(bearer_refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(bearer_refused).await["error"],
+        auth::OPERATOR_SESSION_REQUIRED_CODE
+    );
+
+    // Interactive operator session with X-MW-CSRF triggers refresh.
+    let (cookie, csrf) = auth::test_login_session(&state, PASSWORD).await.unwrap();
+    let pair = cookie.split(';').next().unwrap();
     for generation in [1, 2] {
-        let response = call(&app, Method::POST, REFRESH, Some(ADMIN_BEARER)).await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(REFRESH)
+            .header(header::HOST, HOST)
+            .header(header::COOKIE, pair)
+            .header(auth::CSRF_HEADER, &csrf)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(
@@ -351,9 +389,9 @@ async fn refresh_revalidates_the_original_grant_after_waiting_for_the_writer() {
     let first = legacy_password_hash(&config).unwrap();
     let state = fixture(directory.path(), config.clone(), true);
     let app = protected_router(state.clone());
+    let req = session_request(&state, Method::POST, REFRESH, None).await;
     let writer = state.config_write_lock.lock_owned().await;
-    let request = request(Method::POST, REFRESH, HOST, Some(&first), None);
-    let mut queued = Box::pin(app.clone().oneshot(request));
+    let mut queued = Box::pin(app.clone().oneshot(req));
     let blocked =
         poll_fn(|context| Poll::Ready(matches!(queued.as_mut().poll(context), Poll::Pending)))
             .await;
@@ -378,7 +416,8 @@ async fn refresh_revalidates_the_original_grant_after_waiting_for_the_writer() {
         json_body(rejected).await["error"],
         "authentication_required"
     );
-    let new_request = call(&app, Method::POST, REFRESH, Some(&first)).await;
+    let fresh_req = session_request(&state, Method::POST, REFRESH, None).await;
+    let new_request = app.clone().oneshot(fresh_req).await.unwrap();
     assert_eq!(new_request.status(), StatusCode::ACCEPTED);
     assert_eq!(
         json_body(new_request).await,
@@ -390,12 +429,8 @@ async fn refresh_revalidates_the_original_grant_after_waiting_for_the_writer() {
 async fn unavailable_monitor_returns_a_bounded_failure() {
     let directory = private_test_tempdir().unwrap();
     let state = fixture(directory.path(), protected_config(directory.path()), false);
-    let app = protected_router(state);
-    for (method, path) in [
-        (Method::GET, PROVIDERS),
-        (Method::GET, HEALTH),
-        (Method::POST, REFRESH),
-    ] {
+    let app = protected_router(state.clone());
+    for (method, path) in [(Method::GET, PROVIDERS), (Method::GET, HEALTH)] {
         let response = call(&app, method, path, Some(ADMIN_BEARER)).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -407,6 +442,20 @@ async fn unavailable_monitor_returns_a_bounded_failure() {
             })
         );
     }
+    let response = app
+        .clone()
+        .oneshot(session_request(&state, Method::POST, REFRESH, None).await)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        json_body(response).await,
+        json!({
+            "code": "provider_health_unavailable",
+            "error": "Provider health monitoring is unavailable."
+        })
+    );
 }
 
 #[tokio::test]
@@ -415,9 +464,13 @@ async fn exhausted_refresh_generation_keeps_the_existing_error() {
     let state = fixture(directory.path(), protected_config(directory.path()), false);
     let monitor = ProviderHealthRuntime::for_tests(&state, u64::MAX);
     assert!(state.provider_health_monitor.set(monitor).is_ok());
-    let app = protected_router(state);
+    let app = protected_router(state.clone());
 
-    let response = call(&app, Method::POST, REFRESH, Some(ADMIN_BEARER)).await;
+    let response = app
+        .clone()
+        .oneshot(session_request(&state, Method::POST, REFRESH, None).await)
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         json_body(response).await,

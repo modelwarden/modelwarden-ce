@@ -1258,19 +1258,60 @@ function parseEndpointsArray(list, { requireComparable = false } = {}) {
   return out;
 }
 
+const FAILOVER_TRANSPORT_CODES = new Set([
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "CONNECT_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
 function isFailoverEligibleError(error) {
   if (!error || typeof error !== "object") return false;
   if (error.mwResponseReceived === true) return false;
-  const code = error.code ?? error.cause?.code ?? error.cause?.cause?.code;
-  if (["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EAI_AGAIN", "ENOTFOUND", "EPIPE"].includes(code)) {
+  if (error.code === "MW_DESTINATION_REFUSED") return false;
+  if (error.mwConnectTimeout === true || error.code === "CONNECT_TIMEOUT") return true;
+  if (error.name === "AbortError" || error.name === "TimeoutError") return false;
+  const eligible = (code) => typeof code === "string" && FAILOVER_TRANSPORT_CODES.has(code);
+  if (eligible(error.code) || eligible(error.cause?.code) || eligible(error.cause?.cause?.code)) {
     return true;
   }
-  const msg = String(error.message ?? "");
-  return error.mwConnectTimeout === true || /connect(?:ion)?\s+(?:refused|reset|timed out)/i.test(msg);
+  const list = Array.isArray(error.errors)
+    ? error.errors
+    : Array.isArray(error.cause?.errors)
+      ? error.cause.errors
+      : null;
+  if (list && list.length > 0 && list.some((entry) => entry && eligible(entry.code))) {
+    return true;
+  }
+  return false;
 }
 
-function isFailoverEligibleStatus(status) {
-  return status === 502 || status === 503 || status === 504;
+function hasValidModelWardenBody(bodyText) {
+  if (typeof bodyText !== "string" || bodyText.trim() === "") return false;
+  try {
+    const parsed = JSON.parse(bodyText);
+    if (!isPlainObject(parsed)) return false;
+    if (typeof parsed.decision === "string" && ["allow", "deny", "ask", "none"].includes(parsed.decision)) {
+      return true;
+    }
+    if (typeof parsed.answer === "string" && ["allow", "deny", "wait", "queued"].includes(parsed.answer)) {
+      return true;
+    }
+    if (typeof parsed.ok === "boolean") return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isFailoverEligibleStatus(status, bodyText) {
+  if (status !== 502 && status !== 503 && status !== 504) return false;
+  return !hasValidModelWardenBody(bodyText);
 }
 
 /**
@@ -1757,9 +1798,14 @@ export async function requestWithFailover(
   const allEndpoints = Array.isArray(settings?.endpoints) && settings.endpoints.length > 0 ? settings.endpoints : [settings];
   const endpoints = typeof filterEndpoint === "function" ? allEndpoints.filter(filterEndpoint) : allEndpoints;
   if (endpoints.length === 0) throw new Error("no trusted ModelWarden endpoints available");
+  const effectiveDeadline = Number.isFinite(deadline)
+    ? deadline
+    : Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? now() + timeoutMs
+      : undefined;
   const computeTimeoutMs = () => {
-    if (Number.isFinite(deadline)) {
-      const remaining = deadline - now();
+    if (effectiveDeadline !== undefined) {
+      const remaining = effectiveDeadline - now();
       if (remaining <= 0) throw new Error("no time was left within the hook's deadline");
       return remaining;
     }
@@ -1790,7 +1836,7 @@ export async function requestWithFailover(
   if (endpoints.length <= 1) {
     const ep = endpoints[0];
     return softRestartRetry
-      ? withSoftRestartRetry(() => sendOne(ep), { deadline, env })
+      ? withSoftRestartRetry(() => sendOne(ep), { deadline: effectiveDeadline, env })
       : sendOne(ep);
   }
   const ordered = orderEndpoints(endpoints, {
@@ -1804,12 +1850,14 @@ export async function requestWithFailover(
   for (const ep of ordered) {
     try {
       const res = await sendOne(ep);
-      if (isFailoverEligibleStatus(res.response.status)) {
+      if (isFailoverEligibleStatus(res.response.status, res.response.body)) {
         markEndpointUnhealthy(ep.baseUrl, { env, platform, nowMs: now(), cooldownMs });
         lastResult = res;
         continue;
       }
-      clearEndpointUnhealthy(ep.baseUrl, { env, platform, nowMs: now() });
+      if (res.response.status === 200 || hasValidModelWardenBody(res.response.body)) {
+        clearEndpointUnhealthy(ep.baseUrl, { env, platform, nowMs: now() });
+      }
       return res;
     } catch (error) {
       if (isFailoverEligibleError(error)) {

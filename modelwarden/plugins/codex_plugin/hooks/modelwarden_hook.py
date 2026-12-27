@@ -1162,8 +1162,17 @@ def _parse_endpoints_list(
         priority = _normalize_priority(item.get("priority"), default_priority)
         ca_raw = item.get("ca_cert_path") or item.get("caCert") or item.get("ca_cert") or item.get("caCertPath")
         ca_cert = ca_raw.strip() if isinstance(ca_raw, str) and ca_raw.strip() else global_ca
-        key_spec = _endpoint_key_spec(item) or global_key_spec
-        out.append({"base_url": norm, "priority": priority, "ca_cert": ca_cert, "key_spec": key_spec})
+        ep_explicit_key = _endpoint_key_spec(item)
+        key_spec = ep_explicit_key or global_key_spec
+        out.append(
+            {
+                "base_url": norm,
+                "priority": priority,
+                "ca_cert": ca_cert,
+                "key_spec": key_spec,
+                "explicit_key_spec": ep_explicit_key is not None,
+            }
+        )
     return out
 
 
@@ -1316,11 +1325,12 @@ def load_state(env: Mapping[str, str]) -> dict[str, Any] | None:
                             "priority": ep["priority"],
                             "ca_cert": ep.get("ca_cert") or global_ca,
                             "key_spec": ep.get("key_spec") or state_global_key,
+                            "explicit_key_spec": bool(ep.get("explicit_key_spec")),
                         }
                         for ep in disc_eps
                     ]
                 else:
-                    endpoints = [{"base_url": norm_state_base, "priority": 1, "ca_cert": global_ca, "key_spec": state_global_key}]
+                    endpoints = [{"base_url": norm_state_base, "priority": 1, "ca_cert": global_ca, "key_spec": state_global_key, "explicit_key_spec": False}]
             elif discovery.get("endpoints"):
                 endpoints = [
                     {
@@ -1328,6 +1338,7 @@ def load_state(env: Mapping[str, str]) -> dict[str, Any] | None:
                         "priority": ep["priority"],
                         "ca_cert": ep.get("ca_cert") or global_ca,
                         "key_spec": ep.get("key_spec") or state_global_key,
+                        "explicit_key_spec": bool(ep.get("explicit_key_spec")),
                     }
                     for ep in discovery["endpoints"]
                 ]
@@ -1578,6 +1589,12 @@ def fail_open_requested(env: Mapping[str, str], state: Mapping[str, Any] | None)
 
 
 def client_key(env: Mapping[str, str], *, endpoint: Mapping[str, Any] | None = None) -> str | None:
+    if isinstance(endpoint, Mapping):
+        ep_spec = endpoint.get("key_spec")
+        if ep_spec is not None and endpoint.get("explicit_key_spec", True):
+            ep_key = _resolve_key_spec(ep_spec)
+            if ep_key:
+                return ep_key
     explicit = (env.get("MODELWARDEN_CLIENT_API_KEY") or "").strip()
     if explicit:
         return explicit

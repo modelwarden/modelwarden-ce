@@ -13,6 +13,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import stat
 import sys
 import tempfile
@@ -3444,7 +3445,7 @@ def _read_hooks_state(paths: Paths) -> dict[str, Any] | None:
         raise _error("state_error", "ModelWarden hooks-mode state has an invalid mode")
     if not isinstance(value.get("fail_open"), bool):
         raise _error("state_error", "ModelWarden hooks-mode state has an invalid fail_open flag")
-    if _hook_base_url(value.get("base_url")) is None:
+    if _hook_base_url(value.get("base_url"), require_pinned_remote=False) is None:
         raise _error("state_error", "ModelWarden hooks-mode state has an invalid base_url")
     timeout_seconds = value.get("timeout_seconds")
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or timeout_seconds <= 0:
@@ -3646,12 +3647,135 @@ def _is_loopback_host(hostname: str) -> bool:
 
 def _validate_hooks_base_url(value: str) -> str:
     parts = urlsplit(value)
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.username
+        or parts.password
+        or "@" in parts.netloc
+        or parts.query
+        or parts.fragment
+    ):
         raise _error("invalid_arguments", "the ModelWarden proxy address is not a plain http(s) URL")
     if parts.scheme == "http" and not _is_loopback_host(parts.hostname):
         raise _error("invalid_arguments", "non-loopback ModelWarden proxy addresses must use https://")
     base = value.rstrip("/")
     return base[:-3] if base.endswith("/v1") else base
+
+
+def _origin_key(value: str) -> tuple[str, str, int] | None:
+    parts = urlsplit(value)
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.username
+        or parts.password
+        or "@" in parts.netloc
+        or parts.query
+        or parts.fragment
+    ):
+        return None
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return None
+    return (parts.scheme.lower(), parts.hostname.lower(), port)
+
+
+def _trusted_hook_origins(environ: Mapping[str, str] | None = None) -> set[tuple[str, str, int]]:
+    """Origins explicitly configured by the operator (env, verified settings file, or verified discovery)."""
+    env = os.environ if environ is None else environ
+    origins: set[tuple[str, str, int]] = set()
+    for key in ("MODELWARDEN_URL", "MODELWARDEN_BASE_URL"):
+        raw = (env.get(key) or "").strip()
+        if raw:
+            origin = _origin_key(raw)
+            if origin is not None:
+                origins.add(origin)
+    raw_urls = (env.get("MODELWARDEN_URLS") or "").strip()
+    if raw_urls:
+        for piece in raw_urls.split(","):
+            piece = piece.strip()
+            if piece:
+                origin = _origin_key(piece)
+                if origin is not None:
+                    origins.add(origin)
+    try:
+        rules = _hook_rules()
+        settings_doc = rules._read_settings_file(env)
+        if isinstance(settings_doc, dict):
+            raw_base = settings_doc.get("base_url") or settings_doc.get("baseUrl")
+            if isinstance(raw_base, str):
+                origin = _origin_key(raw_base.strip())
+                if origin is not None:
+                    origins.add(origin)
+            raw_eps = settings_doc.get("endpoints")
+            if isinstance(raw_eps, list):
+                for item in raw_eps:
+                    if isinstance(item, Mapping):
+                        ep_url = item.get("base_url") or item.get("baseUrl")
+                        if isinstance(ep_url, str):
+                            origin = _origin_key(ep_url.strip())
+                            if origin is not None:
+                                origins.add(origin)
+        discovery = rules.read_discovery(env)
+        if isinstance(discovery, dict):
+            if isinstance(discovery.get("base_url"), str):
+                origin = _origin_key(discovery["base_url"])
+                if origin is not None:
+                    origins.add(origin)
+            for ep in discovery.get("endpoints") or ():
+                if isinstance(ep, Mapping) and isinstance(ep.get("base_url"), str):
+                    origin = _origin_key(ep["base_url"])
+                    if origin is not None:
+                        origins.add(origin)
+    except Exception:
+        pass
+    return origins
+
+
+def _hooks_ssl_context(environ: Mapping[str, str] | None = None, home: Path | None = None) -> ssl.SSLContext:
+    """Build an SSLContext using any configured custom CA cert (pinned exclusively without merging OS roots)."""
+    env = os.environ if environ is None else environ
+    ca_spec: str | None = None
+    for key in ("MODELWARDEN_CA_CERT", "MODELWARDEN_CA_CERT_PATH"):
+        raw = (env.get(key) or "").strip()
+        if raw:
+            ca_spec = raw
+            break
+    if ca_spec is None:
+        try:
+            rules = _hook_rules()
+            settings_doc = rules._read_settings_file(env)
+            if isinstance(settings_doc, dict):
+                raw_ca = settings_doc.get("ca_cert_path") or settings_doc.get("caCert")
+                if isinstance(raw_ca, str) and raw_ca.strip():
+                    ca_spec = raw_ca.strip()
+            if ca_spec is None:
+                discovery = rules.read_discovery(env)
+                if isinstance(discovery, dict):
+                    raw_ca = discovery.get("ca_cert")
+                    if isinstance(raw_ca, str) and raw_ca.strip():
+                        ca_spec = raw_ca.strip()
+        except Exception:
+            pass
+    if ca_spec is None and home is not None:
+        try:
+            raw = _owned_file_bytes(home / "modelwarden" / HOOKS_STATE_NAME, HOOK_MAX_STATE_BYTES, private=False)
+            if raw is not None:
+                doc = json.loads(raw.decode("utf-8"))
+                if isinstance(doc, dict):
+                    raw_ca = doc.get("ca_cert_path") or doc.get("caCert")
+                    if isinstance(raw_ca, str) and raw_ca.strip():
+                        ca_spec = raw_ca.strip()
+        except Exception:
+            pass
+    if not ca_spec:
+        return ssl.create_default_context()
+    try:
+        return _hook_rules().load_ca_cert(ca_spec)
+    except Exception as exc:
+        raise _error("invalid_arguments", f"the ModelWarden CA certificate could not be loaded: {exc}") from exc
 
 
 def _store_hooks_key(paths: Paths) -> bool:
@@ -3862,21 +3986,36 @@ def _installed_plugin_version(root: Path) -> str | None:
     return _shown_version(value.get("version")) if isinstance(value, dict) else None
 
 
-def _served_plugin_digest(base: str, key: str | None, timeout: float) -> dict[str, Any]:
+def _served_plugin_digest(base: str, key: str | None, timeout: float, *, home: Path | None = None) -> dict[str, Any]:
     """A1's table from the proxy hooks mode uses. Unreachable, refused or malformed refuses the
     enable: hooks mode needs the proxy anyway, so no offline enable is lost."""
     target = urlsplit(base)
+    if (
+        target.scheme not in ("http", "https")
+        or not target.hostname
+        or target.username
+        or target.password
+        or "@" in target.netloc
+        or target.query
+        or target.fragment
+    ):
+        raise _error("invalid_arguments", "the ModelWarden proxy address is not a plain http(s) URL")
     try:
         port = target.port or (443 if target.scheme == "https" else 80)
     except ValueError as exc:
         raise _error("invalid_arguments", "the ModelWarden proxy address has an invalid port") from exc
-    connection_class = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-    if target.scheme == "http" and not _is_loopback_host(target.hostname or ""):
+    if target.scheme == "http" and not _is_loopback_host(target.hostname):
         raise _error("invalid_arguments", "non-loopback ModelWarden proxy addresses must use https://")
     headers = {"Accept": "application/json", "Connection": "close"}
     if key is not None:
         headers["Authorization"] = f"Bearer {key}"
-    connection = connection_class(target.hostname, port, timeout=timeout)
+    if target.scheme == "https":
+        ctx = _hooks_ssl_context(home=home)
+        connection: http.client.HTTPConnection = http.client.HTTPSConnection(
+            target.hostname, port, timeout=timeout, context=ctx
+        )
+    else:
+        connection = http.client.HTTPConnection(target.hostname, port, timeout=timeout)
     try:
         connection.request("GET", target.path.rstrip("/") + PLUGIN_DIGEST_PATH, headers=headers)
         response = connection.getresponse()
@@ -4007,16 +4146,49 @@ def hook_home(environ: Mapping[str, str]) -> Path | None:
     return Path(home).absolute() / ".codex" if home else None
 
 
-def _hook_base_url(value: Any) -> str | None:
-    """The state's proxy address, checked as the hook checks it before it sends the client key there
-    (modelwarden_hook.py: http(s), a host, no credentials; a trailing /v1 dropped)."""
+def _hook_base_url(
+    value: Any,
+    *,
+    environ: Mapping[str, str] | None = None,
+    require_pinned_remote: bool = True,
+) -> str | None:
+    """The state's proxy address, checked strictly before any watch request or key send:
+    plain http(s), no userinfo/'@', no query/fragment, loopback-only http, and (when
+    `require_pinned_remote=True`) remote https origins must match an explicit trusted
+    setting or verified discovery endpoint."""
     if not isinstance(value, str):
         return None
     parts = urlsplit(value)
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.username
+        or parts.password
+        or "@" in parts.netloc
+        or parts.query
+        or parts.fragment
+    ):
         return None
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return None
+    if parts.scheme == "http" and not _is_loopback_host(parts.hostname):
+        return None
+    if require_pinned_remote and not _is_loopback_host(parts.hostname):
+        origin = (parts.scheme.lower(), parts.hostname.lower(), port)
+        if origin not in _trusted_hook_origins(environ):
+            return None
     base = value.rstrip("/")
     return base[:-3] if base.endswith("/v1") else base
+
+
+def _base_url_pinned_for_key(base: str, *, environ: Mapping[str, str] | None = None) -> bool:
+    """True only when `base` matches an explicitly trusted setting or verified discovery origin."""
+    origin = _origin_key(base)
+    if origin is None:
+        return False
+    return origin in _trusted_hook_origins(environ)
 
 
 def _hook_trust_kind(home: Path) -> str | None:
@@ -4211,9 +4383,12 @@ def hook_watch_served(facts: Mapping[str, Any], home: Path | None) -> dict[str, 
     base = facts.get("base_url")
     if not hook_watch_on(facts) or not isinstance(base, str) or home is None:
         return None
+    checked = _hook_base_url(base)
+    if checked is None:
+        return None
     try:
-        key = _hooks_client_key(_paths(home))
-        return _served_plugin_digest(base, key, HOOK_WATCH_SERVED_TIMEOUT_SECONDS)
+        key = _hooks_client_key(_paths(home)) if _base_url_pinned_for_key(checked) else None
+        return _served_plugin_digest(checked, key, HOOK_WATCH_SERVED_TIMEOUT_SECONDS)
     except (ControllerError, OSError, ValueError):
         return None
 
@@ -4276,17 +4451,27 @@ def hook_report_send(base: str, home: Path | None, body: Mapping[str, Any], time
     """POST one report to the hook's checked base_url with the key read under the hook's rules; the
     HTTP status, or None when it couldn't be sent. Never raises, never retries."""
     try:
-        key = _hooks_client_key(_paths(home)) if home is not None else None
-        target = urlsplit(base)
-        if target.scheme == "http" and not _is_loopback_host(target.hostname or ""):
+        checked = _hook_base_url(base)
+        if checked is None:
             return None
+        target = urlsplit(checked)
+        if target.scheme not in ("http", "https") or not target.hostname:
+            return None
+        if target.scheme == "http" and not _is_loopback_host(target.hostname):
+            return None
+        key = _hooks_client_key(_paths(home)) if (home is not None and _base_url_pinned_for_key(checked)) else None
         port = target.port or (443 if target.scheme == "https" else 80)
         payload = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         headers = {"Content-Type": "application/json", "Accept": "application/json", "Connection": "close"}
         if key is not None:
             headers["Authorization"] = f"Bearer {key}"
-        connection_class = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
-        connection = connection_class(target.hostname, port, timeout=timeout)
+        if target.scheme == "https":
+            ctx = _hooks_ssl_context(home=home)
+            connection: http.client.HTTPConnection = http.client.HTTPSConnection(
+                target.hostname, port, timeout=timeout, context=ctx
+            )
+        else:
+            connection = http.client.HTTPConnection(target.hostname, port, timeout=timeout)
         try:
             connection.request("POST", target.path.rstrip("/") + CLIENT_STATUS_PATH, body=payload, headers=headers)
             response = connection.getresponse()

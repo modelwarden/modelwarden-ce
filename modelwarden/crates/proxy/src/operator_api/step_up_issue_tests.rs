@@ -25,7 +25,10 @@ use tokio::sync::RwLock;
 use tower::ServiceExt;
 
 use crate::{
-    operator_api::router,
+    operator_api::{
+        auth::{CSRF_HEADER, OPERATOR_SESSION_REQUIRED_CODE, test_login_session},
+        router,
+    },
     server::{AppState, config_write_state},
     step_up::{FAILURE_LIMIT, StepUpAction, StepUpProof},
 };
@@ -59,20 +62,22 @@ fn protected_state(directory: &Path, interaction_log: Option<&Path>, chained: bo
     state
 }
 
-async fn session_cookie(state: &AppState) -> String {
-    let issued = state.authentication.login(PASSWORD.into()).await.unwrap();
-    issued.split(';').next().unwrap().to_owned()
+async fn session_creds(state: &AppState) -> (String, String) {
+    let (issued, csrf) = test_login_session(state, PASSWORD).await.unwrap();
+    (issued.split(';').next().unwrap().to_owned(), csrf)
 }
 
-fn request(cookie: Option<&str>, body: String) -> Request {
+fn request(session: Option<(&str, &str)>, body: String) -> Request {
     let mut builder = Request::builder()
         .method(Method::POST)
         .uri(PATH)
         .header(header::HOST, "localhost:3758")
         .header(header::ORIGIN, "http://localhost:3758")
         .header(header::CONTENT_TYPE, "application/json");
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
+    if let Some((cookie, csrf)) = session {
+        builder = builder
+            .header(header::COOKIE, cookie)
+            .header(CSRF_HEADER, csrf);
     }
     builder.body(Body::from(body)).unwrap()
 }
@@ -107,12 +112,13 @@ fn names(directory: &Path) -> Vec<OsString> {
 async fn protected_cookie_issues_one_generation_bound_proof_without_default_file_writes() {
     let root = private_test_tempdir().unwrap();
     let state = protected_state(root.path(), None, false);
-    let cookie = session_cookie(&state).await;
+    let (cookie, csrf) = session_creds(&state).await;
+    let session = (cookie.as_str(), csrf.as_str());
     let app = router(state.clone(), "127.0.0.1");
     let before = names(root.path());
     let audit_before = names(&root.path().join("audit"));
 
-    let (status, _, body) = send(&app, request(Some(&cookie), payload(PASSWORD))).await;
+    let (status, _, body) = send(&app, request(Some(session), payload(PASSWORD))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
     assert_eq!(body["action"], "kill_switch");
@@ -123,37 +129,37 @@ async fn protected_cookie_issues_one_generation_bound_proof_without_default_file
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, cookie.parse().unwrap());
     let grant = state.authentication.authenticate(&headers).unwrap();
-    let session = grant.session_id().unwrap();
+    let sid = grant.session_id().unwrap();
     let generation = grant.generation();
     let store = state.authentication.step_up_store();
     assert!(store.consume_at(
         &proof,
-        session,
+        sid,
         StepUpAction::KillSwitch,
         generation,
         Instant::now()
     ));
     assert!(!store.consume_at(
         &proof,
-        session,
+        sid,
         StepUpAction::KillSwitch,
         generation,
         Instant::now()
     ));
 
-    let (status, _, body) = send(&app, request(Some(&cookie), payload(PASSWORD))).await;
+    let (status, _, body) = send(&app, request(Some(session), payload(PASSWORD))).await;
     assert_eq!(status, StatusCode::OK);
     let proof = StepUpProof::from_token(body["token"].as_str().unwrap()).unwrap();
     assert!(!store.consume_at(
         &proof,
-        session,
+        sid,
         StepUpAction::KillSwitch,
         generation + 1,
         Instant::now()
     ));
     assert!(!store.consume_at(
         &proof,
-        session,
+        sid,
         StepUpAction::KillSwitch,
         generation,
         Instant::now()
@@ -168,7 +174,8 @@ async fn protected_cookie_issues_one_generation_bound_proof_without_default_file
 async fn route_rejects_bearer_origin_and_invalid_json_before_issuing_any_proof() {
     let root = private_test_tempdir().unwrap();
     let state = protected_state(root.path(), None, false);
-    let cookie = session_cookie(&state).await;
+    let (cookie, csrf) = session_creds(&state).await;
+    let session = (cookie.as_str(), csrf.as_str());
     let app = router(state.clone(), "127.0.0.1");
 
     let mut with_bearer = request(None, String::from("invalid json"));
@@ -177,10 +184,10 @@ async fn route_rejects_bearer_origin_and_invalid_json_before_issuing_any_proof()
         format!("Bearer {BEARER}").parse().unwrap(),
     );
     let (status, _, body) = send(&app, with_bearer).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body["status"], "bearer_refused");
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["status"], OPERATOR_SESSION_REQUIRED_CODE);
 
-    let mut malformed_bearer = request(Some(&cookie), payload(PASSWORD));
+    let mut malformed_bearer = request(Some(session), payload(PASSWORD));
     malformed_bearer
         .headers_mut()
         .insert(header::AUTHORIZATION, "invalid".parse().unwrap());
@@ -188,7 +195,7 @@ async fn route_rejects_bearer_origin_and_invalid_json_before_issuing_any_proof()
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["status"], "bearer_refused");
 
-    let mut cross_origin = request(Some(&cookie), payload(PASSWORD));
+    let mut cross_origin = request(Some(session), payload(PASSWORD));
     cross_origin.headers_mut().insert(
         header::ORIGIN,
         "https://elsewhere.example.test".parse().unwrap(),
@@ -204,7 +211,7 @@ async fn route_rejects_bearer_origin_and_invalid_json_before_issuing_any_proof()
         r#"{"action":"kill_switch","password":false}"#,
         r#"{"action":"kill_switch","action":"credentials","password":"fixture duplicate"}"#,
     ] {
-        let (status, _, body) = send(&app, request(Some(&cookie), body.to_owned())).await;
+        let (status, _, body) = send(&app, request(Some(session), body.to_owned())).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
             body,
@@ -216,11 +223,11 @@ async fn route_rejects_bearer_origin_and_invalid_json_before_issuing_any_proof()
     }
 
     let unknown = json!({"action": "local_unknown_fixture", "password": PASSWORD}).to_string();
-    let (status, _, body) = send(&app, request(Some(&cookie), unknown)).await;
+    let (status, _, body) = send(&app, request(Some(session), unknown)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["status"], "unknown_action");
     let oversized = " ".repeat(MAX_REQUEST_BYTES + 1);
-    let (status, _, body) = send(&app, request(Some(&cookie), oversized)).await;
+    let (status, _, body) = send(&app, request(Some(session), oversized)).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(body["status"], "invalid_request");
     assert!(state.audit_store.events().is_empty());
@@ -232,10 +239,11 @@ async fn interaction_log_keeps_redacted_wire_rows_and_chain_only_records_checks(
     let root = private_test_tempdir().unwrap();
     let log_folder = root.path().join("interactions").join("private");
     let state = protected_state(root.path(), Some(&log_folder.join("operator.log")), true);
-    let cookie = session_cookie(&state).await;
+    let (cookie, csrf) = session_creds(&state).await;
+    let session = (cookie.as_str(), csrf.as_str());
     let app = router(state.clone(), "127.0.0.1");
 
-    let (status, _, body) = send(&app, request(Some(&cookie), payload(PASSWORD))).await;
+    let (status, _, body) = send(&app, request(Some(session), payload(PASSWORD))).await;
     assert_eq!(status, StatusCode::OK);
     let token = body["token"].as_str().unwrap();
     for attempt in 0..FAILURE_LIMIT {
@@ -244,11 +252,11 @@ async fn interaction_log_keeps_redacted_wire_rows_and_chain_only_records_checks(
         } else {
             ""
         };
-        let (status, _, body) = send(&app, request(Some(&cookie), payload(wrong))).await;
+        let (status, _, body) = send(&app, request(Some(session), payload(wrong))).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["status"], "wrong_password");
     }
-    let (status, headers, body) = send(&app, request(Some(&cookie), payload(PASSWORD))).await;
+    let (status, headers, body) = send(&app, request(Some(session), payload(PASSWORD))).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(body["status"], "rate_limited");
     assert!(

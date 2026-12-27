@@ -15,12 +15,14 @@ Zero third-party dependencies (Python standard library only).
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
 import logging
 import os
 import re
+import signal
 import socket
 import ssl
 import stat
@@ -958,7 +960,13 @@ def resolve_endpoints(
     ]
 
 
-def _run_key_helper(command: str, env: Mapping[str, str], *, force_refresh: bool = False) -> str:
+def _run_key_helper(
+    command: str,
+    env: Mapping[str, str],
+    *,
+    force_refresh: bool = False,
+    timeout_seconds: float | None = None,
+) -> str:
     ttl_raw = (env.get("MODELWARDEN_CLIENT_KEY_HELPER_TTL_SECONDS") or "").strip()
     try:
         ttl = max(0.0, min(86_400.0, float(ttl_raw))) if ttl_raw else KEY_HELPER_TTL_SECONDS
@@ -972,22 +980,43 @@ def _run_key_helper(command: str, env: Mapping[str, str], *, force_refresh: bool
             if cached is not None and (now - cached[1]) < ttl:
                 return cached[0]
 
+    effective_timeout = KEY_HELPER_TIMEOUT_SECONDS
+    if timeout_seconds is not None:
+        effective_timeout = max(0.05, min(KEY_HELPER_TIMEOUT_SECONDS, float(timeout_seconds)))
+
     shell_cmd = ["cmd", "/c", command] if sys.platform == "win32" else ["sh", "-c", command]
+    is_posix = sys.platform != "win32"
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             shell_cmd,
-            capture_output=True,
-            timeout=KEY_HELPER_TIMEOUT_SECONDS,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=is_posix,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise KeyResolutionError("MODELWARDEN_CLIENT_KEY_HELPER timed out") from exc
     except OSError as exc:
         raise KeyResolutionError("MODELWARDEN_CLIENT_KEY_HELPER could not be started") from exc
 
+    try:
+        stdout_bytes, _ = proc.communicate(timeout=effective_timeout)
+    except subprocess.TimeoutExpired as exc:
+        if is_posix and proc.pid > 0:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            pass
+        raise KeyResolutionError("MODELWARDEN_CLIENT_KEY_HELPER timed out") from exc
+
     if proc.returncode != 0:
         raise KeyResolutionError(f"MODELWARDEN_CLIENT_KEY_HELPER exited with status {proc.returncode}")
-    raw = (proc.stdout or b"")[:KEY_HELPER_MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
+    raw = (stdout_bytes or b"")[:KEY_HELPER_MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
     first_line = next((line.strip() for line in raw.splitlines() if line.strip()), "")
     if not first_line or CONTROL_CHARS_RE.search(first_line):
         raise KeyResolutionError("MODELWARDEN_CLIENT_KEY_HELPER returned an empty or invalid key")
@@ -1002,6 +1031,7 @@ def resolve_client_key(
     env: Mapping[str, str] | None = None,
     *,
     force_refresh_helper: bool = False,
+    helper_timeout_seconds: float | None = None,
 ) -> tuple[str | None, str]:
     """Resolve `(bearer_key_or_none, source_label)` without ever logging the secret."""
     environ = env if env is not None else os.environ
@@ -1023,7 +1053,15 @@ def resolve_client_key(
 
     helper = (environ.get("MODELWARDEN_CLIENT_KEY_HELPER") or "").strip()
     if helper:
-        return _run_key_helper(helper, environ, force_refresh=force_refresh_helper), "MODELWARDEN_CLIENT_KEY_HELPER"
+        return (
+            _run_key_helper(
+                helper,
+                environ,
+                force_refresh=force_refresh_helper,
+                timeout_seconds=helper_timeout_seconds,
+            ),
+            "MODELWARDEN_CLIENT_KEY_HELPER",
+        )
 
     spec = endpoint.get("key_spec") if isinstance(endpoint, Mapping) else None
     if isinstance(spec, Mapping):
@@ -1766,20 +1804,85 @@ def _correlation_headers(env: Mapping[str, str]) -> dict[str, str]:
     return out
 
 
+_FAILOVER_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ECONNREFUSED", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "ETIMEDOUT", None),
+        getattr(errno, "ECONNRESET", None),
+        getattr(errno, "ECONNABORTED", None),
+    )
+    if code is not None
+)
+
+
+def is_failover_eligible_error(error: BaseException, *, response_received: bool = False) -> bool:
+    if response_received or isinstance(error, (HookError, DestinationError, KeyResolutionError, ssl.SSLError)):
+        return False
+    if isinstance(
+        error,
+        (
+            ConnectionRefusedError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            TimeoutError,
+            socket.timeout,
+            http.client.RemoteDisconnected,
+        ),
+    ):
+        return True
+    if isinstance(error, OSError) and error.errno in _FAILOVER_ERRNOS:
+        return True
+    return False
+
+
+def _has_valid_modelwarden_body(body: bytes) -> bool:
+    if not body:
+        return False
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    if parsed.get("decision") in ("allow", "deny", "ask", "none"):
+        return True
+    if parsed.get("answer") in ("allow", "deny", "wait", "queued"):
+        return True
+    if isinstance(parsed.get("ok"), bool):
+        return True
+    return False
+
+
+def is_failover_eligible_response(status: int, body: bytes) -> bool:
+    if status not in FAILOVER_HTTP_STATUSES:
+        return False
+    return not _has_valid_modelwarden_body(body)
+
+
 def _build_ssl_context(ca_cert: str | None) -> ssl.SSLContext:
     if not ca_cert or not ca_cert.strip():
         return ssl.create_default_context()
     spec = ca_cert.strip()
-    if spec.startswith("-----") and "CERTIFICATE" in spec:
-        if len(spec.encode("utf-8")) > CA_CERT_MAX_BYTES:
-            raise HookError("CA certificate exceeds size limit")
-        ctx = ssl.create_default_context()
-        ctx.load_verify_locations(cadata=spec)
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = True
+        if spec.startswith("-----") and "CERTIFICATE" in spec:
+            if len(spec.encode("utf-8")) > CA_CERT_MAX_BYTES:
+                raise HookError("CA certificate exceeds size limit")
+            ctx.load_verify_locations(cadata=spec)
+            return ctx
+        pem = _read_owned_file(Path(spec).expanduser(), CA_CERT_MAX_BYTES, private=False)
+        ctx.load_verify_locations(cadata=pem)
         return ctx
-    pem = _read_owned_file(Path(spec).expanduser(), CA_CERT_MAX_BYTES, private=False)
-    ctx = ssl.create_default_context()
-    ctx.load_verify_locations(cadata=pem)
-    return ctx
+    except HookError:
+        raise
+    except (ssl.SSLError, OSError, ValueError) as exc:
+        raise HookError(f"CA certificate could not be loaded ({exc})") from exc
 
 
 def _http_request_once(
@@ -1793,6 +1896,7 @@ def _http_request_once(
     connect_timeout_seconds: float | None = None,
     ca_cert: str | None = None,
     max_response_bytes: int = MAX_RESPONSE_BYTES,
+    state_out: dict[str, bool] | None = None,
 ) -> tuple[int, bytes]:
     parts = urlsplit(base_url)
     scheme = parts.scheme.lower()
@@ -1817,6 +1921,8 @@ def _http_request_once(
             conn.sock.settimeout(timeout_seconds)
         conn.request(method, full_path, body=body_bytes, headers=dict(headers))
         resp = conn.getresponse()
+        if state_out is not None:
+            state_out["response_received"] = True
         raw = resp.read(max_response_bytes + 1)
         if len(raw) > max_response_bytes:
             raise HookError("ModelWarden response exceeded byte limit")
@@ -1835,6 +1941,7 @@ def request_with_failover(
     payload: Mapping[str, Any] | None = None,
     extra_headers: Mapping[str, str] | None = None,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    deadline: float | None = None,
     with_auth: bool = True,
     session_id: str = "",
     max_response_bytes: int = MAX_RESPONSE_BYTES,
@@ -1852,6 +1959,11 @@ def request_with_failover(
         else None
     )
     corr_headers = _correlation_headers(environ)
+    effective_deadline = (
+        float(deadline)
+        if deadline is not None
+        else (time.monotonic() + float(timeout_seconds) if timeout_seconds and timeout_seconds > 0 else None)
+    )
 
     last_error: Exception | None = None
     last_status: int | None = None
@@ -1861,6 +1973,16 @@ def request_with_failover(
     for ep in endpoints:
         base_url = ep["base_url"]
         last_base = base_url
+        if effective_deadline is not None:
+            remaining = effective_deadline - time.monotonic()
+            if remaining <= 0:
+                if last_status is not None or last_error is not None:
+                    break
+                raise HookError(f"{display_base_url(base_url)} unreachable (deadline exceeded)")
+            attempt_timeout = min(float(timeout_seconds), remaining)
+        else:
+            attempt_timeout = float(timeout_seconds)
+
         headers: dict[str, str] = {
             "Accept": "application/json",
             "x-modelwarden-client": HOOK_CLIENT,
@@ -1876,10 +1998,11 @@ def request_with_failover(
 
         key_source = "none"
         if with_auth:
-            key, key_source = resolve_client_key(ep, environ)
+            key, key_source = resolve_client_key(ep, environ, helper_timeout_seconds=attempt_timeout)
             if key:
                 headers["Authorization"] = f"Bearer {key}"
 
+        req_state = {"response_received": False}
         try:
             status, raw = _http_request_once(
                 base_url,
@@ -1887,32 +2010,56 @@ def request_with_failover(
                 path,
                 body_bytes=body_bytes,
                 headers=headers,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=attempt_timeout,
                 connect_timeout_seconds=connect_timeout,
                 ca_cert=ep.get("ca_cert"),
                 max_response_bytes=max_response_bytes,
+                state_out=req_state,
             )
             # Single retry on 401 when using a dynamic key helper.
             if status == 401 and with_auth and key_source == "MODELWARDEN_CLIENT_KEY_HELPER":
-                refreshed_key, _ = resolve_client_key(ep, environ, force_refresh_helper=True)
-                if refreshed_key:
-                    headers["Authorization"] = f"Bearer {refreshed_key}"
-                    status, raw = _http_request_once(
-                        base_url,
-                        method,
-                        path,
-                        body_bytes=body_bytes,
-                        headers=headers,
-                        timeout_seconds=timeout_seconds,
-                        connect_timeout_seconds=connect_timeout,
-                        ca_cert=ep.get("ca_cert"),
-                        max_response_bytes=max_response_bytes,
+                retry_timeout = attempt_timeout
+                if effective_deadline is not None:
+                    retry_remaining = effective_deadline - time.monotonic()
+                    if retry_remaining <= 0:
+                        retry_timeout = 0.0
+                    else:
+                        retry_timeout = min(float(timeout_seconds), retry_remaining)
+                if retry_timeout > 0:
+                    refreshed_key, _ = resolve_client_key(
+                        ep,
+                        environ,
+                        force_refresh_helper=True,
+                        helper_timeout_seconds=retry_timeout,
                     )
+                    if refreshed_key:
+                        if effective_deadline is not None:
+                            retry_remaining = effective_deadline - time.monotonic()
+                            if retry_remaining <= 0:
+                                raise HookError(f"{display_base_url(base_url)} unreachable (deadline exceeded)")
+                            retry_timeout = min(float(timeout_seconds), retry_remaining)
+                        headers["Authorization"] = f"Bearer {refreshed_key}"
+                        req_state["response_received"] = False
+                        status, raw = _http_request_once(
+                            base_url,
+                            method,
+                            path,
+                            body_bytes=body_bytes,
+                            headers=headers,
+                            timeout_seconds=retry_timeout,
+                            connect_timeout_seconds=connect_timeout,
+                            ca_cert=ep.get("ca_cert"),
+                            max_response_bytes=max_response_bytes,
+                            state_out=req_state,
+                        )
         except (OSError, http.client.HTTPException, TimeoutError) as exc:
-            if len(endpoints) > 1:
+            if len(endpoints) > 1 and is_failover_eligible_error(
+                exc, response_received=req_state["response_received"]
+            ):
                 mark_endpoint_unhealthy(base_url, environ, cooldown_ms=cooldown_ms)
-            last_error = exc
-            continue
+                last_error = exc
+                continue
+            raise HookError(f"{display_base_url(base_url)} unreachable ({exc})") from exc
 
         parsed: dict[str, Any] | None = None
         if raw:
@@ -1923,13 +2070,13 @@ def request_with_failover(
             except (UnicodeDecodeError, ValueError):
                 parsed = None
 
-        if status in FAILOVER_HTTP_STATUSES and len(endpoints) > 1:
+        if len(endpoints) > 1 and is_failover_eligible_response(status, raw):
             mark_endpoint_unhealthy(base_url, environ, cooldown_ms=cooldown_ms)
             last_status = status
             last_body = parsed
             continue
 
-        if len(endpoints) > 1 and status == 200:
+        if len(endpoints) > 1 and (status == 200 or _has_valid_modelwarden_body(raw)):
             clear_endpoint_unhealthy(base_url, environ)
 
         return status, parsed, base_url
@@ -3590,7 +3737,11 @@ def handle_shell_hook_payload(
             cwd=cwd,
             env=environ,
         )
-    return None
+    if _env_truthy(environ, "MODELWARDEN_FAIL_OPEN"):
+        return None
+    return _block_response(
+        f"Blocked by ModelWarden (fail-closed): unrecognized Hermes hook event {event!r}."
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

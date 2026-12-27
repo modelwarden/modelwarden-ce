@@ -209,9 +209,10 @@ describe("ask markers", () => {
     assert.deepEqual(claimAskMarker(root, { ...reordered, now }), { kind: "exact", toolUseId: "toolu_b" });
     // Both claimed: an identical third dialog is not ModelWarden's.
     assert.equal(claimAskMarker(root, { ...reordered, now: now + UNMATCHED_MARKER_MS + 1 }), undefined);
-    // A subagent's marker is claimed only with its agent id.
+    // A subagent's marker is claimed only with its agent id (even immediately within UNMATCHED_MARKER_MS).
     writeAskMarker(root, { ...call, agentId: "agent1", toolUseId: "toolu_sub", now });
-    assert.equal(claimAskMarker(root, { ...call, agentId: "agent2", now: now + UNMATCHED_MARKER_MS + 1 }), undefined);
+    assert.equal(claimAskMarker(root, { ...call, agentId: "agent2", now }), undefined);
+    assert.equal(claimAskMarker(root, { ...call, agentId: undefined, now: now + 1000 }), undefined);
     assert.deepEqual(claimAskMarker(root, { ...call, agentId: "agent1", now }), { kind: "exact", toolUseId: "toolu_sub" });
     // An expired marker is not claimed.
     writeAskMarker(root, { ...call, toolUseId: "toolu_old", now: now - MARKER_TTL_MS - 1 });
@@ -225,9 +226,16 @@ describe("ask markers", () => {
     writeAskMarker(root, { sessionId: SESSION, toolName: "Bash", toolUseId: "toolu_x", toolInput: INPUT, now });
     const other = { sessionId: SESSION, toolName: "Bash", toolInput: { command: "echo changed" } };
     assert.deepEqual(claimAskMarker(root, { ...other, now: now + 1000 }), { kind: "unmatched" });
+    assert.equal(claimAskMarker(root, { ...other, agentId: "agent1", now: now + 1000 }), undefined);
     assert.equal(claimAskMarker(root, { ...other, now: now + UNMATCHED_MARKER_MS + 1 }), undefined);
     assert.equal(claimAskMarker(root, { ...other, toolName: "Write", now: now + 1000 }), undefined);
     assert.equal(claimAskMarker(root, { ...other, sessionId: "other", now: now + 1000 }), undefined);
+    // H836-1: a subagent's unclaimed marker never collides with the parent or another subagent within 10 s.
+    const subRoot = markerRoot(envFor(home()));
+    writeAskMarker(subRoot, { sessionId: SESSION, agentId: "sub-a", toolName: "Bash", toolUseId: "toolu_sub_a", toolInput: INPUT, now });
+    assert.equal(claimAskMarker(subRoot, { ...other, agentId: undefined, now: now + 1000 }), undefined);
+    assert.equal(claimAskMarker(subRoot, { ...other, agentId: "sub-b", now: now + 1000 }), undefined);
+    assert.deepEqual(claimAskMarker(subRoot, { ...other, agentId: "sub-a", now: now + 1000 }), { kind: "unmatched" });
   });
 
   test("the outcome ends the marker and reports a never-claimed one", () => {

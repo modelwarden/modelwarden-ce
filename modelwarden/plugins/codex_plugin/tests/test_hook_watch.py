@@ -138,7 +138,7 @@ class Lab:
     def files(self) -> dict[str, str]:
         return controller._plugin_files(self.root)
 
-    def state(self, mode: str = "hooks", *, fail_open: bool = False, digest: str | None = "files", base_url: str = "http://192.0.2.1:9") -> None:
+    def state(self, mode: str = "hooks", *, fail_open: bool = False, digest: str | None = "files", base_url: str = "http://127.0.0.1:9") -> None:
         recorded = controller._plugin_files_digest(self.files) if digest == "files" else digest
         document = controller._hooks_state_document(
             mode, base_url, fail_open, ["k"], 1100, plugin_version=self.version, hooks_digest=recorded
@@ -199,15 +199,23 @@ class Facts(unittest.TestCase):
 
     def test_the_proxy_address_is_checked_as_the_hook_checks_it(self):
         lab = Lab(self)
-        for given, read in (
-            ("http://127.0.0.1:3758/v1/", "http://127.0.0.1:3758"),
-            ("https://example.test/mw", "https://example.test/mw"),
-            ("http://user:secret@example.test", None),
-            ("file:///etc/passwd", None),
-            ("http://", None),
-        ):
-            lab.state(base_url=given)
-            self.assertEqual(lab.facts()["base_url"], read, given)
+        with mock.patch.dict(os.environ, {"MODELWARDEN_BASE_URL": "", "MODELWARDEN_URL": "", "MODELWARDEN_URLS": ""}):
+            for given, read in (
+                ("http://127.0.0.1:3758/v1/", "http://127.0.0.1:3758"),
+                ("https://example.test/mw", None),
+                ("http://example.test/mw", None),
+                ("http://@127.0.0.1:3758", None),
+                ("http://127.0.0.1:3758/mw?a=1", None),
+                ("http://127.0.0.1:3758/mw#frag", None),
+                ("http://user:secret@example.test", None),
+                ("file:///etc/passwd", None),
+                ("http://", None),
+            ):
+                lab.state(base_url=given)
+                self.assertEqual(lab.facts()["base_url"], read, given)
+        with mock.patch.dict(os.environ, {"MODELWARDEN_BASE_URL": "https://example.test/mw"}):
+            lab.state(base_url="https://example.test/mw")
+            self.assertEqual(lab.facts()["base_url"], "https://example.test/mw")
 
     def test_bytecode_is_not_a_change(self):
         lab = Lab(self)
@@ -376,9 +384,21 @@ class ServedFetch(unittest.TestCase):
             calls.append((base, key, timeout))
             return lab.served()
 
-        with mock.patch.object(controller, "_served_plugin_digest", record), mock.patch.dict(os.environ, {"MODELWARDEN_CLIENT_API_KEY": ""}):
+        with (
+            mock.patch.object(controller, "_served_plugin_digest", record),
+            mock.patch.dict(os.environ, {"MODELWARDEN_CLIENT_API_KEY": "", "MODELWARDEN_BASE_URL": "http://127.0.0.1:9/mw"}),
+        ):
             self.assertEqual(controller.hook_watch_served(lab.facts(), lab.home), lab.served())
         self.assertEqual(calls, [("http://127.0.0.1:9/mw", "mw-test-key", controller.HOOK_WATCH_SERVED_TIMEOUT_SECONDS)])
+
+        # H704-01: an unpinned hooks.json base_url never receives the 0600 hook key.
+        calls.clear()
+        with (
+            mock.patch.object(controller, "_served_plugin_digest", record),
+            mock.patch.dict(os.environ, {"MODELWARDEN_CLIENT_API_KEY": "", "MODELWARDEN_BASE_URL": "", "MODELWARDEN_URL": "", "MODELWARDEN_URLS": ""}),
+        ):
+            self.assertEqual(controller.hook_watch_served(lab.facts(), lab.home), lab.served())
+        self.assertEqual(calls, [("http://127.0.0.1:9/mw", None, controller.HOOK_WATCH_SERVED_TIMEOUT_SECONDS)])
 
     def test_no_fetch_while_hooks_mode_is_off(self):
         lab = Lab(self)
@@ -491,7 +511,7 @@ class FileRules(unittest.TestCase):
         patcher = mock.patch.object(controller, "_served_plugin_digest", REAL_SERVED)
         patcher.start()
         self.addCleanup(patcher.stop)
-        env = mock.patch.dict(os.environ, {"MODELWARDEN_CLIENT_API_KEY": ""})
+        env = mock.patch.dict(os.environ, {"MODELWARDEN_CLIENT_API_KEY": "", "MODELWARDEN_BASE_URL": self.capture.url})
         env.start()
         self.addCleanup(env.stop)
 
@@ -841,7 +861,7 @@ class ReportSend(unittest.TestCase):
         self.key = self.lab.home / "modelwarden" / "hooks-client-key"
         self.key.write_text("mw-test-key\n")
         os.chmod(self.key, 0o600)
-        env = mock.patch.dict(os.environ, {"MODELWARDEN_CLIENT_API_KEY": ""})
+        env = mock.patch.dict(os.environ, {"MODELWARDEN_CLIENT_API_KEY": "", "MODELWARDEN_BASE_URL": self.capture.url})
         env.start()
         self.addCleanup(env.stop)
         self.body = {"v": 1, "kind": "state"}
@@ -911,7 +931,7 @@ class ReportWatch(unittest.TestCase):
         self.assertEqual(watch.snapshot()[0], "unconfirmed")  # the local hint already says so
         watch.check_start()
         self.assertEqual(self.sent(), [("state", "unconfirmed", "older_enable")])
-        self.assertEqual(REPORTS[0][0], "http://192.0.2.1:9", "the state's checked base_url")
+        self.assertEqual(REPORTS[0][0], "http://127.0.0.1:9", "the state's checked base_url")
 
     def test_transitions_heartbeats_and_ended_go_from_the_watch_thread(self):
         self.lab.state()

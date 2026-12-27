@@ -34,13 +34,13 @@ import {
   askMarkerName,
   correlationHeaders,
   finishAskMarker,
+  hasAnyFailClosedOutputRedaction,
   isCodexHook,
   isHarnessOnlyTool,
   isPlainObject,
   markerRoot,
   outputRedactionFile,
   readBoundedStdin,
-  readOutputRedaction,
   readOutputRedactionState,
   reportOffline,
   requestWithFailover,
@@ -115,12 +115,32 @@ async function main() {
   let input;
   try {
     input = JSON.parse(readBoundedStdin());
-  } catch {
+  } catch (error) {
+    if (hasAnyFailClosedOutputRedaction(process.env)) {
+      failClosed = true;
+      emitBlock(
+        error?.code === "STDIN_TOO_LARGE"
+          ? "ModelWarden output redaction failed closed: tool-outcome payload exceeded input limit."
+          : "ModelWarden output redaction failed closed: tool-outcome payload could not be parsed.",
+      );
+    }
     return;
   }
-  if (!isPlainObject(input)) return;
+  if (!isPlainObject(input)) {
+    if (hasAnyFailClosedOutputRedaction(process.env)) {
+      failClosed = true;
+      emitBlock("ModelWarden output redaction failed closed: invalid tool-outcome payload.");
+    }
+    return;
+  }
   const sessionId = typeof input.session_id === "string" && input.session_id !== "" ? input.session_id : undefined;
-  if (!sessionId) return;
+  if (!sessionId) {
+    if (hasAnyFailClosedOutputRedaction(process.env)) {
+      failClosed = true;
+      emitBlock("ModelWarden output redaction failed closed: missing session_id in tool-outcome payload.");
+    }
+    return;
+  }
   // Offline mode: ModelWarden saw no call, so there is nothing to report.
   // Silent: tool-outcome must never emit JSON onto stdout (invariant 1).
   if (reportOffline("claude-code", sessionId, process.env, { silent: true })) return;

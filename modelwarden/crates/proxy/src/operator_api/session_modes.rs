@@ -81,9 +81,11 @@ pub(crate) async fn post_end(
     control: Option<Extension<Arc<dyn SessionModesControl>>>,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Some(refusal) = operator_refusal(&state, &headers) {
-        return refusal;
-    }
+    let _guard = state.config_write_lock.lock_owned().await;
+    let grant = match operator_grant(&state, &headers) {
+        Ok(grant) => grant,
+        Err(refusal) => return refusal,
+    };
     let Ok(request) = serde_json::from_slice::<EndRequest>(&body) else {
         return refused(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -98,6 +100,13 @@ pub(crate) async fn post_end(
             "session modes are unavailable",
         );
     };
+    if !grant.is_current() {
+        return refused(
+            StatusCode::UNAUTHORIZED,
+            "session_required",
+            "sign in to the dashboard first",
+        );
+    }
     let ended = control.end(&request.harness, &request.session_id).await;
     Json(json!({ "ended": ended })).into_response()
 }
@@ -108,9 +117,11 @@ pub(crate) async fn post_end_all(
     headers: HeaderMap,
     control: Option<Extension<Arc<dyn SessionModesControl>>>,
 ) -> Response {
-    if let Some(refusal) = operator_refusal(&state, &headers) {
-        return refusal;
-    }
+    let _guard = state.config_write_lock.lock_owned().await;
+    let grant = match operator_grant(&state, &headers) {
+        Ok(grant) => grant,
+        Err(refusal) => return refusal,
+    };
     let Some(Extension(control)) = control else {
         return refused(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -120,6 +131,20 @@ pub(crate) async fn post_end_all(
     };
     let mut ended = 0usize;
     for mode in control.modes() {
+        let session_active = grant.session_id().is_some_and(|sid| {
+            state.operator_sessions.is_session_active_at(
+                sid,
+                grant.generation(),
+                std::time::SystemTime::now(),
+            )
+        });
+        if !grant.is_current() || !session_active {
+            return refused(
+                StatusCode::UNAUTHORIZED,
+                "session_required",
+                "sign in to the dashboard first",
+            );
+        }
         if control.end(&mode.harness, &mode.session_id).await {
             ended += 1;
         }
@@ -128,23 +153,27 @@ pub(crate) async fn post_end_all(
 }
 
 /// Same-origin, signed-in, password-protected operator only; never a bearer.
-fn operator_refusal(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+#[allow(clippy::result_large_err)]
+fn operator_grant(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<crate::operator_auth::OperatorAuthGrant, Response> {
     if auth::cross_origin(headers) {
-        return Some(refused(
+        return Err(refused(
             StatusCode::FORBIDDEN,
             "cross_origin",
             "cross-origin request rejected",
         ));
     }
     if headers.contains_key(header::AUTHORIZATION) {
-        return Some(refused(
+        return Err(refused(
             StatusCode::UNAUTHORIZED,
             "bearer_refused",
             "Session modes change only from a signed-in dashboard session; an API token cannot change them.",
         ));
     }
     let Ok(grant) = auth::require_current_authentication(headers, state) else {
-        return Some(refused(
+        return Err(refused(
             StatusCode::UNAUTHORIZED,
             "session_required",
             "sign in to the dashboard first",
@@ -154,13 +183,13 @@ fn operator_refusal(state: &AppState, headers: &HeaderMap) -> Option<Response> {
         && grant.session_id().is_some()
         && state.authentication.is_protected())
     {
-        return Some(refused(
+        return Err(refused(
             StatusCode::FORBIDDEN,
             "operator_session_required",
             "Session modes change only from a signed-in dashboard session with password protection.",
         ));
     }
-    None
+    Ok(grant)
 }
 
 fn refused(status: StatusCode, code: &str, message: &str) -> Response {

@@ -1986,36 +1986,55 @@ export function dropHelperCache(keySource) {
 
 export function runKeyHelper(command, { timeoutMs = KEY_HELPER_TIMEOUT_MS, env = process.env, platform = process.platform } = {}) {
   return new Promise((resolve, reject) => {
-    const [shell, args] =
-      platform === "win32"
-        ? [env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command]]
-        : ["/bin/sh", ["-c", command]];
+    const isPosix = platform !== "win32";
+    const [shell, args] = isPosix
+      ? ["/bin/sh", ["-c", command]]
+      : [env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command]];
     let child;
     try {
-      child = spawn(shell, args, { env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+      child = spawn(shell, args, {
+        env,
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+        detached: isPosix,
+      });
     } catch (error) {
       reject(new Error(`client key helper could not start (${error.code ?? error.message})`));
       return;
     }
-    let stdout = "";
+    const chunks = [];
+    let stdoutBytes = 0;
     let settled = false;
+    const killHelper = () => {
+      if (isPosix && Number.isInteger(child.pid) && child.pid > 0) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { /* ESRCH or already exited */ }
+      }
+      try { child.kill("SIGKILL"); } catch { /* best effort */ }
+    };
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      try { child.stdout?.destroy(); } catch { /* best effort */ }
+      try { child.unref?.(); } catch { /* best effort */ }
       if (error) reject(error);
       else resolve(value);
     };
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      killHelper();
       finish(new Error(`client key helper did not finish within ${timeoutMs} ms`));
     }, timeoutMs);
     child.stdout.on("data", (chunk) => {
-      stdout += chunk;
-      if (stdout.length > MAX_HELPER_OUTPUT_BYTES) {
-        child.kill("SIGKILL");
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      if (stdoutBytes + buf.length > MAX_HELPER_OUTPUT_BYTES) {
+        killHelper();
+        chunks.length = 0;
         finish(new Error("client key helper printed too much output"));
+        return;
       }
+      stdoutBytes += buf.length;
+      chunks.push(buf);
     });
     child.on("error", (error) => finish(new Error(`client key helper could not start (${error.code ?? error.message})`)));
     child.on("close", (code, signal) => {
@@ -2023,6 +2042,7 @@ export function runKeyHelper(command, { timeoutMs = KEY_HELPER_TIMEOUT_MS, env =
         finish(new Error(`client key helper exited with ${signal ?? `status ${code}`}`));
         return;
       }
+      const stdout = Buffer.concat(chunks).toString("utf8");
       const token = stdout.split(/\r?\n/).map((line) => line.trim()).find((line) => line !== "");
       if (!token) finish(new Error("client key helper printed no key"));
       else if (/[\u0000-\u001f\u007f]/.test(token)) finish(new Error("client key helper printed an invalid key"));

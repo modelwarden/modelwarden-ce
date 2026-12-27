@@ -381,6 +381,7 @@ type DiscoveryEndpoint = {
 	priority: number;
 	caCert?: string;
 	clientKey?: Record<string, unknown>;
+	hasExplicitKey?: boolean;
 };
 type Discovery = {
 	origin?: string;
@@ -399,6 +400,7 @@ type ProxyEndpoint = {
 	discovery: Discovery;
 	caCert?: string;
 	keySpec?: Record<string, unknown> | null;
+	hasExplicitKeySpec?: boolean;
 };
 type Proxy = {
 	origin: string;
@@ -408,6 +410,7 @@ type Proxy = {
 	discovery: Discovery;
 	caCert?: string;
 	keySpec?: Record<string, unknown> | null;
+	hasExplicitKeySpec?: boolean;
 	priority?: number;
 	endpoints?: ProxyEndpoint[];
 	connectTimeoutMs?: number;
@@ -1147,6 +1150,7 @@ function readDiscovery(env: NodeJS.ProcessEnv): Discovery {
 			priority: ep.priority,
 			caCert: ep.caCert ?? topCaCert,
 			clientKey: ep.keySpec ?? clientKey,
+			hasExplicitKey: Boolean(ep.keySpec),
 		}));
 		return {
 			origin: endpoints[0].origin,
@@ -1229,6 +1233,7 @@ function resolveProxy(env: NodeJS.ProcessEnv = process.env): Proxy {
 			discovery: {},
 			caCert: ep.caCert ?? globalCaCert,
 			keySpec: ep.keySpec ?? settingsGlobalKey,
+			hasExplicitKeySpec: Boolean(ep.keySpec),
 		}));
 	} else if (Array.isArray(discovery.endpoints) && discovery.endpoints.length > 0) {
 		endpoints = discovery.endpoints.map((ep) => ({
@@ -1240,6 +1245,7 @@ function resolveProxy(env: NodeJS.ProcessEnv = process.env): Proxy {
 			discovery: { origin: ep.origin, rawOrigin: ep.rawOrigin, clientKey: ep.clientKey, caCert: ep.caCert },
 			caCert: ep.caCert ?? globalCaCert,
 			keySpec: ep.clientKey ?? null,
+			hasExplicitKeySpec: Boolean(ep.hasExplicitKey),
 		}));
 	} else if (discovery.origin) {
 		const rawOrigin = discovery.rawOrigin ?? discovery.origin;
@@ -1271,6 +1277,7 @@ function resolveProxy(env: NodeJS.ProcessEnv = process.env): Proxy {
 		discovery: primary.discovery,
 		caCert: primary.caCert,
 		keySpec: primary.keySpec,
+		hasExplicitKeySpec: primary.hasExplicitKeySpec,
 		priority: primary.priority,
 		endpoints,
 		connectTimeoutMs: resolveConnectTimeoutMs(env, settingsDoc),
@@ -1339,34 +1346,54 @@ export function keyHelperInvocation(
 // non-empty line of its output). Its output is never shown.
 function runKeyHelper(command: string): Promise<string> {
 	return new Promise((resolve, reject) => {
+		const isPosix = process.platform !== "win32";
 		const invocation = keyHelperInvocation(process.platform, command, process.env.ComSpec);
 		let child: ReturnType<typeof spawn>;
 		try {
-			child = spawn(invocation.shell, invocation.args,
-				{ env: process.env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true, ...invocation.options });
+			child = spawn(invocation.shell, invocation.args, {
+				env: process.env,
+				stdio: ["ignore", "pipe", "ignore"],
+				windowsHide: true,
+				detached: isPosix,
+				...invocation.options,
+			});
 		} catch (error) {
 			reject(keyFailure(`the client key helper could not start (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`));
 			return;
 		}
-		let output = "";
+		const chunks: Buffer[] = [];
+		let outputBytes = 0;
 		let settled = false;
+		const killHelper = () => {
+			if (isPosix && typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid > 0) {
+				try { process.kill(-child.pid, "SIGKILL"); } catch { /* ESRCH or already exited */ }
+			}
+			try { child.kill("SIGKILL"); } catch { /* best effort */ }
+		};
 		const finish = (error: Error | null, value?: string) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
+			try { child.stdout?.destroy(); } catch { /* best effort */ }
+			try { child.unref?.(); } catch { /* best effort */ }
 			if (error) reject(error);
 			else resolve(value as string);
 		};
 		const timer = setTimeout(() => {
-			child.kill("SIGKILL");
+			killHelper();
 			finish(keyFailure(`the client key helper did not finish within ${KEY_HELPER_TIMEOUT_MS / 1000} s`));
 		}, KEY_HELPER_TIMEOUT_MS);
 		child.stdout?.on("data", (chunk) => {
-			output += chunk;
-			if (output.length > KEY_HELPER_OUTPUT_MAX) {
-				child.kill("SIGKILL");
+			if (settled) return;
+			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+			if (outputBytes + buf.length > KEY_HELPER_OUTPUT_MAX) {
+				killHelper();
+				chunks.length = 0;
 				finish(keyFailure("the client key helper printed too much output"));
+				return;
 			}
+			outputBytes += buf.length;
+			chunks.push(buf);
 		});
 		child.on("error", (error: NodeJS.ErrnoException) =>
 			finish(keyFailure(`the client key helper could not start (${error.code ?? error.message})`)));
@@ -1375,6 +1402,7 @@ function runKeyHelper(command: string): Promise<string> {
 				finish(keyFailure(`the client key helper exited with ${signal ?? `status ${code}`}`));
 				return;
 			}
+			const output = Buffer.concat(chunks).toString("utf8");
 			const token = output.split(/\r?\n/).map((line) => line.trim()).find((line) => line !== "");
 			if (!token) finish(keyFailure("the client key helper printed no key"));
 			else if (/[\u0000-\u001f\u007f]/.test(token)) finish(keyFailure("the client key helper printed an invalid key"));
@@ -1403,7 +1431,16 @@ const KEY_SOURCES: Record<string, string> = {
 };
 
 // The key for one request to `proxy`: { value, source }; value "" sends none.
+// Explicit per-endpoint keySpec takes precedence over global env/helper credentials.
 async function keyFor(proxy: Proxy, refresh = false): Promise<{ value: string; source: string }> {
+	if (proxy.keySpec && proxy.hasExplicitKeySpec !== false && proxy.source !== "discovery") {
+		const val = discoveryKey({ clientKey: proxy.keySpec });
+		if (val) return { value: val, source: "settings" };
+	}
+	if (proxy.hasExplicitKeySpec && proxy.keySpec) {
+		const val = discoveryKey({ clientKey: proxy.keySpec });
+		if (val) return { value: val, source: "discovery" };
+	}
 	const envKey = firstNonEmpty(process.env.MODELWARDEN_API_KEY);
 	if (envKey) return { value: envKey, source: "env" };
 	const helper = firstNonEmpty(process.env.MODELWARDEN_CLIENT_KEY_HELPER);
@@ -1904,10 +1941,22 @@ async function modelWardenFetch(
 	const connectTimeoutMs = proxy?.connectTimeoutMs ?? resolveConnectTimeoutMs(env);
 	const cooldownMs = proxy?.failoverCooldownMs ?? resolveFailoverCooldownMs(env);
 
+	const abortErrorFor = (sig: AbortSignal | undefined) => (sig?.reason instanceof Error
+		? sig.reason
+		: Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+	const initSignal = typeof init === "object" && init !== null ? (init.signal ?? undefined) : undefined;
+	let lastAttemptSignal: AbortSignal | undefined = initSignal;
+	const currentSignal = (override?: AbortSignal) => signal ?? override ?? initSignal ?? lastAttemptSignal;
+
 	const sendTo = async (candidate: Proxy, refresh: boolean) => {
+		const preSignal = currentSignal();
+		if (preSignal?.aborted) throw abortErrorFor(preSignal);
 		const key = withAuth ? await keyFor(candidate, refresh) : { value: "", source: "none" };
 		validateDestination(candidate, { credential: Boolean(key.value) });
 		const options = typeof init === "function" ? init() : init;
+		const effectiveSignal = signal ?? (options.signal ?? undefined);
+		if (effectiveSignal) lastAttemptSignal = effectiveSignal;
+		if (effectiveSignal?.aborted) throw abortErrorFor(effectiveSignal);
 		const headers: Record<string, string> = {
 			...(hookHeaders || {}),
 			...(options.headers as Record<string, string> | undefined),
@@ -1919,19 +1968,21 @@ async function modelWardenFetch(
 			{ ...options, headers },
 			{ maxBytes, connectTimeoutMs, caCert: candidate.caCert },
 		);
-		return { key, response };
+		return { key, response, effectiveSignal };
 	};
 
 	if (endpoints.length <= 1) {
 		const candidate = endpoints[0];
-		let { key, response } = softRestartRetry
+		let { key, response, effectiveSignal } = softRestartRetry
 			? await withSoftRestartRetry(() => sendTo(candidate, false), {
 				deadline,
 				env,
-				shouldContinue: () => !signal?.aborted,
+				shouldContinue: () => !currentSignal()?.aborted,
 			})
 			: await sendTo(candidate, false);
 		if (withAuth && response.status === 401 && key.source === "helper") {
+			const retrySignal = currentSignal(effectiveSignal);
+			if (retrySignal?.aborted) throw abortErrorFor(retrySignal);
 			helperCache = null;
 			({ response } = await sendTo(candidate, true));
 		}
@@ -1943,14 +1994,15 @@ async function modelWardenFetch(
 	let lastError: unknown;
 	let lastResult: { response: BoundedResponse; proxy: Proxy } | undefined;
 	for (const candidate of ordered) {
-		if (signal?.aborted) {
-			throw signal.reason instanceof Error
-				? signal.reason
-				: Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+		const loopSignal = currentSignal();
+		if (loopSignal?.aborted) {
+			throw abortErrorFor(loopSignal);
 		}
 		try {
-			let { key, response } = await sendTo(candidate, false);
+			let { key, response, effectiveSignal } = await sendTo(candidate, false);
 			if (withAuth && response.status === 401 && key.source === "helper") {
+				const retrySignal = currentSignal(effectiveSignal);
+				if (retrySignal?.aborted) throw abortErrorFor(retrySignal);
 				helperCache = null;
 				({ response } = await sendTo(candidate, true));
 			}
@@ -3368,7 +3420,7 @@ async function handleToolResult(
 				? blockResult("ModelWarden blocked this tool output: exceeded 512 KiB redaction inspection limit under fail-closed policy.")
 				: undefined;
 		}
-		const sessionId = rawSessionId ?? "pi-session";
+		const sessionId = (rawSessionId ? (parentSessionId(rawSessionId) ?? rawSessionId) : undefined) ?? "pi-session";
 		const toolUseId = sanitizeLabel(event?.toolCallId, 256);
 		const toolName = typeof event?.toolName === "string" && event.toolName !== "" ? event.toolName : undefined;
 		const outcome = event?.isError === true ? "failed" : "ran";
@@ -3569,6 +3621,7 @@ async function askFirstWins(
 		const holdBody: Record<string, unknown> = { client: HOOK_CLIENT, session_id: sessionId, tool_name: tool,
 			tool_input: payload.tool_input };
 		if (typeof payload.tool_use_id === "string") holdBody.tool_use_id = payload.tool_use_id;
+		if (typeof payload.agent_id === "string" && payload.agent_id !== "") holdBody.agent_id = payload.agent_id;
 		const combinedHold = combineAbortSignals([hold.signal, AbortSignal.timeout(windowMs)]);
 		const holdSignal = combinedHold.signal;
 		cleanupHoldSignal = combinedHold.cleanup;

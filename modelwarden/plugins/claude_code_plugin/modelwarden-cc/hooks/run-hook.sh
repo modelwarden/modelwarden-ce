@@ -16,8 +16,10 @@ dir="${0%/*}"
 [ "$dir" = "$0" ] && dir=.
 
 # Codex supplies current code/data paths and matching CLAUDE_PLUGIN_* aliases.
-# A Claude child replaces its data path even when the code path is shared, so
-# parent CODEX_* / CLAUDECODE markers and code paths alone cannot prove Codex.
+# When Claude Code is running (CLAUDECODE is non-empty), ambient/spoofed
+# CODEX_* / PLUGIN_* variables must NEVER silence Claude Code hooks.
+# Only genuine Codex compatibility invocations (CLAUDECODE unset/empty AND an
+# active Codex runtime marker + matching code/data paths) exit 0 silently.
 # This guard precedes the Node lookup and stdin consumption, including with an
 # empty PATH. Keep it aligned with common.mjs:isCodexHook.
 codex_plugin_root="${PLUGIN_ROOT:-}"
@@ -25,10 +27,11 @@ claude_plugin_root="${CLAUDE_PLUGIN_ROOT:-}"
 codex_plugin_data="${PLUGIN_DATA:-}"
 claude_plugin_data="${CLAUDE_PLUGIN_DATA:-}"
 has_codex_marker=false
-if [ -n "${CODEX_THREAD_ID:-}" ] || [ -n "${CODEX_HOME:-}" ] ||
-   [ -n "${CODEX_SANDBOX:-}" ] || [ -n "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE:-}" ] ||
-   [ -n "${CODEX_CI:-}" ] || [ -n "${CODEX_MANAGED_BY_NPM:-}" ]; then
-  has_codex_marker=true
+if [ -z "${CLAUDECODE:-}" ]; then
+  if [ -n "${CODEX_THREAD_ID:-}" ] || [ -n "${CODEX_SANDBOX:-}" ] ||
+     [ -n "${CODEX_INTERNAL_ORIGINATOR_OVERRIDE:-}" ]; then
+    has_codex_marker=true
+  fi
 fi
 if [ "$has_codex_marker" = true ] &&
    [ -n "$codex_plugin_root" ] && [ -n "$codex_plugin_data" ] &&
@@ -76,11 +79,40 @@ block_prompt() {
   printf '{"decision":"block","reason":"%s"}\n' "$(json_escape "$1")"
 }
 
+has_fail_closed_redaction() {
+  _root=""
+  if [ -n "${CLAUDE_PLUGIN_DATA:-}" ] && [ "${CLAUDE_PLUGIN_DATA#/}" != "$CLAUDE_PLUGIN_DATA" ]; then
+    _root="$CLAUDE_PLUGIN_DATA"
+  elif [ -n "${XDG_STATE_HOME:-}" ] && [ "${XDG_STATE_HOME#/}" != "$XDG_STATE_HOME" ]; then
+    _root="${XDG_STATE_HOME}/modelwarden-cc"
+  elif [ -n "${HOME:-}" ]; then
+    _root="${HOME}/.local/state/modelwarden-cc"
+  fi
+  [ -n "$_root" ] || return 1
+  _dir="${_root}/output-redaction"
+  [ -d "$_dir" ] || return 1
+  for _f in "$_dir"/*.json; do
+    [ -e "$_f" ] || continue
+    [ -L "$_f" ] && return 0
+    [ -r "$_f" ] || return 0
+    while IFS= read -r _line || [ -n "$_line" ]; do
+      case "$_line" in
+        *'"fail_closed"'*) return 0 ;;
+      esac
+    done <"$_f" 2>/dev/null || return 0
+  done
+  return 1
+}
+
 if ! command -v node >/dev/null 2>&1; then
   if [ "$hook" = "pre-tool-use" ] && [ "$fail_open" = false ]; then
     deny "ModelWarden could not check this tool call (Node.js is not on PATH), so it is blocked (fail-closed)."
+  elif [ "$hook" = "permission-request" ] && [ "$fail_open" = false ]; then
+    deny_permission "ModelWarden could not hold this confirmation (Node.js is not on PATH); denied."
   elif [ "$hook" = "prompt-expansion" ]; then
     block_prompt "ModelWarden could not process this command (Node.js is not on PATH); nothing changed."
+  elif [ "$hook" = "tool-outcome" ] && has_fail_closed_redaction; then
+    block_prompt "ModelWarden output redaction failed closed (Node.js is not on PATH)."
   fi
   exit 0
 fi
@@ -108,7 +140,7 @@ else
   status=$?
 fi
 
-if [ "$status" -eq 3 ] && [ "$hook" = "permission-request" ]; then
+if [ "$hook" = "permission-request" ] && { [ "$status" -eq 3 ] || { [ "$status" -ne 0 ] && [ "$fail_open" = false ]; }; }; then
   deny_permission "ModelWarden could not hold this confirmation (the hook script failed); denied."
   exit 0
 fi
@@ -118,6 +150,10 @@ if [ "$status" -ne 0 ] && [ "$hook" = "pre-tool-use" ] && [ "$fail_open" = false
 fi
 if [ "$status" -ne 0 ] && [ "$hook" = "prompt-expansion" ]; then
   block_prompt "ModelWarden could not process this command (the hook script failed); nothing changed."
+  exit 0
+fi
+if [ "$status" -ne 0 ] && [ "$hook" = "tool-outcome" ] && has_fail_closed_redaction; then
+  block_prompt "ModelWarden output redaction failed closed (the hook script failed)."
   exit 0
 fi
 if [ -n "$out" ]; then

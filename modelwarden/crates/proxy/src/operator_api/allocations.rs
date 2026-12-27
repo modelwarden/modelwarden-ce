@@ -281,12 +281,30 @@ async fn mutate(state: AppState, headers: HeaderMap, mutation: AllocationMutatio
     };
     // Fail fast before queueing; the check after the lock still rejects a
     // session revoked while this request waited.
-    if let Err(error) = auth::require_current_admitted_authentication(&state) {
-        return error.into_response();
+    let pre_grant = match auth::require_current_admitted_authentication(&state) {
+        Ok(grant) => grant,
+        Err(error) => return error.into_response(),
+    };
+    if !matches!(
+        pre_grant.via(),
+        crate::operator_auth::AuthVia::Session
+            | crate::operator_auth::AuthVia::OperatorToken
+            | crate::operator_auth::AuthVia::Disabled
+    ) {
+        return auth::bearer_mutation_refused();
     }
     let _guard = state.config_write_lock.lock_owned().await;
-    if let Err(error) = auth::require_current_admitted_authentication(&state) {
-        return error.into_response();
+    let grant = match auth::require_current_admitted_authentication(&state) {
+        Ok(grant) => grant,
+        Err(error) => return error.into_response(),
+    };
+    if !matches!(
+        grant.via(),
+        crate::operator_auth::AuthVia::Session
+            | crate::operator_auth::AuthVia::OperatorToken
+            | crate::operator_auth::AuthVia::Disabled
+    ) {
+        return auth::bearer_mutation_refused();
     }
     if let Err((status, _)) = auth::verify_loopback_origin(&headers) {
         return response(status, json!({"code":"csrf_rejected"}), None);

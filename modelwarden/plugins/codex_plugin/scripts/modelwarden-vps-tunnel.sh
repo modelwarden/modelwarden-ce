@@ -23,6 +23,19 @@ if [[ -z "$KEY" || -z "$HOST" || -z "$USER_NAME" ]]; then
     exit 2
 fi
 
+if [[ "$USER_NAME" == -* ]] || [[ ! "$USER_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    printf '%s\n' 'MODELWARDEN_VPS_USER contains invalid characters or starts with -.' >&2
+    exit 2
+fi
+if [[ "$HOST" == -* ]] || [[ ! "$HOST" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+    printf '%s\n' 'MODELWARDEN_VPS_HOST contains invalid characters or starts with -.' >&2
+    exit 2
+fi
+if [[ "$KEY" == -* ]] || [[ -L "$KEY" ]] || [[ ! -f "$KEY" ]]; then
+    printf '%s\n' 'MODELWARDEN_VPS_KEY must be an existing regular file path not starting with -.' >&2
+    exit 2
+fi
+
 case "$LOCAL_PORT" in
     ''|*[!0-9]*) printf '%s\n' 'MODELWARDEN_LOCAL_PORT must be numeric.' >&2; exit 2 ;;
 esac
@@ -40,6 +53,9 @@ fi
 exec ssh -i "$KEY" \
   -o "ConnectTimeout=$CONNECT_TIMEOUT" \
   -o ExitOnForwardFailure=yes \
+  -o StrictHostKeyChecking=yes \
+  -o BatchMode=yes \
+  -o ClearAllForwardings=yes \
   -N \
   -L "$LOCAL_PORT:127.0.0.1:$REMOTE_PORT" \
-  "$USER_NAME@$HOST"
+  -- "$USER_NAME@$HOST"

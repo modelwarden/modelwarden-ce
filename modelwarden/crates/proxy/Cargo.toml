@@ -57,7 +57,7 @@ windows-sys = { version = "0.61.2", features = [
 
 [features]
 default = []
-debug-unredacted = []
+debug-unredacted = ["mw-core/debug-unredacted"]
 test-helpers = ["mw-core/test-helpers"]
 
 [dev-dependencies]
