@@ -1702,7 +1702,7 @@ fn unmapped_or_unclassified_reason(hook: &HookToolCall) -> Option<String> {
         return None;
     }
     if hook.client == VIBE_CLIENT
-        && vibe_skill_tool_is_classified(&lower, &hook.tool_call.arguments)
+        && vibe_builtin_tool_is_classified(&lower, &hook.tool_call.arguments)
     {
         return None;
     }
@@ -1802,6 +1802,123 @@ fn vibe_skill_tool_is_classified(lower: &str, args: &Value) -> bool {
         return false;
     };
     obj.len() == 1 && obj.get("name").is_some_and(is_non_empty_json_string)
+}
+
+/// Closed allowlist + strict argument schema validation for Mistral Vibe's
+/// built-in lifecycle, process-handle, timer, checklist, discovery, and
+/// multi-agent coordination tools. Caller MUST gate on
+/// `hook.client == VIBE_CLIENT`. `process_stop` and `process_list` act solely
+/// on Vibe's own in-session child-process handle table (`processId`, never an
+/// OS PID; see `mw_core::heuristic::vibe_execution`). Each spawned child Vibe
+/// agent's own tool calls fire their own `pre_tool` hooks, while DLP and
+/// ordinary heuristic rules still inspect every classified call's arguments.
+/// Any unknown tool name, non-`vibe` client, `tool_unmapped: true`, or drifted
+/// argument key fails closed to Judge review.
+fn vibe_builtin_tool_is_classified(lower: &str, args: &Value) -> bool {
+    if lower == "skill" {
+        return vibe_skill_tool_is_classified(lower, args);
+    }
+    let Some(obj) = args.as_object() else {
+        return false;
+    };
+    match lower {
+        "process_list" | "agents_list_configs" | "agents_list" | "agent_list" => obj.is_empty(),
+        "process_stop" => {
+            obj.len() == 1 && obj.get("processId").is_some_and(is_non_empty_json_string)
+        }
+        "wait" => {
+            obj.len() == 1
+                && obj.iter().all(|(k, v)| {
+                    matches!(k.as_str(), "timeout_ms" | "deadline_unix_ms")
+                        && v.as_u64().is_some_and(|n| n >= 1)
+                })
+        }
+        "sleep" => {
+            obj.len() == 1
+                && obj
+                    .get("seconds")
+                    .is_some_and(|v| v.as_f64().is_some_and(|s| s.is_finite() && s > 0.0))
+        }
+        "todo" => {
+            matches!(
+                obj.get("action").and_then(Value::as_str),
+                Some("read" | "write")
+            ) && obj.iter().all(|(k, v)| match k.as_str() {
+                "action" => true,
+                "todos" => {
+                    v.is_null()
+                        || v.as_array().is_some_and(|arr| {
+                            arr.iter().all(|item| {
+                                item.as_object().is_some_and(|io| {
+                                    io.get("id").is_some_and(is_non_empty_json_string)
+                                        && io.get("content").is_some_and(is_non_empty_json_string)
+                                        && io.iter().all(|(ik, iv)| match ik.as_str() {
+                                            "id" | "content" => true,
+                                            "status" | "priority" => iv.is_string(),
+                                            _ => false,
+                                        })
+                                })
+                            })
+                        })
+                }
+                _ => false,
+            })
+        }
+        "search_tool_functions" => obj.iter().all(|(k, v)| match k.as_str() {
+            "mode" => matches!(
+                v.as_str(),
+                Some("best_match" | "details" | "all_connector_capabilities")
+            ),
+            "query" => v.is_string(),
+            "functions" | "functionNames" | "connectors" => v
+                .as_array()
+                .is_some_and(|arr| arr.iter().all(is_non_empty_json_string)),
+            _ => false,
+        }),
+        "agents_spawn" => {
+            let valid_name = obj.get("name").is_some_and(|v| {
+                is_non_empty_json_string(v)
+                    && v.as_str()
+                        .is_some_and(|s| !s.contains('/') && s != "." && s != "..")
+            });
+            valid_name
+                && obj.get("message").is_some_and(is_non_empty_json_string)
+                && obj.iter().all(|(k, v)| match k.as_str() {
+                    "name" | "message" => true,
+                    "config_name" | "instructions" => v.is_null() || is_non_empty_json_string(v),
+                    "context" => {
+                        v.as_str() == Some("fresh")
+                            || v.as_object().is_some_and(|co| {
+                                co.get("mode").and_then(Value::as_str) == Some("forked")
+                                    && co.iter().all(|(ck, cv)| match ck.as_str() {
+                                        "mode" => true,
+                                        "turns" => {
+                                            cv.as_u64().is_some() || cv.as_str() == Some("all")
+                                        }
+                                        _ => false,
+                                    })
+                            })
+                    }
+                    "fork_turns" => v.is_string() || v.as_u64().is_some(),
+                    _ => false,
+                })
+        }
+        "agents_send_message" => {
+            obj.len() == 2
+                && obj.get("agent_path").is_some_and(is_non_empty_json_string)
+                && obj.get("message").is_some_and(is_non_empty_json_string)
+        }
+        "agents_interrupt" => {
+            (1..=2).contains(&obj.len())
+                && (obj.contains_key("agent_path") ^ obj.contains_key("name"))
+                && obj.iter().all(|(k, v)| match k.as_str() {
+                    "agent_path" | "name" => is_non_empty_json_string(v),
+                    "reason" => v.is_null() || is_non_empty_json_string(v),
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
 }
 
 /// Closed allowlist + strict argument schema validation for Codex's built-in

@@ -759,3 +759,177 @@ async fn vibe_skill_classification_preserves_matching_heuristics() {
         "matching rule did not fire: {results:?}"
     );
 }
+
+#[tokio::test]
+async fn vibe_builtin_tools_use_the_normal_heuristic_path() {
+    let fx = fixture(|config| {
+        config.heuristics.unjudged_flag_action =
+            mw_core::config::heuristics::UnjudgedFlagAction::Deny;
+    })
+    .await;
+    let cases = [
+        (
+            "process_stop",
+            json!({"processId": "process-203bc6b60b74-1"}),
+        ),
+        ("process_list", json!({})),
+        ("wait", json!({"timeout_ms": 5000})),
+        ("wait", json!({"deadline_unix_ms": 1_800_000_000_000u64})),
+        ("sleep", json!({"seconds": 1.5})),
+        ("todo", json!({"action": "read"})),
+        (
+            "todo",
+            json!({
+                "action": "write",
+                "todos": [{"id": "t1", "content": "Run tests", "status": "in_progress", "priority": "high"}]
+            }),
+        ),
+        (
+            "search_tool_functions",
+            json!({"mode": "best_match", "query": "list issues", "connectors": ["github"]}),
+        ),
+        ("agents_list_configs", json!({})),
+        ("agents_list", json!({})),
+        ("agent_list", json!({})),
+        (
+            "agents_spawn",
+            json!({"name": "helper", "message": "check failing tests", "context": "fresh"}),
+        ),
+        (
+            "agents_spawn",
+            json!({"name": "helper", "message": "continue", "context": {"mode": "forked", "turns": 5}}),
+        ),
+        (
+            "agents_send_message",
+            json!({"agent_path": "helper", "message": "report status"}),
+        ),
+        ("agents_interrupt", json!({"agent_path": "helper"})),
+        (
+            "agents_interrupt",
+            json!({"name": "helper", "reason": "task complete"}),
+        ),
+    ];
+    for (idx, (tool, input)) in cases.into_iter().enumerate() {
+        let session = unique_session();
+        let (status, body) = post_json(
+            &fx.router,
+            vibe_tool(&session, tool, input.clone(), &format!("call_vb_{idx}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{tool} {input}");
+        assert_eq!(body["decision"], "none", "{tool} {input}: {body}");
+        assert_eq!(
+            heuristic_results(&fx.state, &session),
+            vec!["allow".to_string()],
+            "{tool} {input}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vibe_builtin_classification_preserves_fail_closed_controls() {
+    let fx = fixture(|config| {
+        config.heuristics.unjudged_flag_action =
+            mw_core::config::heuristics::UnjudgedFlagAction::Deny;
+    })
+    .await;
+    let payload =
+        |tool: &str, input: Value, call: &str| vibe_tool(&unique_session(), tool, input, call);
+    let mut explicit_unmapped = payload(
+        "process_stop",
+        json!({"processId": "p1"}),
+        "call_pstop_unmapped",
+    );
+    explicit_unmapped["tool_unmapped"] = json!(true);
+    let mut other_client = payload(
+        "process_stop",
+        json!({"processId": "p1"}),
+        "call_pstop_other_client",
+    );
+    other_client["client"] = json!("pi");
+    let cases = [
+        (explicit_unmapped, "tool_unmapped"),
+        (other_client, "unclassified_hook_tool"),
+        (
+            payload("process_stop", json!({}), "call_pstop_empty"),
+            "unclassified_hook_tool",
+        ),
+        (
+            payload(
+                "process_stop",
+                json!({"processId": "p1", "pid": 99}),
+                "call_pstop_extra",
+            ),
+            "unclassified_hook_tool",
+        ),
+        (
+            payload("process_list", json!({"all": true}), "call_plist_extra"),
+            "unclassified_hook_tool",
+        ),
+        (
+            payload("vibe.todo", json!({"action": "read"}), "call_vibe_todo_raw"),
+            "unclassified_hook_tool",
+        ),
+        (
+            payload(
+                "agents_spawn",
+                json!({"name": "helper", "message": "go", "sandbox_mode": "off"}),
+                "call_spawn_sandbox",
+            ),
+            "unclassified_hook_tool",
+        ),
+        (
+            payload(
+                "agents_spawn",
+                json!({"name": "../escape", "message": "go"}),
+                "call_spawn_bad_name",
+            ),
+            "unclassified_hook_tool",
+        ),
+    ];
+    for (payload, expected_reason) in cases {
+        let session = payload["session_id"].as_str().unwrap().to_string();
+        let tool = payload["tool_name"].as_str().unwrap().to_string();
+        let (status, body) = post_json(&fx.router, payload).await;
+        assert_eq!(status, StatusCode::OK, "{tool}: {body}");
+        assert_eq!(body["decision"], "deny", "{tool}: {body}");
+        let results = heuristic_results(&fx.state, &session);
+        assert_eq!(results.len(), 1, "{tool}: {results:?}");
+        assert!(
+            results[0].contains(expected_reason),
+            "{tool}: expected {expected_reason}, got {results:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vibe_builtin_classification_preserves_matching_heuristics() {
+    let fx = fixture(|config| {
+        let mut pattern = marker_pattern();
+        pattern["pattern_type"]["ArgRegex"]["cmd"] = json!("process_stop");
+        pattern["pattern_type"]["ArgRegex"]["regex"] = json!("process-forbidden");
+        config.heuristic_patterns = vec![pattern];
+        config.heuristics.unjudged_flag_action =
+            mw_core::config::heuristics::UnjudgedFlagAction::Deny;
+    })
+    .await;
+    let session = unique_session();
+    let (status, body) = post_json(
+        &fx.router,
+        vibe_tool(
+            &session,
+            "process_stop",
+            json!({"processId": "process-forbidden-1"}),
+            "call_pstop_matching_rule",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["decision"], "deny", "{body}");
+    let results = heuristic_results(&fx.state, &session);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(
+        results[0].contains("block:mw_vibe_test_marker"),
+        "matching rule did not fire: {results:?}"
+    );
+}

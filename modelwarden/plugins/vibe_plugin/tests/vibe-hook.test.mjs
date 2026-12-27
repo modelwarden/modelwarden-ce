@@ -394,6 +394,19 @@ describe("pre_tool sends the model's tool name and arguments", () => {
     assert.equal(name("process.output"), "process_output");
     assert.equal(name("skill.read"), "skill");
     assert.equal(name("self.wait"), "wait");
+    assert.deepEqual(hook.modelFacingCall("vibe.todo", { action: "read" }), {
+      name: "todo",
+      input: { action: "read" },
+      unmapped: false,
+    });
+    assert.deepEqual(
+      hook.modelFacingCall("vibe.search_tool_functions", { mode: "best_match", query: "test" }),
+      {
+        name: "search_tool_functions",
+        input: { mode: "best_match", query: "test" },
+        unmapped: false,
+      },
+    );
     assert.equal(name("agents.spawn"), "agents_spawn");
     assert.equal(name("subagent.send_message"), "agent_message");
     // Not in the table: sent unchanged, never stripped to a bare leaf (review #4645).
