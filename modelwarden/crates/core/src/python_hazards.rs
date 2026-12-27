@@ -4926,8 +4926,13 @@ fn assess_protected_subprocess_delete(
     // is read, not only `subprocess.*` and `os.system`. Before, a heredoc
     // `os.popen(x)`, `os.execv('/bin/sh', ['sh', '-c', x])` or
     // `asyncio.create_subprocess_shell(x)` was analysis Safe and an Allow.
-    if let Some((words, unread)) = exec_family_words(call, tokens, constants) {
-        return assess_command_words(&words, false, unread, 0);
+    if let Some((words, unread, hazardous_env)) = exec_family_words(call, tokens, constants) {
+        let assessment = assess_command_words(&words, false, unread, 0);
+        return if hazardous_env {
+            combine_subprocess_assessments(SubprocessAssessment::Incomplete, assessment)
+        } else {
+            assessment
+        };
     }
     // Code run by file or module name (review #13605 S2, H28-02): `runpy` runs
     // code the analysis does not see; `importlib.import_module` and
@@ -5133,30 +5138,34 @@ fn os_function(name: &str) -> Option<&str> {
 /// them out (U25-R5b).
 enum ExecShape {
     /// `os.exec*v*`, `os.spawn*v*`, `os.posix_spawn*`: a vector whose first
-    /// element is only the program's display name.
-    Vector,
+    /// element is the display name (and applet name for multicall binaries
+    /// like `busybox`/`toybox`); `has_env` marks `ve`/`vpe`/`posix_spawn*`.
+    Vector { has_env: bool },
     /// `os.exec*l*`, `os.spawn*l*`: one argument each, the first the display
-    /// name; the `e` variants end with the environment.
+    /// name (or multicall applet); the `e` variants end with the environment.
     List { environment_last: bool },
-    /// `asyncio.create_subprocess_exec(program, *args)`.
+    /// `asyncio.create_subprocess_exec(program, *args, env=...)`.
     Arguments,
 }
 
 /// The words an `os.exec*`, `os.spawn*`, `os.posix_spawn*` or
 /// `asyncio.create_subprocess_exec` call runs: the program it is given
-/// (not the display name), then its arguments; each part the analysis cannot
-/// read is [`UNKNOWN_WORD`], and the flag says whether any was.
+/// (preserving `argv[0]` as the applet name when executing a multicall binary
+/// such as `busybox` or `toybox`; `H699-04`/`C699-02`), then its arguments;
+/// `unread` says whether any word could not be read; `hazardous_env` says
+/// whether an explicit `env` mapping sets a code-loading or self-protection
+/// variable or cannot be statically verified.
 fn exec_family_words(
     call: &CallSite,
     tokens: &[Token],
     constants: &ConstantMap,
-) -> Option<(Vec<String>, bool)> {
+) -> Option<(Vec<String>, bool, bool)> {
     let name = call.name.as_str();
     let function = os_function(name).unwrap_or_default();
     let (program_at, shape) = if let Some(variant) = function.strip_prefix("exec") {
         (0, exec_variant_shape(variant)?)
     } else if matches!(function, "posix_spawn" | "posix_spawnp") {
-        (0, ExecShape::Vector)
+        (0, ExecShape::Vector { has_env: true })
     } else if let Some(variant) = function.strip_prefix("spawn") {
         // The first argument is the mode (`os.P_WAIT`).
         (1, exec_variant_shape(variant)?)
@@ -5180,10 +5189,17 @@ fn exec_family_words(
                 UNKNOWN_WORD.to_owned()
             })
     };
-    let mut words = vec![word(positional.get(program_at))];
+    let program = word(positional.get(program_at));
+    let program_canon = crate::command_facts::wrappers::canonical_program_name(&program);
+    let is_multicall = matches!(program_canon.as_str(), "busybox" | "toybox");
+    let mut words = vec![program];
     let rest = positional.get(program_at + 1..).unwrap_or_default();
+    let mut env_range: Option<Range<usize>> = call
+        .args
+        .iter()
+        .find_map(|arg| keyword_argument_value(tokens, arg.clone(), "env"));
     match shape {
-        ExecShape::Vector => {
+        ExecShape::Vector { has_env } => {
             let arguments = match rest.first() {
                 Some(range) => match command_vector(tokens, range.clone()) {
                     CommandVector::Words(arguments, arguments_unread) => {
@@ -5197,11 +5213,37 @@ fn exec_family_words(
                 },
                 None => Vec::new(),
             };
-            words.extend(arguments.into_iter().skip(1));
+            if is_multicall
+                && let Some(argv0) = arguments.first()
+                && !matches!(
+                    crate::command_facts::wrappers::canonical_program_name(argv0).as_str(),
+                    "busybox" | "toybox"
+                )
+            {
+                words.extend(arguments);
+            } else {
+                words.extend(arguments.into_iter().skip(1));
+            }
+            if has_env && env_range.is_none() {
+                env_range = rest.get(1).cloned();
+            }
         }
         ExecShape::List { environment_last } => {
             let end = rest.len().saturating_sub(usize::from(environment_last));
-            for range in rest.iter().take(end).skip(1) {
+            if environment_last && env_range.is_none() {
+                env_range = rest.last().cloned();
+            }
+            let keep_argv0 = is_multicall
+                && rest.first().is_some_and(|range| {
+                    let argv0 = argument_word(tokens, range.clone(), constants)
+                        .unwrap_or_else(|| UNKNOWN_WORD.to_owned());
+                    !matches!(
+                        crate::command_facts::wrappers::canonical_program_name(&argv0).as_str(),
+                        "busybox" | "toybox"
+                    )
+                });
+            let skip_count = usize::from(!keep_argv0);
+            for range in rest.iter().take(end).skip(skip_count) {
                 words.push(word(Some(range)));
             }
         }
@@ -5211,18 +5253,161 @@ fn exec_family_words(
             }
         }
     }
-    Some((words, unread))
+    let hazardous_env =
+        env_range.is_some_and(|range| env_mapping_is_hazardous_or_unread(tokens, range, constants));
+    Some((words, unread, hazardous_env))
 }
 
 /// `v`, `ve`, `vp`, `vpe`, `l`, `le`, `lp`, `lpe` after `os.exec`/`os.spawn`.
 fn exec_variant_shape(variant: &str) -> Option<ExecShape> {
     match variant {
-        "v" | "ve" | "vp" | "vpe" => Some(ExecShape::Vector),
+        "v" | "ve" | "vp" | "vpe" => Some(ExecShape::Vector {
+            has_env: variant.ends_with('e'),
+        }),
         "l" | "le" | "lp" | "lpe" => Some(ExecShape::List {
             environment_last: variant.ends_with('e'),
         }),
         _ => None,
     }
+}
+
+/// Inspect an explicit `env` mapping passed to `os.exec*e`, `os.spawn*e`,
+/// `os.posix_spawn*`, or `asyncio.create_subprocess_exec` (`H699-04`/`C699-02`).
+/// Returns `true` if any key is a code-loading / self-protection env var or if
+/// the mapping cannot be statically verified as benign.
+fn env_mapping_is_hazardous_or_unread(
+    tokens: &[Token],
+    range: Range<usize>,
+    constants: &ConstantMap,
+) -> bool {
+    let range = trim_newlines(tokens, range);
+    if range.is_empty() || is_none_literal(tokens, range.clone()) {
+        return false;
+    }
+    // Plain `os.environ` / `os.environ.copy()` inherits unchanged.
+    let non_nl: Vec<&Token> = range
+        .clone()
+        .map(|i| &tokens[i])
+        .filter(|t| t.kind != TokenKind::Newline)
+        .collect();
+    let texts: Vec<&str> = non_nl.iter().map(|t| t.text.as_str()).collect();
+    if matches!(
+        texts.as_slice(),
+        ["os" | "posix" | "nt", ".", "environ"]
+            | ["os" | "posix" | "nt", ".", "environ", ".", "copy", "(", ")"]
+    ) {
+        return false;
+    }
+    // Dict literal `{ k: v, ... }`.
+    if non_nl.len() >= 2
+        && non_nl.first().is_some_and(|t| t.text == "{")
+        && non_nl.last().is_some_and(|t| t.text == "}")
+    {
+        let mut cursor = range.start + 1;
+        let close = range.end - 1;
+        let mut entry_start = cursor;
+        let mut depth = 0usize;
+        let mut entries: Vec<Range<usize>> = Vec::new();
+        while cursor < close {
+            match tokens[cursor].text.as_str() {
+                "(" | "[" | "{" if tokens[cursor].kind == TokenKind::Symbol => depth += 1,
+                ")" | "]" | "}" if tokens[cursor].kind == TokenKind::Symbol => {
+                    depth = depth.saturating_sub(1);
+                }
+                "," if depth == 0 && tokens[cursor].kind == TokenKind::Symbol => {
+                    entries.push(entry_start..cursor);
+                    entry_start = cursor + 1;
+                }
+                _ => {}
+            }
+            cursor += 1;
+        }
+        if entry_start < close {
+            entries.push(entry_start..close);
+        }
+        for entry in entries {
+            let entry = trim_newlines(tokens, entry);
+            if entry.is_empty() {
+                continue;
+            }
+            // Dict unpacking (`**other`) is unread -> fail closed.
+            if token_is(tokens, entry.start, "**") {
+                return true;
+            }
+            let mut colon = None;
+            let mut d = 0usize;
+            for idx in entry.clone() {
+                match tokens[idx].text.as_str() {
+                    "(" | "[" | "{" if tokens[idx].kind == TokenKind::Symbol => d += 1,
+                    ")" | "]" | "}" if tokens[idx].kind == TokenKind::Symbol => {
+                        d = d.saturating_sub(1);
+                    }
+                    ":" if d == 0 && tokens[idx].kind == TokenKind::Symbol => {
+                        colon = Some(idx);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(colon_idx) = colon else {
+                return true;
+            };
+            let Some(key) = argument_word(tokens, entry.start..colon_idx, constants) else {
+                return true;
+            };
+            if is_code_loading_env_name(&key) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // `dict(KEY=val, ...)` call.
+    if non_nl.len() >= 3
+        && non_nl[0].kind == TokenKind::Identifier
+        && non_nl[0].text == "dict"
+        && non_nl[1].text == "("
+        && non_nl.last().is_some_and(|t| t.text == ")")
+    {
+        let open_idx = range.start + 1;
+        let close_idx = range.end - 1;
+        let mut cursor = open_idx + 1;
+        let mut arg_start = cursor;
+        let mut depth = 0usize;
+        let mut args = Vec::new();
+        while cursor < close_idx {
+            match tokens[cursor].text.as_str() {
+                "(" | "[" | "{" if tokens[cursor].kind == TokenKind::Symbol => depth += 1,
+                ")" | "]" | "}" if tokens[cursor].kind == TokenKind::Symbol => {
+                    depth = depth.saturating_sub(1);
+                }
+                "," if depth == 0 && tokens[cursor].kind == TokenKind::Symbol => {
+                    args.push(arg_start..cursor);
+                    arg_start = cursor + 1;
+                }
+                _ => {}
+            }
+            cursor += 1;
+        }
+        if arg_start < close_idx {
+            args.push(arg_start..close_idx);
+        }
+        for arg in args {
+            let arg = trim_newlines(tokens, arg);
+            if arg.is_empty() {
+                continue;
+            }
+            if is_keyword_argument(arg.clone(), tokens) {
+                if is_code_loading_env_name(&tokens[arg.start].text) {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Unread dynamic env mapping -> fail closed.
+    true
 }
 
 /// One literal or constant string argument; a name, a call, a starred
@@ -5602,6 +5787,7 @@ fn is_command_wrapper(name: &str) -> bool {
             | "watch"
             | "unbuffer"
             | "busybox"
+            | "toybox"
             | "systemd-run"
             | "strace"
             | "ltrace"
@@ -5639,14 +5825,20 @@ fn is_sed(name: &str) -> bool {
     matches!(name.strip_suffix(".exe").unwrap_or(name), "sed" | "gsed")
 }
 
-/// An environment variable that makes programs load or run other code
-/// (review #13605 M1).
+/// An environment variable that makes programs load or run other code, or
+/// tamper with ModelWarden's harness controls (`review #13605 M1`, `H699-04`).
 fn is_code_loading_assignment(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
         return false;
     };
+    is_code_loading_env_name(name)
+}
+
+fn is_code_loading_env_name(name: &str) -> bool {
     name.starts_with("DYLD_")
         || name.starts_with("GIT_CONFIG_")
+        || name.starts_with("MODELWARDEN_")
+        || name.starts_with("CLAUDE_PLUGIN_OPTION_")
         || matches!(
             name,
             "LD_PRELOAD"
@@ -5684,6 +5876,12 @@ fn is_code_loading_assignment(word: &str) -> bool {
                 | "PROMPT_COMMAND"
                 | "IFS"
                 | "GCONV_PATH"
+                | "OPENCODE_PURE"
+                | "PI_CODING_AGENT_DIR"
+                | "HERMES_HOME"
+                | "HERMES_SESSION_ID"
+                | "VIBE_APP_SERVER_CMD"
+                | "VIBE_APP_SERVER_BIN"
         )
 }
 

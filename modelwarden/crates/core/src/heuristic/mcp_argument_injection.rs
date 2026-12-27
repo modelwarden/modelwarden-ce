@@ -1206,7 +1206,11 @@ fn classify_sensitive_path_target(
     if trimmed.is_empty() || is_web_or_non_file_url(trimmed) {
         return None;
     }
-    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    // Strip `?`/`#` query/fragment and percent-decode ONLY when `trimmed` is a
+    // `file:` URI (`B706-01` / `H383-01` / `H699-01`); plain POSIX `#`/`?`
+    // filenames and Windows `\\?\` verbatim paths stay intact.
+    let extracted = crate::path_spelling::strip_file_uri_and_decode(trimmed);
+    let without_query = extracted.as_ref();
     if without_query.contains('\0') {
         // NUL-byte smuggling (literal `\0` or decoded `%00`): inspect BOTH the
         // C-string prefix before the first NUL and the full path, and never
@@ -1268,6 +1272,7 @@ fn file_uri_targets_sensitive(
                 } else {
                     raw_target
                 };
+                let target = target.split(['?', '#']).next().unwrap_or(target);
                 best = combine_path_match(best, classify_sensitive_path_target(target, protected));
                 if best == Some(SensitivePathMatch::HardBlock) {
                     return best;
@@ -1282,7 +1287,8 @@ fn file_uri_targets_sensitive(
                     })
                     .unwrap_or(rest.len())
                 };
-                let target = &rest[..end];
+                let raw_target = &rest[..end];
+                let target = raw_target.split(['?', '#']).next().unwrap_or(raw_target);
                 best = combine_path_match(best, classify_sensitive_path_target(target, protected));
                 if best == Some(SensitivePathMatch::HardBlock) {
                     return best;
@@ -2578,6 +2584,22 @@ mod tests {
                 hits.iter()
                     .any(|h| h.rule_id == "mcp_arg_obfuscated_loopback_ssrf"),
                 "H13-04 expected loopback SSRF hit for {payload}, got {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn f1b_b706_01_preserves_posix_hash_question_and_windows_verbatim_paths() {
+        for path in [
+            "/tmp/issue#123/.env",
+            "/work/dir?v2/.ssh/id_rsa",
+            r"\\?\C:\Users\alice\.ssh\id_rsa",
+            "FILE:///%65tc/shadow?q=1#frag",
+        ] {
+            let hits = inspect_mcp_arguments(&json!({"path": path}));
+            assert!(
+                !hits.is_empty(),
+                "B706-01 expected sensitive path hit for {path:?}, got none"
             );
         }
     }

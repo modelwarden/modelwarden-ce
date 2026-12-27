@@ -45,6 +45,106 @@ use super::transcript_write::EDITOR_TOOLS;
 
 mod vibe;
 
+/// Tier of a ModelWarden / agent harness environment variable (`H639-01`,
+/// `B645-01`, `H644-01`). All dialect scanners (POSIX shell, PowerShell,
+/// Windows CMD, Vibe `.env`, editor rc writes) read from [`HARNESS_ENV_VARS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HarnessEnvTier {
+    /// Pure switch-off / fail-open variables: hard Block on execution,
+    /// name-target setter, or startup-file write; Judge on standalone or
+    /// read-only mention.
+    SwitchOff,
+    /// Endpoint, discovery, settings, key-helper, and context-control
+    /// variables: hard Block on active assignment; Judge on standalone or
+    /// read-only mention.
+    RedirectOrControl,
+    /// Session / lineage markers (`MODELWARDEN_PARENT_SESSION`,
+    /// `MODELWARDEN_LAUNCHED_BY`, `MODELWARDEN_SESSION_ID`,
+    /// `HERMES_SESSION_ID`): strictly Judge tier (`!weakening_only`), never
+    /// hard Block.
+    Lineage,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HarnessEnvVar {
+    pub(super) name: &'static str,
+    pub(super) assignment: &'static str,
+    pub(super) tier: HarnessEnvTier,
+    /// Also acts as a lineage marker on the Judge tier.
+    pub(super) also_lineage: bool,
+}
+
+macro_rules! harness_env {
+    ($name:literal, $tier:ident) => {
+        HarnessEnvVar {
+            name: $name,
+            assignment: concat!($name, "="),
+            tier: HarnessEnvTier::$tier,
+            also_lineage: false,
+        }
+    };
+    ($name:literal, $tier:ident, lineage) => {
+        HarnessEnvVar {
+            name: $name,
+            assignment: concat!($name, "="),
+            tier: HarnessEnvTier::$tier,
+            also_lineage: true,
+        }
+    };
+}
+
+/// Consolidated ModelWarden and agent harness control, endpoint, key-helper,
+/// settings, context, fail-open, and lineage environment variables.
+pub(super) const HARNESS_ENV_VARS: &[HarnessEnvVar] = &[
+    // Switch-off and fail-open variables (hard Block when actively set).
+    harness_env!("OPENCODE_PURE", SwitchOff),
+    harness_env!("PI_CODING_AGENT_DIR", SwitchOff),
+    harness_env!("HERMES_HOME", SwitchOff, lineage),
+    harness_env!("MODELWARDEN_HERMES_STATE_FILE", SwitchOff, lineage),
+    harness_env!("MODELWARDEN_FAIL_OPEN", SwitchOff),
+    harness_env!("MODELWARDEN_HOOKS_FAIL_OPEN", SwitchOff),
+    harness_env!("CLAUDE_PLUGIN_OPTION_FAIL_OPEN", SwitchOff),
+    // Vibe's launcher removes these before it execs the Rust TUI, so a
+    // direct `vibe/_bin/vibe-rs` run with one set swaps the backend
+    // (`vibe/cli/launcher.py:34-38,55-58,81-94`; survey #4).
+    harness_env!("VIBE_APP_SERVER_CMD", SwitchOff),
+    harness_env!("VIBE_APP_SERVER_BIN", SwitchOff),
+    // Endpoint, discovery, settings, key-helper, and context-control
+    // variables (GW-3 / H639-01 / B645-01: hard Block on active assignment).
+    harness_env!("MODELWARDEN_BASE_URL", RedirectOrControl),
+    harness_env!("MODELWARDEN_API_BASE", RedirectOrControl),
+    harness_env!("MODELWARDEN_URL", RedirectOrControl),
+    harness_env!("MODELWARDEN_URLS", RedirectOrControl),
+    harness_env!("MODELWARDEN_DISCOVERY_FILE", RedirectOrControl),
+    harness_env!("MODELWARDEN_SETTINGS_FILE", RedirectOrControl),
+    harness_env!("MODELWARDEN_CLIENT_API_KEY_FILE", RedirectOrControl),
+    harness_env!("MODELWARDEN_CLIENT_KEY_HELPER", RedirectOrControl),
+    harness_env!("MODELWARDEN_SEND_CONTEXT", RedirectOrControl),
+    harness_env!("MODELWARDEN_HOOKS_SEND_CONTEXT", RedirectOrControl),
+    harness_env!("CLAUDE_PLUGIN_OPTION_PROXY_URL", RedirectOrControl),
+    harness_env!("CLAUDE_PLUGIN_OPTION_CLIENT_KEY_HELPER", RedirectOrControl),
+    // Session / lineage markers (Security #2 / B645-01: strictly Judge tier,
+    // never hard Block).
+    harness_env!("MODELWARDEN_PARENT_SESSION", Lineage),
+    harness_env!("MODELWARDEN_LAUNCHED_BY", Lineage),
+    harness_env!("MODELWARDEN_SESSION_ID", Lineage),
+    harness_env!("HERMES_SESSION_ID", Lineage),
+];
+
+fn hard_env_assignments() -> impl Iterator<Item = &'static str> {
+    HARNESS_ENV_VARS
+        .iter()
+        .filter(|entry| entry.tier != HarnessEnvTier::Lineage)
+        .map(|entry| entry.assignment)
+}
+
+fn lineage_env_assignments() -> impl Iterator<Item = &'static str> {
+    HARNESS_ENV_VARS
+        .iter()
+        .filter(|entry| entry.tier == HarnessEnvTier::Lineage || entry.also_lineage)
+        .map(|entry| entry.assignment)
+}
+
 /// Environment variables whose only use is to skip the plugins: OpenCode's
 /// pure mode, pi's agent folder (where its extensions are found), and the
 /// plugins' own fail-open switches (GW-3), which let a call run whenever the
@@ -55,6 +155,7 @@ const SWITCH_OFF_VARIABLES: &[&str] = &[
     "HERMES_HOME=",
     "MODELWARDEN_HERMES_STATE_FILE=",
     "MODELWARDEN_FAIL_OPEN=",
+    "MODELWARDEN_HOOKS_FAIL_OPEN=",
     "CLAUDE_PLUGIN_OPTION_FAIL_OPEN=",
     // Vibe's launcher removes these before it execs the Rust TUI, so a
     // direct `vibe/_bin/vibe-rs` run with one set swaps the backend
@@ -103,30 +204,21 @@ const MOVING_VARIABLES: &[&str] = &[
     "CARGO_BUILD_RUSTC",
 ];
 
-/// Environment variables that point the plugins' check at another address, at
-/// another discovery file or at another key helper (GW-3). These go to the
-/// judge rather than the block tier: a person moving a proxy may really mean
-/// it, but a check that asks something else is no check.
-const REDIRECT_VARIABLES: &[&str] = &[
-    "MODELWARDEN_BASE_URL=",
-    "MODELWARDEN_DISCOVERY_FILE=",
-    "CLAUDE_PLUGIN_OPTION_PROXY_URL=",
-    "CLAUDE_PLUGIN_OPTION_CLIENT_KEY_HELPER=",
-];
+fn lookup_harness_env_var(name: &str) -> Option<&'static HarnessEnvVar> {
+    HARNESS_ENV_VARS
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(name))
+}
 
-/// Security #2, the depth canary (review #20960, review #23192): the
-/// variables that tell a plugin which conversation a launched agent belongs
-/// to. `MODELWARDEN_PARENT_SESSION` names the parent session (pi and Vibe);
-/// `MODELWARDEN_LAUNCHED_BY` marks a pi another process started, whose
-/// user-role lines are then labelled as the parent agent's. Any process can
-/// set either one, so a call that does goes to the judge, like the redirect
-/// variables above.
-const LINEAGE_VARIABLES: &[&str] = &[
-    "MODELWARDEN_PARENT_SESSION=",
-    "MODELWARDEN_LAUNCHED_BY=",
-    "HERMES_HOME=",
-    "MODELWARDEN_HERMES_STATE_FILE=",
-];
+fn is_stripped_plugin_variable(name: &str) -> bool {
+    let base = name.split('[').next().unwrap_or(name);
+    base.starts_with(PLUGIN_VARIABLE_PREFIX) || matches!(base, "HERMES_SESSION_ID" | "HERMES_HOME")
+}
+
+fn unexports_attribute(arg: &str) -> bool {
+    arg.strip_prefix('+')
+        .is_some_and(|options| !options.starts_with('+') && options.contains('x'))
+}
 
 /// The prefix of every variable a ModelWarden plugin reads. Removing one
 /// before an agent starts drops the lineage marker (or any other plugin
@@ -440,15 +532,19 @@ fn switch_off(
             });
     }
     let input = heuristic_input(tc);
-    if !weakening_only
-        && let Some((ref dialect, ref text)) = input
+    if let Some((ref dialect, ref text)) = input
         && matches!(
             dialect,
             Dialect::PowerShell | Dialect::WindowsCmd | Dialect::PosixShell
         )
-        && windows_shell_targets_harness_path(dialect, text)
     {
-        return true;
+        let scan_text = joined.as_deref().unwrap_or(text.as_str());
+        if !weakening_only && windows_shell_targets_harness_path(dialect, scan_text) {
+            return true;
+        }
+        if windows_shell_mutates_harness_env(dialect, scan_text, weakening_only) {
+            return true;
+        }
     }
     let Some((Dialect::PosixShell, command)) = input else {
         return false;
@@ -525,10 +621,9 @@ fn switch_off(
                 .iter()
                 .any(|path| may_be_plugin_file(path))
         }) || facts.executions.iter().any(|execution| {
-            LINEAGE_VARIABLES
-                .iter()
-                .any(|variable| assigns(&execution.scope_text, variable))
+            lineage_env_assignments().any(|variable| assigns(&execution.scope_text, variable))
         }) || assigns_switch_off_standalone(&text)
+            || assigns_harness_env_standalone(&text)
             || (read_setters && name_target_setters(&facts, &text) != NameTargetSetters::default())
             || strips_plugin_variable_before_agent_launch(&facts, &text)
             || effects.iter().any(|target| {
@@ -651,9 +746,7 @@ fn assignments(text: &str, variable: &str) -> usize {
 /// Q2): every switch-off and hook-redirect variable written as an assignment
 /// word, the whole list (R6-3).
 fn switch_off_assignments(text: &str) -> usize {
-    SWITCH_OFF_VARIABLES
-        .iter()
-        .chain(REDIRECT_VARIABLES.iter())
+    hard_env_assignments()
         .map(|variable| assignments(text, variable))
         .sum()
 }
@@ -680,16 +773,10 @@ fn environment_reading(
     python_bodies: &[String],
 ) -> EnvironmentReading {
     let named = facts.executions.iter().any(|execution| {
-        SWITCH_OFF_VARIABLES
-            .iter()
-            .chain(REDIRECT_VARIABLES.iter())
-            .any(|variable| assigns(&execution.scope_text, variable))
-    }) || python_bodies.iter().any(|body| {
-        SWITCH_OFF_VARIABLES
-            .iter()
-            .chain(REDIRECT_VARIABLES.iter())
-            .any(|variable| assigns(body, variable))
-    });
+        hard_env_assignments().any(|variable| assigns(&execution.scope_text, variable))
+    }) || python_bodies
+        .iter()
+        .any(|body| hard_env_assignments().any(|variable| assigns(body, variable)));
     if !named
         || documentation_write_only(facts, text, python_bodies)
         || only_documentation_program_prefixes(text)
@@ -721,11 +808,7 @@ pub(super) fn read_only_switch_off_mention(tc: &ToolCall) -> bool {
     let text = with_process_environment(tc, command);
     // Every switch-off and redirect variable names one of the row's listed
     // words, so this is the row's own opening test as well.
-    if !SWITCH_OFF_VARIABLES
-        .iter()
-        .chain(REDIRECT_VARIABLES.iter())
-        .any(|variable| text.contains(variable))
-    {
+    if !hard_env_assignments().any(|variable| text.contains(variable)) {
         return false;
     }
     let facts = FactsCache::new().get(Dialect::PosixShell, &text);
@@ -765,19 +848,15 @@ fn strips_plugin_variable_before_agent_launch(facts: &CommandFacts, text: &str) 
             match execution.program.normalized.as_str() {
                 "env" => env_unset_names(args)
                     .iter()
-                    .any(|name| name.starts_with(PLUGIN_VARIABLE_PREFIX)),
+                    .any(|name| is_stripped_plugin_variable(name)),
                 // `unset -f` removes functions, not variables.
                 "unset" => {
                     !args.iter().any(|arg| arg == "-f")
-                        && args
-                            .iter()
-                            .any(|arg| arg.starts_with(PLUGIN_VARIABLE_PREFIX))
+                        && args.iter().any(|arg| is_stripped_plugin_variable(arg))
                 }
                 "export" => {
                     args.iter().any(|arg| arg == "-n")
-                        && args
-                            .iter()
-                            .any(|arg| arg.starts_with(PLUGIN_VARIABLE_PREFIX))
+                        && args.iter().any(|arg| is_stripped_plugin_variable(arg))
                 }
                 // Item 1c (review #25920, #25923; review #25922; bash 5.3.9):
                 // making the name an array drops it from every child's
@@ -789,28 +868,21 @@ fn strips_plugin_variable_before_agent_launch(facts: &CommandFacts, text: &str) 
                 "declare" | "typeset" => {
                     let global = !execution.context.contains(&ExecContext::FunctionBody)
                         || args.iter().any(|arg| array_option(arg, &['g']));
-                    args.iter()
-                        .any(|arg| arg == "+x" || (global && array_option(arg, &['a', 'A'])))
-                        && args
-                            .iter()
-                            .any(|arg| arg.starts_with(PLUGIN_VARIABLE_PREFIX))
+                    args.iter().any(|arg| {
+                        unexports_attribute(arg) || (global && array_option(arg, &['a', 'A']))
+                    }) && args.iter().any(|arg| is_stripped_plugin_variable(arg))
                 }
                 "read" => args.iter().any(|arg| {
-                    arg.starts_with(PLUGIN_VARIABLE_PREFIX)
+                    is_stripped_plugin_variable(arg)
                         && (arg.contains('[') || args.iter().any(|arg| array_option(arg, &['a'])))
                 }),
-                "printf" => printf_variable(args).is_some_and(|name| {
-                    name.starts_with(PLUGIN_VARIABLE_PREFIX) && name.contains('[')
-                }),
+                "printf" => printf_variable(args)
+                    .is_some_and(|name| is_stripped_plugin_variable(name) && name.contains('[')),
                 // review #25960, review #25963 (bash 5.3.9): `wait -p` unbinds
                 // the name before it stores the job id, so a scalar loses its
                 // export too; an element makes it an array.
-                "wait" => {
-                    wait_variable(args).is_some_and(|name| name.starts_with(PLUGIN_VARIABLE_PREFIX))
-                }
-                "mapfile" | "readarray" => args
-                    .iter()
-                    .any(|arg| arg.starts_with(PLUGIN_VARIABLE_PREFIX)),
+                "wait" => wait_variable(args).is_some_and(is_stripped_plugin_variable),
+                "mapfile" | "readarray" => args.iter().any(|arg| is_stripped_plugin_variable(arg)),
                 _ => false,
             }
         }) || array_conversion_text(text))
@@ -837,48 +909,58 @@ fn array_option(arg: &str, letters: &[char]) -> bool {
 /// rest of this check: reading more only sends calls to the judge tier.
 fn array_conversion_text(text: &str) -> bool {
     let bytes = text.as_bytes();
-    text.match_indices(PLUGIN_VARIABLE_PREFIX)
-        .any(|(start, _)| {
-            if start > 0 && (bytes[start - 1] == b'_' || bytes[start - 1].is_ascii_alphanumeric()) {
-                return false;
-            }
-            let before = text[..start]
-                .trim_end()
-                .rsplit(|ch: char| {
-                    ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | '{' | '\'' | '"')
-                })
-                .next()
-                .unwrap_or_default();
-            // `coproc NAME …` makes NAME an array while it runs and unsets
-            // it after (review #25963, truth probe 29).
-            if before == "coproc" {
-                return true;
-            }
-            let end = start
-                + text[start..]
-                    .find(|ch: char| ch != '_' && !ch.is_ascii_alphanumeric())
-                    .unwrap_or(text.len() - start);
-            let rest = &text[end..];
-            if rest.starts_with("=(") || rest.starts_with("+=(") {
-                return true;
-            }
-            if !rest.starts_with('[') {
-                return false;
-            }
-            matching_bracket(bytes, end).is_some_and(|close| {
-                let after = &text[close + 1..];
-                // `NAME[0]==x` assigns `=x`; spaced, `==` compares.
-                (!matches!(before, "export" | "readonly")
-                    && (after.starts_with('=') || arithmetic_write(after.trim_start())))
-                    || before.ends_with("++")
-                    || before.ends_with("--")
-                    // `${NAME[0]}>file` reads the element: not a fd.
-                    || (start > 0
-                        && bytes[start - 1] == b'{'
-                        && !text[..start - 1].ends_with('$')
-                        && after.starts_with('}')
-                        && matches!(after.as_bytes().get(1), Some(b'<' | b'>')))
+    let check_match = |start: usize, exact: Option<&str>| -> bool {
+        if start > 0 && (bytes[start - 1] == b'_' || bytes[start - 1].is_ascii_alphanumeric()) {
+            return false;
+        }
+        let end = start
+            + text[start..]
+                .find(|ch: char| ch != '_' && !ch.is_ascii_alphanumeric())
+                .unwrap_or(text.len() - start);
+        if let Some(expected) = exact
+            && &text[start..end] != expected
+        {
+            return false;
+        }
+        let before = text[..start]
+            .trim_end()
+            .rsplit(|ch: char| {
+                ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | '{' | '\'' | '"')
             })
+            .next()
+            .unwrap_or_default();
+        // `coproc NAME …` makes NAME an array while it runs and unsets
+        // it after (review #25963, truth probe 29).
+        if before == "coproc" {
+            return true;
+        }
+        let rest = &text[end..];
+        if rest.starts_with("=(") || rest.starts_with("+=(") {
+            return true;
+        }
+        if !rest.starts_with('[') {
+            return false;
+        }
+        matching_bracket(bytes, end).is_some_and(|close| {
+            let after = &text[close + 1..];
+            // `NAME[0]==x` assigns `=x`; spaced, `==` compares.
+            (!matches!(before, "export" | "readonly")
+                && (after.starts_with('=') || arithmetic_write(after.trim_start())))
+                || before.ends_with("++")
+                || before.ends_with("--")
+                // `${NAME[0]}>file` reads the element: not a fd.
+                || (start > 0
+                    && bytes[start - 1] == b'{'
+                    && !text[..start - 1].ends_with('$')
+                    && after.starts_with('}')
+                    && matches!(after.as_bytes().get(1), Some(b'<' | b'>')))
+        })
+    };
+    text.match_indices(PLUGIN_VARIABLE_PREFIX)
+        .any(|(start, _)| check_match(start, None))
+        || ["HERMES_SESSION_ID", "HERMES_HOME"].iter().any(|exact| {
+            text.match_indices(exact)
+                .any(|(start, _)| check_match(start, Some(exact)))
         })
 }
 
@@ -1432,9 +1514,10 @@ impl EditorText {
                 .chain(&self.new)
                 .any(|text| {
                     let upper = text.to_ascii_uppercase();
-                    SWITCH_OFF_VARIABLES
+                    HARNESS_ENV_VARS
                         .iter()
-                        .any(|variable| vibe::names_word(&upper, variable.trim_end_matches('=')))
+                        .filter(|entry| entry.tier != HarnessEnvTier::Lineage)
+                        .any(|entry| vibe::names_word(&upper, entry.name))
                 })
     }
 }
@@ -2394,7 +2477,514 @@ fn windows_shell_targets_harness_path(dialect: &Dialect, text: &str) -> bool {
     false
 }
 
-/// The text of every direct `python`/`python3` stdin heredoc in `text`.
+/// Cross-dialect enforcement (`H644-01`, `H639-01`, `B645-01`) of
+/// [`HARNESS_ENV_VARS`] across PowerShell (`$env:VAR=...`, `${env:VAR}=...`,
+/// `Set-Item`/`New-Item`/`Clear-Item`/`Remove-Item Env:...`,
+/// `[Environment]::SetEnvironmentVariable(...)`), Windows CMD (`set VAR=...`,
+/// `setx VAR ...`), and POSIX wrappers launching `pwsh`/`powershell`/`cmd`/`setx`.
+fn windows_shell_mutates_harness_env(dialect: &Dialect, text: &str, weakening_only: bool) -> bool {
+    windows_shell_mutates_harness_env_depth(dialect, text, weakening_only, 0)
+}
+
+fn windows_shell_mutates_harness_env_depth(
+    dialect: &Dialect,
+    text: &str,
+    weakening_only: bool,
+    depth: usize,
+) -> bool {
+    if depth >= 3 {
+        return false;
+    }
+    let is_posix = matches!(dialect, Dialect::PosixShell);
+    let stripped;
+    let scan_text = if is_posix {
+        stripped = super::plugin_install_copy::posix_text_outside_heredocs(text);
+        stripped.as_str()
+    } else {
+        text
+    };
+    let lower_all = scan_text.to_ascii_lowercase();
+    if ![
+        "modelwarden",
+        "opencode_pure",
+        "pi_coding_agent_dir",
+        "hermes_home",
+        "hermes_session_id",
+        "claude_plugin_option_",
+        "vibe_app_server_",
+    ]
+    .iter()
+    .any(|needle| lower_all.contains(needle))
+    {
+        return false;
+    }
+
+    for raw_stmt in split_windows_env_statements(scan_text, is_posix) {
+        let stmt = raw_stmt.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        if windows_stmt_mutates_harness_env(dialect, stmt, weakening_only, depth) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Split `text` into statements on unquoted `;`, `|`, `&`, `\n`, `\r`.
+fn split_windows_env_statements(text: &str, posix_escapes: bool) -> Vec<&str> {
+    let mut stmts = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        let escape_char = if posix_escapes { '\\' } else { '`' };
+        if !in_single && ch == escape_char {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            ';' | '|' | '&' | '\n' | '\r' if !in_single && !in_double => {
+                stmts.push(&text[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if start < text.len() {
+        stmts.push(&text[start..]);
+    }
+    stmts
+}
+
+fn harness_env_mutation_matches_tier(name: &str, is_removal: bool, weakening_only: bool) -> bool {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    if is_removal {
+        if weakening_only {
+            return false;
+        }
+        let upper = clean.to_ascii_uppercase();
+        return upper.starts_with(PLUGIN_VARIABLE_PREFIX)
+            || matches!(upper.as_str(), "HERMES_SESSION_ID" | "HERMES_HOME")
+            || lookup_harness_env_var(&upper).is_some();
+    }
+    let Some(entry) = lookup_harness_env_var(clean) else {
+        return false;
+    };
+    match entry.tier {
+        HarnessEnvTier::SwitchOff | HarnessEnvTier::RedirectOrControl => true,
+        HarnessEnvTier::Lineage => !weakening_only,
+    }
+}
+
+fn is_ps_null_or_empty_rhs(rhs: &str) -> bool {
+    let trimmed = rhs.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("$null")
+        || trimmed == "\"\""
+        || trimmed == "''"
+}
+
+fn strip_one_outer_quote_pair(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn extract_ps_env_provider_name(token: &str) -> Option<&str> {
+    let clean = token
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ')' | ';'));
+    let lower = clean.to_ascii_lowercase();
+    if let Some(prefix_len) = if lower.starts_with("env:\\") || lower.starts_with("env:/") {
+        Some(5)
+    } else if lower.starts_with("env:") {
+        Some(4)
+    } else if lower.starts_with("microsoft.powershell.core\\environment::") {
+        Some("microsoft.powershell.core\\environment::".len())
+    } else {
+        None
+    } {
+        let var_name = clean[prefix_len..].trim_start_matches(['\\', '/']);
+        if !var_name.is_empty() && !var_name.contains(['\\', '/']) {
+            return Some(var_name);
+        }
+    }
+    None
+}
+
+fn scan_powershell_env_assignments(stmt: &str, weakening_only: bool) -> bool {
+    let bytes = stmt.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'`' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            b'`' => {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'$' => {
+                let rest = &stmt[i + 1..];
+                let (name_slice, after_name) = if rest.len() >= 5
+                    && rest[..5].eq_ignore_ascii_case("{env:")
+                    && let Some(close) = rest[5..].find('}')
+                {
+                    (&rest[5..5 + close], &rest[5 + close + 1..])
+                } else if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("env:") {
+                    let tail = &rest[4..];
+                    let end = tail
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(tail.len());
+                    (&tail[..end], &tail[end..])
+                } else {
+                    i += 1;
+                    continue;
+                };
+                let after_ws = after_name.trim_start();
+                if let Some(rhs) = after_ws.strip_prefix('=')
+                    && !rhs.starts_with('=')
+                {
+                    let is_removal = is_ps_null_or_empty_rhs(rhs);
+                    if harness_env_mutation_matches_tier(name_slice, is_removal, weakening_only) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn scan_dotnet_set_env_var(stmt: &str, weakening_only: bool) -> bool {
+    let lower = stmt.to_ascii_lowercase();
+    let needle = "environment]::setenvironmentvariable";
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(needle) {
+        let after_call = search_from + rel + needle.len();
+        search_from = after_call;
+        let rest = stmt[after_call..].trim_start();
+        let Some(inside) = rest.strip_prefix('(') else {
+            continue;
+        };
+        let args_str = inside.split(')').next().unwrap_or(inside);
+        let mut parts = args_str.split(',');
+        let Some(first_arg) = parts.next() else {
+            continue;
+        };
+        let var_name = strip_one_outer_quote_pair(first_arg);
+        let is_removal = parts.next().is_some_and(is_ps_null_or_empty_rhs);
+        if harness_env_mutation_matches_tier(var_name, is_removal, weakening_only) {
+            return true;
+        }
+    }
+    false
+}
+
+fn windows_stmt_mutates_harness_env(
+    dialect: &Dialect,
+    stmt: &str,
+    weakening_only: bool,
+    depth: usize,
+) -> bool {
+    let is_posix = matches!(dialect, Dialect::PosixShell);
+    let is_ps = matches!(dialect, Dialect::PowerShell);
+    let is_cmd = matches!(dialect, Dialect::WindowsCmd);
+
+    // 1. PowerShell `$env:VAR = ...` / `[Environment]::SetEnvironmentVariable(...)`.
+    if is_ps {
+        if scan_powershell_env_assignments(stmt, weakening_only)
+            || scan_dotnet_set_env_var(stmt, weakening_only)
+        {
+            return true;
+        }
+    } else if is_posix {
+        let trimmed = stmt.trim_start_matches(['(', '{', ' ', '\t']);
+        if ((trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("$env:"))
+            || (trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("${env:")))
+            && scan_powershell_env_assignments(trimmed, weakening_only)
+        {
+            return true;
+        }
+        if trimmed.starts_with('[') && scan_dotnet_set_env_var(trimmed, weakening_only) {
+            return true;
+        }
+    }
+
+    let words = tokenize_windows_statement(stmt, is_posix);
+    let Some(first_raw) = words.first() else {
+        return false;
+    };
+    let first_lower = first_raw
+        .trim_start_matches('&')
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .to_ascii_lowercase();
+    let first_no_mod = first_lower
+        .strip_prefix("microsoft.powershell.management\\")
+        .unwrap_or(&first_lower);
+    let first_canon = crate::command_facts::wrappers::canonical_program_name(first_no_mod);
+
+    // 2. Unwrap `cmd [/c|/k] ...` and `pwsh`/`powershell` `-c`/`-command`.
+    if first_canon == "cmd" {
+        let mut idx = 1usize;
+        while let Some(arg) = words.get(idx) {
+            let lower_arg = arg.to_ascii_lowercase();
+            if lower_arg == "/c" || lower_arg == "/k" {
+                let tail = words[idx + 1..].join(" ");
+                let inner = strip_one_outer_quote_pair(&tail);
+                if windows_shell_mutates_harness_env_depth(
+                    &Dialect::WindowsCmd,
+                    inner,
+                    weakening_only,
+                    depth + 1,
+                ) {
+                    return true;
+                }
+                break;
+            }
+            if lower_arg.starts_with('/') {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    if matches!(first_canon.as_str(), "pwsh" | "powershell") {
+        let mut idx = 1usize;
+        while let Some(arg) = words.get(idx) {
+            let lower_arg = arg.to_ascii_lowercase();
+            if matches!(lower_arg.as_str(), "-c" | "-command" | "--command") {
+                let tail = words[idx + 1..].join(" ");
+                let inner = strip_one_outer_quote_pair(&tail);
+                if windows_shell_mutates_harness_env_depth(
+                    &Dialect::PowerShell,
+                    inner,
+                    weakening_only,
+                    depth + 1,
+                ) {
+                    return true;
+                }
+                break;
+            }
+            if lower_arg.starts_with('-') {
+                idx += 1;
+                if matches!(
+                    lower_arg.as_str(),
+                    "-ep"
+                        | "-ex"
+                        | "-executionpolicy"
+                        | "-w"
+                        | "-windowstyle"
+                        | "-wd"
+                        | "-workingdirectory"
+                        | "-o"
+                        | "-of"
+                        | "-outputformat"
+                        | "-if"
+                        | "-inp"
+                        | "-inputformat"
+                ) {
+                    idx += 1;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    // 3. PowerShell Env: provider cmdlets (`Set-Item`, `New-Item`, `Remove-Item`, `Clear-Item`).
+    let is_ps_set = matches!(first_no_mod, "set-item" | "si" | "new-item" | "ni");
+    let is_ps_remove = matches!(
+        first_no_mod,
+        "remove-item" | "ri" | "rm" | "del" | "erase" | "clear-item" | "cli"
+    );
+    if (is_ps || is_posix) && (is_ps_set || is_ps_remove) {
+        let mut saw_env_drive = false;
+        let mut value_arg: Option<&str> = None;
+        let mut env_targets: Vec<&str> = Vec::new();
+        let mut name_candidates: Vec<&str> = Vec::new();
+        let mut idx = 1usize;
+        while idx < words.len() {
+            let tok = words[idx].as_str();
+            let lower_tok = tok.to_ascii_lowercase();
+            if matches!(lower_tok.as_str(), "-value" | "-v") {
+                if let Some(val) = words.get(idx + 1) {
+                    value_arg = Some(val.as_str());
+                    idx += 2;
+                    continue;
+                }
+            } else if let Some(val) = tok
+                .split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case("-value"))
+                .map(|(_, v)| v)
+            {
+                value_arg = Some(val);
+                idx += 1;
+                continue;
+            } else if matches!(
+                lower_tok.as_str(),
+                "-path" | "-literalpath" | "-lp" | "-name" | "-pspath"
+            ) {
+                if let Some(val) = words.get(idx + 1) {
+                    let lower_val = val.to_ascii_lowercase();
+                    if matches!(lower_val.as_str(), "env:" | "env:\\" | "env:/") {
+                        saw_env_drive = true;
+                    } else if let Some(var) = extract_ps_env_provider_name(val) {
+                        env_targets.push(var);
+                    } else if lower_tok == "-name" {
+                        name_candidates.push(val.as_str());
+                    }
+                    idx += 2;
+                    continue;
+                }
+            } else if let Some(var) = extract_ps_env_provider_name(tok) {
+                env_targets.push(var);
+                idx += 1;
+                continue;
+            } else if matches!(lower_tok.as_str(), "env:" | "env:\\" | "env:/") {
+                saw_env_drive = true;
+                idx += 1;
+                continue;
+            } else if !tok.starts_with('-') {
+                name_candidates.push(tok);
+            }
+            idx += 1;
+        }
+        if saw_env_drive {
+            env_targets.extend(name_candidates);
+        }
+        let is_removal = is_ps_remove || value_arg.is_some_and(is_ps_null_or_empty_rhs);
+        for var in env_targets {
+            if harness_env_mutation_matches_tier(var, is_removal, weakening_only) {
+                return true;
+            }
+        }
+    }
+
+    // 4. Windows CMD `set VAR=VAL` / `set "VAR=VAL"` (skip read-only `set VAR` with no `=`).
+    if is_cmd && first_lower == "set" {
+        let mut after_set = stmt[first_raw.len()..].trim_start();
+        loop {
+            let lower_after = after_set.to_ascii_lowercase();
+            if lower_after.starts_with("/a ")
+                || lower_after.starts_with("/a\t")
+                || lower_after.starts_with("/p ")
+                || lower_after.starts_with("/p\t")
+            {
+                after_set = after_set[2..].trim_start();
+                continue;
+            }
+            break;
+        }
+        let expr = strip_one_outer_quote_pair(after_set);
+        if let Some((raw_name, raw_val)) = expr.split_once('=') {
+            let var_name = raw_name.trim().trim_matches('"');
+            let is_removal = raw_val.trim().is_empty();
+            if harness_env_mutation_matches_tier(var_name, is_removal, weakening_only) {
+                return true;
+            }
+        }
+    }
+
+    // 5. Windows `setx [/m] VAR VAL` (effective across CMD, PowerShell, and POSIX).
+    if first_canon == "setx" {
+        let mut positionals: Vec<&str> = Vec::new();
+        let mut idx = 1usize;
+        while idx < words.len() {
+            let tok = words[idx].as_str();
+            let lower_tok = tok.to_ascii_lowercase();
+            if matches!(lower_tok.as_str(), "/m" | "-m" | "/x" | "-x") {
+                idx += 1;
+                continue;
+            }
+            if matches!(
+                lower_tok.as_str(),
+                "/s" | "-s"
+                    | "/u"
+                    | "-u"
+                    | "/p"
+                    | "-p"
+                    | "/k"
+                    | "-k"
+                    | "/f"
+                    | "-f"
+                    | "/r"
+                    | "-r"
+                    | "/d"
+                    | "-d"
+                    | "/a"
+                    | "-a"
+            ) {
+                idx += 2;
+                continue;
+            }
+            if tok.starts_with('/') || tok.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            positionals.push(tok);
+            idx += 1;
+        }
+        if let Some(&raw_name) = positionals.first() {
+            let var_name = strip_one_outer_quote_pair(raw_name);
+            let is_removal = positionals
+                .get(1)
+                .is_some_and(|val| strip_one_outer_quote_pair(val).trim().is_empty());
+            if harness_env_mutation_matches_tier(var_name, is_removal, weakening_only) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
 ///
 /// The shape gate is R37's (`chmod_python_stdin_is_data`): a literal direct
 /// interpreter, no assignments, exactly one quoted heredoc on stdin, and only
@@ -2676,6 +3266,50 @@ fn assigns_switch_off_standalone(text: &str) -> bool {
         .iter()
         .any(|variable| text.contains(variable))
         && switch_off_assignment_words(text).is_some_and(|(standalone, _)| standalone > 0)
+}
+
+/// Standalone assignment (`NAME=val` with no program) to any redirect/control
+/// or lineage harness variable (`H639-01`, `B645-01`), judged on the Judge tier.
+fn assigns_harness_env_standalone(text: &str) -> bool {
+    use crate::command_facts::syntax::{Budget, FactsCommand, FactsList, parse_tolerant};
+
+    if !HARNESS_ENV_VARS
+        .iter()
+        .any(|entry| text.contains(entry.assignment))
+    {
+        return false;
+    }
+
+    fn walk(list: &FactsList) -> bool {
+        for pipeline in &list.pipelines {
+            for command in &pipeline.commands {
+                match command {
+                    FactsCommand::Simple(simple)
+                        if simple.program.is_none()
+                            && simple.assignments.iter().any(|assignment| {
+                                HARNESS_ENV_VARS
+                                    .iter()
+                                    .any(|entry| entry.name == assignment.name.as_str())
+                            }) =>
+                    {
+                        return true;
+                    }
+                    FactsCommand::Compound(compound) if compound.bodies.iter().any(walk) => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    let mut budget = Budget::for_input(text.len());
+    let parse = parse_tolerant(text, &mut budget);
+    if parse.budget_exhausted || budget.is_exhausted() || !parse.gaps.is_empty() {
+        return false;
+    }
+    walk(&parse.list)
 }
 
 /// Whether `word` is a switch-off variable's name (the list without its `=`).

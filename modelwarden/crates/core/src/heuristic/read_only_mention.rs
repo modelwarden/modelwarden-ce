@@ -44,21 +44,78 @@ const HOOK_CONFIG: &[&str] = &["hookspath", "git_config"];
 /// #24283). `-m` and `-F` take the next word.
 const COMMIT_FLAGS: &[&str] = &["-q", "--quiet", "-a", "--all", "--allow-empty"];
 
-/// Shells whose `-c` runs the word after it (review #24314).
-const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "fish"];
+/// Shells whose `-c` or script-file execution runs arbitrary commands (`H699-05`).
+const SHELLS: &[&str] = &[
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ksh",
+    "mksh",
+    "ash",
+    "csh",
+    "tcsh",
+    "fish",
+    "pwsh",
+    "powershell",
+];
 
 /// The one shell layer a part carrying the text may use, and the options it
 /// may give (review #24192 Q3, #24287): `bash` or `sh` reading one script.
 const LAYER_SHELLS: &[&str] = &["bash", "sh"];
 const LAYER_OPTIONS: &[&[&str]] = &[&["-c"], &["-lc"], &["-l", "-c"]];
 
-/// Interpreters with the short options, and the long ones, that run inline
-/// code (review #24314). A version suffix (`python3.12`) is ignored.
-const INLINE_CODE: &[(&str, &[char], &[&str])] = &[
-    ("python", &['c'], &[]),
-    ("perl", &['e', 'E'], &[]),
-    ("ruby", &['e'], &[]),
-    ("node", &['e', 'p'], &["--eval", "--print"]),
+/// Interpreters and code-executing tools forbidden in any non-layer execution
+/// of a proved read-only mention (`H699-05`), covering inline flags (`-c`, `-e`,
+/// `-m`, `-r`, `-M`), script-file execution (`sh evil.sh`, `python3 evil.py`),
+/// and embedded command engines (`awk`, `sed`, `xargs`, `make`).
+const INTERPRETER_FAMILIES: &[&str] = &[
+    "python",
+    "pypy",
+    "pythonw",
+    "perl",
+    "ruby",
+    "node",
+    "nodejs",
+    "php",
+    "deno",
+    "bun",
+    "lua",
+    "luajit",
+    "awk",
+    "gawk",
+    "mawk",
+    "nawk",
+    "sed",
+    "gsed",
+    "tclsh",
+    "expect",
+    "osascript",
+];
+
+/// Safe `stage == 0` plain commands permitted in a part that does not carry the
+/// protected text (`H699-05`). Enforced as an explicit allowlist alongside
+/// [`text_filter`] and safe `git` subcommands so arbitrary executables, script
+/// runners, `xargs`, `make`, `rm`, `awk`, `sed`, and `sort --compress-program`
+/// can never downgrade a hard-Block rule to a Judge Flag.
+const SAFE_PLAIN_STAGE0: &[&str] = &[
+    "cd", "pwd", "true", "false", ":", "echo", "ls", "stat", "basename", "dirname", "date",
+];
+
+/// Safe `git` subcommands allowed in a plain part (without `-c` / `--config-env`
+/// or command-executing options).
+const SAFE_PLAIN_GIT_SUBCOMMANDS: &[&str] = &[
+    "add",
+    "status",
+    "log",
+    "diff",
+    "show",
+    "branch",
+    "rev-parse",
+    "grep",
+    "ls-files",
+    "describe",
+    "tag",
 ];
 
 /// The programs a part without the text may pipe into: they only count,
@@ -214,9 +271,10 @@ fn runs_no_inline_code(text: &str, layers: &[Span]) -> bool {
         })
     };
     matches!(facts.completeness, Completeness::Complete)
+        && facts.derived.script_files_executed.is_empty()
         && !facts.executions.iter().any(|execution| {
             !in_layer(execution.root_span)
-                && runs_inline_code(&execution.program.normalized, &execution.argv)
+                && runs_code_or_interpreter(&execution.program.normalized, &execution.argv)
         })
 }
 
@@ -243,25 +301,16 @@ fn shell_layer(command: &FactsSimple) -> Option<&FactsWord> {
         .then_some(script)
 }
 
-fn runs_inline_code(program: &str, argv: &[String]) -> bool {
-    let name = program.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    let short = |letters: &[char]| {
-        argv.iter().any(|word| {
-            word.starts_with('-')
-                && !word.starts_with("--")
-                && word.chars().skip(1).any(|c| letters.contains(&c))
-        })
-    };
-    if SHELLS.contains(&name) {
-        return short(&['c']);
-    }
-    INLINE_CODE.iter().any(|(interpreter, letters, long)| {
-        name == *interpreter
-            && (short(letters)
-                || argv
-                    .iter()
-                    .any(|word| long.iter().any(|option| word.starts_with(option))))
-    })
+fn runs_code_or_interpreter(program: &str, _argv: &[String]) -> bool {
+    let canonical = crate::command_facts::wrappers::canonical_program_name(program);
+    let trimmed = canonical.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let stem = trimmed.trim_end_matches(['t', 'w']);
+    SHELLS.contains(&canonical.as_str())
+        || SHELLS.contains(&trimmed)
+        || INTERPRETER_FAMILIES.contains(&canonical.as_str())
+        || INTERPRETER_FAMILIES.contains(&trimmed)
+        || INTERPRETER_FAMILIES.contains(&stem)
+        || crate::command_facts::is_python_interpreter(&canonical)
 }
 
 /// A program word naming a system program: literal, and bare or under
@@ -456,7 +505,7 @@ fn commit_records_only(args: &[&str]) -> Option<usize> {
     Some(args.len())
 }
 
-/// A part without the text (review #24314, review #24317).
+/// A part without the text (review #24314, review #24317, tightened for `H699-05`).
 fn plain_part(commands: &[&FactsSimple]) -> bool {
     for (stage, command) in commands.iter().enumerate() {
         if words(command).any(configures_hooks) {
@@ -482,11 +531,80 @@ fn plain_part(commands: &[&FactsSimple]) -> bool {
         if command.args.iter().any(|word| !word.expansions.is_empty()) {
             return false;
         }
-        if stage > 0 && !text_filter(name, &command.args) {
+        if stage > 0 {
+            if !text_filter(name, &command.args) {
+                return false;
+            }
+        } else if !safe_plain_stage0(name, &command.args) {
             return false;
         }
     }
     true
+}
+
+/// Explicit allowlist for `stage == 0` plain commands (`H699-05`): text filters
+/// (enforcing `!runs_a_command` and `!starts_with("--compress-program")`),
+/// read-only shell/fs builtins, `printf` without `-v`, or safe `git`
+/// subcommands without `-c`/`--config-env`/command-running flags.
+fn safe_plain_stage0(name: &str, args: &[FactsWord]) -> bool {
+    if text_filter(name, args) {
+        return true;
+    }
+    if SAFE_PLAIN_STAGE0.contains(&name) {
+        return true;
+    }
+    if name == "printf" {
+        return !args.iter().any(|word| word.value.starts_with("-v"));
+    }
+    if name == "git" {
+        return safe_plain_git(args);
+    }
+    false
+}
+
+fn safe_plain_git(args: &[FactsWord]) -> bool {
+    if args
+        .iter()
+        .any(|word| runs_a_command(&word.value) || word.value.starts_with("--compress-program"))
+    {
+        return false;
+    }
+    let mut idx = 0;
+    while let Some(word) = args.get(idx) {
+        let arg = word.value.as_str();
+        match arg {
+            "-C" => {
+                if args.get(idx + 1).is_none() {
+                    return false;
+                }
+                idx += 2;
+            }
+            "--no-pager" | "-P" => {
+                idx += 1;
+            }
+            s if s.starts_with("-C") && s.len() > 2 => {
+                idx += 1;
+            }
+            // Reject `-c`, `--config-env`, `--exec-path`, `--git-dir`, or any
+            // other top-level git option before the subcommand (`git -c alias.x=!sh`).
+            s if s.starts_with('-') => return false,
+            _ => break,
+        }
+    }
+    let Some(subcmd) = args.get(idx) else {
+        return false;
+    };
+    if !subcmd.literal {
+        return false;
+    }
+    if SAFE_PLAIN_GIT_SUBCOMMANDS.contains(&subcmd.value.as_str()) {
+        return true;
+    }
+    if idx == 0 && subcmd.value == "commit" {
+        let rest: Vec<&str> = args[idx + 1..].iter().map(|w| w.value.as_str()).collect();
+        return commit_records_only(&rest).is_some();
+    }
+    false
 }
 
 /// A pipe stage that only counts, cuts, sorts or searches text: a named

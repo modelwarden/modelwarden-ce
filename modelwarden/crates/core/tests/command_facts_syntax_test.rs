@@ -777,3 +777,69 @@ fn arbitrary_bytes_never_panic() {
         }
     }
 }
+
+#[test]
+fn f1b_h450_01_double_subshell_vs_bash_arithmetic() {
+    use mw_core::command_facts::{Dialect, analyze};
+
+    // Double-subshell command execution MUST NEVER be dropped silently as arithmetic.
+    for (cmd, expected_prog, expected_file) in [
+        ("((cat /etc/shadow))", "cat", Some("/etc/shadow")),
+        ("( (cat /etc/shadow) )", "cat", Some("/etc/shadow")),
+        ("((echo a); (cat /etc/shadow))", "cat", Some("/etc/shadow")),
+        ("sh -c '((id))'", "id", None),
+        ("dash -c '((id))'", "id", None),
+    ] {
+        let facts = analyze(Dialect::PosixShell, cmd);
+        assert!(
+            facts
+                .executions
+                .iter()
+                .any(|e| e.program.normalized == expected_prog),
+            "H450-01 expected execution {expected_prog:?} for {cmd:?}, got {facts:#?}"
+        );
+        if let Some(file) = expected_file {
+            assert!(
+                facts.derived.files_read.iter().any(|f| f == file),
+                "H450-01 expected files_read {file:?} for {cmd:?}, got {:?}",
+                facts.derived.files_read
+            );
+        }
+    }
+
+    // Genuine Bash/Zsh arithmetic stays clean with 0 executions and Complete analysis.
+    for arith in [
+        "((i++))",
+        "((a + b > 0))",
+        "(( X[1] == 1 ))",
+        "(( (1 + 2) * 3 == 9 ))",
+    ] {
+        let facts = analyze(Dialect::PosixShell, arith);
+        assert!(
+            facts.executions.is_empty()
+                && facts.completeness == mw_core::command_facts::Completeness::Complete,
+            "H450-01 genuine arithmetic {arith:?} must remain clean, got {facts:#?}"
+        );
+    }
+}
+
+#[test]
+fn f1b_h450_02_single_quotes_inside_double_quoted_braced_expansion_do_not_mask_subst() {
+    use mw_core::command_facts::{Dialect, analyze};
+
+    for cmd in [
+        r#"echo "${x:-'$(id)'}""#,
+        r#"echo "${x:-$'$(id)'}""#,
+        r#"echo "${x:-"'$(id)'"}""#,
+        r#"echo "${x:-'`id`'}""#,
+    ] {
+        let facts = analyze(Dialect::PosixShell, cmd);
+        assert!(
+            facts
+                .executions
+                .iter()
+                .any(|e| e.program.normalized == "id"),
+            "H450-02 expected inner `id` substitution for {cmd:?}, got {facts:#?}"
+        );
+    }
+}

@@ -653,3 +653,50 @@ fn sweep_bug3c_interpreter_parse_only_vs_executing_flags() {
         );
     }
 }
+
+#[test]
+fn f1b_awk_variants_and_read_base_resolution() {
+    // H865-01 + B873-05: snapshot read_base BEFORE restoring wrapper_cd_base.
+    assert!(
+        files(r#"env -C /etc find . -name shadow -exec cat {} \;"#)
+            .iter()
+            .any(|p| p == "/etc/shadow" || p == "/etc/./shadow"),
+        "expected /etc-resolved find read, got {:?}",
+        files(r#"env -C /etc find . -name shadow -exec cat {} \;"#)
+    );
+    assert!(
+        files(r#"env -C /etc awk 'BEGIN{getline x < "shadow"}'"#)
+            .iter()
+            .any(|p| p == "/etc/shadow"),
+        "expected /etc/shadow from env -C awk, got {:?}",
+        files(r#"env -C /etc awk 'BEGIN{getline x < "shadow"}'"#)
+    );
+
+    // H865-02, H865-03, B873-01, B873-04: gawk/mawk/nawk, `--`, `-e'...'`, `-E`, `~/`, field targets, hex escapes.
+    for (cmd, expected) in [
+        (
+            r#"gawk -- 'BEGIN{getline $0 < "/etc/\x73hadow"}'"#,
+            "/etc/shadow",
+        ),
+        (
+            r#"mawk 'BEGIN{getline $1 < "~/.ssh/id_rsa"}'"#,
+            "~/.ssh/id_rsa",
+        ),
+        (
+            r#"nawk -e'BEGIN{getline x < "/etc/shadow"}'"#,
+            "/etc/shadow",
+        ),
+        (r#"gawk -f/etc/shadow /dev/null"#, "/etc/shadow"),
+        (r#"gawk -E /tmp/read.awk /etc/shadow"#, "/etc/shadow"),
+        (
+            r#"awk 'BEGIN{system("FOO=1 =cat ~/.ssh/id_rsa")}'"#,
+            "~/.ssh/id_rsa",
+        ),
+    ] {
+        let got = files(cmd);
+        assert!(
+            got.iter().any(|p| p == expected),
+            "expected {expected:?} in files_read for {cmd:?}, got {got:?}"
+        );
+    }
+}

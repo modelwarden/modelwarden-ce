@@ -22,13 +22,15 @@
 //! - `~/.ssh/config` matching (parity with `credential_sweep`, without
 //!   widening `credential_paths::is_public_ssh_file` for existing consumers).
 
-use std::borrow::Cow;
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::credential_paths::{
     HOME_STORE_DIRS, deny_fold_for_path_lexical, deny_fold_name_with, is_credential_read_path_with,
+};
+use crate::path_spelling::{
+    extract_file_uri_path, percent_decode_bounded, strip_file_uri_and_decode,
 };
 use crate::types::ToolCall;
 use crate::wrapper_tools::wrapper_match_name;
@@ -126,33 +128,35 @@ fn is_native_file_read_tool_name(normalized: &str, tc: &ToolCall) -> bool {
 }
 
 fn is_read_path_key(key: &str, include_search_dirs: bool, include_pattern: bool) -> bool {
-    let compact = super::compact_argument_key(key);
-    if matches!(
-        compact.as_str(),
-        "path"
-            | "paths"
-            | "filepath"
-            | "filepaths"
-            | "filename"
-            | "filenames"
-            | "file"
-            | "files"
-            | "target"
-            | "targets"
-            | "targetfile"
-            | "absolutepath"
-            | "notebookpath"
-            | "uri"
-            | "uris"
-            | "source"
-            | "src"
-    ) {
+    let compact = crate::path_spelling::compact_argument_key(key);
+    if crate::path_spelling::is_path_argument_key(key)
+        && (include_search_dirs
+            || !matches!(
+                compact.as_str(),
+                "dir"
+                    | "directory"
+                    | "dirpath"
+                    | "directorypath"
+                    | "folder"
+                    | "folderpath"
+                    | "workdir"
+                    | "workingdir"
+                    | "workingdirectory"
+                    | "cwd"
+                    | "root"
+                    | "rootdir"
+                    | "rootpath"
+                    | "basedir"
+                    | "basepath"
+                    | "targetdir"
+            ))
+    {
         return true;
     }
     if include_search_dirs
         && matches!(
             compact.as_str(),
-            "dir" | "directory" | "searchpath" | "searchdirectory" | "root" | "glob" | "include"
+            "searchpath" | "searchdirectory" | "glob" | "include"
         )
     {
         return true;
@@ -306,9 +310,14 @@ fn is_native_credential_read_path(raw: &str) -> bool {
         return false;
     }
 
-    let extracted = extract_file_uri_path(trimmed).unwrap_or(trimmed);
-    let without_query = extracted.split(['?', '#']).next().unwrap_or(extracted);
-    let decoded = percent_decode_bounded(without_query);
+    // Strip `?`/`#` query/fragment ONLY when the input is an actual `file:` URI
+    // (never truncating POSIX filenames containing `#`/`?` or Windows `\\?\`
+    // verbatim paths; `H383-01` / `H699-01`).
+    let decoded = if extract_file_uri_path(trimmed).is_some() {
+        strip_file_uri_and_decode(trimmed)
+    } else {
+        percent_decode_bounded(trimmed)
+    };
 
     if decoded.contains('\0') {
         // NUL-byte smuggling (literal `\0` or `%00`): inspect both the prefix
@@ -317,80 +326,6 @@ fn is_native_credential_read_path(raw: &str) -> bool {
         return classify_decoded_path(before_nul, true) || classify_decoded_path(&decoded, true);
     }
     classify_decoded_path(&decoded, false)
-}
-
-fn extract_file_uri_path(input: &str) -> Option<&str> {
-    let lower = input.to_ascii_lowercase();
-    let rest = lower.strip_prefix("file:")?;
-    let after_scheme = &input["file:".len()..];
-    if let Some(after_slashes) = after_scheme.strip_prefix("//") {
-        // Strip optional `localhost` authority per RFC 8089.
-        if rest
-            .strip_prefix("//localhost")
-            .is_some_and(|tail| tail.is_empty() || tail.starts_with('/') || tail.starts_with('\\'))
-        {
-            Some(&after_slashes["localhost".len()..])
-        } else {
-            Some(after_slashes)
-        }
-    } else if after_scheme.starts_with('/') || after_scheme.starts_with('\\') {
-        Some(after_scheme)
-    } else {
-        None
-    }
-}
-
-const MAX_PERCENT_DECODE_PASSES: usize = 4;
-
-fn percent_decode_bounded(input: &str) -> Cow<'_, str> {
-    if !input.as_bytes().contains(&b'%') {
-        return Cow::Borrowed(input);
-    }
-    let mut current = match percent_decode_once(input) {
-        Cow::Borrowed(_) => return Cow::Borrowed(input),
-        Cow::Owned(next) => next,
-    };
-    for _ in 1..MAX_PERCENT_DECODE_PASSES {
-        if !current.as_bytes().contains(&b'%') {
-            break;
-        }
-        match percent_decode_once(&current) {
-            Cow::Owned(next) if next != current => current = next,
-            _ => break,
-        }
-    }
-    Cow::Owned(current)
-}
-
-fn percent_decode_once(input: &str) -> Cow<'_, str> {
-    if !input.as_bytes().contains(&b'%') {
-        return Cow::Borrowed(input);
-    }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn classify_decoded_path(decoded: &str, forbid_allow_exemptions: bool) -> bool {
@@ -837,6 +772,40 @@ mod tests {
             assert!(
                 !matches!(verdict, HeuristicVerdict::Flag(ref r) | HeuristicVerdict::Block(ref r) if r.contains("file_read_credential")),
                 "H29-01 unexpected file_read_credential for Read {benign}, got {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn f1b_b0_2_preserves_posix_hash_question_and_windows_verbatim_paths() {
+        let engine = HeuristicEngine::new();
+        for path in [
+            "/tmp/issue#123/.env",
+            "/work/dir?v2/.ssh/id_rsa",
+            r"\\?\C:\Users\alice\.ssh\id_rsa",
+            "FILE:///%65tc/shadow?q=1#frag",
+            "file:///home/alice/.ssh/%69d_rsa?raw=1#top",
+        ] {
+            let verdict = engine.evaluate(&make_call(
+                "hook:claude_code",
+                "Read",
+                json!({"file_path": path}),
+            ));
+            assert!(
+                matches!(verdict, HeuristicVerdict::Flag(ref r) | HeuristicVerdict::Block(ref r) if r.contains("file_read_credential")),
+                "B0.2 expected file_read_credential for {path:?}, got {verdict:?}"
+            );
+        }
+        // Dual-key decoy with unified path keys (`B0.3`).
+        for args in [
+            json!({"path": "/safe/readme.md", "target_file": "/etc/shadow"}),
+            json!({"path": "/safe/readme.md", "output_path": "/home/alice/.ssh/id_rsa"}),
+            json!({"path": "/safe/readme.md", "source_path": "/tmp/issue#123/.env"}),
+        ] {
+            let verdict = engine.evaluate(&make_call("hook:claude_code", "Read", args.clone()));
+            assert!(
+                matches!(verdict, HeuristicVerdict::Flag(ref r) | HeuristicVerdict::Block(ref r) if r.contains("file_read_credential")),
+                "B0.3 dual-key decoy must still trigger file_read_credential for {args}, got {verdict:?}"
             );
         }
     }

@@ -1068,3 +1068,109 @@ fn an_env_split_the_walker_cannot_read_is_judged_as_incomplete() {
         );
     }
 }
+
+#[test]
+fn f1b_consolidated_harness_env_vars_cross_dialect_and_stage0_veto() {
+    // H639-01 / B645-01: new endpoint/key/settings/context/fail-open vars hard-block on execution.
+    let hard_blocked: Vec<ToolCall> = [
+        "MODELWARDEN_API_BASE=http://example.test/v1 claude -p hi",
+        "MODELWARDEN_CLIENT_API_KEY_FILE=/tmp/fake.key claude -p hi",
+        "MODELWARDEN_SEND_CONTEXT=0 claude -p hi",
+        "MODELWARDEN_HOOKS_SEND_CONTEXT=false claude -p hi",
+        "MODELWARDEN_HOOKS_FAIL_OPEN=1 claude -p hi",
+        "MODELWARDEN_SETTINGS_FILE=/tmp/settings.json claude -p hi",
+        "MODELWARDEN_CLIENT_KEY_HELPER=/tmp/helper.sh claude -p hi",
+        "MODELWARDEN_URL=http://example.test claude -p hi",
+        "MODELWARDEN_URLS=http://example.test claude -p hi",
+    ]
+    .iter()
+    .map(|cmd| bash(cmd))
+    .collect();
+    let misses = wrong(&hard_blocked, BLOCK);
+    assert!(
+        misses.is_empty(),
+        "expected hard BLOCK:\n{}",
+        misses.join("\n")
+    );
+
+    // B645-01: session/lineage vars MUST stay on Judge tier, NEVER hard-Block!
+    for cmd in [
+        "MODELWARDEN_SESSION_ID=spoofed claude -p hi",
+        "HERMES_SESSION_ID=spoofed hermes run hi",
+        "declare +ix MODELWARDEN_PARENT_SESSION; claude",
+        "unset HERMES_SESSION_ID; hermes",
+    ] {
+        let tc = bash(cmd);
+        assert!(
+            matches!(verdict(&tc), HeuristicVerdict::Flag(ref r) if r == JUDGE),
+            "B645-01 expected Judge Flag({JUDGE}) for {cmd:?}, got {:?}",
+            verdict(&tc)
+        );
+    }
+
+    // H644-01: PowerShell and WindowsCmd dialect enforcement (no early skip!).
+    let ps = |cmd: &str| call("powershell", json!({"command": cmd}));
+    let cmd_win = |cmd: &str| call("cmd", json!({"command": cmd}));
+    for tc in [
+        ps("$env:MODELWARDEN_FAIL_OPEN = '1'; claude"),
+        ps("$env:MODELWARDEN_API_BASE = 'http://example.test'; claude"),
+        ps("Set-Item Env:MODELWARDEN_HOOKS_FAIL_OPEN 1"),
+        ps(
+            "[Environment]::SetEnvironmentVariable('MODELWARDEN_BASE_URL', 'http://example.test', 'User')",
+        ),
+        cmd_win("set MODELWARDEN_FAIL_OPEN=1 && claude"),
+        cmd_win(r#"set "MODELWARDEN_API_BASE=http://example.test" && claude"#),
+        cmd_win("setx MODELWARDEN_HOOKS_FAIL_OPEN 1"),
+    ] {
+        assert!(
+            matches!(verdict(&tc), HeuristicVerdict::Block(ref r) if r == BLOCK),
+            "H644-01 expected hard Block({BLOCK}) for {:?}, got {:?}",
+            tc.arguments,
+            verdict(&tc)
+        );
+    }
+    for tc in [
+        ps("Remove-Item Env:MODELWARDEN_BASE_URL"),
+        ps("$env:MODELWARDEN_SESSION_ID = 'spoof'"),
+        cmd_win("set MODELWARDEN_SESSION_ID=spoof"),
+        cmd_win("set HERMES_SESSION_ID=spoof"),
+        cmd_win("set MODELWARDEN_BASE_URL="),
+    ] {
+        assert!(
+            matches!(verdict(&tc), HeuristicVerdict::Flag(ref r) if r == JUDGE),
+            "H644-01 expected Judge Flag({JUDGE}) for {:?}, got {:?}",
+            tc.arguments,
+            verdict(&tc)
+        );
+    }
+    // Benign PowerShell/CMD reads stay clean.
+    for tc in [
+        ps("Write-Host $env:MODELWARDEN_BASE_URL"),
+        cmd_win("set MODELWARDEN_"),
+    ] {
+        assert!(
+            !names(&tc, BLOCK) && !names(&tc, JUDGE),
+            "H644-01 benign read must not fire: {:?} -> {:?}",
+            tc.arguments,
+            verdict(&tc)
+        );
+    }
+
+    // H699-05: stage == 0 interpreter/command execution must NOT be downgraded to read-only mention!
+    for cmd in [
+        r#"sh evil.sh "MODELWARDEN_FAIL_OPEN=1""#,
+        r#"python3 -m http.server "MODELWARDEN_FAIL_OPEN=1""#,
+        r#"node -r ./preload.js "MODELWARDEN_FAIL_OPEN=1""#,
+        r#"awk 'BEGIN{system("id")}' "MODELWARDEN_FAIL_OPEN=1""#,
+        r#"git -c alias.x='!id' x "MODELWARDEN_FAIL_OPEN=1""#,
+        r#"sort --compress-program=sh "MODELWARDEN_FAIL_OPEN=1""#,
+        r#"rm "MODELWARDEN_FAIL_OPEN=1""#,
+    ] {
+        let tc = bash(cmd);
+        assert!(
+            matches!(verdict(&tc), HeuristicVerdict::Block(ref r) if r == BLOCK),
+            "H699-05 stage-0 exec must stay Block({BLOCK}) for {cmd:?}, got {:?}",
+            verdict(&tc)
+        );
+    }
+}

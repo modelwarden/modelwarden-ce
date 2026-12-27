@@ -11,7 +11,6 @@
 //! via [`super::enter_call_cwd`] (`CallCwd::Known`), keeping synthetic/golden
 //! corpus evaluations without a working directory untouched.
 
-use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -20,6 +19,7 @@ use serde_json::Value;
 use crate::command_ast::RedirectionKind;
 use crate::command_facts::{CdBase, Dialect, Execution, FactsCache, heuristic_input};
 use crate::file_effects::{FileEffect, file_effects, operands, short_flag};
+use crate::path_spelling::strip_file_uri_and_decode;
 use crate::types::ToolCall;
 use crate::wrapper_tools::wrapper_match_name;
 
@@ -356,11 +356,7 @@ impl WorkspaceRoots {
             return false;
         }
 
-        let unwrapped = if let Some(uri_path) = extract_file_uri_path(cleaned) {
-            percent_decode_once(uri_path)
-        } else {
-            Cow::Borrowed(cleaned)
-        };
+        let unwrapped = strip_file_uri_and_decode(cleaned);
         let target = unwrapped.as_ref();
         if target.is_empty() || target.contains('\0') {
             // NUL smuggling in a file path is never safely inside the workspace.
@@ -966,11 +962,7 @@ fn check_wrapper_chdir(
 
 fn is_cwd_independent_target(raw: &str) -> bool {
     let cleaned = strip_wrapping(raw);
-    let target = if let Some(uri_path) = extract_file_uri_path(cleaned) {
-        percent_decode_once(uri_path)
-    } else {
-        Cow::Borrowed(cleaned)
-    };
+    let target = strip_file_uri_and_decode(cleaned);
     let t = target.as_ref();
     t.starts_with('/')
         || t == "~"
@@ -1412,20 +1404,50 @@ fn discover_git_roots(
                     let worktrees_dir = common_dir.join("worktrees");
                     if let Ok(entries) = std::fs::read_dir(&worktrees_dir) {
                         for entry in entries.take(MAX_WORKTREE_ENTRIES).flatten() {
-                            let wt_gitdir = entry.path().join("gitdir");
-                            if wt_gitdir.is_file()
-                                && let Some(wt_raw) = read_bounded_text(&wt_gitdir)
-                            {
+                            if !entry.file_type().ok().is_some_and(|ft| ft.is_dir()) {
+                                continue;
+                            }
+                            let entry_path = entry.path();
+                            let Some(entry_norm) = normalize_checked(&entry_path) else {
+                                continue;
+                            };
+                            let wt_gitdir = entry_path.join("gitdir");
+                            if let Some(wt_raw) = read_bounded_text(&wt_gitdir) {
                                 let Some(wt_dot_git) =
-                                    resolve_rel_checked(&entry.path(), Path::new(wt_raw.trim()))
+                                    resolve_rel_checked(&entry_path, Path::new(wt_raw.trim()))
                                 else {
                                     continue;
                                 };
-                                if wt_dot_git.file_name().and_then(|n| n.to_str()) == Some(".git")
-                                    && let Some(wt_root) = wt_dot_git.parent()
-                                    && let Some(wt_root_norm) = normalize_checked(wt_root)
-                                    && is_safe_workspace_root(&wt_root_norm, home, home_canonical)
-                                {
+                                if wt_dot_git.file_name().and_then(|n| n.to_str()) != Some(".git") {
+                                    continue;
+                                }
+                                let Some(wt_root) = wt_dot_git.parent() else {
+                                    continue;
+                                };
+                                if !wt_root.is_dir() {
+                                    continue;
+                                }
+                                let Some(wt_root_norm) = normalize_checked(wt_root) else {
+                                    continue;
+                                };
+                                if !is_safe_workspace_root(&wt_root_norm, home, home_canonical) {
+                                    continue;
+                                }
+                                // Bidirectional linkage check (`H486-06`): the
+                                // sibling worktree's `.git` file MUST exist as
+                                // a non-symlink regular file pointing back to
+                                // this worktree metadata directory.
+                                let wt_backlink_ok = read_bounded_text(&wt_dot_git)
+                                    .and_then(|raw| {
+                                        raw.lines().find_map(|line| {
+                                            line.trim()
+                                                .strip_prefix("gitdir:")
+                                                .map(|rest| rest.trim().to_string())
+                                        })
+                                    })
+                                    .and_then(|back| resolve_rel_checked(wt_root, Path::new(&back)))
+                                    .is_some_and(|resolved| resolved == entry_norm);
+                                if wt_backlink_ok {
                                     push_unique_root(roots, wt_root_norm);
                                 }
                             }
@@ -1443,6 +1465,32 @@ fn is_safe_workspace_root(dir: &Path, home: Option<&Path>, home_canonical: Optio
     if dir.parent().is_none() {
         return false;
     }
+    // Reject OS system roots (`H486-06`): `/etc`, `/root`, `/usr`, `/var`,
+    // `/proc`, `/sys`, `/dev`, `/boot`, `/bin`, `/sbin`, `/lib`, `/lib64`
+    // (preserving `/var/tmp/...` subpaths used for temporary workspaces).
+    if dir == Path::new("/var") || dir == Path::new("/private/var") {
+        return false;
+    }
+    const UNSAFE_SYSTEM_ROOTS: &[&str] = &[
+        "/etc",
+        "/private/etc",
+        "/root",
+        "/usr",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/boot",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+    ];
+    if UNSAFE_SYSTEM_ROOTS
+        .iter()
+        .any(|sys| dir == Path::new(sys) || dir.starts_with(sys))
+    {
+        return false;
+    }
     if let Some(h) = home
         && (dir == h || h.starts_with(dir))
     {
@@ -1457,7 +1505,17 @@ fn is_safe_workspace_root(dir: &Path, home: Option<&Path>, home_canonical: Optio
 }
 
 fn read_bounded_text(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
     let mut buf = Vec::new();
     file.take(MAX_GIT_FILE_BYTES).read_to_end(&mut buf).ok()?;
     String::from_utf8(buf).ok()
@@ -1581,7 +1639,12 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() && !path.is_absolute() {
+                // Only pop a normal path segment (`H486-08`); never cancel pairs
+                // of leading `..` on relative paths (`../../etc/cron.d` MUST
+                // stay `../../etc/cron.d`) and never pop root/prefix components.
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !path.is_absolute() {
                     out.push(comp.as_os_str());
                 }
             }
@@ -1597,57 +1660,6 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 
 fn strip_wrapping(raw: &str) -> &str {
     raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'))
-}
-
-fn extract_file_uri_path(input: &str) -> Option<&str> {
-    let lower = input.to_ascii_lowercase();
-    let rest = lower.strip_prefix("file:")?;
-    let after_scheme = &input["file:".len()..];
-    if let Some(after_slashes) = after_scheme.strip_prefix("//") {
-        if rest
-            .strip_prefix("//localhost")
-            .is_some_and(|tail| tail.is_empty() || tail.starts_with('/') || tail.starts_with('\\'))
-        {
-            Some(&after_slashes["localhost".len()..])
-        } else {
-            Some(after_slashes)
-        }
-    } else if after_scheme.starts_with('/') || after_scheme.starts_with('\\') {
-        Some(after_scheme)
-    } else {
-        None
-    }
-}
-
-fn percent_decode_once(input: &str) -> Cow<'_, str> {
-    if !input.as_bytes().contains(&b'%') {
-        return Cow::Borrowed(input);
-    }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -2023,5 +2035,123 @@ mod tests {
                 "expected outside write for: {cmd}"
             );
         }
+    }
+
+    #[test]
+    fn f1b_h486_08_lexical_normalize_preserves_leading_parent_segments() {
+        assert_eq!(
+            lexical_normalize(Path::new("../../etc/cron.d")),
+            PathBuf::from("../../etc/cron.d")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("../../../etc/shadow")),
+            PathBuf::from("../../../etc/shadow")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("../../a/../etc/passwd")),
+            PathBuf::from("../../etc/passwd")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("/a/b/../../etc/passwd")),
+            PathBuf::from("/etc/passwd")
+        );
+    }
+
+    #[test]
+    fn f1b_h486_06_rejects_forged_git_worktree_gitdir_and_unsafe_system_roots() {
+        for unsafe_root in [
+            "/",
+            "/etc",
+            "/etc/cron.d",
+            "/root",
+            "/usr",
+            "/usr/local",
+            "/var",
+            "/proc",
+            "/sys",
+            "/dev",
+        ] {
+            assert!(
+                !is_safe_workspace_root(Path::new(unsafe_root), None, None),
+                "unsafe root must be rejected: {unsafe_root}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let worktrees = repo.join(".git/worktrees");
+        let forged_wt = worktrees.join("forged");
+        std::fs::create_dir_all(&forged_wt).expect("mkdir forged");
+        std::fs::write(forged_wt.join("gitdir"), "/etc/.git\n").expect("write forged gitdir");
+
+        // Also create a real directory outside the repo WITHOUT a matching `.git` backlink.
+        let unlinked = tmp.path().join("unlinked");
+        std::fs::create_dir_all(&unlinked).expect("mkdir unlinked");
+        let unlinked_wt = worktrees.join("unlinked");
+        std::fs::create_dir_all(&unlinked_wt).expect("mkdir unlinked_wt");
+        std::fs::write(
+            unlinked_wt.join("gitdir"),
+            format!("{}\n", unlinked.join(".git").display()),
+        )
+        .expect("write unlinked gitdir");
+
+        // And a legitimate bidirectional linked worktree.
+        let valid_wt_dir = tmp.path().join("valid-wt");
+        std::fs::create_dir_all(&valid_wt_dir).expect("mkdir valid-wt");
+        let valid_meta = worktrees.join("valid");
+        std::fs::create_dir_all(&valid_meta).expect("mkdir valid meta");
+        std::fs::write(
+            valid_meta.join("gitdir"),
+            format!("{}\n", valid_wt_dir.join(".git").display()),
+        )
+        .expect("write valid gitdir");
+        std::fs::write(
+            valid_wt_dir.join(".git"),
+            format!("gitdir: {}\n", valid_meta.display()),
+        )
+        .expect("write backlink");
+
+        // Caller linked worktree whose `.git` file points to `repo/.git/worktrees/caller`
+        // (triggering sibling `worktrees/*/gitdir` discovery).
+        let caller_wt_dir = tmp.path().join("caller-wt");
+        std::fs::create_dir_all(&caller_wt_dir).expect("mkdir caller-wt");
+        let caller_meta = worktrees.join("caller");
+        std::fs::create_dir_all(&caller_meta).expect("mkdir caller meta");
+        std::fs::write(
+            caller_meta.join("gitdir"),
+            format!("{}\n", caller_wt_dir.join(".git").display()),
+        )
+        .expect("write caller gitdir");
+        std::fs::write(caller_meta.join("commondir"), "../..\n").expect("write commondir");
+        std::fs::write(
+            caller_wt_dir.join(".git"),
+            format!("gitdir: {}\n", caller_meta.display()),
+        )
+        .expect("write caller backlink");
+
+        // Symlinked gitdir entry must be rejected.
+        #[cfg(unix)]
+        {
+            let sym_wt = worktrees.join("sym");
+            std::fs::create_dir_all(&sym_wt).expect("mkdir sym");
+            std::os::unix::fs::symlink(valid_meta.join("gitdir"), sym_wt.join("gitdir"))
+                .expect("symlink gitdir");
+        }
+
+        let mut roots = Vec::new();
+        discover_git_roots(&caller_wt_dir, None, None, &mut roots);
+        assert!(
+            !roots.iter().any(|p| p == Path::new("/etc")),
+            "forged /etc worktree must never become a workspace root: {roots:?}"
+        );
+        assert!(
+            !roots.iter().any(|p| p == &unlinked),
+            "unlinked worktree without matching backlink must be rejected: {roots:?}"
+        );
+        let valid_canon = std::fs::canonicalize(&valid_wt_dir).unwrap_or(valid_wt_dir);
+        assert!(
+            roots.iter().any(|p| p == &valid_canon),
+            "legitimate bidirectional worktree should be accepted: {roots:?}"
+        );
     }
 }

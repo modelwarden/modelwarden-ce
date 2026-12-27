@@ -30,7 +30,8 @@ use crate::command_facts::model::{
 };
 use crate::command_facts::syntax::{
     self, Budget, FactsCommand, FactsCompound, FactsExpansionKind, FactsList, FactsListOp,
-    FactsPipeline, FactsRedirection, FactsSimple, FactsWord, parse_tolerant, valid_env_name,
+    FactsPipeline, FactsRedirection, FactsSimple, FactsWord, parse_tolerant,
+    parse_tolerant_with_options, valid_env_name,
 };
 use crate::command_facts::wrappers::{self, HopKind, Payload, Resolution, WordView};
 
@@ -405,7 +406,7 @@ impl Walker {
     /// Walks a text: the root input (`anchor` = `None`), or a re-parsed
     /// string or script carried by the root word at `anchor`.
     fn walk_text(&mut self, text: &str, context: &[ExecContext], anchor: Option<usize>) {
-        self.walk_text_in(text, context, anchor, false);
+        self.walk_text_in(text, context, anchor, false, true);
     }
 
     /// Walks a text, preserving the enclosing shell's tracked variables for
@@ -417,6 +418,7 @@ impl Walker {
         context: &[ExecContext],
         anchor: Option<usize>,
         is_eval: bool,
+        allow_arith_command: bool,
     ) {
         let shared: Arc<str> = Arc::from(text);
         let source = Source {
@@ -436,7 +438,7 @@ impl Walker {
             );
             return;
         }
-        let parse = parse_tolerant(text, &mut self.budget);
+        let parse = parse_tolerant_with_options(text, &mut self.budget, allow_arith_command);
         for gap in &parse.gaps {
             self.gap(source, gap.span, gap.kind);
         }
@@ -1414,7 +1416,18 @@ impl Walker {
                             &carried,
                             ExecContext::ArgumentCommand(wrapper) if wrapper == "eval"
                         );
-                        self.walk_text_in(&text, &inner, Some(source.key(span.start)), is_eval);
+                        // Strict POSIX shells (`sh`, `dash`, `ash`) do not
+                        // support `(( ... ))` arithmetic commands; they always
+                        // execute nested subshells (`H450-01`).
+                        let allow_arith_command = !last_hop
+                            .is_some_and(|hop| matches!(hop.wrapper, "sh" | "dash" | "ash"));
+                        self.walk_text_in(
+                            &text,
+                            &inner,
+                            Some(source.key(span.start)),
+                            is_eval,
+                            allow_arith_command,
+                        );
                         if let Some((writes, removals)) = trackers_before {
                             self.prior_writes = writes;
                             self.removals = removals;
@@ -1844,6 +1857,10 @@ impl Walker {
                 }
             }
         }
+        // Snapshot `read_base` BEFORE restoring `wrapper_cd_base` (`B873-05`)
+        // so `env -C /etc find . -name shadow -exec cat {} \;` resolves
+        // relative read paths against `/etc`.
+        let find_read_base = self.current_read_base().map(str::to_owned);
         self.foreign_folder -= u32::from(foreign);
         self.foreign_root -= u32::from(root);
         self.wrapper_cd_base = saved_wrapper_cd_base;
@@ -1864,11 +1881,12 @@ impl Walker {
                 &context_at(hop.index),
             );
         }
-        // B1-F5: `Rule::Find` turns `-exec`/`-execdir`/`-ok`/`-okdir` into a
-        // wrapper hop whose payload is the child command (`cat {} +`), so
+        // B1-F5 / H865-01: `Rule::Find` turns `-exec`/`-execdir`/`-ok`/`-okdir`
+        // into a wrapper hop whose payload is the child command (`cat {} +`), so
         // `find` itself never reaches `derive_from_program`. Extract read
-        // targets from `find`'s roots and `-name`/`-path` predicates here.
-        if let Some(hop) = resolution.hops.iter().find(|hop| hop.wrapper == "find") {
+        // targets from every `find` hop's roots and `-name`/`-path` predicates
+        // and resolve relative paths against the snapshotted `find_read_base`.
+        for hop in resolution.hops.iter().filter(|hop| hop.wrapper == "find") {
             let ctx = context_at(hop.index);
             let args = &words[hop.index + 1..];
             let resolved: Vec<Option<String>> = args
@@ -1877,6 +1895,7 @@ impl Walker {
                     (!literal(arg) && this_shells_variables(&ctx))
                         .then(|| self.resolved_operand(arg))
                         .flatten()
+                        .or_else(|| self.home_program(arg, &ctx).then(|| arg.value.clone()))
                 })
                 .collect();
             let read_values: Vec<&str> = args
@@ -1885,7 +1904,7 @@ impl Walker {
                 .map(|(word, path)| path.as_deref().unwrap_or(word.value.as_str()))
                 .collect();
             for file in derived::find_exec_read_paths(&read_values) {
-                self.derived.file_read(&file);
+                self.record_file_read_with_base(&file, find_read_base.as_deref());
             }
         }
         let invalidates_non_path_roles = child_invalidated_roles
@@ -2568,11 +2587,9 @@ impl Walker {
             .iter()
             .map(|arg| {
                 (!literal(arg) && this_shells_variables(context))
-                    .then(|| {
-                        self.resolved_operand(arg)
-                            .or_else(|| self.home_program(arg, context).then(|| arg.value.clone()))
-                    })
+                    .then(|| self.resolved_operand(arg))
                     .flatten()
+                    .or_else(|| self.home_program(arg, context).then(|| arg.value.clone()))
             })
             .collect();
         let read_values: Vec<&str> = values
@@ -2580,32 +2597,19 @@ impl Walker {
             .zip(&resolved)
             .map(|(value, path)| path.as_deref().unwrap_or(value))
             .collect();
-        let read_base = self
-            .wrapper_cd_base
-            .as_deref()
-            .or(self.local_cwd.as_deref().filter(|d| !d.is_empty()))
-            .or(self.assumed_cwd.as_deref())
-            .or(self.cwd.as_deref());
-        for file in derived::reader_operands(&program, &read_values) {
-            self.derived.file_read(file);
-            if !file.starts_with('/')
-                && let Some(base) = read_base
-                && base.starts_with('/')
-            {
-                let resolved = derived::in_directory(Some(base), file);
-                if resolved != file {
-                    self.derived.file_read_resolved_only(&resolved);
-                }
-            }
+        let read_base = self.current_read_base().map(str::to_owned);
+        let canonical_prog = super::wrappers::canonical_program_name_slice(&program);
+        for file in derived::reader_operands(canonical_prog, &read_values) {
+            self.record_file_read_with_base(file, read_base.as_deref());
         }
-        if matches!(program.as_str(), "awk" | "gawk" | "mawk" | "nawk") {
+        if matches!(canonical_prog, "awk" | "gawk" | "mawk" | "nawk") {
             for file in derived::awk_getline_read_paths(&read_values) {
-                self.derived.file_read(&file);
+                self.record_file_read_with_base(&file, read_base.as_deref());
             }
         }
-        if program == "find" {
+        if canonical_prog == "find" {
             for file in derived::find_exec_read_paths(&read_values) {
-                self.derived.file_read(&file);
+                self.record_file_read_with_base(&file, read_base.as_deref());
             }
         }
         if word.value.contains('/')
@@ -2615,6 +2619,28 @@ impl Walker {
             let path = derived::in_directory(self.cwd.as_deref(), &word.value);
             self.derived.script(path);
             self.derived.script_word(&word.value, false);
+        }
+    }
+
+    fn current_read_base(&self) -> Option<&str> {
+        self.wrapper_cd_base
+            .as_deref()
+            .or(self.local_cwd.as_deref().filter(|d| !d.is_empty()))
+            .or(self.assumed_cwd.as_deref())
+            .or(self.cwd.as_deref())
+    }
+
+    fn record_file_read_with_base(&mut self, file: &str, read_base: Option<&str>) {
+        self.derived.file_read(file);
+        if !file.starts_with('/')
+            && !file.starts_with("~/")
+            && let Some(base) = read_base
+            && base.starts_with('/')
+        {
+            let resolved = derived::in_directory(Some(base), file);
+            if resolved != file {
+                self.derived.file_read_resolved_only(&resolved);
+            }
         }
     }
 
@@ -8036,10 +8062,10 @@ pub(crate) fn normalize_program(value: &str) -> String {
         .unwrap_or(value)
         .to_ascii_lowercase();
     match base.as_str() {
-        "pwsh.exe" => "pwsh".to_string(),
-        "powershell.exe" => "powershell".to_string(),
         "rtk.exe" => "rtk".to_string(),
         "tkr.exe" => "tkr".to_string(),
+        "pwsh.exe" => "pwsh".to_string(),
+        "powershell.exe" => "powershell".to_string(),
         _ => base,
     }
 }

@@ -63,6 +63,7 @@ pub mod observability;
 pub mod outbound_ssrf;
 #[cfg(test)]
 mod parser_differential;
+pub mod path_spelling;
 pub mod policy_rules;
 pub mod private_key_block;
 pub mod protected_files;
