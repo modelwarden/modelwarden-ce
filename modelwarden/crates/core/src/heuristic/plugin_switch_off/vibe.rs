@@ -29,17 +29,28 @@ use crate::types::ToolCall;
 /// and `HOME` move the plugins folder (`vibe/utils/vibe_home.py:7-13`),
 /// `PATH`/`NODE_OPTIONS`/`NODE_PATH` change which `node` the hook runs
 /// (`mistralai_vibe_local_harness/vibe/_foreign_hooks.py:448-479`), and the
-/// three `MODELWARDEN_*` ones are the plugin's own escape hatches.
-const LAUNCH_VARIABLES: &[&str] = &[
+/// non-lineage `MODELWARDEN_*` entries from [`super::HARNESS_ENV_VARS`] are
+/// the plugin's own escape hatches.
+const VIBE_LAUNCH_VARIABLES: &[&str] = &[
     "VIBE_HOME=",
     "HOME=",
     "PATH=",
     "NODE_OPTIONS=",
     "NODE_PATH=",
-    "MODELWARDEN_BASE_URL=",
-    "MODELWARDEN_DISCOVERY_FILE=",
-    "MODELWARDEN_FAIL_OPEN=",
 ];
+
+fn launch_variables() -> impl Iterator<Item = &'static str> {
+    VIBE_LAUNCH_VARIABLES.iter().copied().chain(
+        super::HARNESS_ENV_VARS
+            .iter()
+            .filter(|entry| {
+                entry.tier != super::HarnessEnvTier::Lineage
+                    && entry.name.starts_with("MODELWARDEN_")
+                    && entry.name != "MODELWARDEN_HERMES_STATE_FILE"
+            })
+            .map(|entry| entry.assignment),
+    )
+}
 
 /// The variables only a launch reads: Vibe's launcher removes them before it
 /// execs the Rust TUI (`vibe/cli/launcher.py:34-38,55-58,81-94`). An agent
@@ -315,7 +326,7 @@ pub(super) fn launch_switches_off(facts: &CommandFacts) -> bool {
             "export" | "declare" | "typeset" | "readonly"
         ) {
             for word in &execution.argv {
-                for variable in LAUNCH_VARIABLES {
+                for variable in launch_variables() {
                     if word.starts_with(variable) {
                         exported.insert(variable);
                     }
@@ -325,7 +336,7 @@ pub(super) fn launch_switches_off(facts: &CommandFacts) -> bool {
         if !is_vibe_launch(&program) {
             continue;
         }
-        if LAUNCH_VARIABLES.iter().any(|variable| {
+        if launch_variables().any(|variable| {
             exported.contains(variable) || super::assigns(&execution.scope_text, variable)
         }) {
             return true;
@@ -374,9 +385,8 @@ pub(super) fn launch_is_judged(facts: &CommandFacts, text: &str) -> bool {
                                     .strip_prefix(flag)
                                     .is_some_and(|rest| rest.starts_with('='))
                         })
-                }) || LAUNCH_VARIABLES
-                    .iter()
-                    .filter(|variable| !matches!(**variable, "VIBE_HOME=" | "HOME="))
+                }) || launch_variables()
+                    .filter(|variable| !matches!(*variable, "VIBE_HOME=" | "HOME="))
                     .any(|variable| super::assigns(&execution.scope_text, variable))
                     || judged_assignments
                         .iter()
@@ -793,9 +803,8 @@ pub(super) fn env_file_switch_off(writes: &[String], text: &str) -> bool {
 /// Row 5's variables: row 4's, without `HOME`/`PATH`, which in an `.env` are
 /// ordinary environment settings.
 fn env_file_variables() -> impl Iterator<Item = &'static str> {
-    LAUNCH_VARIABLES
-        .iter()
-        .filter(|variable| !matches!(**variable, "HOME=" | "PATH="))
+    launch_variables()
+        .filter(|variable| !matches!(*variable, "HOME=" | "PATH="))
         .map(|variable| variable.trim_end_matches('='))
 }
 

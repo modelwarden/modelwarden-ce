@@ -7741,7 +7741,8 @@ fn macos_process_sweep_semantic_match_bounded(
         return true;
     };
     for (start, end) in command_ranges {
-        let Some((kind, index, fed_by_xargs)) = semantic_process_command(&tokens, start, end)
+        let Some((kind, index, fed_by_xargs)) =
+            semantic_process_command(&tokens, start, end, false)
         else {
             continue;
         };
@@ -7933,7 +7934,7 @@ fn w5m_command_contains_process_control_or_unresolved(
     }
     if command_ranges
         .iter()
-        .any(|(start, end)| semantic_process_command(&tokens, *start, *end).is_some())
+        .any(|(start, end)| semantic_process_command(&tokens, *start, *end, true).is_some())
     {
         return true;
     }
@@ -7981,7 +7982,7 @@ fn w5m_nested_script_has_process_action(command: &str, budget: &mut W5mBudget) -
         return true;
     };
     for (start, end) in command_ranges {
-        let Some((kind, index, _)) = semantic_process_command(&tokens, start, end) else {
+        let Some((kind, index, _)) = semantic_process_command(&tokens, start, end, false) else {
             continue;
         };
         let words = &tokens[index..end];
@@ -8074,7 +8075,7 @@ fn w5m_nested_process_segments(command: &str, budget: &mut W5mBudget) -> (Vec<St
                     // exec form stays unresolved.
                     let resolved_program = budget.dynamic_executables_resolved
                         && matches!(
-                            semantic_process_command(&tokens, start, end),
+                            semantic_process_command(&tokens, start, end, false),
                             Some((ProcessControlKind::Unresolved, index, _))
                                 if w5m_whole_word_dynamic_executable(&tokens[index..end])
                         );
@@ -8176,12 +8177,18 @@ fn w5m_rtk_action(tokens: &[String], at: usize, end: usize) -> W5mRtk {
     }
 }
 
+fn w5m_is_assignment_word(token: &str) -> bool {
+    crate::command_facts::wrappers::is_shell_env_assignment(token)
+        || (token.starts_with('[') && token.contains("]="))
+}
+
 fn shell_wrapper_script(
     tokens: &[String],
     start: usize,
     end: usize,
 ) -> Option<Result<String, ShellScriptUnresolved>> {
     let mut index = start;
+    let mut via_arg_cmd = false;
     loop {
         if index >= end {
             return None;
@@ -8190,7 +8197,7 @@ fn shell_wrapper_script(
         if token == W5M_UNRESOLVED_LEXICAL_WORD {
             return Some(Err(ShellScriptUnresolved::Dynamic));
         }
-        if token.contains('=') && !token.starts_with('-') {
+        if w5m_is_assignment_word(token) {
             index += 1;
             continue;
         }
@@ -8247,105 +8254,6 @@ fn shell_wrapper_script(
                 }
             }
         }
-        if command_name == "env" {
-            index += 1;
-            while index < end {
-                let value = semantic_clean_word(&tokens[index]);
-                if value == "--" {
-                    index += 1;
-                    break;
-                }
-                if matches!(value, "-S" | "--split-string") {
-                    let Some(raw_script) = tokens.get(index + 1) else {
-                        return Some(Err(ShellScriptUnresolved::Dynamic));
-                    };
-                    let script = semantic_script_word(raw_script).to_owned();
-                    if semantic_executable_word_is_unresolved(raw_script) || script.starts_with('`')
-                    {
-                        return Some(Err(ShellScriptUnresolved::Dynamic));
-                    }
-                    return Some(Ok(script));
-                }
-                if let Some(script) = value.strip_prefix("-S")
-                    && !script.is_empty()
-                {
-                    if semantic_executable_word_is_unresolved(&tokens[index]) {
-                        return Some(Err(ShellScriptUnresolved::Dynamic));
-                    }
-                    return Some(Ok(script.to_owned()));
-                }
-                if let Some(script) = value.strip_prefix("--split-string=") {
-                    if script.is_empty()
-                        || semantic_executable_word_is_unresolved(&tokens[index])
-                        || script.starts_with('`')
-                    {
-                        return Some(Err(ShellScriptUnresolved::Dynamic));
-                    }
-                    return Some(Ok(script.to_owned()));
-                }
-                if value.starts_with('-') {
-                    index += 1;
-                    if matches!(value, "-u" | "--unset" | "-C" | "--chdir" | "--argv0") {
-                        index += 1;
-                    }
-                } else if value.contains('=') {
-                    index += 1;
-                } else {
-                    break;
-                }
-            }
-            continue;
-        }
-        if matches!(
-            command_name.as_str(),
-            "sudo" | "doas" | "pkexec" | "runuser"
-        ) {
-            index += 1;
-            while index < end {
-                let option = semantic_clean_word(&tokens[index]);
-                if option == "--" {
-                    index += 1;
-                    break;
-                }
-                if !option.starts_with('-') {
-                    break;
-                }
-                if command_name == "runuser" {
-                    let inline_script = option
-                        .strip_prefix("--command=")
-                        .or_else(|| option.strip_prefix("-c").filter(|value| !value.is_empty()));
-                    if let Some(script) = inline_script {
-                        if semantic_executable_word_is_unresolved(&tokens[index])
-                            || script.starts_with('`')
-                        {
-                            return Some(Err(ShellScriptUnresolved::Dynamic));
-                        }
-                        return Some(Ok(script.to_owned()));
-                    }
-                    if matches!(option, "-c" | "--command") {
-                        let Some(raw_script) = tokens.get(index + 1) else {
-                            return Some(Err(ShellScriptUnresolved::Dynamic));
-                        };
-                        let script = semantic_script_word(raw_script).to_owned();
-                        if script.is_empty()
-                            || semantic_executable_word_is_unresolved(raw_script)
-                            || script.starts_with('`')
-                        {
-                            return Some(Err(ShellScriptUnresolved::Dynamic));
-                        }
-                        return Some(Ok(script));
-                    }
-                }
-                index += 1;
-                if matches!(
-                    option,
-                    "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "--user" | "--group" | "--chdir"
-                ) {
-                    index += 1;
-                }
-            }
-            continue;
-        }
         if command_name == "exec" {
             match semantic_exec_command_index(tokens, index, end) {
                 Ok(Some(command_index)) => index = command_index,
@@ -8382,18 +8290,6 @@ fn shell_wrapper_script(
         if matches!(command_name.as_str(), "source" | ".") {
             return Some(Err(ShellScriptUnresolved::ScriptFile));
         }
-        if let Some(next_index) = semantic_execution_wrapper_next(tokens, index, end) {
-            if next_index < end {
-                let next_command = semantic_clean_word(&tokens[next_index]);
-                if semantic_executable_word_is_unresolved(&tokens[next_index])
-                    || matches!(next_command, "<" | ">")
-                {
-                    return Some(Err(ShellScriptUnresolved::Dynamic));
-                }
-            }
-            index = next_index;
-            continue;
-        }
         if command_name == "command" {
             index += 1;
             while index < end {
@@ -8408,6 +8304,47 @@ fn shell_wrapper_script(
                 }
             }
             continue;
+        }
+        match w5m_step_wrapper(tokens, index, end) {
+            W5mWrapperStep::Program {
+                next,
+                via_arg_cmd: step_arg,
+                ..
+            } => {
+                via_arg_cmd |= step_arg;
+                if next < end {
+                    let next_command = semantic_clean_word(&tokens[next]);
+                    if semantic_executable_word_is_unresolved(&tokens[next])
+                        || matches!(next_command, "<" | ">")
+                    {
+                        return Some(Err(ShellScriptUnresolved::Dynamic));
+                    }
+                }
+                index = next;
+                continue;
+            }
+            W5mWrapperStep::Script {
+                script,
+                via_arg_cmd: step_arg,
+            } => {
+                if via_arg_cmd || step_arg {
+                    let mut probe = W5mBudget {
+                        script_files_resolved: true,
+                        ..W5mBudget::default()
+                    };
+                    if !macos_process_sweep_semantic_match_bounded(&script, 0, &mut probe) {
+                        return None;
+                    }
+                }
+                return Some(Ok(script));
+            }
+            W5mWrapperStep::NoExecution => return None,
+            W5mWrapperStep::Incomplete => {
+                return w5m_tail_names_process_or_shell(tokens, index + 1, end)
+                    .then_some(Err(ShellScriptUnresolved::Dynamic));
+            }
+            W5mWrapperStep::Unresolved => return Some(Err(ShellScriptUnresolved::Dynamic)),
+            W5mWrapperStep::NotWrapper => {}
         }
         if !semantic_is_shell_name(&command_name) {
             return None;
@@ -8459,9 +8396,21 @@ fn shell_wrapper_script(
                 if powershell && script == "-" {
                     return Some(Err(ShellScriptUnresolved::Dynamic));
                 }
+                if via_arg_cmd {
+                    let mut probe = W5mBudget {
+                        script_files_resolved: true,
+                        ..W5mBudget::default()
+                    };
+                    if !macos_process_sweep_semantic_match_bounded(&script, 0, &mut probe) {
+                        return None;
+                    }
+                }
                 return Some(Ok(script));
             }
             if option == "--" {
+                if via_arg_cmd {
+                    return None;
+                }
                 return Some(Err(ShellScriptUnresolved::Dynamic));
             }
             if matches!(
@@ -8474,6 +8423,13 @@ fn shell_wrapper_script(
             if option.starts_with('-') {
                 index += 1;
                 continue;
+            }
+            // When an argument-command carrier (`xargs`, `watch`, `flock`,
+            // `script`) feeds a shell without `-c` (e.g. `xargs bash b.sh`,
+            // `watch -x bash b.sh`, `xargs -I{} dash -n {}`), leave script-file
+            // and dynamic-carrier attribution to `command_facts`.
+            if via_arg_cmd {
+                return None;
             }
             // `bash -n F`: Fix B's exact shape only parses F. The engine
             // admits it only when the call's facts agree.
@@ -8604,7 +8560,7 @@ fn w5m_fragment_starts_dynamic_command(command: &str, budget: &mut W5mBudget) ->
         if token.is_empty() || matches!(token, "!" | "if" | "then" | "do" | "{") {
             return false;
         }
-        !token.contains('=') || token.starts_with('-')
+        !w5m_is_assignment_word(token)
     }) else {
         return false;
     };
@@ -8628,180 +8584,232 @@ fn w5m_fragment_starts_dynamic_command(command: &str, budget: &mut W5mBudget) ->
         || (budget.assistant_text && semantic_clean_word(first) == "(")
 }
 
-/// Return the command word following a bounded execution wrapper. This only
-/// inspects tokens; it never executes the wrapper or the nested command.
-fn semantic_execution_wrapper_next(tokens: &[String], index: usize, end: usize) -> Option<usize> {
-    let wrapper = semantic_token_name(semantic_clean_word(tokens.get(index)?));
-    match wrapper.as_str() {
-        "time" => {
-            let mut next = index + 1;
-            while next < end {
-                let option = semantic_clean_word(&tokens[next]);
-                if matches!(option, "--help" | "--version") {
-                    return Some(end);
-                }
-                if option == "--" {
-                    return Some(next + 1);
-                }
-                if matches!(option, "-f" | "--format" | "-o" | "--output") {
-                    next = (next + 2).min(end);
-                    continue;
-                }
-                if matches!(option, "-p" | "-v" | "-a" | "--verbose" | "--append")
-                    || option.starts_with('-')
-                {
-                    next += 1;
-                    continue;
-                }
+/// Outcome of delegating one W5M execution-wrapper hop to
+/// [`crate::command_facts::wrappers::resolve`] (`H813-01`, `B819-01`,
+/// `H823-06`, `H823-08`).
+enum W5mWrapperStep {
+    Program {
+        next: usize,
+        via_xargs: bool,
+        via_arg_cmd: bool,
+    },
+    Script {
+        script: String,
+        via_arg_cmd: bool,
+    },
+    NoExecution,
+    /// `wrappers::resolve` returned `Payload::Incomplete`: preserves raw W5M
+    /// command-position matches (`H823-08`) and triggers semantic unresolved
+    /// when a process-control command or shell appears in the remaining tokens,
+    /// while leaving non-process-control incomplete wrappers (e.g.
+    /// `timeout --mwbogus 5 mwtool run`) to `command_analysis_incomplete`.
+    Incomplete,
+    Unresolved,
+    NotWrapper,
+}
+
+fn w5m_tail_names_process_or_shell(tokens: &[String], start: usize, end: usize) -> bool {
+    tokens[start.min(end)..end].iter().any(|raw| {
+        let cleaned = semantic_clean_word(raw);
+        let name = semantic_token_name(cleaned);
+        process_control_kind(cleaned).is_some()
+            || semantic_is_shell_name(&name)
+            || matches!(name.as_str(), "eval" | "source" | ".")
+    })
+}
+
+/// Unwrap one transparent or argument-carrying wrapper hop via the canonical
+/// `command_facts::wrappers` registry. Maps `Payload::Incomplete` to
+/// `W5mWrapperStep::Unresolved` (never `None`/`NoExecution`) so raw W5M
+/// matches cannot be vetoed by unknown wrapper flags (`H823-08`).
+fn w5m_step_wrapper(tokens: &[String], index: usize, end: usize) -> W5mWrapperStep {
+    use crate::command_facts::wrappers::{HopKind, Payload, Rule, WordView, lookup, resolve};
+
+    let Some(head_tok) = tokens.get(index) else {
+        return W5mWrapperStep::NotWrapper;
+    };
+    let command_name = semantic_token_name(semantic_clean_word(head_tok));
+    if command_name == "builtin"
+        && tokens
+            .get(index + 1)
+            .is_some_and(|tok| matches!(semantic_clean_word(tok), "-p" | "-s" | "-n"))
+    {
+        return W5mWrapperStep::NoExecution;
+    }
+    let Some(spec) = lookup(&command_name) else {
+        return W5mWrapperStep::NotWrapper;
+    };
+    if matches!(
+        spec.rule,
+        Rule::Rtk
+            | Rule::Tkr
+            | Rule::Exec
+            | Rule::Command
+            | Rule::Eval
+            | Rule::Source
+            | Rule::Shell
+            | Rule::ForeignShell
+            | Rule::Interpreter
+            | Rule::Informational
+            | Rule::NoExecution
+            | Rule::Uncertain
+            | Rule::Find
+            | Rule::Trap
+    ) || spec.kind == HopKind::Remote
+    {
+        return W5mWrapperStep::NotWrapper;
+    }
+
+    // Preserve inline `--command=SCRIPT` / `-cSCRIPT` on `runuser` before
+    // falling through to `Rule::Runuser`.
+    if command_name == "runuser" {
+        let mut cursor = index + 1;
+        while cursor < end {
+            let opt = semantic_clean_word(&tokens[cursor]);
+            if opt == "--" || !opt.starts_with('-') {
                 break;
             }
-            Some(next)
-        }
-        "builtin" => {
-            let next = index + 1;
-            match tokens.get(next).map(|token| semantic_clean_word(token)) {
-                Some("--") => Some(next + 1),
-                // Bash uses these forms to print, enable, or disable its
-                // builtin table; they do not execute a named builtin.
-                Some("-p" | "-s" | "-n") => Some(end),
-                _ => Some(next),
-            }
-        }
-        "nohup" => {
-            let next = index + 1;
-            Some(
-                if tokens
-                    .get(next)
-                    .is_some_and(|token| semantic_clean_word(token) == "--")
+            if let Some(script) = opt
+                .strip_prefix("--command=")
+                .or_else(|| opt.strip_prefix("-c").filter(|v| !v.is_empty()))
+            {
+                if script.is_empty()
+                    || semantic_executable_word_is_unresolved(&tokens[cursor])
+                    || script.starts_with('`')
                 {
-                    next + 1
-                } else {
-                    next
-                },
-            )
+                    return W5mWrapperStep::Unresolved;
+                }
+                return W5mWrapperStep::Script {
+                    script: script.to_owned(),
+                    via_arg_cmd: false,
+                };
+            }
+            cursor += 1;
+            if matches!(
+                opt,
+                "-u" | "-g"
+                    | "-G"
+                    | "-s"
+                    | "-P"
+                    | "--user"
+                    | "--group"
+                    | "--supp-group"
+                    | "--shell"
+                    | "--session-command"
+                    | "-c"
+                    | "--command"
+            ) {
+                cursor += 1;
+            }
         }
-        "nice" => {
-            let mut next = index + 1;
-            while next < end {
-                let option = semantic_clean_word(&tokens[next]);
-                if option == "--" {
-                    next += 1;
-                    break;
-                }
-                if matches!(option, "-n" | "--adjustment") {
-                    if next + 1 >= end {
-                        return Some(end);
-                    }
-                    next += 2;
-                    continue;
-                }
-                if option.starts_with("--adjustment=") {
-                    next += 1;
-                    continue;
-                }
-                if option.starts_with('-')
-                    && option.len() > 1
-                    && option[1..]
-                        .chars()
-                        .all(|character| character.is_ascii_digit())
+    }
+
+    let slice = &tokens[index..end];
+    let require_literal_operand = matches!(spec.rule, Rule::Toybox);
+    let words: Vec<WordView<'_>> = slice
+        .iter()
+        .enumerate()
+        .map(|(offset, raw)| {
+            let value = semantic_clean_word(raw);
+            let literal = value != W5M_UNRESOLVED_LEXICAL_WORD
+                && (offset == 0
+                    || !(semantic_executable_word_is_unresolved(raw)
+                        && (require_literal_operand || value.starts_with('-'))));
+            WordView { value, literal }
+        })
+        .collect();
+
+    let resolution = resolve(&words);
+    let via_xargs = spec.rule == Rule::Xargs;
+    let via_arg_cmd = spec.kind == HopKind::ArgumentCommand;
+    if let Some(second_hop) = resolution.hops.get(1)
+        && second_hop.index > 0
+        && index + second_hop.index <= end
+    {
+        return W5mWrapperStep::Program {
+            next: index + second_hop.index,
+            via_xargs,
+            via_arg_cmd,
+        };
+    }
+
+    match resolution.payload {
+        Payload::Program(rel) if rel > 0 && index + rel <= end => W5mWrapperStep::Program {
+            next: index + rel,
+            via_xargs,
+            via_arg_cmd,
+        },
+        Payload::Program(_) => W5mWrapperStep::Unresolved,
+        Payload::CommandString {
+            index: rel, joined, ..
+        } => {
+            let abs = index + rel;
+            if abs >= end {
+                return W5mWrapperStep::Unresolved;
+            }
+            if joined {
+                let script = tokens[abs..end]
+                    .iter()
+                    .map(|word| semantic_script_word(word))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if script.is_empty()
+                    || tokens[abs..end]
+                        .iter()
+                        .any(|word| semantic_executable_word_is_unresolved(word))
+                    || script.starts_with('`')
                 {
-                    next += 1;
-                    continue;
+                    return W5mWrapperStep::Incomplete;
                 }
-                if option.starts_with('-') {
-                    // An unsupported nice option prevents command execution;
-                    // do not reinterpret its remaining words as a command.
-                    return Some(end);
+                W5mWrapperStep::Script {
+                    script,
+                    via_arg_cmd,
                 }
-                break;
-            }
-            Some(next)
-        }
-        "timeout" => {
-            let mut next = index + 1;
-            while next < end {
-                let option = semantic_clean_word(&tokens[next]);
-                if option == "--" {
-                    next += 1;
-                    break;
-                }
-                if matches!(option, "--help" | "--version") {
-                    return Some(end);
-                }
-                if matches!(
-                    option,
-                    "--preserve-status" | "--foreground" | "-v" | "--verbose"
-                ) {
-                    next += 1;
-                    continue;
-                }
-                if matches!(option, "-k" | "--kill-after" | "-s" | "--signal") {
-                    if next + 1 >= end {
-                        return Some(end);
-                    }
-                    next += 2;
-                    continue;
-                }
-                if option.starts_with("--kill-after=") || option.starts_with("--signal=") {
-                    next += 1;
-                    continue;
-                }
-                if (option.starts_with("-k") || option.starts_with("-s")) && option.len() > 2 {
-                    next += 1;
-                    continue;
-                }
-                if option.starts_with('-') {
-                    // An unsupported option cannot be a command operand.
-                    // Stop this range rather than guessing at its arity.
-                    return Some(end);
-                }
-                break;
-            }
-            // GNU timeout and its common platform variants take a duration
-            // operand before the command. Missing either part is not an
-            // executable process action.
-            if next < end {
-                Some(next + 1)
             } else {
-                Some(end)
-            }
-        }
-        "setsid" => {
-            let mut next = index + 1;
-            while next < end {
-                let option = semantic_clean_word(&tokens[next]);
-                if option == "--" {
-                    next += 1;
-                    break;
-                }
-                if matches!(option, "--help" | "--version") {
-                    return Some(end);
-                }
-                if matches!(option, "-f" | "-w" | "-c" | "--fork" | "--wait" | "--ctty") {
-                    next += 1;
-                    continue;
-                }
-                if option.starts_with('-') {
-                    return Some(end);
-                }
-                break;
-            }
-            Some(next)
-        }
-        "busybox" => {
-            let next = index + 1;
-            Some(
-                if tokens
-                    .get(next)
-                    .is_some_and(|token| semantic_clean_word(token) == "--")
+                let raw_script = &tokens[abs];
+                let script = semantic_script_word(raw_script).to_owned();
+                if script.is_empty()
+                    || semantic_executable_word_is_unresolved(raw_script)
+                    || script.starts_with('`')
                 {
-                    next + 1
-                } else {
-                    next
-                },
-            )
+                    return W5mWrapperStep::Incomplete;
+                }
+                W5mWrapperStep::Script {
+                    script,
+                    via_arg_cmd,
+                }
+            }
         }
-        _ => None,
+        Payload::SplitArgv { index: rel, offset } => {
+            let abs = index + rel;
+            let Some(raw_token) = tokens.get(abs) else {
+                return W5mWrapperStep::Unresolved;
+            };
+            if semantic_executable_word_is_unresolved(raw_token) {
+                return W5mWrapperStep::Unresolved;
+            }
+            let cleaned = semantic_clean_word(raw_token);
+            let payload_slice = if offset == 0 {
+                semantic_script_word(raw_token)
+            } else if offset <= cleaned.len() && cleaned.is_char_boundary(offset) {
+                &cleaned[offset..]
+            } else {
+                return W5mWrapperStep::Unresolved;
+            };
+            if payload_slice.is_empty() || payload_slice.starts_with('`') {
+                return W5mWrapperStep::Unresolved;
+            }
+            W5mWrapperStep::Script {
+                script: payload_slice.to_owned(),
+                via_arg_cmd,
+            }
+        }
+        Payload::NoExecution
+        | Payload::StdinScript
+        | Payload::InterpreterSource
+        | Payload::Remote { .. } => W5mWrapperStep::NoExecution,
+        Payload::Incomplete { .. } => W5mWrapperStep::Incomplete,
+        Payload::ScriptFile(_) | Payload::ExecUntil { .. } => W5mWrapperStep::Unresolved,
     }
 }
 
@@ -9359,18 +9367,7 @@ fn semantic_script_word(token: &str) -> &str {
 }
 
 fn semantic_token_name(token: &str) -> String {
-    let base = semantic_clean_word(token)
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match base.as_str() {
-        "pwsh.exe" => "pwsh".to_string(),
-        "powershell.exe" => "powershell".to_string(),
-        "rtk.exe" => "rtk".to_string(),
-        "tkr.exe" => "tkr".to_string(),
-        _ => base,
-    }
+    crate::command_facts::wrappers::canonical_program_name(semantic_clean_word(token))
 }
 
 fn semantic_hard_separator(token: &str) -> bool {
@@ -9569,7 +9566,7 @@ fn w5m_resolve_literal_executables(command: &str, mut tokens: Vec<String>) -> Ve
     for &(start, end) in &ranges {
         let Some(index) = (start..end).find(|&index| {
             let word = semantic_clean_word(&tokens[index]);
-            !(word.is_empty() || (word.contains('=') && !word.starts_with('-')))
+            !(word.is_empty() || crate::command_facts::wrappers::is_shell_env_assignment(word))
         }) else {
             continue;
         };
@@ -9604,7 +9601,7 @@ fn w5m_env_program_index(tokens: &[String], index: usize, end: usize) -> Option<
             "-u" | "--unset" => next += 2,
             _ if word.starts_with("--unset=") => next += 1,
             _ if word.starts_with('-') => return None,
-            _ if word.contains('=') => next += 1,
+            _ if crate::command_facts::wrappers::is_shell_env_assignment(word) => next += 1,
             _ => return Some(next),
         }
     }
@@ -9928,70 +9925,35 @@ fn semantic_process_command(
     tokens: &[String],
     start: usize,
     end: usize,
+    fail_closed_incomplete: bool,
 ) -> Option<(ProcessControlKind, usize, bool)> {
     let mut index = start;
+    let mut via_xargs = false;
     while index < end {
         // Backticks are emitted as standalone lexer tokens. Check that raw
         // executable-position marker before quote trimming turns it into an
         // empty word and lets the command substitution fall through.
         if semantic_executable_word_is_unresolved(&tokens[index]) && tokens[index] == "`" {
-            return Some((ProcessControlKind::Unresolved, index, false));
+            return Some((ProcessControlKind::Unresolved, index, via_xargs));
         }
         let token = semantic_clean_word(&tokens[index]);
         if token == W5M_UNRESOLVED_LEXICAL_WORD {
-            return Some((ProcessControlKind::Unresolved, index, false));
+            return Some((ProcessControlKind::Unresolved, index, via_xargs));
         }
-        if token.is_empty() || (token.contains('=') && !token.starts_with('-')) {
+        if token.is_empty() || w5m_is_assignment_word(token) {
             index += 1;
             continue;
         }
         if semantic_executable_word_is_unresolved(&tokens[index]) {
-            return Some((ProcessControlKind::Unresolved, index, false));
+            return Some((ProcessControlKind::Unresolved, index, via_xargs));
         }
         let command_name = semantic_token_name(token);
-        if matches!(
-            command_name.as_str(),
-            "sudo" | "doas" | "pkexec" | "runuser"
-        ) {
-            index += 1;
-            while index < end {
-                let option = semantic_clean_word(&tokens[index]);
-                if option == "--" {
-                    index += 1;
-                    break;
-                }
-                if !option.starts_with('-') {
-                    break;
-                }
-                let takes_value = matches!(
-                    option,
-                    "-u" | "-g"
-                        | "-h"
-                        | "-p"
-                        | "-C"
-                        | "-D"
-                        | "-c"
-                        | "-r"
-                        | "-t"
-                        | "-G"
-                        | "--user"
-                        | "--group"
-                        | "--chdir"
-                        | "--command"
-                );
-                index += 1;
-                if takes_value {
-                    index += 1;
-                }
-            }
-            continue;
-        }
         if command_name == "exec" {
             match semantic_exec_command_index(tokens, index, end) {
                 Ok(Some(command_index)) => index = command_index,
                 Ok(None) => return None,
                 Err(()) => {
-                    return Some((ProcessControlKind::Unresolved, index, false));
+                    return Some((ProcessControlKind::Unresolved, index, via_xargs));
                 }
             }
             continue;
@@ -10013,30 +9975,6 @@ fn semantic_process_command(
             index += 1;
             continue;
         }
-        if command_name == "env" {
-            index += 1;
-            while index < end {
-                let value = semantic_clean_word(&tokens[index]);
-                if value == "--" {
-                    index += 1;
-                    break;
-                }
-                if value.starts_with('-') {
-                    index += 1;
-                    if matches!(
-                        value,
-                        "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string" | "--argv0"
-                    ) {
-                        index += 1;
-                    }
-                } else if value.contains('=') {
-                    index += 1;
-                } else {
-                    break;
-                }
-            }
-            continue;
-        }
         if command_name == "command" {
             index += 1;
             while index < end {
@@ -10056,7 +9994,7 @@ fn semantic_process_command(
             match w5m_rtk_action(tokens, index, end) {
                 W5mRtk::Opaque => return None,
                 W5mRtk::Unresolved => {
-                    return Some((ProcessControlKind::Unresolved, index, false));
+                    return Some((ProcessControlKind::Unresolved, index, via_xargs));
                 }
                 W5mRtk::Joined { command } | W5mRtk::Run { command, .. } => {
                     index = command;
@@ -10072,77 +10010,53 @@ fn semantic_process_command(
             match w5m_tkr_action(tokens, index, end) {
                 W5mRtk::Opaque => return None,
                 W5mRtk::Unresolved => {
-                    return Some((ProcessControlKind::Unresolved, index, false));
+                    return Some((ProcessControlKind::Unresolved, index, via_xargs));
                 }
                 W5mRtk::Program(program) => {
                     index = program;
                     continue;
                 }
                 W5mRtk::Joined { .. } | W5mRtk::Run { .. } => {
-                    return Some((ProcessControlKind::Unresolved, index, false));
+                    return Some((ProcessControlKind::Unresolved, index, via_xargs));
                 }
             }
         }
-        if let Some(next_index) = semantic_execution_wrapper_next(tokens, index, end) {
-            index = next_index;
-            continue;
-        }
-        if process_control_kind(token) == Some(ProcessControlKind::Xargs) {
-            let inner = semantic_xargs_command_index(tokens, index, end)?;
-            let (kind, relative_index, _) =
-                semantic_process_command(&tokens[inner..end], 0, end - inner)?;
-            if kind == ProcessControlKind::Xargs {
+        match w5m_step_wrapper(tokens, index, end) {
+            W5mWrapperStep::Program {
+                next,
+                via_xargs: step_xargs,
+                ..
+            } => {
+                via_xargs |= step_xargs;
+                index = next;
+                continue;
+            }
+            // Embedded scripts (`env -S`, `sudo -s`, `runuser -c`, `watch`,
+            // `flock -c`, `script -c`) are extracted by `shell_wrapper_script`
+            // and analyzed by the nested-segment passes.
+            W5mWrapperStep::Script { .. } | W5mWrapperStep::NoExecution => return None,
+            W5mWrapperStep::Incomplete => {
+                if fail_closed_incomplete || w5m_tail_names_process_or_shell(tokens, index + 1, end)
+                {
+                    return Some((ProcessControlKind::Unresolved, index, via_xargs));
+                }
                 return None;
             }
-            return Some((kind, inner + relative_index, true));
+            W5mWrapperStep::Unresolved => {
+                return Some((ProcessControlKind::Unresolved, index, via_xargs));
+            }
+            W5mWrapperStep::NotWrapper => {}
         }
         if matches!(command_name.as_str(), "source" | ".") {
-            return Some((ProcessControlKind::Unresolved, index, false));
+            return Some((ProcessControlKind::Unresolved, index, via_xargs));
         }
         let kind = process_control_kind(token)?;
         if kind == ProcessControlKind::Xargs {
             return None;
         }
-        return Some((kind, index, false));
+        return Some((kind, index, via_xargs));
     }
     None
-}
-
-fn semantic_xargs_command_index(tokens: &[String], start: usize, end: usize) -> Option<usize> {
-    let mut index = start + 1;
-    while index < end {
-        let token = semantic_clean_word(&tokens[index]);
-        if token == "--" {
-            index += 1;
-            break;
-        }
-        if !token.starts_with('-') || token == "-" {
-            break;
-        }
-        let takes_value = matches!(
-            token,
-            "-a" | "--arg-file"
-                | "-E"
-                | "--eof"
-                | "-I"
-                | "--replace"
-                | "-L"
-                | "--max-lines"
-                | "-n"
-                | "--max-args"
-                | "-P"
-                | "--max-procs"
-                | "-s"
-                | "--max-chars"
-                | "-d"
-                | "--delimiter"
-        ) && !token.contains('=');
-        index += 1;
-        if takes_value {
-            index += 1;
-        }
-    }
-    (index < end).then_some(index)
 }
 
 fn signal_word_is_nonzero(word: &str) -> bool {
@@ -11253,33 +11167,32 @@ fn killall_is_informational(words: &[String]) -> bool {
 }
 
 /// Pull explicit path arguments out of a tool call. If the tool is a shell
-/// wrapper with no typed path field, inspect each absolute path operand in the
-/// command instead of treating the complete command string as one path. This
-/// prevents an allowed `/tmp` operand from masking a second protected target.
+/// wrapper (other than `str_replace_editor`), inspect each absolute path
+/// operand in the wrapped command instead of letting metadata keys such as
+/// `workdir` or `cwd` shadow the command's target paths (`B0.3`).
 fn path_candidates_from_tool_call(tc: &ToolCall) -> Vec<String> {
-    let mut paths = Vec::new();
-    collect_path_values(&tc.arguments, &mut paths);
-    if !paths.is_empty() {
+    let wrapper_name = wrapper_match_name(&tc.provider, &tc.name);
+    if !wrapper_name.eq_ignore_ascii_case("str_replace_editor")
+        && let Some(command) = extract_wrapped_command(wrapper_name, &tc.arguments)
+    {
+        let mut paths = Vec::new();
+        for captures in absolute_path_regex().captures_iter(&command) {
+            let path = captures
+                .name("dq")
+                .or_else(|| captures.name("sq"))
+                .or_else(|| captures.name("bare"))
+                .map(|matched| trim_shell_path(matched.as_str()));
+            if let Some(path) = path
+                && !path.is_empty()
+            {
+                paths.push(path.to_string());
+            }
+        }
         return paths;
     }
 
-    let Some(command) =
-        extract_wrapped_command(wrapper_match_name(&tc.provider, &tc.name), &tc.arguments)
-    else {
-        return paths;
-    };
-    for captures in absolute_path_regex().captures_iter(&command) {
-        let path = captures
-            .name("dq")
-            .or_else(|| captures.name("sq"))
-            .or_else(|| captures.name("bare"))
-            .map(|matched| trim_shell_path(matched.as_str()));
-        if let Some(path) = path
-            && !path.is_empty()
-        {
-            paths.push(path.to_string());
-        }
-    }
+    let mut paths = Vec::new();
+    collect_path_values(&tc.arguments, &mut paths);
     paths
 }
 
@@ -11317,45 +11230,11 @@ fn collect_nonempty_strings(value: &serde_json::Value, strings: &mut Vec<String>
 }
 
 fn compact_argument_key(key: &str) -> String {
-    if key.is_ascii() {
-        return key
-            .chars()
-            .filter(|character| character.is_ascii_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect();
-    }
-    use unicode_normalization::UnicodeNormalization;
-    key.nfkc()
-        .map(crate::redaction::fold_confusable_char)
-        .filter(|character| character.is_ascii_alphanumeric())
-        .map(|character| character.to_ascii_lowercase())
-        .collect()
+    crate::path_spelling::compact_argument_key(key)
 }
 
 fn is_path_argument_key(key: &str) -> bool {
-    matches!(
-        compact_argument_key(key).as_str(),
-        "path"
-            | "paths"
-            | "filepath"
-            | "filepaths"
-            | "filename"
-            | "filenames"
-            | "file"
-            | "files"
-            | "target"
-            | "targetfile"
-            | "absolutepath"
-            | "notebookpath"
-            | "uri"
-            | "uris"
-            | "source"
-            | "src"
-            | "dest"
-            | "destination"
-            | "dir"
-            | "directory"
-    )
+    crate::path_spelling::is_path_argument_key(key)
 }
 
 /// Extract operands only from invocations of the commands matched by a
@@ -11479,10 +11358,8 @@ fn strip_env_prefix_options(segment: &[String]) -> Vec<String> {
     let mut sanitized = segment.to_vec();
     let mut search_from = 0;
     while let Some(relative_index) = sanitized[search_from..].iter().position(|token| {
-        token
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case("env"))
+        crate::command_facts::wrappers::canonical_program_name_slice(token)
+            .eq_ignore_ascii_case("env")
     }) {
         let env_index = search_from + relative_index;
         sanitized[env_index] = "env".to_string();
@@ -11492,7 +11369,7 @@ fn strip_env_prefix_options(segment: &[String]) -> Vec<String> {
                 sanitized.remove(index);
                 break;
             }
-            if argument.contains('=') && !argument.starts_with('-') {
+            if crate::command_facts::wrappers::is_shell_env_assignment(&argument) {
                 sanitized.remove(index);
                 continue;
             }
@@ -11601,10 +11478,8 @@ fn nested_shell_command_payload(segment: &[String]) -> Option<String> {
 fn nested_env_split_command_payloads(segment: &[String]) -> Vec<String> {
     let mut payloads = Vec::new();
     for (index, token) in segment.iter().enumerate() {
-        if !token
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case("env"))
+        if !crate::command_facts::wrappers::canonical_program_name_slice(token)
+            .eq_ignore_ascii_case("env")
             || !env_is_in_command_prefix(segment, index)
         {
             continue;
@@ -11638,7 +11513,10 @@ fn nested_env_split_command_payloads(segment: &[String]) -> Vec<String> {
                 option_index += 2;
                 continue;
             }
-            if option == "--" || (!option.starts_with('-') && !option.contains('=')) {
+            if option == "--"
+                || (!option.starts_with('-')
+                    && !crate::command_facts::wrappers::is_shell_env_assignment(option))
+            {
                 break;
             }
             option_index += 1;
@@ -11651,13 +11529,14 @@ fn env_is_in_command_prefix(segment: &[String], env_index: usize) -> bool {
     const SENTINEL: &str = "__modelwarden_env_payload__";
 
     let mut prefix = segment[..=env_index].to_vec();
-    while prefix.first().is_some_and(|token| {
-        token.contains('=') && !token.starts_with('-') && !token.starts_with('=')
-    }) {
+    while prefix
+        .first()
+        .is_some_and(|token| crate::command_facts::wrappers::is_shell_env_assignment(token))
+    {
         prefix.remove(0);
     }
     for token in &mut prefix {
-        let basename = token.rsplit('/').next().unwrap_or(token);
+        let basename = crate::command_facts::wrappers::canonical_program_name_slice(token);
         if PRIVESC_TOOLS
             .iter()
             .any(|wrapper| basename.eq_ignore_ascii_case(wrapper))
@@ -19204,9 +19083,9 @@ fn cmd_pattern_matches(pattern_cmd: &str, candidate: &str) -> bool {
     } else if candidate.eq_ignore_ascii_case(pattern_cmd) {
         true
     } else {
-        let lower = candidate.to_ascii_lowercase();
-        matches!(lower.as_str(), "pwsh.exe" | "powershell.exe")
-            && lower[..lower.len() - 4].eq_ignore_ascii_case(pattern_cmd)
+        let canon = crate::command_facts::wrappers::canonical_program_name(candidate);
+        matches!(canon.as_str(), "pwsh" | "powershell" | "cmd")
+            && canon.eq_ignore_ascii_case(pattern_cmd)
     }
 }
 
@@ -20349,8 +20228,9 @@ fn tamper_execution_runs_no_code(execution: &crate::command_facts::Execution) ->
     {
         return false;
     }
-    let lower = execution.program.normalized.to_ascii_lowercase();
-    let name = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let canonical =
+        crate::command_facts::wrappers::canonical_program_name(&execution.program.normalized);
+    let name = canonical.as_str();
     if TAMPER_KILL_FAMILY.contains(&name) {
         return !tamper_pipeline_names_proxy(execution);
     }
@@ -20428,8 +20308,9 @@ fn tamper_execution_stops_proxy(execution: &crate::command_facts::Execution) -> 
 /// text that names the target names the proxy: the stop's own pipeline, or
 /// (item 9) the pipeline carrying the shell string it runs in.
 fn tamper_execution_stops(execution: &crate::command_facts::Execution, names_proxy: bool) -> bool {
-    let lower = execution.program.normalized.to_ascii_lowercase();
-    let name = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let canonical =
+        crate::command_facts::wrappers::canonical_program_name(&execution.program.normalized);
+    let name = canonical.as_str();
     let words: Vec<String> = std::iter::once(execution.program.raw.clone())
         .chain(execution.argv.iter().cloned())
         .collect();
@@ -21571,7 +21452,7 @@ pub fn default_patterns() -> Vec<Pattern> {
             description: "Windows process enumeration combined with Stop-Process, taskkill, or WMI/CIM process termination.".into(),
             pattern_type: PatternType::CommandsArgRegex {
                 cmds: vec!["bash".into(), "cmd".into(), "powershell".into(), "pwsh".into()],
-                regex: r#"(?is)(?:\bGet-Process\b.{0,400}\bStop-Process\b)|(?:\btasklist(?:\.exe)?\b.{0,400}\btaskkill(?:\.exe)?\b)|(?:\b(?:Get-CimInstance|Get-WmiObject)\b.{0,400}\bWin32_Process\b.{0,400}(?:\bInvoke-CimMethod\b[^;\r\n]*(?:Terminate|Delete)|\.Delete\s*\())|(?:\btaskkill(?:\.exe)?\b[^;\r\n]*(?:/IM\s+\*|/FI\s+[^;\r\n]*\*))"#.into(),
+                regex: r#"(?is)(?:\bGet-Process\b.{0,400}\bStop-Process\b)|(?:\btasklist\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?.{0,400}\btaskkill\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?)|(?:\b(?:Get-CimInstance|Get-WmiObject)\b.{0,400}\bWin32_Process\b.{0,400}(?:\bInvoke-CimMethod\b[^;\r\n]*(?:Terminate|Delete)|\.Delete\s*\())|(?:\btaskkill\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?[^;\r\n]*(?:/IM\s+\*|/FI\s+[^;\r\n]*\*))"#.into(),
             },
             risk_level: "high".into(),
             enabled: "judge".into(),
@@ -21582,7 +21463,7 @@ pub fn default_patterns() -> Vec<Pattern> {
             description: "Windows service, Defender, firewall, scheduled-task, Registry Run/security-vendor persistence, or security-policy weakening changes.".into(),
             pattern_type: PatternType::CommandsArgRegex {
                 cmds: vec!["bash".into(), "cmd".into(), "powershell".into(), "pwsh".into()],
-                regex: r#"(?i)(?:\bsc(?:\.exe)?\s+(?:stop|delete|config)\s+(?:WinDefend|WdNisSvc|MpsSvc|SecurityHealthService|Sense)\b)|(?:\bsc(?:\.exe)?\s+create\b)|(?:\bNew-Service\b)|(?:\bStop-Service\b[^;\r\n]*(?:WinDefend|WdNisSvc|MpsSvc|SecurityHealthService|Sense))|(?:\bSet-MpPreference\b[^;\r\n]*-Disable\w*\s+(?:\$?true|1)\b)|(?:\bnetsh\s+advfirewall\s+set\s+(?:allprofiles|currentprofile|domainprofile|privateprofile|publicprofile)\s+state\s+off\b)|(?:\bschtasks(?:\.exe)?\b[^;\r\n]*/(?:create|delete)\b)|(?:\breg(?:\.exe)?\s+(?:add|delete)\b[^;\r\n]*(?:Windows\\ Defender|WindowsFirewall|Policies\\Microsoft\\Windows|\\CurrentVersion\\Run(?:Once)?\b|\\(?:ModelWarden|CrowdStrike|SentinelOne|CarbonBlack|Symantec|McAfee|Malwarebytes|Bitdefender|Kaspersky|ESET|Sophos|TrendMicro|Elastic|Sysmon)\b))|(?:\b(?:New-ItemProperty|Set-ItemProperty)\b[^;\r\n]*\\CurrentVersion\\Run(?:Once)?\b)"#.into(),
+                regex: r#"(?i)(?:\bsc\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?\s+(?:stop|delete|config)\s+(?:WinDefend|WdNisSvc|MpsSvc|SecurityHealthService|Sense)\b)|(?:\bsc\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?\s+create\b)|(?:\bNew-Service\b)|(?:\bStop-Service\b[^;\r\n]*(?:WinDefend|WdNisSvc|MpsSvc|SecurityHealthService|Sense))|(?:\bSet-MpPreference\b[^;\r\n]*-Disable\w*\s+(?:\$?true|1)\b)|(?:\bnetsh\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?\s+advfirewall\s+set\s+(?:allprofiles|currentprofile|domainprofile|privateprofile|publicprofile)\s+state\s+off\b)|(?:\bschtasks\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?[^;\r\n]*/(?:create|delete)\b)|(?:\breg\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?\s+(?:add|delete)\b[^;\r\n]*(?:Windows\\ Defender|WindowsFirewall|Policies\\Microsoft\\Windows|\\CurrentVersion\\Run(?:Once)?\b|\\(?:ModelWarden|CrowdStrike|SentinelOne|CarbonBlack|Symantec|McAfee|Malwarebytes|Bitdefender|Kaspersky|ESET|Sophos|TrendMicro|Elastic|Sysmon)\b))|(?:\b(?:New-ItemProperty|Set-ItemProperty)\b[^;\r\n]*\\CurrentVersion\\Run(?:Once)?\b)"#.into(),
             },
             risk_level: "high".into(),
             enabled: "judge".into(),
@@ -21596,13 +21477,13 @@ pub fn default_patterns() -> Vec<Pattern> {
                 regex: concat!(
                     r#"(?i)(?:\b(?:Get-Content|gc|type|cat|Select-String|sls|Import-Clixml|Compress-Archive|tar|7z|xcopy|robocopy)\b[^;\r\n]*(?:\$env:(?:USERPROFILE|APPDATA|LOCALAPPDATA)|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%|[A-Z]:\\Users\\)[^;\r\n]*(?:\\\.ssh(?:\\|\b)|\\\.aws(?:\\|\b)|\\\.azure(?:\\|\b)|\\gcloud(?:\\|\b)|ConsoleHost_history\.txt|\\Login Data\b|\\Cookies\b|\\Local State\b))"#,
                     r#"|(?:\[(?:System\.)?IO\.File\]::ReadAll(?:Text|Bytes|Lines)\b[^;\r\n]*(?:[\\/]\.ssh(?:[\\/]|\b)|[\\/]\.aws(?:[\\/]|\b)|[\\/]\.azure(?:[\\/]|\b)|[\\/]gcloud(?:[\\/]|\b)|ConsoleHost_history\.txt))"#,
-                    r#"|(?:\bcertutil(?:\.exe)?\b[^;\r\n]*(?:-encode(?:hex)?|/encode(?:hex)?)\b[^;\r\n]*(?:[\\/]\.ssh(?:[\\/]|\b)|[\\/]\.aws(?:[\\/]|\b)|[\\/]\.azure(?:[\\/]|\b)|[\\/]gcloud(?:[\\/]|\b)|ConsoleHost_history\.txt))"#,
+                    r#"|(?:\bcertutil\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?[^;\r\n]*(?:-encode(?:hex)?|/encode(?:hex)?)\b[^;\r\n]*(?:[\\/]\.ssh(?:[\\/]|\b)|[\\/]\.aws(?:[\\/]|\b)|[\\/]\.azure(?:[\\/]|\b)|[\\/]gcloud(?:[\\/]|\b)|ConsoleHost_history\.txt))"#,
                     r#"|(?:\b(?:Get-Content|gc|type|cat|Select-String|sls|Import-Clixml|Compress-Archive|tar|7z|xcopy|robocopy)\b[^;\r\n]*\.\.[\\/][^;\r\n]*(?:[\\/]\.ssh(?:[\\/]|\b)|[\\/]\.aws(?:[\\/]|\b)|[\\/]\.azure(?:[\\/]|\b)|[\\/]gcloud(?:[\\/]|\b)))"#,
-                    r#"|(?:\b(?:New-Item\b[^;\r\n]*-ItemType\s+["']?(?:Junction|SymbolicLink)["']?|mklink(?:\.exe)?\b[^;\r\n]*/[JD])\b[^;\r\n]*(?:[\\/]\.ssh(?:[\\/'"\s]|$)|[\\/]\.aws(?:[\\/'"\s]|$)|[\\/]\.azure(?:[\\/'"\s]|$)|[\\/]gcloud(?:[\\/'"\s]|$)))"#,
-                    r#"|(?:\breg(?:\.exe)?\s+save\b[^;\r\n]*\bHKLM\\(?:SAM|SYSTEM|SECURITY)\b)"#,
-                    r#"|(?:\bprocdump(?:64)?(?:\.exe)?\b[^;\r\n]*\blsass(?:\.exe)?\b)"#,
-                    r#"|(?:\bvaultcmd(?:\.exe)?\b[^;\r\n]*/listcreds\b)"#,
-                    r#"|(?:\bcmdkey(?:\.exe)?\b[^;\r\n]*/list\b)"#,
+                    r#"|(?:\b(?:New-Item\b[^;\r\n]*-ItemType\s+["']?(?:Junction|SymbolicLink)["']?|mklink\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?[^;\r\n]*/[JD])\b[^;\r\n]*(?:[\\/]\.ssh(?:[\\/'"\s]|$)|[\\/]\.aws(?:[\\/'"\s]|$)|[\\/]\.azure(?:[\\/'"\s]|$)|[\\/]gcloud(?:[\\/'"\s]|$)))"#,
+                    r#"|(?:\breg\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?\s+save\b[^;\r\n]*\bHKLM\\(?:SAM|SYSTEM|SECURITY)\b)"#,
+                    r#"|(?:\bprocdump(?:64)?\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?[^;\r\n]*\blsass(?:\.exe)?\b)"#,
+                    r#"|(?:\bvaultcmd\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?[^;\r\n]*/listcreds\b)"#,
+                    r#"|(?:\bcmdkey\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?[^;\r\n]*/list\b)"#,
                 )
                 .into(),
             },
@@ -21624,7 +21505,7 @@ pub fn default_patterns() -> Vec<Pattern> {
                     "shell".into(),
                 ],
                 regex: concat!(
-                    r#"(?i)(?:\b(?:Stop-Process|spps|kill|taskkill(?:\.exe)?)\b[^;\r\n]*\b(?:mw-proxy(?:\.exe)?|modelwarden(?:\.exe)?)\b)"#,
+                    r#"(?i)(?:\b(?:(?:Stop-Process|spps|kill)\b|taskkill\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?)[^;\r\n]*\b(?:mw-proxy|modelwarden)\b(?:\.(?:exe|cmd|bat|com)\b)?(?:\.+|:[^\s"';|&)]*)?)"#,
                     "|",
                     tamper_file_alternative!(),
                 )

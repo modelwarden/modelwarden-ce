@@ -793,3 +793,57 @@ fn sudo_assignments_are_not_the_program() {
         .collect();
     assert_eq!(programs, ["sudo", "mwmarkercmd", "sudo", "mwmarkertwo"]);
 }
+
+#[test]
+fn f1b_wrapper_arity_tables_and_find_predicate_skip() {
+    for (command, expected_leaf) in [
+        ("firejail --private mwmarkercmd", "mwmarkercmd"),
+        ("firejail --seccomp mwmarkercmd", "mwmarkercmd"),
+        (
+            "firejail --noprofile --whitelist=/tmp mwmarkercmd",
+            "mwmarkercmd",
+        ),
+        ("proot --kill-on-exit mwmarkercmd", "mwmarkercmd"),
+        ("proot -S /mnt mwmarkercmd", "mwmarkercmd"),
+        ("proot -R /mnt mwmarkercmd", "mwmarkercmd"),
+        ("ltrace -S mwmarkercmd", "mwmarkercmd"),
+        ("ltrace -b mwmarkercmd", "mwmarkercmd"),
+        (
+            "ltrace -x malloc -F /etc/ltrace.conf -w 3 -D 1 mwmarkercmd",
+            "mwmarkercmd",
+        ),
+        ("rlwrap -X mwmarkercmd", "mwmarkercmd"),
+        ("prlimit --nofile mwmarkercmd", "mwmarkercmd"),
+        ("prlimit -n mwmarkercmd", "mwmarkercmd"),
+        ("prlimit -n1024 mwmarkercmd", "mwmarkercmd"),
+        ("prlimit -n=1024:4096 mwmarkercmd", "mwmarkercmd"),
+        ("prlimit -v mwmarkercmd", "mwmarkercmd"),
+        ("xargs -J {} mwmarkercmd", "mwmarkercmd"),
+        ("xargs -R 2 mwmarkercmd", "mwmarkercmd"),
+        ("xargs -S 512 mwmarkercmd", "mwmarkercmd"),
+        (
+            "find . -name -exec -exec sh -c 'mwmarkercmd' \\;",
+            "mwmarkercmd",
+        ),
+    ] {
+        let facts = analyze(Dialect::PosixShell, command);
+        assert!(
+            facts
+                .executions
+                .iter()
+                .any(|e| e.program.normalized == expected_leaf),
+            "expected leaf {expected_leaf:?} in {command:?}, got {:#?}",
+            facts.executions
+        );
+    }
+
+    // H844-05: `screen -S s -X exec ...` must be Incomplete, never Complete + NoExecution.
+    let screen_facts = analyze(Dialect::PosixShell, "screen -S s -X exec mwmarkercmd");
+    assert!(
+        matches!(
+            screen_facts.completeness,
+            mw_core::command_facts::Completeness::Partial(_)
+        ),
+        "screen -X must fail closed as Partial, got {screen_facts:#?}"
+    );
+}

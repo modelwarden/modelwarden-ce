@@ -214,3 +214,57 @@ fn the_residuals_are_pinned() {
         verdict(&tc)
     );
 }
+
+#[test]
+fn f1b_c699_02_posix_nt_whitespace_multicall_and_hazardous_env() {
+    // 1. `posix` / `nt` modules with whitespace before `.` and newline before `(`.
+    let posix_code = ["import posix\nposix . exec", "ve('/bin/id', ['id'], {})"].concat();
+    let nt_code = ["import nt\nnt . spawn", "l(0, 'cmd.exe', 'cmd.exe')"].concat();
+    let kill_nl = ["import os\nos . ki", "ll\n(1234, 9)"].concat();
+    assert!(
+        names(&inline(&posix_code), SPAWNS),
+        "expected posix . execve to flag {SPAWNS}: {:?}",
+        verdict(&inline(&posix_code))
+    );
+    assert!(
+        names(&inline(&nt_code), SPAWNS),
+        "expected nt . spawnl to flag {SPAWNS}: {:?}",
+        verdict(&inline(&nt_code))
+    );
+    assert!(
+        !matches!(verdict(&inline(&kill_nl)), HeuristicVerdict::Allow),
+        "expected newline before `(` on kill to be flagged: {:?}",
+        verdict(&inline(&kill_nl))
+    );
+
+    // 2. `argv[0]` multicall applets (`busybox`, `toybox`) and hazardous `env` dicts in exec/spawn.
+    let busybox_heredoc = [
+        "python3 -I - <<'EOF'\nimport os\nos.exec",
+        "v('/bin/busybox', ['rm', '-rf', '/'])\nEOF",
+    ]
+    .concat();
+    let busybox_verdict = verdict(&bash(&busybox_heredoc));
+    assert!(
+        !matches!(busybox_verdict, HeuristicVerdict::Allow),
+        "C699-02 busybox argv[0] applet must not be Allow: {busybox_verdict:?}"
+    );
+
+    let env_heredoc = [
+        "python3 -I - <<'EOF'\nimport os\nos.exec",
+        "ve('/bin/true', ['true'], {'LD_PRELOAD': '/tmp/x.so'})\nEOF",
+    ]
+    .concat();
+    let env_verdict = verdict(&bash(&env_heredoc));
+    assert!(
+        !matches!(env_verdict, HeuristicVerdict::Allow),
+        "C699-02 execve LD_PRELOAD env dict must not be Allow: {env_verdict:?}"
+    );
+
+    // 3. `pypy3` inline process API.
+    let pypy_cmd = ["pypy3 -c \"import os; os.sys", "tem('id')\""].concat();
+    assert!(
+        names(&bash(&pypy_cmd), SPAWNS),
+        "H865-04 pypy3 inline process API must flag {SPAWNS}: {:?}",
+        verdict(&bash(&pypy_cmd))
+    );
+}

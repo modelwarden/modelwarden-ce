@@ -8794,41 +8794,6 @@ fn chain_judge_evidence(chain_match: &ToolChainMatch, config: &ModelWardenConfig
 
 const MAX_PATH_EXTRACT_DEPTH: usize = 32;
 
-const MULTI_PATH_KEYS: &[&str] = &[
-    "path",
-    "file_path",
-    "filepath",
-    "filename",
-    "file",
-    "target",
-    "target_file",
-    "target_path",
-    "dest",
-    "destination",
-    "dest_path",
-    "output_path",
-    "new_path",
-    "old_path",
-    "source",
-    "source_path",
-    "src",
-    "dst",
-    "dir",
-    "directory",
-    "cwd",
-    "workdir",
-    "working_directory",
-    "absolute_path",
-    "absolutepath",
-    "directorypath",
-    "searchpath",
-    "notebook_path",
-    "paths",
-    "files",
-    "uri",
-    "file_uri",
-];
-
 fn collect_path_leaf(value: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
     if depth >= MAX_PATH_EXTRACT_DEPTH {
         return;
@@ -8837,11 +8802,8 @@ fn collect_path_leaf(value: &serde_json::Value, out: &mut Vec<String>, depth: us
         serde_json::Value::String(s) => {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
-                let cleaned = trimmed
-                    .strip_prefix("file://")
-                    .filter(|rest| rest.starts_with('/'))
-                    .unwrap_or(trimmed);
-                out.push(cleaned.to_string());
+                let cleaned = mw_core::path_spelling::strip_file_uri_and_decode(trimmed);
+                out.push(cleaned.into_owned());
             }
         }
         serde_json::Value::Array(items) => {
@@ -8863,10 +8825,7 @@ fn collect_all_tool_arg_paths(value: &serde_json::Value, out: &mut Vec<String>, 
     match value {
         serde_json::Value::Object(map) => {
             for (key, val) in map {
-                if MULTI_PATH_KEYS
-                    .iter()
-                    .any(|candidate| candidate.eq_ignore_ascii_case(key))
-                {
+                if mw_core::path_spelling::is_path_argument_key(key) {
                     collect_path_leaf(val, out, depth + 1);
                 } else {
                     collect_all_tool_arg_paths(val, out, depth + 1);

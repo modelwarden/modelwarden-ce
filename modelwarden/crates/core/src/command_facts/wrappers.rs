@@ -364,10 +364,13 @@ const ENV_FLAGS: &[&str] = &[
 const XARGS_VALUES: &[&str] = &[
     "-E",
     "-I",
+    "-J",
     "-L",
     "-n",
     "-P",
+    "-R",
     "-s",
+    "-S",
     "-d",
     "-a",
     "--eof",
@@ -436,6 +439,41 @@ const STRACE_FLAGS: &[&str] = &[
     "--follow-forks",
     "--summary-only",
     "--summary",
+];
+const LTRACE_VALUES: &[&str] = &[
+    "-a",
+    "-A",
+    "-D",
+    "-e",
+    "-F",
+    "-l",
+    "-n",
+    "-o",
+    "-p",
+    "-s",
+    "-u",
+    "-w",
+    "-x",
+    "--align",
+    "--config",
+    "--debug",
+    "--indent",
+    "--library",
+    "--output",
+];
+const LTRACE_FLAGS: &[&str] = &[
+    "-b",
+    "-c",
+    "-C",
+    "-f",
+    "-i",
+    "-L",
+    "-r",
+    "-S",
+    "-t",
+    "-T",
+    "--demangle",
+    "--no-signals",
 ];
 const CONTAINER_VALUES: &[&str] = &[
     "-e",
@@ -816,6 +854,7 @@ pub const REGISTRY: &[WrapperSpec] = &[
         "WT",
         Transparent,
         Rule::Argv { positionals: 0 },
+        &[],
         &[
             "--as",
             "--core",
@@ -833,8 +872,26 @@ pub const REGISTRY: &[WrapperSpec] = &[
             "--rttime",
             "--sigpending",
             "--stack",
+            "-c",
+            "-d",
+            "-e",
+            "-f",
+            "-i",
+            "-l",
+            "-m",
+            "-n",
+            "-q",
+            "-r",
+            "-s",
+            "-t",
+            "-u",
+            "-v",
+            "-x",
+            "-y",
+            "--noheadings",
+            "--raw",
+            "--verbose",
         ],
-        &["--noheadings", "--raw", "--verbose"],
         &["-p", "--pid", "-o", "--output", "--help", "--version"],
         "--nofile=64",
     ),
@@ -884,10 +941,10 @@ pub const REGISTRY: &[WrapperSpec] = &[
         Rule::Argv { positionals: 0 },
         &[
             "-b", "-C", "-D", "-e", "-f", "-g", "-H", "-l", "-M", "-O", "-P", "-s", "-S", "-t",
-            "-w", "-X", "-z",
+            "-w", "-z",
         ],
         &[
-            "-A", "-c", "-i", "-I", "-n", "-N", "-o", "-r", "-R", "-U", "-W",
+            "-A", "-c", "-i", "-I", "-n", "-N", "-o", "-r", "-R", "-U", "-W", "-X",
         ],
         &["-v", "--version", "-h", "--help"],
         "",
@@ -1149,6 +1206,7 @@ pub const REGISTRY: &[WrapperSpec] = &[
         "R11-10 (transparent sandbox wrapper)",
         Transparent,
         Rule::Argv { positionals: 0 },
+        &[],
         &[
             "--profile",
             "--private",
@@ -1172,8 +1230,6 @@ pub const REGISTRY: &[WrapperSpec] = &[
             "--rlimit-nofile",
             "--output",
             "--output-stderr",
-        ],
-        &[
             "--noprofile",
             "--noroot",
             "--nogroups",
@@ -1268,9 +1324,10 @@ pub const REGISTRY: &[WrapperSpec] = &[
             "--change-id",
             "-k",
             "--kernel-release",
-            "--kill-on-exit",
+            "-S",
+            "-R",
         ],
-        &["-0", "--root-id", "-S", "-R", "-L", "--link2symlink"],
+        &["-0", "--root-id", "-L", "--link2symlink", "--kill-on-exit"],
         &["-h", "--help", "-V", "--version"],
         "-w /tmp",
     ),
@@ -1549,8 +1606,8 @@ pub const REGISTRY: &[WrapperSpec] = &[
         "PD, WT",
         Transparent,
         Rule::Argv { positionals: 0 },
-        STRACE_VALUES,
-        STRACE_FLAGS,
+        LTRACE_VALUES,
+        LTRACE_FLAGS,
         &["-V", "--version", "-h", "--help"],
         "",
     ),
@@ -1573,7 +1630,7 @@ pub const REGISTRY: &[WrapperSpec] = &[
         &[
             "-d", "-m", "-D", "-R", "-r", "-L", "-A", "-a", "-U", "-x", "-i", "-l", "-O", "-q",
         ],
-        &["-ls", "-list", "-v", "-X", "-Q"],
+        &["-ls", "-list", "-v", "-Q"],
         "",
     ),
     row(
@@ -2251,19 +2308,94 @@ pub fn without_zsh_equals(name: &str) -> &str {
     }
 }
 
-/// The registry row for a program name (zsh `=name` normalized, basename across
-/// `/` and `\`, optional ASCII `.exe` suffix stripped, case-insensitive; Bug 10).
-pub fn lookup(name: &str) -> Option<&'static WrapperSpec> {
-    let name = without_zsh_equals(name);
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let base = if base.len() >= 4
-        && base.is_char_boundary(base.len() - 4)
-        && base[base.len() - 4..].eq_ignore_ascii_case(".exe")
-    {
-        &base[..base.len() - 4]
-    } else {
-        base
+/// Whether `token` is a POSIX shell variable assignment (`NAME=val` or
+/// `NAME+=val`). Returns `false` for Zsh `=cmd` program lookups (`=kill`,
+/// `=bash`, `=timeout`, `=cat`) and option flags (`--opt=val`, `-o=val`).
+pub fn is_shell_env_assignment(token: &str) -> bool {
+    let Some((raw_name, _)) = token.split_once('=') else {
+        return false;
     };
+    let name = raw_name.strip_suffix('+').unwrap_or(raw_name);
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+        && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+/// Canonical command-name slice (zero allocation): strips Zsh leading `=`,
+/// POSIX/Windows directory prefixes (`/` and `\`), Windows drive-relative
+/// prefix (`C:cmd`), NTFS `:stream` ADS (preserving bare `:`), trailing NTFS
+/// dots and ASCII spaces (preserving `.` / `..`), and Windows executable
+/// extensions (`.exe`, `.cmd`, `.bat`, `.com`, ASCII case-insensitive).
+pub fn canonical_program_name_slice(token: &str) -> &str {
+    let without_eq = without_zsh_equals(token);
+    let base = without_eq.rsplit(['/', '\\']).next().unwrap_or(without_eq);
+    // Strip Windows drive-relative prefix (`C:taskkill.exe`) when non-empty tail follows.
+    let base =
+        if base.len() > 2 && base.as_bytes()[0].is_ascii_alphabetic() && base.as_bytes()[1] == b':'
+        {
+            &base[2..]
+        } else {
+            base
+        };
+    // Strip NTFS alternate data stream (`taskkill.exe:zone`), preserving bare `:`
+    // and trailing-colon non-ADS tokens (`theme:`, `{name}:`).
+    let base = match base.split_once(':') {
+        Some((head, tail))
+            if !head.is_empty() && !tail.is_empty() && !tail.chars().any(char::is_whitespace) =>
+        {
+            head
+        }
+        _ => base,
+    };
+    // Strip trailing NTFS dots and ASCII spaces (`taskkill.exe.`), preserving `.` / `..`.
+    let base = if !base.is_empty() && base.bytes().all(|b| b == b'.') {
+        base
+    } else {
+        base.trim_end_matches(['.', ' '])
+    };
+    // Strip Windows executable suffix (`.exe`, `.cmd`, `.bat`, `.com`) when stem is non-empty.
+    if base.len() > 4 && base.is_char_boundary(base.len() - 4) {
+        let suffix = &base[base.len() - 4..];
+        if suffix.eq_ignore_ascii_case(".exe")
+            || suffix.eq_ignore_ascii_case(".cmd")
+            || suffix.eq_ignore_ascii_case(".bat")
+            || suffix.eq_ignore_ascii_case(".com")
+        {
+            return &base[..base.len() - 4];
+        }
+    }
+    base
+}
+
+/// ASCII-lowercased canonical command name via [`canonical_program_name_slice`].
+pub fn canonical_program_name(token: &str) -> String {
+    canonical_program_name_slice(token).to_ascii_lowercase()
+}
+
+/// Number of argument words consumed by a value-taking `find` predicate/option
+/// (`H486-01`), shared across `Rule::Find`, `derived::find_exec_read_paths`,
+/// and `heuristic/credential_read::find_exec_reads_credential`.
+pub fn find_predicate_arity(token: &str) -> usize {
+    match token {
+        "-fprintf" => 2,
+        "-name" | "-iname" | "-path" | "-wholename" | "-ipath" | "-iwholename" | "-regex"
+        | "-iregex" | "-regextype" | "-printf" | "-fprint" | "-fprint0" | "-fls" | "-type"
+        | "-xtype" | "-user" | "-group" | "-uid" | "-gid" | "-perm" | "-size" | "-atime"
+        | "-ctime" | "-mtime" | "-amin" | "-cmin" | "-mmin" | "-newer" | "-anewer" | "-cnewer"
+        | "-maxdepth" | "-mindepth" | "-inum" | "-samefile" | "-links" | "-fstype" | "-lname"
+        | "-ilname" | "-context" | "-used" | "-files0-from" | "-f" | "-D" => 1,
+        t if t.starts_with("-newer") && t.len() == 8 => 1,
+        _ => 0,
+    }
+}
+
+/// The registry row for a program name (zsh `=name` normalized, basename across
+/// `/` and `\`, NTFS trailing dots/spaces/`:ads`, and Windows `.exe`/`.cmd`/`.bat`/`.com`
+/// stripped, ASCII case-insensitive).
+pub fn lookup(name: &str) -> Option<&'static WrapperSpec> {
+    let base = canonical_program_name_slice(name);
     REGISTRY
         .iter()
         .find(|spec| spec.name.eq_ignore_ascii_case(base))
@@ -2472,6 +2604,22 @@ fn scan(
                 return Err(incomplete(index));
             }
             if !value.starts_with("--") {
+                // `prlimit` short resource options (`-n`, `-c`, `-v`, …) use
+                // `getopt_long` `optional_argument`: `-n1024` / `-n=1024:4096`
+                // attach their value inside the same word and NEVER consume
+                // `words[index + 1]` (`H823-07` / `B848-03`).
+                if spec.name == "prlimit"
+                    && value.starts_with('-')
+                    && value.len() > 2
+                    && let Some(first_flag) = value[1..].chars().next()
+                {
+                    let short = format!("-{first_flag}");
+                    if spec.flag_options.contains(&short.as_str()) {
+                        seen.push(short);
+                        index += 1;
+                        continue;
+                    }
+                }
                 // Combined short options: `-it`, `-c3`, `-lc`.
                 let prefix = &value[..1];
                 let mut consumed_next = false;
@@ -2765,6 +2913,13 @@ fn step(spec: &WrapperSpec, words: &[WordView], at: usize) -> Step {
                     }
                     index = terminator + 1;
                     continue;
+                }
+                if word.literal {
+                    let arity = find_predicate_arity(word.value);
+                    if arity > 0 {
+                        index = (index + 1 + arity).min(words.len());
+                        continue;
+                    }
                 }
                 index += 1;
             }

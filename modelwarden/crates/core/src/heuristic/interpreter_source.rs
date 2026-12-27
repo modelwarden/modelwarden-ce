@@ -108,9 +108,9 @@ pub(super) fn python_source(tool_call: &ToolCall, facts: &FactsCache) -> Option<
     python_sources(tool_call, facts).into_iter().next()
 }
 
-/// `python`, `python3` and a versioned `python3.<minor>`.
+/// `python`, `python3`, versioned `python3.<minor>`, `pypy*`, `pythonw`, etc.
 fn is_python(program: &str) -> bool {
-    program == "python" || program == "python3" || program.starts_with("python3.")
+    crate::command_facts::is_python_interpreter(program)
 }
 
 /// Every inline `-c` / bundled (`-uc`, `-Bc`) / attached (`-c"..."`) operand in
@@ -134,42 +134,50 @@ pub(super) fn names_process_api(source: &str) -> bool {
     // the dotted form, so leaving them out made the row trivial to miss).
     const OS_PROCESS: &[&str] = &["system", "popen", "exec", "spawn", "posix_spawn"];
     const PTY_PROCESS: &[&str] = &["spawn"];
-    [("os", OS_PROCESS), ("pty", PTY_PROCESS)]
-        .iter()
-        .any(|(module, prefixes)| {
-            let imports = module_imports(source, module);
-            dotted_prefix(source, module, prefixes)
-                || imports
-                    .aliases
-                    .iter()
-                    .any(|alias| dotted_prefix(source, alias, prefixes))
-                || imports.star
-                || imports
-                    .names
-                    .iter()
-                    .any(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
-        })
+    [
+        ("os", OS_PROCESS),
+        ("posix", OS_PROCESS),
+        ("nt", OS_PROCESS),
+        ("pty", PTY_PROCESS),
+    ]
+    .iter()
+    .any(|(module, prefixes)| {
+        let imports = module_imports(source, module);
+        dotted_prefix(source, module, prefixes)
+            || imports
+                .aliases
+                .iter()
+                .any(|alias| dotted_prefix(source, alias, prefixes))
+            || imports.star
+            || imports
+                .names
+                .iter()
+                .any(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
+    })
 }
 
 /// Arm N of the heredoc consumer-gate item: whether Python `source` names a
-/// kill API: `os.kill`/`os.killpg` (directly or through an `import os as o`
-/// alias), a `kill`/`killpg` imported from `os` and called, or
-/// `signal.pthread_kill`. Lexical, like [`names_process_api`].
+/// kill API: `os.kill`/`os.killpg` (or `posix`/`nt` equivalents, directly or
+/// through an `import os as o` alias), a `kill`/`killpg` imported from
+/// `os`/`posix`/`nt` and called, or `signal.pthread_kill`. Lexical, like
+/// [`names_process_api`].
 pub(super) fn names_kill_api(source: &str) -> bool {
     const OS_KILL: &[&str] = &["kill"];
-    let os = module_imports(source, "os");
-    if dotted_prefix(source, "os", OS_KILL)
-        || os
-            .aliases
-            .iter()
-            .any(|alias| dotted_prefix(source, alias, OS_KILL))
-    {
-        return true;
-    }
-    if (os.star || os.names.iter().any(|name| name.starts_with("kill")))
-        && (calls(source, "kill") || calls(source, "killpg"))
-    {
-        return true;
+    for module in ["os", "posix", "nt"] {
+        let imports = module_imports(source, module);
+        if dotted_prefix(source, module, OS_KILL)
+            || imports
+                .aliases
+                .iter()
+                .any(|alias| dotted_prefix(source, alias, OS_KILL))
+        {
+            return true;
+        }
+        if (imports.star || imports.names.iter().any(|name| name.starts_with("kill")))
+            && (calls(source, "kill") || calls(source, "killpg"))
+        {
+            return true;
+        }
     }
     let signal = module_imports(source, "signal");
     dotted_prefix(source, "signal", &["pthread_kill"])
@@ -179,6 +187,21 @@ pub(super) fn names_kill_api(source: &str) -> bool {
             .any(|alias| dotted_prefix(source, alias, &["pthread_kill"]))
         || ((signal.star || signal.names.iter().any(|name| name == "pthread_kill"))
             && calls(source, "pthread_kill"))
+}
+
+/// Skip Python lexical whitespace (including `\n`, `\r`, `\x0c`, and `\\\n`
+/// line continuations; `H699-09` / `C699-02`).
+fn skip_py_whitespace(mut s: &str) -> &str {
+    loop {
+        let next = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+        if let Some(after) = next.strip_prefix("\\\n") {
+            s = after;
+        } else if let Some(after) = next.strip_prefix("\\\r\n") {
+            s = after;
+        } else {
+            return next;
+        }
+    }
 }
 
 /// `name` as a whole identifier followed by its call parenthesis.
@@ -195,10 +218,7 @@ fn calls(source: &str, name: &str) -> bool {
         {
             continue;
         }
-        if source[end..]
-            .trim_start_matches([' ', '\t'])
-            .starts_with('(')
-        {
+        if skip_py_whitespace(&source[end..]).starts_with('(') {
             return true;
         }
     }
@@ -256,7 +276,6 @@ fn dotted_prefix(source: &str, module: &str, prefixes: &[&str]) -> bool {
     while let Some(at) = source[from..].find(module) {
         let start = from + at;
         from = start + module.len();
-        let after = &source[from..];
         // The module word must not be the tail of another identifier
         // (`macos.system` is not `os.system`).
         if source[..start]
@@ -266,9 +285,11 @@ fn dotted_prefix(source: &str, module: &str, prefixes: &[&str]) -> bool {
         {
             continue;
         }
+        let after = skip_py_whitespace(&source[from..]);
         let Some(rest) = after.strip_prefix('.') else {
             continue;
         };
+        let rest = skip_py_whitespace(rest);
         let name: String = rest
             .chars()
             .take_while(|character| is_identifier_char(*character))

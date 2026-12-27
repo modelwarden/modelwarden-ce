@@ -2243,39 +2243,78 @@ fn is_ssh_literal_pub_find(argv: &[String], wd: Option<&str>) -> bool {
 
 fn find_exec_reads_credential(argv: &[String], wd: Option<&str>) -> bool {
     let mut has_action = false;
-    for (i, word) in argv.iter().enumerate() {
-        if matches!(word.as_str(), "-exec" | "-execdir")
-            && let Some(cmd) = argv.get(i + 1)
-        {
-            let prog = cmd
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(cmd)
-                .to_ascii_lowercase();
-            if is_xargs_reader_program(&prog)
-                || matches!(
-                    prog.as_str(),
-                    "cp" | "ln"
-                        | "install"
-                        | "mv"
-                        | "rsync"
-                        | "dd"
-                        | "cat"
-                        | "sh"
-                        | "bash"
-                        | "zsh"
-                        | "dash"
-                        | "python"
-                        | "python3"
-                        | "node"
-                        | "perl"
-                        | "ruby"
-                )
-            {
-                has_action = true;
-                break;
+    let mut i = 0usize;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if matches!(word, "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let cmd_start = i + 1;
+            let mut j = cmd_start;
+            while j < argv.len() && !matches!(argv[j].as_str(), ";" | "+") {
+                j += 1;
             }
+            let mut inner = &argv[cmd_start..j];
+            while inner
+                .first()
+                .is_some_and(|w| crate::command_facts::wrappers::is_shell_env_assignment(w))
+            {
+                inner = &inner[1..];
+            }
+            if !inner.is_empty() {
+                let views: Vec<crate::command_facts::wrappers::WordView<'_>> = inner
+                    .iter()
+                    .map(|value| crate::command_facts::wrappers::WordView {
+                        value: value.as_str(),
+                        literal: true,
+                    })
+                    .collect();
+                let res = crate::command_facts::wrappers::resolve(&views);
+                let prog_idx = match res.payload {
+                    crate::command_facts::wrappers::Payload::Program(p) => Some(p),
+                    crate::command_facts::wrappers::Payload::CommandString { .. }
+                    | crate::command_facts::wrappers::Payload::ScriptFile(_)
+                    | crate::command_facts::wrappers::Payload::InterpreterSource => {
+                        res.hops.last().map(|h| h.index)
+                    }
+                    _ => None,
+                };
+                if let Some(p) = prog_idx
+                    && let Some(cmd) = inner.get(p)
+                {
+                    let prog = crate::command_facts::wrappers::canonical_program_name(cmd);
+                    if is_xargs_reader_program(&prog)
+                        || matches!(
+                            prog.as_str(),
+                            "cp" | "ln"
+                                | "install"
+                                | "mv"
+                                | "rsync"
+                                | "dd"
+                                | "cat"
+                                | "sh"
+                                | "bash"
+                                | "zsh"
+                                | "dash"
+                                | "python"
+                                | "python3"
+                                | "node"
+                                | "perl"
+                                | "ruby"
+                        )
+                    {
+                        has_action = true;
+                        break;
+                    }
+                }
+            }
+            i = j + 1;
+            continue;
         }
+        let arity = crate::command_facts::wrappers::find_predicate_arity(word);
+        if arity > 0 {
+            i = (i + 1 + arity).min(argv.len());
+            continue;
+        }
+        i += 1;
     }
     if !has_action || is_ssh_literal_pub_find(argv, wd) {
         return false;

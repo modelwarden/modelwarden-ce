@@ -761,3 +761,57 @@ fn marker_visibility_self_check_reports_the_legacy_misses() {
     let missed = missed_marker_lines(&marker_engine().without_facts_union());
     assert_eq!(missed, LEGACY_MARKER_MISSES, "MISSED marker-report lines");
 }
+
+/// `B0.1` (`H450-11`): literal `~/` reader operands inside compound bodies
+/// (`if`/`while`/`for`/`case`/`select`/`coproc`) MUST be extracted into
+/// `derived.files_read` consistently across Binary and CE, while non-literal
+/// `$VAR/` operands inside compound bodies stay gated by
+/// `this_shells_variables(context)`.
+#[test]
+fn compound_body_home_tilde_and_non_literal_reader_operands() {
+    let tilde_cases = [
+        ("if true; then cat ~/.ssh/id_rsa; fi", "~/.ssh/id_rsa"),
+        (
+            "while false; do head ~/.aws/credentials; done",
+            "~/.aws/credentials",
+        ),
+        ("for x in 1; do cat ~/.env; done", "~/.env"),
+        ("case x in x) cat ~/.kube/config ;; esac", "~/.kube/config"),
+        ("select x in a; do cat ~/.ssh/id_rsa; done", "~/.ssh/id_rsa"),
+        ("coproc cat ~/.ssh/id_rsa", "~/.ssh/id_rsa"),
+    ];
+    for (cmd, expected_path) in tilde_cases {
+        let facts = crate::command_facts::analyze(crate::command_facts::Dialect::PosixShell, cmd);
+        assert!(
+            facts.derived.files_read.iter().any(|p| p == expected_path),
+            "compound body dropped literal ~/ reader operand for {cmd:?}: files_read={:?}",
+            facts.derived.files_read
+        );
+    }
+
+    // Non-literal `$VAR/` reader operand inside compound body: `path_vars`
+    // does NOT resolve across conditional/loop compound bodies, whereas a
+    // top-level sequential list DOES resolve it.
+    let top_level = crate::command_facts::analyze(
+        crate::command_facts::Dialect::PosixShell,
+        "D=/etc; cat $D/shadow",
+    );
+    assert!(
+        top_level
+            .derived
+            .files_read
+            .iter()
+            .any(|p| p == "/etc/shadow"),
+        "top-level $D/shadow expected /etc/shadow, got {:?}",
+        top_level.derived.files_read
+    );
+    let in_if = crate::command_facts::analyze(
+        crate::command_facts::Dialect::PosixShell,
+        "D=/etc; if true; then cat $D/shadow; fi",
+    );
+    assert!(
+        !in_if.derived.files_read.iter().any(|p| p == "/etc/shadow"),
+        "compound-body non-literal $D/shadow should not resolve through outer path_vars: {:?}",
+        in_if.derived.files_read
+    );
+}

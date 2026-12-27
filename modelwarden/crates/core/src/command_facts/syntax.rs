@@ -267,6 +267,18 @@ pub struct FactsHeredoc {
 
 /// Parses `source` without ever failing.
 pub fn parse_tolerant(source: &str, budget: &mut Budget) -> TolerantParse {
+    parse_tolerant_with_options(source, budget, true)
+}
+
+/// Like [`parse_tolerant`], with `allow_arith_command` controlling whether
+/// standalone `(( … ))` may lex as Bash/Zsh arithmetic (`false` for strict
+/// POSIX shells `sh`/`dash`/`ash`, where `(( … ))` is always a double subshell;
+/// `H450-01`).
+pub(crate) fn parse_tolerant_with_options(
+    source: &str,
+    budget: &mut Budget,
+    allow_arith_command: bool,
+) -> TolerantParse {
     let mut shared = Shared::default();
     let (end, truncated) = if source.len() > MAX_INPUT_BYTES {
         (floor_char_boundary(source, MAX_INPUT_BYTES), true)
@@ -288,6 +300,7 @@ pub fn parse_tolerant(source: &str, budget: &mut Budget) -> TolerantParse {
             lookahead: None,
             case_body: 0,
             pending_heredocs: Vec::new(),
+            allow_arith_command,
         };
         let list = match parser.parse_list(None) {
             Ok((list, _)) => list,
@@ -491,6 +504,10 @@ struct Parser<'source, 'state> {
     /// Shared across `( ... )`, `{ ...; }`, compound commands, and pipelines on
     /// the same physical line (Bug 1).
     pending_heredocs: Vec<PendingHeredoc>,
+    /// Whether standalone `(( … ))` may be lexed as an arithmetic command
+    /// (`false` under strict POSIX `sh`/`dash`/`ash`, where it is always nested
+    /// subshells; `H450-01`).
+    allow_arith_command: bool,
 }
 
 impl<'source> Parser<'source, '_> {
@@ -541,6 +558,7 @@ impl<'source> Parser<'source, '_> {
             lookahead: None,
             case_body: 0,
             pending_heredocs: Vec::new(),
+            allow_arith_command: self.allow_arith_command,
         })
     }
 
@@ -1547,6 +1565,17 @@ impl<'source> Parser<'source, '_> {
         quotes: bool,
         depth: usize,
     ) -> PResult<Vec<FactsExpansion>> {
+        self.scan_data_with_quote(start, end, quotes, false, depth)
+    }
+
+    fn scan_data_with_quote(
+        &mut self,
+        start: usize,
+        end: usize,
+        quotes: bool,
+        enclosing_double: bool,
+        depth: usize,
+    ) -> PResult<Vec<FactsExpansion>> {
         if self.depth + depth > MAX_DEPTH {
             self.exhaust(start);
             return Err(Fail::Budget);
@@ -1558,15 +1587,16 @@ impl<'source> Parser<'source, '_> {
         while cursor < end {
             let rest = &self.source[cursor..end];
             let byte = rest.as_bytes()[0];
+            let in_any_double = enclosing_double || in_double;
             if byte == b'\\' {
                 cursor = skip_escape(self.source, cursor, end);
                 continue;
             }
-            if quotes && !in_double && rest.starts_with("$'") {
+            if quotes && !in_any_double && rest.starts_with("$'") {
                 cursor = skip_ansi_c_quote(self.source, cursor, end).map_or(end, |close| close + 1);
                 continue;
             }
-            if quotes && byte == b'\'' && !in_double {
+            if quotes && byte == b'\'' && !in_any_double {
                 cursor = rest[1..]
                     .find('\'')
                     .map_or(end, |offset| cursor + 1 + offset + 1);
@@ -1636,7 +1666,7 @@ impl<'source> Parser<'source, '_> {
                 );
                 // An unclosed `${` is plain data here, as in the strict
                 // heredoc scan.
-                match find_brace_close(self.source, base + 2, end) {
+                match find_brace_close_with_quote(self.source, base + 2, end, in_any_double) {
                     Some(close) if funsub => {
                         let body_start =
                             base + 2 + usize::from(self.source.as_bytes()[base + 2] == b'|');
@@ -1664,7 +1694,13 @@ impl<'source> Parser<'source, '_> {
                         cursor = close + 1;
                     }
                     Some(close) => {
-                        expansions.extend(self.scan_data(base + 2, close, quotes, depth + 1)?);
+                        expansions.extend(self.scan_data_with_quote(
+                            base + 2,
+                            close,
+                            quotes,
+                            in_any_double,
+                            depth + 1,
+                        )?);
                         cursor = close + 1;
                     }
                     None => {
@@ -1677,7 +1713,7 @@ impl<'source> Parser<'source, '_> {
                 }
                 continue;
             }
-            if quotes && !in_double && (rest.starts_with("<(") || rest.starts_with(">(")) {
+            if quotes && !in_any_double && (rest.starts_with("<(") || rest.starts_with(">(")) {
                 let kind = if byte == b'<' {
                     FactsExpansionKind::ProcessInput
                 } else {
@@ -1825,8 +1861,10 @@ impl<'source> Parser<'source, '_> {
         if remaining.as_bytes()[0] == 0 {
             return Err(malformed(start, start + 1));
         }
-        if remaining.starts_with("((")
+        if self.allow_arith_command
+            && remaining.starts_with("((")
             && let Some(close) = find_arith_close(self.source, start + 2, self.end)
+            && looks_like_bash_arithmetic(&self.source[start + 2..close])
         {
             self.pos = close + 2;
             return Ok(Some(Token {
@@ -2140,7 +2178,7 @@ impl<'source> Parser<'source, '_> {
                     self.pos += ch.len_utf8();
                     continue;
                 }
-                match self.lex_braced_parameter(&mut value, &mut literal, &mut expansions) {
+                match self.lex_braced_parameter(&mut value, &mut literal, &mut expansions, true) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(Fail::Budget) => return self.partial_word(start, value, expansions),
@@ -2182,7 +2220,7 @@ impl<'source> Parser<'source, '_> {
                 continue;
             }
 
-            match self.lex_braced_parameter(&mut value, &mut literal, &mut expansions) {
+            match self.lex_braced_parameter(&mut value, &mut literal, &mut expansions, false) {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(Fail::Budget) => return self.partial_word(start, value, expansions),
@@ -2367,6 +2405,7 @@ impl<'source> Parser<'source, '_> {
         value: &mut String,
         literal: &mut bool,
         expansions: &mut Vec<FactsExpansion>,
+        in_double: bool,
     ) -> PResult<bool> {
         let start = self.pos;
         if !self.source[start..self.end].starts_with('$') {
@@ -2376,8 +2415,8 @@ impl<'source> Parser<'source, '_> {
         if !self.source[base + 1..self.end].starts_with('{') {
             return Ok(false);
         }
-        let close =
-            find_brace_close(self.source, base + 2, self.end).ok_or(malformed(start, self.end))?;
+        let close = find_brace_close_with_quote(self.source, base + 2, self.end, in_double)
+            .ok_or(malformed(start, self.end))?;
         let name = &self.source[base + 2..close];
         if name.starts_with([' ', '\t', '\n', '|']) {
             // review #15050 (review of round 2 item 1, F4): bash 5.3's
@@ -2408,7 +2447,10 @@ impl<'source> Parser<'source, '_> {
             });
         } else if !valid_env_name(name) {
             // `${v:-…}`, `${v//a/b}`, `${#v}`: data, with substitutions.
-            expansions.extend(self.scan_data(base + 2, close, true, 1)?);
+            // Propagate enclosing double-quote state (`H450-02`) so single
+            // quotes / `$'...'` inside `"${x:-'$(id)'}"` never suppress
+            // live command substitutions.
+            expansions.extend(self.scan_data_with_quote(base + 2, close, true, in_double, 1)?);
         }
         value.push_str(&self.source[start..close + 1]);
         *literal = false;
@@ -2887,7 +2929,7 @@ pub(crate) fn skip_double_quote(
                 cursor = close + 1;
             }
             b'$' if bytes.get(cursor + 1) == Some(&b'{') => {
-                let close = find_brace_close_depth(source, cursor + 2, end, depth + 1)?;
+                let close = find_brace_close_depth(source, cursor + 2, end, depth + 1, true)?;
                 cursor = close + 1;
             }
             b'`' => {
@@ -2927,7 +2969,7 @@ fn find_matching_paren_depth(
                 cursor = skip_ansi_c_quote(source, cursor, end)?;
             }
             b'$' if bytes.get(cursor + 1) == Some(&b'{') => {
-                cursor = find_brace_close_depth(source, cursor + 2, end, depth + 1)?;
+                cursor = find_brace_close_depth(source, cursor + 2, end, depth + 1, false)?;
             }
             b'\'' => {
                 cursor = source[cursor + 1..end]
@@ -2995,7 +3037,7 @@ fn find_arith_close_depth(
                 cursor = find_matching_paren_depth(source, cursor + 2, end, depth + 1)?;
             }
             b'$' if bytes.get(cursor + 1) == Some(&b'{') => {
-                cursor = find_brace_close_depth(source, cursor + 2, end, depth + 1)?;
+                cursor = find_brace_close_depth(source, cursor + 2, end, depth + 1, false)?;
             }
             b'\'' => {
                 cursor = source[cursor + 1..end]
@@ -3076,10 +3118,25 @@ fn brace_may_expand(rest: &str) -> bool {
 
 /// For `${` whose body starts at `start`: the index of the matching `}`.
 pub(crate) fn find_brace_close(source: &str, start: usize, end: usize) -> Option<usize> {
-    find_brace_close_depth(source, start, end, 0)
+    find_brace_close_depth(source, start, end, 0, false)
 }
 
-fn find_brace_close_depth(source: &str, start: usize, end: usize, depth: usize) -> Option<usize> {
+fn find_brace_close_with_quote(
+    source: &str,
+    start: usize,
+    end: usize,
+    in_double: bool,
+) -> Option<usize> {
+    find_brace_close_depth(source, start, end, 0, in_double)
+}
+
+fn find_brace_close_depth(
+    source: &str,
+    start: usize,
+    end: usize,
+    depth: usize,
+    in_double: bool,
+) -> Option<usize> {
     if depth > MAX_SCAN_DEPTH {
         return None;
     }
@@ -3092,7 +3149,7 @@ fn find_brace_close_depth(source: &str, start: usize, end: usize, depth: usize) 
                 cursor = skip_escape(source, cursor, end);
                 continue;
             }
-            b'$' if bytes.get(cursor + 1) == Some(&b'\'') => {
+            b'$' if !in_double && bytes.get(cursor + 1) == Some(&b'\'') => {
                 cursor = skip_ansi_c_quote(source, cursor, end)?;
             }
             b'$' if source[cursor..end].starts_with("$((") => {
@@ -3107,7 +3164,7 @@ fn find_brace_close_depth(source: &str, start: usize, end: usize, depth: usize) 
             b'$' if bytes.get(cursor + 1) == Some(&b'(') => {
                 cursor = find_matching_paren_depth(source, cursor + 2, end, depth + 1)?;
             }
-            b'\'' => {
+            b'\'' if !in_double => {
                 cursor = source[cursor + 1..end]
                     .find('\'')
                     .map(|offset| cursor + 1 + offset)?;
@@ -3124,6 +3181,292 @@ fn find_brace_close_depth(source: &str, start: usize, end: usize, depth: usize) 
                     return Some(cursor);
                 }
                 brace_depth -= 1;
+            }
+            _ => {}
+        }
+        cursor = next_char_boundary(source, cursor, end);
+    }
+    None
+}
+
+/// Disambiguates genuine Bash/Zsh `(( … ))` arithmetic commands from POSIX
+/// double-subshell commands (`((cat /etc/shadow))`, `((rm -rf /tmp/x))`,
+/// `((kill -9 -1))`, `((sh -c 'id'))`, `((echo hi))`; `H450-01`).
+///
+/// Returns `false` when `inner` cannot be a valid Bash/Zsh arithmetic
+/// expression or contains command-style whitespace-preceded attached paths
+/// (` /path`) or CLI flags (` -rf`, ` -9`), causing `lex_token` to fall back
+/// to nested `OpenParen` subshells so every executed command and read path is
+/// extracted.
+fn looks_like_bash_arithmetic(inner: &str) -> bool {
+    let trimmed = inner.trim_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let mut cursor = 0usize;
+    let mut expect_operand = true;
+    let mut paren_depth = 0usize;
+    let mut ternary_depth = 0usize;
+    while cursor < len {
+        let mut saw_ws = false;
+        while cursor < len && matches!(bytes[cursor], b' ' | b'\t') {
+            saw_ws = true;
+            cursor += 1;
+        }
+        if cursor >= len {
+            break;
+        }
+        let b = bytes[cursor];
+        if expect_operand {
+            if b == b'(' {
+                paren_depth += 1;
+                cursor += 1;
+                continue;
+            }
+            // Unary prefix operators (`++`, `--`, `+`, `-`, `!`, `~`).
+            if matches!(b, b'+' | b'-') && bytes.get(cursor + 1) == Some(&b) {
+                cursor += 2;
+                continue;
+            }
+            if matches!(b, b'+' | b'-' | b'!' | b'~') {
+                cursor += 1;
+                continue;
+            }
+            // Numeric literal (decimal, hex, base#val, float).
+            if b.is_ascii_digit() {
+                cursor += 1;
+                while cursor < len
+                    && (bytes[cursor].is_ascii_alphanumeric()
+                        || matches!(bytes[cursor], b'_' | b'#' | b'.'))
+                {
+                    cursor += 1;
+                }
+                expect_operand = false;
+                continue;
+            }
+            // Variable identifier with optional `[...]` subscript.
+            if b.is_ascii_alphabetic() || b == b'_' {
+                cursor += 1;
+                while cursor < len
+                    && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+                {
+                    cursor += 1;
+                }
+                if bytes.get(cursor) == Some(&b'[') {
+                    let Some(close) = skip_arith_bracket(trimmed, cursor, len) else {
+                        return false;
+                    };
+                    cursor = close + 1;
+                }
+                expect_operand = false;
+                continue;
+            }
+            // `$((…))`, `$(…)`, `${…}`, `$var`, `$0..9`, `$#/$?/$$/$!`.
+            if b == b'$' {
+                if trimmed[cursor..].starts_with("$((") {
+                    let Some(close) = find_arith_close(trimmed, cursor + 3, len) else {
+                        return false;
+                    };
+                    cursor = close + 2;
+                } else if bytes.get(cursor + 1) == Some(&b'(') {
+                    let Some(close) = find_matching_paren_depth(trimmed, cursor + 2, len, 0) else {
+                        return false;
+                    };
+                    cursor = close + 1;
+                } else if bytes.get(cursor + 1) == Some(&b'{') {
+                    let Some(close) = find_brace_close_depth(trimmed, cursor + 2, len, 0, false)
+                    else {
+                        return false;
+                    };
+                    cursor = close + 1;
+                } else if let Some(&next) = bytes.get(cursor + 1) {
+                    if next.is_ascii_alphabetic() || next == b'_' {
+                        cursor += 2;
+                        while cursor < len
+                            && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+                        {
+                            cursor += 1;
+                        }
+                    } else if next.is_ascii_digit()
+                        || matches!(next, b'#' | b'?' | b'$' | b'!' | b'@' | b'*')
+                    {
+                        cursor += 2;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+                expect_operand = false;
+                continue;
+            }
+            if b == b'`' {
+                let Some(close) = find_backtick(trimmed, cursor + 1, len) else {
+                    return false;
+                };
+                cursor = close + 1;
+                expect_operand = false;
+                continue;
+            }
+            // Bash removes quotes before arithmetic evaluation (`(( "VAR" = 1 ))`,
+            // `(( '${VAR:=1}' ))`). Accept single/double-quoted non-empty tokens
+            // containing no ASCII whitespace (so command strings like `"cat /etc/shadow"`
+            // still fail and fall back to nested subshell parsing).
+            if b == b'\'' {
+                let Some(rel) = trimmed[cursor + 1..].find('\'') else {
+                    return false;
+                };
+                let inner = &trimmed[cursor + 1..cursor + 1 + rel];
+                if inner.is_empty() || inner.bytes().any(|c| c.is_ascii_whitespace()) {
+                    return false;
+                }
+                cursor = cursor + 1 + rel + 1;
+                expect_operand = false;
+                continue;
+            }
+            if b == b'"' {
+                let Some(close) = skip_double_quote(trimmed, cursor, len, 0) else {
+                    return false;
+                };
+                let inner = &trimmed[cursor + 1..close];
+                if inner.is_empty() || inner.bytes().any(|c| c.is_ascii_whitespace()) {
+                    return false;
+                }
+                cursor = close + 1;
+                expect_operand = false;
+                continue;
+            }
+            return false;
+        } else {
+            // Postfix `++` / `--`.
+            if matches!(b, b'+' | b'-') && bytes.get(cursor + 1) == Some(&b) {
+                cursor += 2;
+                continue;
+            }
+            if b == b')' {
+                if paren_depth == 0 {
+                    return false;
+                }
+                paren_depth -= 1;
+                cursor += 1;
+                continue;
+            }
+            // 3-char assignment shifts `<<=`, `>>=`.
+            if bytes[cursor..].starts_with(b"<<=") || bytes[cursor..].starts_with(b">>=") {
+                cursor += 3;
+                expect_operand = true;
+                continue;
+            }
+            // 2-char binary/assignment operators (byte-slice avoids UTF-8 boundary panic).
+            if cursor + 1 < len
+                && matches!(
+                    &bytes[cursor..cursor + 2],
+                    b"+="
+                        | b"-="
+                        | b"*="
+                        | b"/="
+                        | b"%="
+                        | b"&="
+                        | b"^="
+                        | b"|="
+                        | b"&&"
+                        | b"||"
+                        | b"=="
+                        | b"!="
+                        | b"<="
+                        | b">="
+                        | b"<<"
+                        | b">>"
+                        | b"**"
+                )
+            {
+                cursor += 2;
+                expect_operand = true;
+                continue;
+            }
+            // Command-style attached path (`cat /etc/shadow`) or CLI flag
+            // (`rm -rf`, `kill -9`, `kill -TERM`) after whitespace is never
+            // idiomatic Bash arithmetic.
+            if b == b'/'
+                && saw_ws
+                && bytes.get(cursor + 1).is_some_and(|next| {
+                    !next.is_ascii_whitespace() && !matches!(*next, b')' | b';')
+                })
+            {
+                return false;
+            }
+            if b == b'-'
+                && saw_ws
+                && bytes
+                    .get(cursor + 1)
+                    .is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'-')
+            {
+                return false;
+            }
+            if b == b'?' {
+                ternary_depth += 1;
+                cursor += 1;
+                expect_operand = true;
+                continue;
+            }
+            if b == b':' {
+                if ternary_depth == 0 {
+                    return false;
+                }
+                ternary_depth -= 1;
+                cursor += 1;
+                expect_operand = true;
+                continue;
+            }
+            if matches!(
+                b,
+                b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'&' | b'|' | b'^' | b'=' | b','
+            ) {
+                cursor += 1;
+                expect_operand = true;
+                continue;
+            }
+            return false;
+        }
+    }
+    !expect_operand && paren_depth == 0 && ternary_depth == 0
+}
+
+fn skip_arith_bracket(source: &str, open: usize, end: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut cursor = open;
+    while cursor < end {
+        match bytes[cursor] {
+            b'\\' => {
+                cursor = skip_escape(source, cursor, end);
+                continue;
+            }
+            b'\'' => {
+                cursor = source[cursor + 1..end]
+                    .find('\'')
+                    .map(|offset| cursor + 1 + offset)?;
+            }
+            b'"' => {
+                cursor = skip_double_quote(source, cursor, end, 1)?;
+            }
+            b'$' if bytes.get(cursor + 1) == Some(&b'(') => {
+                cursor = find_matching_paren_depth(source, cursor + 2, end, 1)?;
+            }
+            b'$' if bytes.get(cursor + 1) == Some(&b'{') => {
+                cursor = find_brace_close_depth(source, cursor + 2, end, 1, false)?;
+            }
+            b'`' => {
+                cursor = find_backtick(source, cursor + 1, end)?;
+            }
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(cursor);
+                }
             }
             _ => {}
         }

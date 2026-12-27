@@ -297,7 +297,7 @@ fn effective_words(command: &Subcommand) -> Vec<&ShellWord> {
     let Some(program) = command.program.as_ref() else {
         return Vec::new();
     };
-    if !program.literal || basename(&program.value) != "sudo" {
+    if !program.literal || !basename(&program.value).eq_ignore_ascii_case("sudo") {
         return std::iter::once(program)
             .chain(command.args.iter())
             .collect();
@@ -676,19 +676,22 @@ fn nonparameterizable(command: &Subcommand) -> bool {
     if is_python(&head)
         || is_node(&head)
         || is_shell(&head)
+        || is_ruby(&head)
+        || is_perl(&head)
+        || is_php(&head)
         || matches!(
             head.as_str(),
             "pytest"
                 | "make"
-                | "ruby"
-                | "perl"
-                | "php"
                 | "npm"
                 | "npx"
                 | "yarn"
                 | "pnpm"
                 | "xargs"
                 | "awk"
+                | "gawk"
+                | "mawk"
+                | "nawk"
                 | "eval"
                 | "exec"
         )
@@ -816,18 +819,25 @@ fn inline_execution(command: &Subcommand) -> bool {
     let inline_engine = is_python(&head)
         || is_node(&head)
         || is_shell(&head)
-        || matches!(head.as_str(), "ruby" | "perl" | "php");
+        || is_ruby(&head)
+        || is_perl(&head)
+        || is_php(&head);
     if !inline_engine {
         return false;
     }
-    let is_ps = head == "pwsh" || head == "powershell";
+    let is_ps = family_with_numeric_suffix(&head, "pwsh")
+        || family_with_numeric_suffix(&head, "powershell");
     let mut index = 0;
     while let Some(word) = args.get(index) {
         if !word.literal {
             return true;
         }
         let value = word.value.as_str();
-        if value == "--" || (!(value.starts_with('-') || value == "+o") || value == "-") {
+        let is_shell_plus_opt = is_shell(&head)
+            && value.starts_with('+')
+            && value.len() > 1
+            && !value.starts_with("++");
+        if value == "--" || (!(value.starts_with('-') || is_shell_plus_opt) || value == "-") {
             return false;
         }
         if (is_python(&head) && short_option_contains(value, 'c'))
@@ -838,10 +848,17 @@ fn inline_execution(command: &Subcommand) -> bool {
                     || value.starts_with("--eval=")
                     || value == "--print"
                     || value.starts_with("--print=")))
-            || (matches!(head.as_str(), "ruby" | "perl")
+            || ((is_ruby(&head) || is_perl(&head))
                 && (short_option_contains(value, 'e')
-                    || (head == "perl" && short_option_contains(value, 'E'))))
-            || (head == "php" && short_option_contains(value, 'r'))
+                    || (is_perl(&head) && short_option_contains(value, 'E'))))
+            || (is_php(&head)
+                && (short_option_contains(value, 'r')
+                    || value == "--run"
+                    || value.starts_with("--run=")
+                    || short_option_contains(value, 'B')
+                    || short_option_contains(value, 'E')
+                    || short_option_contains(value, 'F')
+                    || short_option_contains(value, 'R')))
             || (is_ps
                 && (value.eq_ignore_ascii_case("-command")
                     || value.eq_ignore_ascii_case("-c")
@@ -868,7 +885,27 @@ fn inline_execution(command: &Subcommand) -> bool {
                         | "--conditions"
                         | "--inspect-port"
                 ))
-            || (is_shell(&head) && matches!(value, "-O" | "+O"))
+            || (is_ruby(&head)
+                && matches!(
+                    value,
+                    "-I" | "-r"
+                        | "-C"
+                        | "-E"
+                        | "--encoding"
+                        | "--external-encoding"
+                        | "--internal-encoding"
+                        | "-F"
+                        | "-K"
+                        | "--enable"
+                        | "--disable"
+                ))
+            || (is_perl(&head) && matches!(value, "-I" | "-x" | "-M" | "-m" | "-C" | "-D" | "-F"))
+            || (is_php(&head)
+                && matches!(
+                    value,
+                    "-c" | "-d" | "-z" | "--define" | "--ini" | "--php-ini"
+                ))
+            || (is_shell(&head) && matches!(value, "-o" | "-O" | "+O"))
             || (is_ps
                 && (value.eq_ignore_ascii_case("-executionpolicy")
                     || value.eq_ignore_ascii_case("-ep")
@@ -954,7 +991,9 @@ fn stdin_execution_sink(command: &Subcommand) -> bool {
     is_python(&head)
         || is_node(&head)
         || is_shell(&head)
-        || matches!(head.as_str(), "perl" | "ruby" | "php")
+        || is_perl(&head)
+        || is_ruby(&head)
+        || is_php(&head)
 }
 
 /// Resolve wrappers to the executable word. `Err` means wrapper syntax is dynamic or ambiguous;
@@ -1259,7 +1298,19 @@ fn is_plain_assignment(value: &str) -> bool {
 }
 
 fn is_python(head: &str) -> bool {
-    family_with_numeric_suffix(head, "python")
+    crate::command_facts::is_python_interpreter(head)
+}
+
+fn is_ruby(head: &str) -> bool {
+    family_with_numeric_suffix(head, "ruby")
+}
+
+fn is_perl(head: &str) -> bool {
+    family_with_numeric_suffix(head, "perl")
+}
+
+fn is_php(head: &str) -> bool {
+    family_with_numeric_suffix(head, "php")
 }
 
 fn is_node(head: &str) -> bool {
@@ -1273,6 +1324,8 @@ fn is_shell(head: &str) -> bool {
         "dash",
         "zsh",
         "ksh",
+        "mksh",
+        "csh",
         "fish",
         "tcsh",
         "pwsh",
@@ -1292,15 +1345,10 @@ fn family_with_numeric_suffix(value: &str, family: &str) -> bool {
 }
 
 fn basename(value: &str) -> &str {
-    // Normalize both POSIX `/` and Windows `\` separators and strip trailing
-    // `.exe` (case-insensitive) so `C:\Python\python.exe -c ...` cannot evade
-    // the inline-execution floor or template lint (R14-C-4).
-    let base = value.rsplit(['/', '\\']).next().unwrap_or(value);
-    if base.len() >= 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".exe") {
-        &base[..base.len() - 4]
-    } else {
-        base
-    }
+    // Delegate to the shared canonical program identity helper: strips Zsh
+    // leading `=`, POSIX/Windows separators, NTFS trailing dots/spaces/`:ads`,
+    // and `.exe`/`.cmd`/`.bat`/`.com` (`H825-01` / `H844`).
+    crate::command_facts::wrappers::canonical_program_name_slice(value)
 }
 
 fn walk_commands(
@@ -1466,6 +1514,33 @@ mod sudo_identity_tests {
             assert!(
                 hard_safety_floor(cmd, AllocationKind::Exact).unwrap(),
                 "expected hard_safety_floor hit for: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn f1b_interpreter_families_and_zsh_ntfs_command_identity_hit_floor() {
+        for cmd in [
+            "=python3 -c 'print(1)'",
+            "python3.exe. -c 'print(1)'",
+            "pypy -c 'print(1)'",
+            "pypy3 -c 'print(1)'",
+            "pythonw -c 'print(1)'",
+            "python3.13t -c 'print(1)'",
+            "ruby3.2 -I /tmp -e 'puts 1'",
+            "perl5.38 -I /tmp -e 'print 1'",
+            "php8.2 -d memory_limit=128M -r 'echo 1;'",
+            "php -R 'echo $argn;'",
+            "bash +e -c 'id'",
+            "bash +O extglob -c 'id'",
+            "echo 'print(1)' | pypy3",
+            "echo 'print 1' | perl5.38",
+            "echo 'puts 1' | ruby3.2",
+            "echo '<?php echo 1;' | php8.2",
+        ] {
+            assert!(
+                hard_safety_floor(cmd, AllocationKind::Exact).unwrap(),
+                "F1-B expected hard_safety_floor hit for: {cmd}"
             );
         }
     }
