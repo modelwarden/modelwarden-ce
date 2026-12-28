@@ -20,6 +20,8 @@
 //! shows the limit for a field value. A field under a quoted name is read at any
 //! depth of escaping (R3-names, review #27158): its sweeps plant one and two levels.
 
+mod redaction_f1a_foundations;
+
 use mw_core::judge_mask::mask_judged_text;
 use mw_core::redaction::{
     nested_field_overlay, nested_field_overlay_prefix, redact_file_text_with_keys,

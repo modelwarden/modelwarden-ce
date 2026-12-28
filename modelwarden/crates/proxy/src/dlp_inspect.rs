@@ -46,6 +46,25 @@ pub(crate) enum PathSeg {
     Index(usize),
 }
 
+#[derive(Default)]
+struct JsonWalkState {
+    visited: usize,
+    bounds_exceeded: bool,
+}
+
+impl JsonWalkState {
+    fn enter(&mut self, depth: usize) -> bool {
+        self.visited = self.visited.saturating_add(1);
+        if depth > mw_core::scan_view::MAX_JSON_SCAN_DEPTH
+            || self.visited > mw_core::scan_view::MAX_JSON_SCAN_NODES
+        {
+            self.bounds_exceeded = true;
+            return false;
+        }
+        true
+    }
+}
+
 /// Format a structured path using RFC 6901 escaping for diagnostics & notices.
 fn format_pointer(path: &[PathSeg]) -> String {
     let mut out = String::from("$");
@@ -192,6 +211,7 @@ pub(crate) fn inspect_request_for_wire(
 ) -> DlpRequestScan {
     let mut texts = Vec::new();
     let mut path = Vec::new();
+    let mut walk = JsonWalkState::default();
     collect_request_texts(
         body,
         &mut path,
@@ -199,8 +219,10 @@ pub(crate) fn inspect_request_for_wire(
         config.scan_tool_results,
         false,
         &mut texts,
+        0,
+        &mut walk,
     );
-    inspect_collected_texts(engine, config, body, &texts, false)
+    inspect_collected_texts(engine, config, body, &texts, false, walk.bounds_exceeded)
 }
 
 /// Walk + scan EVERY string leaf of an arbitrary JSON value (used by MCP
@@ -212,8 +234,24 @@ pub(crate) fn inspect_json_value(
 ) -> DlpRequestScan {
     let mut texts = Vec::new();
     let mut path = Vec::new();
-    collect_all_json_strings(value, &mut path, &mut texts);
-    inspect_collected_texts(engine, config, value, &texts, false)
+    let mut visited = 0usize;
+    let mut structural_bounds_exceeded = false;
+    collect_all_json_strings(
+        value,
+        &mut path,
+        &mut texts,
+        0,
+        &mut visited,
+        &mut structural_bounds_exceeded,
+    );
+    inspect_collected_texts(
+        engine,
+        config,
+        value,
+        &texts,
+        false,
+        structural_bounds_exceeded,
+    )
 }
 
 /// Walk + scan an outbound model response JSON body for `dlp_egress`
@@ -226,10 +264,11 @@ pub(crate) fn inspect_outbound_response(
 ) -> DlpRequestScan {
     let mut texts = Vec::new();
     let mut path = Vec::new();
-    collect_response_texts(body, &mut path, false, &mut texts);
+    let mut walk = JsonWalkState::default();
+    collect_response_texts(body, &mut path, false, &mut texts, 0, &mut walk);
     // On outbound responses, redact spans for both Redact and Block categories
     // so secret material never leaves the proxy even on buffered responses.
-    inspect_collected_texts(engine, config, body, &texts, true)
+    inspect_collected_texts(engine, config, body, &texts, true, walk.bounds_exceeded)
 }
 
 fn inspect_collected_texts(
@@ -238,23 +277,30 @@ fn inspect_collected_texts(
     body: &mut Value,
     texts: &[ScannedText],
     redact_blocks_too: bool,
+    structural_bounds_exceeded: bool,
 ) -> DlpRequestScan {
     let budget = config.max_scan_bytes.max(1);
     let total_bytes: usize = texts.iter().map(|t| t.value.len()).sum();
     let mut total = DlpScanResult::clear();
-    let truncated = total_bytes > budget;
+    let byte_truncated = total_bytes > budget;
+    let truncated = byte_truncated || structural_bounds_exceeded;
     let mut redacted_span_count: u32 = 0;
     let mut matched_pointers: Vec<String> = Vec::new();
     let mut field_matches: Vec<(usize, usize, usize, Vec<mw_core::dlp::DlpMatch>)> = Vec::new();
+    let mut scanned_slices: Vec<Vec<(usize, usize)>> = vec![Vec::new(); texts.len()];
+    let mut scanner_bounds_exceeded = false;
 
     let mut scan_slice = |idx: usize, start: usize, end: usize, truncated_here: bool| {
         if end <= start {
             return;
         }
+        scanned_slices[idx].push((start, end));
         let text = &texts[idx];
         let subject = &text.value[start..end];
-        let scan = engine.scan_subject(subject, truncated_here, &config.actions);
-        if !scan.is_clear() {
+        let (scan, scanner_bounds) =
+            engine.scan_subject_with_scanner_bounds(subject, truncated_here, &config.actions);
+        scanner_bounds_exceeded |= scanner_bounds;
+        if !scan.matches.is_empty() {
             let ptr = format_pointer(&text.path);
             if !matched_pointers.contains(&ptr) {
                 matched_pointers.push(ptr);
@@ -264,7 +310,7 @@ fn inspect_collected_texts(
         merge_scan(&mut total, scan);
     };
 
-    if !truncated {
+    if !byte_truncated {
         for (idx, text) in texts.iter().enumerate() {
             scan_slice(idx, 0, text.value.len(), false);
         }
@@ -370,12 +416,50 @@ fn inspect_collected_texts(
         }
     }
 
+    // Complement the scanned windows per leaf. These ranges are disjoint from
+    // every match slice and are rewritten in the same descending-offset pass,
+    // so earlier redactions cannot invalidate later byte offsets.
+    let mut unscanned_spans: Vec<(usize, usize, usize)> = Vec::new();
+    if byte_truncated {
+        for (idx, text) in texts.iter().enumerate() {
+            let ranges = &mut scanned_slices[idx];
+            ranges.sort_unstable();
+            let mut cursor = 0usize;
+            for &(start, end) in ranges.iter() {
+                if start > cursor {
+                    unscanned_spans.push((idx, cursor, start));
+                }
+                cursor = cursor.max(end);
+            }
+            if cursor < text.value.len() {
+                unscanned_spans.push((idx, cursor, text.value.len()));
+            }
+        }
+    }
+
+    // I-2: an unscanned remainder is never a clear result. Inbound Flag/clear
+    // truncation Blocks; outbound clean truncation can keep its legacy
+    // Flag/truncated audit verdict because the complement is masked below.
+    // Existing Redact/Block match actions are never downgraded.
+    let mask_unscanned_on_truncation = byte_truncated
+        && !scanner_bounds_exceeded
+        && (total.action == DlpScanAction::Redact || redact_blocks_too);
+    if truncated && !redact_blocks_too && total.action == DlpScanAction::Flag {
+        total.action = DlpScanAction::Block;
+    }
+    if scanner_bounds_exceeded || structural_bounds_exceeded {
+        // Unlike byte-window truncation, this path has no complement rewrite
+        // for scanner-rejected bytes. Do not forward a partial Redact result.
+        total.action = DlpScanAction::Block;
+    }
+
     // BUG-014-02: ALWAYS apply Redact to spans matched within the scanned
     // prefix even when later bytes hit `max_scan_bytes` (`truncated == true`)!
-    let should_redact = !total.is_clear()
+    let should_redact = !scanner_bounds_exceeded
+        && !total.is_clear()
         && (total.action == DlpScanAction::Redact
             || (redact_blocks_too && total.action == DlpScanAction::Block));
-    if should_redact {
+    if should_redact || mask_unscanned_on_truncation {
         let effective_actions = if redact_blocks_too {
             DlpActionsConfig {
                 secrets: if config.actions.secrets == DlpAction::Block {
@@ -397,14 +481,35 @@ fn inspect_collected_texts(
         } else {
             config.actions.clone()
         };
+        let bounds_spans = if mask_unscanned_on_truncation {
+            unscanned_spans.as_slice()
+        } else {
+            &[]
+        };
+        let had_bounds_masks = !bounds_spans.is_empty();
         redacted_span_count = apply_redactions(
             body,
             texts,
             &field_matches,
+            bounds_spans,
             &config.redaction_placeholder,
             &effective_actions,
         );
+        if had_bounds_masks && redacted_span_count == 0 {
+            // Buffered outbound consumers serialize a mutated body only when
+            // this count is nonzero. Preserve the matched-count goldens when
+            // matches exist, but never hide a bounds-only mask from them.
+            redacted_span_count = 1;
+        }
     }
+    if (scanner_bounds_exceeded || structural_bounds_exceeded) && redact_blocks_too {
+        // Scanner/structural excess has no complete complement rewrite. Mask
+        // the buffered body and make that mutation visible to consumers even
+        // when outbound blocking is disabled by configuration.
+        *body = Value::String(config.redaction_placeholder.clone());
+        redacted_span_count = redacted_span_count.max(1);
+    }
+    total.bounds_exceeded |= truncated;
 
     DlpRequestScan {
         result: DlpScanResult {
@@ -412,6 +517,7 @@ fn inspect_collected_texts(
             categories: total.categories,
             action: total.action,
             truncated,
+            bounds_exceeded: total.bounds_exceeded,
         },
         redacted_span_count,
         matched_pointers,
@@ -430,23 +536,41 @@ fn merge_scan(total: &mut DlpScanResult, scan: DlpScanResult) {
         total.action = total.action.max(scan.action);
     }
     total.truncated |= scan.truncated;
+    total.bounds_exceeded |= scan.bounds_exceeded;
 }
 
 /// Collect ALL non-empty string leaves from an arbitrary JSON payload (used by
-/// MCP Gateway and Hook Gateway DLP).
-fn collect_all_json_strings(value: &Value, path: &mut Vec<PathSeg>, out: &mut Vec<ScannedText>) {
+/// MCP Gateway and Hook Gateway DLP). The node bound includes scalar padding,
+/// so empty strings/nulls cannot be used to exhaust work without tripping the
+/// fail-closed flag. The caller Blocks on any excess rather than scanning a
+/// partial tree and calling it clear.
+fn collect_all_json_strings(
+    value: &Value,
+    path: &mut Vec<PathSeg>,
+    out: &mut Vec<ScannedText>,
+    depth: usize,
+    visited: &mut usize,
+    bounds_exceeded: &mut bool,
+) {
+    *visited = visited.saturating_add(1);
+    if depth > mw_core::scan_view::MAX_JSON_SCAN_DEPTH
+        || *visited > mw_core::scan_view::MAX_JSON_SCAN_NODES
+    {
+        *bounds_exceeded = true;
+        return;
+    }
     match value {
         Value::Object(map) => {
             for (key, child) in map {
                 path.push(PathSeg::Key(key.clone()));
-                collect_all_json_strings(child, path, out);
+                collect_all_json_strings(child, path, out, depth + 1, visited, bounds_exceeded);
                 path.pop();
             }
         }
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
                 path.push(PathSeg::Index(index));
-                collect_all_json_strings(item, path, out);
+                collect_all_json_strings(item, path, out, depth + 1, visited, bounds_exceeded);
                 path.pop();
             }
         }
@@ -462,6 +586,7 @@ fn collect_all_json_strings(value: &Value, path: &mut Vec<PathSeg>, out: &mut Ve
 
 /// Schema-aware walker for Chat Completions, Anthropic Messages, and OpenAI
 /// Responses request bodies (BUG-014-03).
+#[allow(clippy::too_many_arguments)]
 fn collect_request_texts(
     value: &Value,
     path: &mut Vec<PathSeg>,
@@ -469,7 +594,12 @@ fn collect_request_texts(
     scan_tool_results: bool,
     force_all_leaves: bool,
     out: &mut Vec<ScannedText>,
+    depth: usize,
+    walk: &mut JsonWalkState,
 ) {
+    if !walk.enter(depth) {
+        return;
+    }
     match value {
         Value::Object(map) => {
             let at_root = path.is_empty();
@@ -503,7 +633,16 @@ fn collect_request_texts(
                         )
                     ) && key == "output");
                 path.push(PathSeg::Key(key.clone()));
-                collect_request_texts(child, path, wire, scan_tool_results, child_force, out);
+                collect_request_texts(
+                    child,
+                    path,
+                    wire,
+                    scan_tool_results,
+                    child_force,
+                    out,
+                    depth + 1,
+                    walk,
+                );
                 path.pop();
             }
         }
@@ -517,7 +656,16 @@ fn collect_request_texts(
                     path.pop();
                     continue;
                 }
-                collect_request_texts(item, path, wire, scan_tool_results, force_all_leaves, out);
+                collect_request_texts(
+                    item,
+                    path,
+                    wire,
+                    scan_tool_results,
+                    force_all_leaves,
+                    out,
+                    depth + 1,
+                    walk,
+                );
                 path.pop();
             }
         }
@@ -540,7 +688,12 @@ fn collect_response_texts(
     path: &mut Vec<PathSeg>,
     force_all_leaves: bool,
     out: &mut Vec<ScannedText>,
+    depth: usize,
+    walk: &mut JsonWalkState,
 ) {
+    if !walk.enter(depth) {
+        return;
+    }
     match value {
         Value::Object(map) => {
             let obj_type = map.get("type").and_then(Value::as_str);
@@ -564,14 +717,14 @@ fn collect_response_texts(
                         Some("function_call" | "local_shell_call" | "custom_tool_call")
                     ) && matches!(key.as_str(), "arguments" | "input" | "action"));
                 path.push(PathSeg::Key(key.clone()));
-                collect_response_texts(child, path, child_force, out);
+                collect_response_texts(child, path, child_force, out, depth + 1, walk);
                 path.pop();
             }
         }
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
                 path.push(PathSeg::Index(index));
-                collect_response_texts(item, path, force_all_leaves, out);
+                collect_response_texts(item, path, force_all_leaves, out, depth + 1, walk);
                 path.pop();
             }
         }
@@ -697,54 +850,78 @@ fn is_tool_result_container(path: &[PathSeg], value: &Value, wire: Option<WirePr
     false
 }
 
-/// Rewrite redactable scanned slices in the body with the placeholder using
-/// the matches already collected during the scan pass. Slices are applied from
-/// highest `scan_start` downward per field so head+tail spans never shift each other.
+/// Rewrite match slices and unscanned complement ranges in one descending-
+/// offset pass per leaf. The ranges are disjoint, so replacing a higher range
+/// cannot invalidate any pending lower offset. Only real match redactions add
+/// to the returned count; bounds masks are audited through `bounds_exceeded`.
 fn apply_redactions(
     body: &mut Value,
     texts: &[ScannedText],
     field_matches: &[(usize, usize, usize, Vec<mw_core::dlp::DlpMatch>)],
+    unscanned_spans: &[(usize, usize, usize)],
     placeholder: &str,
     actions: &DlpActionsConfig,
 ) -> u32 {
-    let mut ordered: Vec<&(usize, usize, usize, Vec<mw_core::dlp::DlpMatch>)> =
-        field_matches.iter().collect();
-    ordered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut edits: Vec<(usize, usize, usize, Option<&[mw_core::dlp::DlpMatch]>)> =
+        Vec::with_capacity(field_matches.len() + unscanned_spans.len());
+    edits.extend(
+        field_matches
+            .iter()
+            .filter(|(_, start, end, _)| end > start)
+            .map(|(idx, start, end, matches)| (*idx, *start, *end, Some(matches.as_slice()))),
+    );
+    edits.extend(
+        unscanned_spans
+            .iter()
+            .filter(|(_, start, end)| end > start)
+            .map(|&(idx, start, end)| (idx, start, end, None)),
+    );
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
     let mut total = 0u32;
-    for (idx, scan_start, scan_end, matches) in ordered {
-        if *scan_end <= *scan_start {
+    for (idx, start, end, matches) in edits {
+        let Some(text) = texts.get(idx) else {
             continue;
-        }
-        let text = &texts[*idx];
+        };
         let Some(target) = pointer_mut_by_path(body, &text.path) else {
             continue;
         };
         let Some(current) = target.as_str() else {
             continue;
         };
-        if *scan_end > current.len() {
+        if end > current.len() || !current.is_char_boundary(start) || !current.is_char_boundary(end)
+        {
             continue;
         }
-        let slice = &current[*scan_start..*scan_end];
-        let (redacted_slice, count) =
-            DlpEngine::redact_from_matches(slice, matches, placeholder, |category| {
-                let configured = match category {
-                    DlpCategory::Secret => actions.secrets,
-                    DlpCategory::PromptInjection => actions.prompt_injection,
-                    DlpCategory::Pii => actions.pii,
-                };
-                matches!(configured, DlpAction::Redact)
-            });
-        if count == 0 {
+        let slice = &current[start..end];
+        let (replacement, count, is_match) = match matches {
+            Some(matches) => {
+                let (redacted, count) =
+                    DlpEngine::redact_from_matches(slice, matches, placeholder, |category| {
+                        let configured = match category {
+                            DlpCategory::Secret => actions.secrets,
+                            DlpCategory::PromptInjection => actions.prompt_injection,
+                            DlpCategory::Pii => actions.pii,
+                        };
+                        matches!(configured, DlpAction::Redact)
+                    });
+                (redacted, count, true)
+            }
+            None => {
+                if slice == placeholder {
+                    continue;
+                }
+                (placeholder.to_owned(), 0, false)
+            }
+        };
+        if is_match && count == 0 {
             continue;
         }
-        let updated = format!(
-            "{}{redacted_slice}{}",
-            &current[..*scan_start],
-            &current[*scan_end..]
-        );
+        let updated = format!("{}{replacement}{}", &current[..start], &current[end..]);
         *target = Value::String(updated);
-        total += count as u32;
+        if is_match {
+            total = total.saturating_add(count as u32);
+        }
     }
     total
 }
@@ -1046,6 +1223,7 @@ pub(crate) struct OutboundDlpStreamFilter {
     pub(crate) matched_categories: Vec<DlpCategory>,
     pub(crate) matched_rules: Vec<String>,
     pub(crate) blocked: bool,
+    pub(crate) bounds_exceeded: bool,
     block_notice_emitted: bool,
     anthropic_open_block_index: Option<u64>,
     next_anthropic_block_index: u64,
@@ -1078,6 +1256,7 @@ impl OutboundDlpStreamFilter {
             matched_categories: Vec::new(),
             matched_rules: Vec::new(),
             blocked: false,
+            bounds_exceeded: false,
             block_notice_emitted: false,
             anthropic_open_block_index: None,
             next_anthropic_block_index: 0,
@@ -1087,7 +1266,11 @@ impl OutboundDlpStreamFilter {
     }
 
     pub(crate) fn audit_summary(&self) -> Option<OutboundDlpAuditSummary> {
-        if !self.blocked && self.redacted_span_count == 0 && self.matched_categories.is_empty() {
+        if !self.blocked
+            && !self.bounds_exceeded
+            && self.redacted_span_count == 0
+            && self.matched_categories.is_empty()
+        {
             return None;
         }
         let action = if self.blocked {
@@ -1105,6 +1288,13 @@ impl OutboundDlpStreamFilter {
         })
     }
 
+    fn record_bounds_exceeded(&mut self, rule: &str) {
+        self.bounds_exceeded = true;
+        if !self.matched_rules.iter().any(|existing| existing == rule) {
+            self.matched_rules.push(rule.to_string());
+        }
+    }
+
     fn should_block_category(&self, cat: DlpCategory) -> bool {
         if !self.config.block_outbound_responses {
             return false;
@@ -1115,6 +1305,21 @@ impl OutboundDlpStreamFilter {
             DlpCategory::PromptInjection => DlpAction::Off,
         };
         matches!(action, DlpAction::Block)
+    }
+
+    /// Scanner bounds mean some bytes were not inspected. Redact mode masks
+    /// their exact spans; configured Block mode must suppress the stream rather
+    /// than forwarding a partial redaction as though the scan had completed.
+    fn block_on_unscanned_bounds(&mut self) -> bool {
+        let should_block = [DlpCategory::Secret, DlpCategory::Pii]
+            .into_iter()
+            .any(|category| self.should_block_category(category));
+        if should_block {
+            self.blocked = true;
+            self.buffers.clear();
+            self.ceiling_suppressed.clear();
+        }
+        should_block
     }
 
     fn block_refusal_message(&self) -> String {
@@ -1445,12 +1650,25 @@ impl OutboundDlpStreamFilter {
         if self.blocked {
             return String::new();
         }
-        let matches = self.engine.scan(text);
+        let (matches, bounds_exceeded) = self.engine.scan_bounded(text);
         self.record_match_list(&matches);
         if self.blocked {
             self.buffers.clear();
             self.ceiling_suppressed.clear();
             return String::new();
+        }
+        if bounds_exceeded {
+            self.record_bounds_exceeded("stream_text_bounds_exceeded");
+            if self.block_on_unscanned_bounds() {
+                return String::new();
+            }
+            let (redacted, count) =
+                self.engine
+                    .redact_matching(text, &self.config.redaction_placeholder, |cat| {
+                        self.should_redact_category(cat)
+                    });
+            self.redacted_span_count = self.redacted_span_count.saturating_add(count as u32);
+            return redacted;
         }
         let (redacted, count) = DlpEngine::redact_from_matches(
             text,
@@ -1466,12 +1684,25 @@ impl OutboundDlpStreamFilter {
         if self.blocked {
             return String::new();
         }
-        let matches = self.engine.scan(&text);
+        let (matches, bounds_exceeded) = self.engine.scan_bounded(&text);
         self.record_match_list(&matches);
         if self.blocked {
             self.buffers.clear();
             self.ceiling_suppressed.clear();
             return String::new();
+        }
+        if bounds_exceeded {
+            self.record_bounds_exceeded("stream_text_bounds_exceeded");
+            if self.block_on_unscanned_bounds() {
+                return String::new();
+            }
+            let (redacted, count) =
+                self.engine
+                    .redact_matching(&text, &self.config.redaction_placeholder, |cat| {
+                        self.should_redact_category(cat)
+                    });
+            self.redacted_span_count = self.redacted_span_count.saturating_add(count as u32);
+            return redacted;
         }
         let has_redactable = matches
             .iter()
@@ -1507,12 +1738,22 @@ impl OutboundDlpStreamFilter {
                 self.matched_rules.push(m.rule_name);
             }
         }
+        if scan.result.action == DlpScanAction::Block {
+            self.blocked = true;
+        }
+        if scan.result.bounds_exceeded {
+            self.record_bounds_exceeded("stream_json_bounds_exceeded");
+            if !self.blocked && scan.redacted_span_count == 0 {
+                *value = Value::String(self.config.redaction_placeholder.clone());
+                self.redacted_span_count = self.redacted_span_count.saturating_add(1);
+            }
+        }
         if self.blocked {
             self.buffers.clear();
             self.ceiling_suppressed.clear();
             return true;
         }
-        scan.redacted_span_count > 0
+        scan.redacted_span_count > 0 || scan.result.bounds_exceeded
     }
 
     /// Scrub a non-JSON / comment SSE frame as valid-UTF-8 raw text; fail
@@ -1715,7 +1956,11 @@ impl OutboundDlpStreamFilter {
         //    or any completed DLP match straddling `cut`, anchored at the FULL
         //    regex match start so field/scheme context stays attached (R12-B-1).
         let bytes = buf.as_bytes();
-        for (m, full_start) in engine.scan_with_match_starts(buf) {
+        let scan = engine.scan_with_match_starts_bounded(buf);
+        if scan.bounds_exceeded {
+            ceiling_hit = true;
+        }
+        for (m, full_start) in scan.matches {
             if !Self::should_scan_category_for_actions(actions, m.category) {
                 continue;
             }
@@ -1827,7 +2072,13 @@ impl OutboundDlpStreamFilter {
             // R13-A-4: scrub the entire buffer with full context before any
             // ceiling emission, or fail closed on unclosed secret prefixes.
             let full_buf = std::mem::take(buf);
-            let full_matches_with_starts = self.engine.scan_with_match_starts(&full_buf);
+            self.record_bounds_exceeded("stream_bounds_exceeded");
+            let full_scan = self.engine.scan_with_match_starts_bounded(&full_buf);
+            let scanner_bounds_exceeded = full_scan.bounds_exceeded;
+            if scanner_bounds_exceeded {
+                self.record_bounds_exceeded("stream_scanner_bounds_exceeded");
+            }
+            let full_matches_with_starts = full_scan.matches;
             let full_matches: Vec<mw_core::dlp::DlpMatch> = full_matches_with_starts
                 .iter()
                 .map(|(m, _)| m.clone())
@@ -1837,6 +2088,23 @@ impl OutboundDlpStreamFilter {
                 self.buffers.clear();
                 self.ceiling_suppressed.clear();
                 return None;
+            }
+            // Channel held-tail and scanner ceilings both leave uninspected
+            // bytes. Configured Block mode must cover either one, not only the
+            // scanner-specific branch below.
+            if self.block_on_unscanned_bounds() {
+                return None;
+            }
+            if scanner_bounds_exceeded {
+                self.buffers.remove(&channel);
+                self.ceiling_suppressed.remove(&channel);
+                let (redacted, count) = self.engine.redact_matching(
+                    &full_buf,
+                    &self.config.redaction_placeholder,
+                    |cat| self.should_redact_category(cat),
+                );
+                self.redacted_span_count = self.redacted_span_count.saturating_add(count as u32);
+                return (!redacted.is_empty()).then_some(redacted);
             }
             let crosses_cut = full_matches_with_starts
                 .iter()
@@ -1890,10 +2158,14 @@ impl OutboundDlpStreamFilter {
                     return Some(format!("{prefix}{}", self.config.redaction_placeholder));
                 }
             }
-            // Non-secret uninterrupted >16 KiB blob: restore buffer and emit normally.
-            if let Some(slot) = self.buffers.get_mut(&channel) {
-                *slot = full_buf;
-            }
+            // No match or recognized secret prefix does not make an exceeded
+            // ceiling safe: the unscanned remainder must not be emitted raw.
+            // Mask the complete held buffer and audit the bound instead of
+            // restoring it for normal emission.
+            self.buffers.remove(&channel);
+            self.ceiling_suppressed.remove(&channel);
+            self.redacted_span_count = self.redacted_span_count.saturating_add(1);
+            return Some(self.config.redaction_placeholder.clone());
         }
         let buf = self.buffers.get_mut(&channel)?;
         if cut == 0 {
@@ -3454,6 +3726,7 @@ pub(crate) fn build_dlp_flag_judge_tool_call(
 ) -> mw_core::types::ToolCall {
     let mut texts = Vec::new();
     let mut path = Vec::new();
+    let mut walk = JsonWalkState::default();
     collect_request_texts(
         body,
         &mut path,
@@ -3461,7 +3734,12 @@ pub(crate) fn build_dlp_flag_judge_tool_call(
         config.dlp.scan_tool_results,
         false,
         &mut texts,
+        0,
+        &mut walk,
     );
+    if walk.bounds_exceeded {
+        texts.clear();
+    }
     let mut preview_lines = Vec::new();
     let mut budget = 1500usize;
     let all_redact_actions = DlpActionsConfig {
@@ -3807,6 +4085,20 @@ mod tests {
                 .contains(concat!("sk-p", "roj-abcdefghijklmnopqrstuv")),
             "prefix secret must be redacted despite tail truncation: {body2}"
         );
+        assert!(
+            body2["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("key "),
+            "scanned clean text was discarded with the unscanned tail: {body2}"
+        );
+        assert!(
+            body2["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains(&redact_cfg.redaction_placeholder),
+            "unscanned padding remained readable: {body2}"
+        );
         assert!(scan2.notice_text().unwrap().contains("max_scan_bytes"));
     }
 
@@ -3839,7 +4131,9 @@ mod tests {
     }
 
     #[test]
-    fn truncated_clear_prefix_reports_truncated_verdict_and_notice() {
+    fn truncated_clear_prefix_blocks_and_flags_bounds() {
+        // I-2 intentionally replaces the legacy truncated-clear/Flag result:
+        // an unscanned remainder can never be reported as clear.
         let cfg = DlpConfig {
             enabled: true,
             max_scan_bytes: 8,
@@ -3852,9 +4146,11 @@ mod tests {
         });
         let scan = inspect_request(&eng, &cfg, &mut body);
         assert!(scan.result.truncated);
-        assert!(scan.result.is_clear());
-        assert_eq!(scan.verdict_str(), "truncated");
-        assert!(scan.notice_text().unwrap().contains("max_scan_bytes"));
+        assert!(scan.result.bounds_exceeded);
+        assert!(!scan.result.is_clear());
+        assert_eq!(scan.result.action, DlpScanAction::Block);
+        assert_eq!(scan.verdict_str(), "blocked");
+        assert!(scan.notice_text().is_none());
     }
 
     #[test]
@@ -4899,6 +5195,55 @@ mod tests {
     }
 
     #[test]
+    fn f1a_stream_non_secret_ceiling_masks_and_audits_bounds() {
+        let mut cfg = DlpConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.actions.secrets = DlpAction::Redact;
+        cfg.actions.pii = DlpAction::Off;
+        cfg.redaction_placeholder = "<redacted>".into();
+        let engine = Arc::new(DlpEngine::from_config(&cfg));
+        let mut filter =
+            OutboundDlpStreamFilter::new(Arc::clone(&engine), cfg.clone(), ProviderFormat::OpenAI)
+                .unwrap();
+        let payload = "x".repeat(MAX_HELD_SECRET_TAIL_BYTES + 257);
+        let frame = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"index":0,"delta":{"content":payload.clone()}}]})
+        );
+        let mut out = filter.filter_sse_event(frame.clone().into_bytes());
+        out.extend(filter.filter_sse_event(b"data: [DONE]\n\n".to_vec()));
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            !rendered.contains(&"x".repeat(128)),
+            "ceiling emitted raw input"
+        );
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        let summary = filter.audit_summary().expect("bounds audit summary");
+        assert!(filter.bounds_exceeded);
+        assert!(
+            summary
+                .matched_rules
+                .iter()
+                .any(|rule| rule == "stream_bounds_exceeded")
+        );
+
+        // An unrecognized overlong run is just as uninspectable as a recognized
+        // URL credential: configured Block mode must not redact-and-forward it.
+        let mut block_cfg = cfg;
+        block_cfg.block_outbound_responses = true;
+        block_cfg.actions.secrets = DlpAction::Block;
+        let mut block_filter =
+            OutboundDlpStreamFilter::new(engine, block_cfg, ProviderFormat::OpenAI).unwrap();
+        let mut blocked_out = block_filter.filter_sse_event(frame.into_bytes());
+        blocked_out.extend(block_filter.filter_sse_event(b"data: [DONE]\n\n".to_vec()));
+        let blocked_rendered = String::from_utf8(blocked_out).unwrap();
+        assert!(!blocked_rendered.contains(&"x".repeat(128)));
+        assert!(block_filter.blocked, "scanner bounds bypassed Block mode");
+    }
+
+    #[test]
     fn streaming_dlp_scrubs_non_json_and_comment_sse_frames_r13_a_5() {
         let mut cfg = DlpConfig {
             enabled: true,
@@ -5345,5 +5690,97 @@ mod tests {
             "secret split across finish_reason flush boundary leaked: {sp_rendered}"
         );
         assert!(sp_rendered.contains("<redacted>"), "{sp_rendered}");
+    }
+
+    #[test]
+    fn f1a_json_walk_depth_excess_blocks_and_marks_truncated() {
+        let cfg = DlpConfig {
+            enabled: true,
+            ..DlpConfig::default()
+        };
+        let eng = DlpEngine::from_config(&cfg);
+        let mut value = Value::String("benign".to_owned());
+        for _ in 0..80 {
+            value = json!({"nested": value});
+        }
+        let scan = inspect_json_value(&eng, &cfg, &mut value);
+        assert!(scan.result.truncated, "depth excess was not audited");
+        assert_eq!(scan.result.action, DlpScanAction::Block);
+        assert_eq!(scan.verdict_str(), "blocked");
+    }
+
+    #[test]
+    fn f1a_json_walk_byte_excess_never_passes_clear() {
+        let cfg = DlpConfig {
+            enabled: true,
+            max_scan_bytes: 8,
+            ..DlpConfig::default()
+        };
+        let eng = DlpEngine::from_config(&cfg);
+        let mut value = json!({"text": "hello world sk-abcdefghijklmnopqrstuvwxyz012345"});
+        let scan = inspect_json_value(&eng, &cfg, &mut value);
+        assert!(scan.result.truncated);
+        assert_ne!(scan.result.action, DlpScanAction::Flag);
+        assert!(!scan.result.is_clear() || scan.result.action == DlpScanAction::Block);
+    }
+
+    #[test]
+    fn f1a_scanner_ceiling_under_byte_budget_blocks_even_with_redact_match() {
+        let mut cfg = DlpConfig {
+            enabled: true,
+            max_scan_bytes: 16_384,
+            ..DlpConfig::default()
+        };
+        cfg.actions.secrets = DlpAction::Redact;
+        cfg.actions.pii = DlpAction::Off;
+        let eng = DlpEngine::from_config(&cfg);
+        let overlong_candidate = format!("{}A", "AB".repeat(4_096));
+        for content in [
+            overlong_candidate.clone(),
+            format!("sk-proj-abcdefghijklmnopqrstuv {overlong_candidate}"),
+        ] {
+            let mut body = json!({
+                "model": "gpt-x",
+                "messages": [{"role": "user", "content": content}]
+            });
+            let scan = inspect_request(&eng, &cfg, &mut body);
+            assert!(!scan.result.truncated, "fixture exceeded the byte budget");
+            assert!(scan.result.bounds_exceeded, "scanner ceiling was discarded");
+            assert!(!scan.result.is_clear());
+            assert_eq!(scan.result.action, DlpScanAction::Block);
+            assert_eq!(scan.verdict_str(), "blocked");
+        }
+
+        let mut outbound = json!({
+            "choices": [{"message": {"role": "assistant", "content": overlong_candidate}}]
+        });
+        let scan = inspect_outbound_response(&eng, &cfg, &mut outbound);
+        assert!(scan.result.bounds_exceeded);
+        assert_eq!(scan.result.action, DlpScanAction::Block);
+        assert!(scan.redacted_span_count > 0);
+        assert_eq!(outbound, json!(cfg.redaction_placeholder));
+    }
+
+    #[test]
+    fn f1a_outbound_clean_byte_truncation_masks_and_keeps_truncated_audit() {
+        let cfg = DlpConfig {
+            enabled: true,
+            max_scan_bytes: 32,
+            ..DlpConfig::default()
+        };
+        let eng = DlpEngine::from_config(&cfg);
+        let mut body = json!({
+            "choices": [{"message": {"role": "assistant", "content": "a".repeat(256)}}]
+        });
+        let scan = inspect_outbound_response(&eng, &cfg, &mut body);
+        assert!(scan.result.truncated);
+        assert!(scan.result.bounds_exceeded);
+        assert_eq!(scan.result.action, DlpScanAction::Flag);
+        assert_eq!(scan.action_str(), "flag");
+        assert_eq!(scan.verdict_str(), "truncated");
+        assert!(scan.redacted_span_count > 0);
+        let rendered = body.to_string();
+        assert!(!rendered.contains(&"a".repeat(256)));
+        assert!(rendered.contains(&cfg.redaction_placeholder));
     }
 }

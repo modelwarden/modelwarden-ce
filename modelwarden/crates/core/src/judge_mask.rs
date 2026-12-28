@@ -925,7 +925,7 @@ static AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         crate::redaction::credential_start!(),
-        r#"(?:proxy-)?authorization["']?[ \t]*[:=][ \t]*)("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|(?:[A-Za-z]+[ \t]+)?(?:[^\s"';&|<>,}\]\[{\\]|\\+[^"'\s\\])(?:[^\s"';&|<>,}\]\\]|\\+[^"'\s\\])*)"#,
+        r#"(?:proxy-)?authorization["']?[ \t]*(?::=|=>|\+=|\|\|=|\?\?=|=|:)[ \t]*)("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|(?:[A-Za-z]+[ \t]+)?(?:[^\s"';&|<>,}\]\[{\\]|\\+[^"'\s\\])(?:[^\s"';&|<>,}\]\\]|\\+[^"'\s\\])*)"#,
     ))
     .expect("static authorization header")
 });
@@ -947,7 +947,7 @@ static SECRET_FIELD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         crate::redaction::credential_start!(),
-        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential|private[_-]?key)[a-z0-9_.-]*)["']?[ \t]*[=:][ \t]*)((?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')|(?:[^\s;&|<>"',}\]\[{\\]|\\+[^"'\s\\])(?:[^\s;&|<>"',}\]\\]|\\+[^"'\s\\])*)"#,
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential|private[_-]?key)[a-z0-9_.-]*)["']?[ \t]*(?::=|=>|\+=|\|\|=|\?\?=|=|:)[ \t]*)((?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')|(?:[^\s;&|<>"',}\]\[{\\]|\\+[^"'\s\\])(?:[^\s;&|<>"',}\]\\]|\\+[^"'\s\\])*)"#,
     ))
     .expect("static secret field")
 });
@@ -967,7 +967,7 @@ static CONFIGURED_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         crate::redaction::credential_start!(),
-        r#"["']?([a-z0-9_.-]+)["']?[ \t]*[=:][ \t]*)("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|(?:[^\s;&|<>"',}\]\[{\\]|\\+[^"'\s\\])(?:[^\s;&|<>"',}\]\\]|\\+[^"'\s\\])*)"#,
+        r#"["']?([a-z0-9_.-]+)["']?[ \t]*(?::=|=>|\+=|\|\|=|\?\?=|=|:)[ \t]*)("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|(?:[^\s;&|<>"',}\]\[{\\]|\\+[^"'\s\\])(?:[^\s;&|<>"',}\]\\]|\\+[^"'\s\\])*)"#,
     ))
     .expect("static configured assignment")
 });
@@ -1122,6 +1122,9 @@ fn mask_secret_fields(text: &str) -> String {
             return None;
         }
         let value = &caps[3];
+        if crate::scan_view::is_comparison_assignment(caps[1].trim_end(), value) {
+            return None;
+        }
         if is_benign_python_prefixed_literal(value) {
             return None;
         }
@@ -1193,6 +1196,9 @@ fn mask_authorization(text: &str) -> String {
     AUTHORIZATION
         .replace_all(text, |caps: &Captures| {
             let value = &caps[2];
+            if crate::scan_view::is_comparison_assignment(caps[1].trim_end(), value) {
+                return caps[0].to_string();
+            }
             let (open, inner, close, single_quoted) = unquote(value);
             let trimmed = inner.trim();
             if trimmed.is_empty() || is_scheme_word(trimmed) || is_redaction_marker(trimmed) {
@@ -1249,6 +1255,9 @@ fn mask_configured_keys(text: &str, keys: &[String]) -> String {
     let matches_any = |name: &str| active.iter().any(|conf| matches_configured_key(name, conf));
     let text = replace_fields_resumable(text, &CONFIGURED_ASSIGNMENT, |caps| {
         if !matches_any(&caps[2]) {
+            return None;
+        }
+        if crate::scan_view::is_comparison_assignment(caps[1].trim_end(), &caps[3]) {
             return None;
         }
         let val_end = caps.get(3).map_or(text.len(), |m| m.end());
@@ -1563,8 +1572,8 @@ fn mask_judged_text_at(
 /// shell operator inside a secret span stays intact via
 /// `mask_scalar_preserving_ops`.
 fn mask_dlp_secrets(text: &str, dlp: &DlpEngine) -> String {
-    let mut spans: Vec<(usize, usize)> = dlp
-        .scan(text)
+    let (hits, _, bounds_spans) = dlp.scan_bounded_with_spans(text);
+    let mut spans: Vec<(usize, usize, bool)> = hits
         .into_iter()
         .filter(|hit| hit.category == DlpCategory::Secret)
         .filter(|hit| {
@@ -1575,26 +1584,36 @@ fn mask_dlp_secrets(text: &str, dlp: &DlpEngine) -> String {
                     && !contains_shell_expression(slice, false)
             })
         })
-        .map(|hit| (hit.start, hit.end))
+        .map(|hit| (hit.start, hit.end, false))
         .collect();
+    spans.extend(
+        bounds_spans
+            .into_iter()
+            .map(|(start, end)| (start, end, true)),
+    );
     if spans.is_empty() {
         return text.to_string();
     }
     spans.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in spans {
+    let mut merged: Vec<(usize, usize, bool)> = Vec::new();
+    for (start, end, forced) in spans {
         match merged.last_mut() {
-            Some((_, last_end)) if start <= *last_end => {
+            Some((_, last_end, last_forced)) if start <= *last_end => {
                 *last_end = (*last_end).max(end);
+                *last_forced |= forced;
             }
-            _ => merged.push((start, end)),
+            _ => merged.push((start, end, forced)),
         }
     }
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    for (start, end) in merged {
+    for (start, end, forced) in merged {
         out.push_str(&text[cursor..start]);
-        out.push_str(&mask_scalar_preserving_ops(&text[start..end]));
+        if forced {
+            out.push_str(MASK);
+        } else {
+            out.push_str(&mask_scalar_preserving_ops(&text[start..end]));
+        }
         cursor = end;
     }
     out.push_str(&text[cursor..]);
@@ -2559,6 +2578,45 @@ mod tests {
         assert!(!text.contains("mw-fake"), "{text}");
         let json = mask_judged_arguments(&json!({"internal_codename": "mw-fake-c"}), &keys, &dlp());
         assert_eq!(json["internal_codename"], MASK);
+    }
+
+    #[test]
+    fn f1a_assignment_operators_mask_rhs_but_comparisons_stay_untouched() {
+        let configured = vec!["internal_codename".to_string()];
+        for operator in [":=", "=>", "+=", "||=", "??="] {
+            let secret = format!("password{operator}hunter2");
+            let masked = mask_secret_fields(&secret);
+            assert!(
+                !masked.contains("hunter2") && masked.contains(operator),
+                "secret operator {operator:?}: {secret:?} -> {masked:?}"
+            );
+
+            let auth = format!("Authorization{operator}Bearer hunter2");
+            let masked = mask_authorization(&auth);
+            assert!(
+                !masked.contains("hunter2") && masked.contains(operator),
+                "auth operator {operator:?}: {auth:?} -> {masked:?}"
+            );
+
+            let custom = format!("internal_codename{operator}mw-fake-a");
+            let masked = mask_configured_keys(&custom, &configured);
+            assert!(
+                !masked.contains("mw-fake-a") && masked.contains(operator),
+                "configured operator {operator:?}: {custom:?} -> {masked:?}"
+            );
+        }
+
+        for comparison in [
+            "password==hunter2",
+            "Authorization==Bearer hunter2",
+            "internal_codename==mw-fake-a",
+        ] {
+            assert_eq!(mask(comparison), comparison, "comparison was masked");
+        }
+        assert_eq!(
+            mask_configured_keys("internal_codename==mw-fake-a", &configured),
+            "internal_codename==mw-fake-a"
+        );
     }
 
     #[test]

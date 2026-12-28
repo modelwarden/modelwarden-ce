@@ -2919,31 +2919,45 @@ fn redact_with(
     } else {
         mw_core::redaction::redact_text_with_keys_base(&text, redact_keys)
     };
-    let mut spans: Vec<(usize, usize)> = dlp
-        .scan(&text)
+    let (hits, _, bounds_spans) = dlp.scan_bounded_with_spans(&text);
+    let mut spans: Vec<(usize, usize, bool)> = hits
         .into_iter()
         .filter(|hit| hit.category == mw_core::dlp::DlpCategory::Secret)
         .filter(|hit| {
             !keep_operators
                 || !mw_core::judge_mask::contains_shell_expression(&text[hit.start..hit.end], false)
         })
-        .map(|hit| (hit.start, hit.end))
+        .map(|hit| (hit.start, hit.end, false))
         .collect();
+    spans.extend(
+        bounds_spans
+            .into_iter()
+            .map(|(start, end)| (start, end, true)),
+    );
     if spans.is_empty() {
         return text;
     }
     spans.sort_unstable();
+    let mut merged: Vec<(usize, usize, bool)> = Vec::new();
+    for (start, end, forced) in spans {
+        match merged.last_mut() {
+            Some((_, last_end, last_forced)) if start <= *last_end => {
+                *last_end = (*last_end).max(end);
+                *last_forced |= forced;
+            }
+            _ => merged.push((start, end, forced)),
+        }
+    }
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    for (start, end) in spans {
-        if start < cursor {
-            cursor = cursor.max(end);
-            continue;
-        }
+    for (start, end, forced) in merged {
         out.push_str(&text[cursor..start]);
         // review #15752: on Judge surfaces a span holding an operator keeps it,
-        // with the runs around it masked.
-        if keep_operators {
+        // with the runs around it masked. Bound-rejected spans are always
+        // masked whole rather than preserving any uninspected fragment.
+        if forced {
+            out.push_str("<redacted>");
+        } else if keep_operators {
             out.push_str(&file_value_mask(&text[start..end]));
         } else {
             out.push_str("<redacted>");

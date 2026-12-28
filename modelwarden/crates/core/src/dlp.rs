@@ -90,6 +90,18 @@ pub struct DlpMatch {
     pub end: usize,
 }
 
+/// Raw matches plus any scanner-bound exhaustion. Unlike a synthetic match,
+/// this preserves the distinction between "found a secret" and "could not
+/// inspect the complete input".
+#[derive(Debug)]
+pub struct BoundedDlpScan {
+    pub matches: Vec<(DlpMatch, usize)>,
+    pub bounds_exceeded: bool,
+    /// Original-subject spans which were not fully inspected. Redaction callers
+    /// mask these spans directly; Block callers use `bounds_exceeded`.
+    pub bounds_spans: Vec<(usize, usize)>,
+}
+
 /// Effective per-request action (union of matched category actions).
 /// Ordered Flag < Redact < Block so `max()` escalates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -332,10 +344,26 @@ impl DlpEngine {
     /// `\x08` backspace, and ANSI CSI/OSC sequences while mapping match spans
     /// back to exact UTF-8 byte offsets in `subject`).
     pub fn scan(&self, subject: &str) -> Vec<DlpMatch> {
-        self.scan_with_match_starts(subject)
-            .into_iter()
-            .map(|(m, _)| m)
-            .collect()
+        self.scan_bounded(subject).0
+    }
+
+    /// Scan with explicit bound exhaustion for fail-closed callers.
+    pub fn scan_bounded(&self, subject: &str) -> (Vec<DlpMatch>, bool) {
+        let (matches, bounds_exceeded, _) = self.scan_bounded_with_spans(subject);
+        (matches, bounds_exceeded)
+    }
+
+    /// Scan with the exact original-subject spans that were not fully inspected.
+    pub fn scan_bounded_with_spans(
+        &self,
+        subject: &str,
+    ) -> (Vec<DlpMatch>, bool, Vec<(usize, usize)>) {
+        let scan = self.scan_with_match_starts_bounded(subject);
+        (
+            scan.matches.into_iter().map(|(m, _)| m).collect(),
+            scan.bounds_exceeded,
+            scan.bounds_spans,
+        )
     }
 
     /// Like [`Self::scan`], returning `(match, full_match_start)` where
@@ -345,6 +373,12 @@ impl DlpEngine {
     /// Streaming lookahead uses `full_match_start` so chunk cuts never separate
     /// field/scheme context from the secret value (R12-B-1).
     pub fn scan_with_match_starts(&self, subject: &str) -> Vec<(DlpMatch, usize)> {
+        self.scan_with_match_starts_bounded(subject).matches
+    }
+
+    /// Bounded form of [`Self::scan_with_match_starts`]. Production scanners
+    /// must use this form so RLO/base64 ceiling exhaustion cannot pass silently.
+    pub fn scan_with_match_starts_bounded(&self, subject: &str) -> BoundedDlpScan {
         let view = crate::redaction::strip_obfuscation_view(subject);
         let clean = view.as_str();
         let clean_view = crate::secret_corpus::CleanScanView::new(clean);
@@ -355,6 +389,8 @@ impl DlpEngine {
             .then(|| crate::redaction::bare_cr_stripped_view(subject));
         let mut matches: Vec<(DlpMatch, usize)> = Vec::new();
         let mut seen: HashMap<(usize, usize, u8), usize> = HashMap::new();
+        let mut bounds_exceeded = false;
+        let mut bounds_spans: Vec<(usize, usize)> = Vec::new();
 
         // Full-block structural PEM / PGP / SSH2 detection (BUG-014-08 & BUG-014-04).
         for (start, end) in crate::private_key_block::find_pem_spans(clean) {
@@ -466,7 +502,14 @@ impl DlpEngine {
             );
         }
         if subject.contains('\u{202E}') {
-            for rlo in crate::redaction::build_reversed_rlo_views(subject) {
+            let rlo_views = crate::redaction::build_reversed_rlo_views(subject);
+            bounds_exceeded |= rlo_views.bounds_exceeded;
+            if rlo_views.bounds_exceeded {
+                // RLO line/segment spans are conservatively covered as a whole
+                // until the shared builder reports finer rejection ranges.
+                bounds_spans.push((0, subject.len()));
+            }
+            for rlo in &rlo_views.views {
                 for (start, end) in crate::private_key_block::find_pem_spans(&rlo.text) {
                     let (orig_start, orig_end) = rlo.orig_span(start, end);
                     push_dlp_match(
@@ -502,8 +545,19 @@ impl DlpEngine {
             }
         }
         // Bounded single-layer base64 secret scan (H12-03).
-        self.scan_base64_candidates(clean, &|s, e| view.orig_span(s, e), &mut matches, &mut seen);
-        matches
+        let (base64_bounds_exceeded, base64_bounds_spans) = self.scan_base64_candidates(
+            clean,
+            &|s, e| view.orig_span(s, e),
+            &mut matches,
+            &mut seen,
+        );
+        bounds_exceeded |= base64_bounds_exceeded;
+        bounds_spans.extend(base64_bounds_spans);
+        BoundedDlpScan {
+            matches,
+            bounds_exceeded,
+            bounds_spans,
+        }
     }
 
     fn scan_rule_into(
@@ -651,17 +705,25 @@ impl DlpEngine {
         map_span: &dyn Fn(usize, usize) -> (usize, usize),
         matches: &mut Vec<(DlpMatch, usize)>,
         seen: &mut HashMap<(usize, usize, u8), usize>,
-    ) {
+    ) -> (bool, Vec<(usize, usize)>) {
         const MIN_B64_CANDIDATE_LEN: usize = 16;
         const MAX_B64_CANDIDATE_LEN: usize = 8_192;
         const MAX_B64_CANDIDATES: usize = 64;
         const MAX_B64_TOTAL_DECODED_BYTES: usize = 65_536;
+        // Classification may inspect undecodable padding without letting it
+        // consume the secret-regex budget. Bound that work independently.
+        const MAX_B64_CLASSIFICATION_BYTES: usize = MAX_B64_CANDIDATE_LEN * MAX_B64_CANDIDATES;
 
         let bytes = haystack.as_bytes();
         let mut tested = 0usize;
         let mut decoded_budget = MAX_B64_TOTAL_DECODED_BYTES;
+        let mut classification_bytes = 0usize;
+        let mut classification_exhausted = false;
+        let mut secret_budget_exhausted = false;
+        let mut bounds_exceeded = false;
+        let mut bounds_spans: Vec<(usize, usize)> = Vec::new();
         let mut i = 0usize;
-        while i < bytes.len() && tested < MAX_B64_CANDIDATES && decoded_budget > 0 {
+        while i < bytes.len() {
             if !is_b64_candidate_byte(bytes[i]) {
                 i += 1;
                 continue;
@@ -671,9 +733,29 @@ impl DlpEngine {
                 i += 1;
             }
             let run_end = i;
-            if run_end - run_start < MIN_B64_CANDIDATE_LEN
-                || run_end - run_start > MAX_B64_CANDIDATE_LEN
+            let run_len = run_end - run_start;
+            if run_len < MIN_B64_CANDIDATE_LEN {
+                continue;
+            }
+            // Single-byte runs are padding, not encoded documents. They are
+            // non-candidates at every eligible length; varied candidates keep
+            // all length/count/decoded-byte fail-closed bounds.
+            if bytes[run_start..run_end]
+                .iter()
+                .all(|&byte| byte == bytes[run_start])
             {
+                continue;
+            }
+            if run_len > MAX_B64_CANDIDATE_LEN {
+                bounds_exceeded = true;
+                let (start, end) = map_span(run_start, run_end);
+                if start < end {
+                    bounds_spans.push((start, end));
+                }
+                classification_bytes = classification_bytes.saturating_add(run_len);
+                if classification_bytes > MAX_B64_CLASSIFICATION_BYTES {
+                    classification_exhausted = true;
+                }
                 continue;
             }
             // Split on internal `=` assignment separators (e.g. `DATA=c2st...`)
@@ -707,21 +789,69 @@ impl DlpEngine {
             }) {
                 continue;
             }
-            tested += 1;
+            // Once the secret ledger trips, every later structural candidate
+            // is rejected by shape, before decode. In particular, an invalid
+            // or binary 65th run must not pass before a later valid run trips
+            // the flag. Exact original spans let mask-and-forward callers fail
+            // closed without hiding unrelated text.
+            if secret_budget_exhausted || tested >= MAX_B64_CANDIDATES || decoded_budget == 0 {
+                bounds_exceeded = true;
+                secret_budget_exhausted = true;
+                bounds_spans.push((orig_s, orig_e));
+                continue;
+            }
+            let candidate_len = run_end - slice_start;
+            if classification_exhausted
+                || classification_bytes.saturating_add(candidate_len) > MAX_B64_CLASSIFICATION_BYTES
+            {
+                // No later candidate can be classified safely. Record exact
+                // spans without decoding and fail closed at every caller.
+                bounds_exceeded = true;
+                classification_exhausted = true;
+                bounds_spans.push((orig_s, orig_e));
+                continue;
+            }
             let cand = &haystack[slice_start..run_end];
+            let data_end = cand
+                .as_bytes()
+                .iter()
+                .rposition(|&b| b != b'=')
+                .map_or(0, |index| index + 1);
+            let estimated_decoded = (data_end.saturating_mul(3)) / 4;
+            if estimated_decoded > decoded_budget {
+                // Reject by shape before doing decode work. The persistent
+                // flag makes every later structural candidate fail closed too.
+                bounds_exceeded = true;
+                secret_budget_exhausted = true;
+                bounds_spans.push((orig_s, orig_e));
+                continue;
+            }
+            classification_bytes += candidate_len;
             let Some(decoded_bytes) = decode_base64_candidate(cand, decoded_budget) else {
                 continue;
             };
-            decoded_budget = decoded_budget.saturating_sub(decoded_bytes.len());
             let Ok(decoded) = std::str::from_utf8(&decoded_bytes) else {
                 continue;
             };
+            if decoded_bytes.len() > decoded_budget {
+                // Defensive counterpart to the estimated-size gate above.
+                bounds_exceeded = true;
+                secret_budget_exhausted = true;
+                bounds_spans.push((orig_s, orig_e));
+                continue;
+            }
+            // Before any ledger trips, candidates rejected by the existing
+            // content policy were not regex-scannable and do not consume its
+            // budgets. Post-trip runs are already rejected by shape above.
             if decoded.chars().any(|c| {
                 c == '\u{FFFD}'
                     || (c.is_control() && !matches!(c, '\t' | '\r' | '\n' | '\0' | '\x08' | '\x1b'))
             }) {
                 continue;
             }
+            // Charge only candidates that reach PEM/regex inspection.
+            tested += 1;
+            decoded_budget = decoded_budget.saturating_sub(decoded_bytes.len());
             if !crate::private_key_block::find_pem_spans(decoded).is_empty() {
                 push_dlp_match(
                     matches,
@@ -746,6 +876,7 @@ impl DlpEngine {
                 );
             }
         }
+        (bounds_exceeded, bounds_spans)
     }
 
     /// Scan + truncate bookkeeping. `truncated` records that unscanned bytes
@@ -758,6 +889,20 @@ impl DlpEngine {
         truncated: bool,
         actions: &crate::config::dlp::DlpActionsConfig,
     ) -> DlpScanResult {
+        self.scan_subject_with_scanner_bounds(subject, truncated, actions)
+            .0
+    }
+
+    /// [`Self::scan_subject`], also returning the scanner-ceiling flag separately
+    /// from caller-requested truncation. Aggregate callers must not collapse the
+    /// two: byte-window complements can be masked locally, while scanner-rejected
+    /// bytes require their own fail-closed action.
+    pub fn scan_subject_with_scanner_bounds(
+        &self,
+        subject: &str,
+        truncated: bool,
+        actions: &crate::config::dlp::DlpActionsConfig,
+    ) -> (DlpScanResult, bool) {
         let category_action = |category: DlpCategory| -> Option<DlpScanAction> {
             let configured = match category {
                 DlpCategory::Secret => actions.secrets,
@@ -766,18 +911,23 @@ impl DlpEngine {
             };
             effective_action(configured)
         };
-        let matches: Vec<DlpMatch> = self
-            .scan(subject)
+        let (matches, scanner_bounds_exceeded) = self.scan_bounded(subject);
+        let matches: Vec<DlpMatch> = matches
             .into_iter()
             .filter(|m| category_action(m.category).is_some())
             .collect();
+        let bounds_exceeded = truncated || scanner_bounds_exceeded;
         if matches.is_empty() {
-            return DlpScanResult {
-                matches,
-                categories: Vec::new(),
-                action: DlpScanAction::Flag,
-                truncated,
-            };
+            return (
+                DlpScanResult {
+                    matches,
+                    categories: Vec::new(),
+                    action: DlpScanAction::Flag,
+                    truncated,
+                    bounds_exceeded,
+                },
+                scanner_bounds_exceeded,
+            );
         }
         let mut categories: Vec<DlpCategory> = Vec::new();
         let mut action = DlpScanAction::Flag;
@@ -787,12 +937,16 @@ impl DlpEngine {
             }
             action = action.max(category_action(m.category).unwrap_or(DlpScanAction::Flag));
         }
-        DlpScanResult {
-            matches,
-            categories,
-            action,
-            truncated,
-        }
+        (
+            DlpScanResult {
+                matches,
+                categories,
+                action,
+                truncated,
+                bounds_exceeded,
+            },
+            scanner_bounds_exceeded,
+        )
     }
 
     /// Rewrite spans whose category action is Redact with the configured
@@ -822,8 +976,29 @@ impl DlpEngine {
         placeholder: &str,
         include_category: impl Fn(DlpCategory) -> bool,
     ) -> (String, usize) {
-        let matches = self.scan(subject);
-        Self::redact_from_matches(subject, &matches, placeholder, include_category)
+        let (matches, bounds_exceeded, bounds_spans) = self.scan_bounded_with_spans(subject);
+        if !bounds_exceeded {
+            return Self::redact_from_matches(subject, &matches, placeholder, include_category);
+        }
+        let mut spans: Vec<(usize, usize)> = matches
+            .iter()
+            .filter(|m| include_category(m.category) && m.start < m.end)
+            .map(|m| (m.start, m.end))
+            .collect();
+        spans.extend(bounds_spans);
+        if spans.is_empty() && !subject.is_empty() {
+            spans.push((0, subject.len()));
+        }
+        let merged = crate::scan_view::union_byte_spans_inclusive(subject, spans);
+        let mut out = String::with_capacity(subject.len());
+        let mut cursor = 0usize;
+        for (start, end) in &merged {
+            out.push_str(&subject[cursor..*start]);
+            out.push_str(placeholder);
+            cursor = *end;
+        }
+        out.push_str(&subject[cursor..]);
+        (out, merged.len())
     }
 
     /// Rewrite spans from precomputed `matches` matching `include_category`
@@ -834,7 +1009,7 @@ impl DlpEngine {
         placeholder: &str,
         include_category: impl Fn(DlpCategory) -> bool,
     ) -> (String, usize) {
-        let mut spans: Vec<(usize, usize)> = matches
+        let spans: Vec<(usize, usize)> = matches
             .iter()
             .filter(|m| include_category(m.category) && m.start < m.end)
             .map(|m| (m.start, m.end))
@@ -842,16 +1017,7 @@ impl DlpEngine {
         if spans.is_empty() {
             return (subject.to_string(), 0);
         }
-        spans.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
-        for (start, end) in spans {
-            match merged.last_mut() {
-                Some((_, last_end)) if start <= *last_end => {
-                    *last_end = (*last_end).max(end);
-                }
-                _ => merged.push((start, end)),
-            }
-        }
+        let merged = crate::scan_view::union_byte_spans_inclusive(subject, spans);
         let mut out = String::with_capacity(subject.len());
         let mut cursor = 0;
         for &(start, end) in &merged {
@@ -977,6 +1143,10 @@ pub struct DlpScanResult {
     pub categories: Vec<DlpCategory>,
     pub action: DlpScanAction,
     pub truncated: bool,
+    /// Set by the aggregate inspector when any structural or byte bound was
+    /// exceeded. This is distinct from "no regex matched": fail-closed callers
+    /// must not interpret an unscanned remainder as clear.
+    pub bounds_exceeded: bool,
 }
 
 impl DlpScanResult {
@@ -986,11 +1156,12 @@ impl DlpScanResult {
             categories: Vec::new(),
             action: DlpScanAction::Flag,
             truncated: false,
+            bounds_exceeded: false,
         }
     }
 
     pub fn is_clear(&self) -> bool {
-        self.matches.is_empty()
+        self.matches.is_empty() && !self.bounds_exceeded
     }
 }
 

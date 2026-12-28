@@ -53,7 +53,7 @@ static AUTH_HEADER_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"(?:proxy-)?authorization(?:[ \t]|(?-i:\\t))*[:=](?:[ \t]|(?-i:\\t))*)(\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|(?:[A-Za-z]+(?:[ \t]|(?-i:\\t))+)?[^\s;&|<>"']+)"#,
+        r#"(?:proxy-)?authorization(?:[ \t]|(?-i:\\t))*(?::=|=>|\+=|\|\|=|\?\?=|=|:)(?:[ \t]|(?-i:\\t))*)(\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|(?:[A-Za-z]+(?:[ \t]|(?-i:\\t))+)?[^\s;&|<>"']+)"#,
     ))
     .expect("static authorization header rule")
 });
@@ -77,7 +77,7 @@ static SECRET_FIELD_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|[a-z0-9_.-]*pass\b|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word)\s*[=:]\s*)("#,
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|[a-z0-9_.-]*pass\b|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word)\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)("#,
         quoted_concat_value_alt!(),
         r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"']+)"#,
     ))
@@ -91,7 +91,7 @@ static SECRET_FIELD_RULE_KEEP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|[a-z0-9_.-]*pass\b|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word)\s*[=:]\s*)("#,
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|[a-z0-9_.-]*pass\b|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word)\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)("#,
         quoted_concat_value_alt!(),
         r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
     ))
@@ -203,7 +203,7 @@ static FAST_CONTENT_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
         r"github_pat_|gh[pousr]_|glpat-|AIza|xox[abprse]-|xoxe\.|xapp-|dckr_pat_|AGE-SECRET-KEY-1|hf_|npm_|pypi-|pdl_ntfset_|pdl_(?:live|sdbx)_apikey_|eyJ",
         r"\$argon2|\$2[aby]\$",
         r"(?i)(?:bearer|basic)",
-        r"(?i)(?:token|password|passwd|passphrase|pass\b|pass[ \t]+word|secret|api[_ \t-]?key|access[_ \t-]?key|secret[_ \t-]?key|private[_ \t-]?key|signing[_ \t-]?key|encryption[_ \t-]?key|master[_ \t-]?key|credential|authorization|cookie|privatekey|hmac[_-]?key|hmackey|admin[_-]?bearer)",
+        r"(?i)(?:token|password|passwd|passphrase|pass\b|pass[ \t]+word|secret|api[_ \t.-]*key|access[_ \t.-]*key|secret[_ \t.-]*key|private[_ \t.-]*key|signing[_ \t.-]*key|encryption[_ \t.-]*key|master[_ \t.-]*key|credential|authorization|cookie2?|set-cookie2|www-authenticate|proxy-authenticate|x-[a-z0-9_-]*signature|stripe-signature|webhook-signature|cookie|privatekey|hmac[_-]?key|hmackey|admin[_-]?bearer)",
         r"://[^\s/]+@",
         r"(?i)(?:https?|wss?|ftp|ftps|smtps?):(?:\\|/\\|\\/)[^\s/]*@",
         r"//[^\s/\\:@]*:[^\s/\\]+@",
@@ -243,27 +243,14 @@ static FAST_REPLAY_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
 #[inline]
 pub fn is_obfuscation_invisible(c: char) -> bool {
     crate::secret_corpus::is_zero_width(c)
-        || matches!(
-            c,
-            '\u{0080}'..='\u{009F}'
-                | '\u{00A0}'
-                | '\u{0300}'..='\u{036F}'
-                | '\u{1AB0}'..='\u{1AFF}'
-                | '\u{1DC0}'..='\u{1DFF}'
-                | '\u{20D0}'..='\u{20FF}'
-                | '\u{FE20}'..='\u{FE2F}'
-        )
+        || matches!(c, '\u{0080}'..='\u{009F}' | '\u{00A0}')
+        || crate::scan_view::is_combining_mark(c)
 }
 
-/// Fold fullwidth ASCII (`U+FF01..=U+FF5E`) and ideographic space (`U+3000`)
-/// to their ASCII equivalents for scan views.
+/// Fold fullwidth ASCII and the shared Unicode-space set to ASCII equivalents.
 #[inline]
 pub fn fold_fullwidth_ascii(c: char) -> Option<char> {
-    match c {
-        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0),
-        '\u{3000}' => Some(' '),
-        _ => None,
-    }
+    crate::scan_view::fold_fullwidth(c)
 }
 
 /// Returns `true` when `c` is stripped or folded by obfuscation normalization.
@@ -301,14 +288,20 @@ pub fn is_cross_element_token_continuation(s: &str) -> bool {
 fn has_obfuscation_chars(text: &str) -> bool {
     text.as_bytes()
         .iter()
-        .any(|&b| matches!(b, 0x00 | 0x08 | 0x0b | 0x0c | 0x1b))
+        .any(|&b| matches!(b, 0x00 | 0x07 | 0x08 | 0x0b | 0x0c | 0x1b | 0x7f))
         || has_bare_cr(text)
-        || (!text.is_ascii() && text.chars().any(is_obfuscation_or_fullwidth))
+        || (!text.is_ascii()
+            && text
+                .chars()
+                .any(|c| is_obfuscation_or_fullwidth(c) || crate::scan_view::needs_nfkc_fold(c)))
 }
 
 #[inline]
 fn has_confusable_chars(text: &str) -> bool {
-    !text.is_ascii() && text.chars().any(|c| fold_confusable_char(c) != c)
+    !text.is_ascii()
+        && text
+            .chars()
+            .any(|c| fold_confusable_char(c) != c || crate::scan_view::needs_nfkc_fold(c))
 }
 
 /// Fast O(n) precheck for `replay_mask::mask_stream`: returns `false` ONLY
@@ -372,183 +365,31 @@ pub fn may_contain_sensitive_content(text: &str, keys: &[String]) -> bool {
     false
 }
 
-/// Fold common Cyrillic and Greek homoglyphs (extending
-/// [`crate::secret_corpus::fold_confusable_ascii`]) to their ASCII lookalike.
+/// Fold through the same table used by canonical scan views and key matching.
 pub(crate) fn fold_confusable_char(ch: char) -> char {
-    let mapped = crate::secret_corpus::fold_confusable_ascii(ch);
-    if mapped != ch {
-        return mapped;
-    }
-    match ch {
-        '\u{051D}' => 'w',
-        '\u{051B}' => 'q',
-        '\u{04AE}' => 'Y',
-        '\u{04AF}' => 'y',
-        '\u{04BA}' => 'H',
-        '\u{04BB}' => 'h',
-        '\u{04C0}' => 'I',
-        '\u{04E8}' => 'O',
-        '\u{04E9}' => 'o',
-        '\u{037F}' => 'J',
-        '\u{03F3}' => 'j',
-        '\u{040D}' => 'N',
-        '\u{045D}' => 'n',
-        _ => ch,
-    }
+    crate::secret_corpus::fold_confusable_ascii(ch)
 }
 
 fn fold_confusables_str(text: &str) -> Cow<'_, str> {
     if text.is_ascii() {
         return Cow::Borrowed(text);
     }
-    let mut changed = false;
-    let folded: String = text
+    let folded = text
         .chars()
-        .map(|ch| {
-            let mapped = fold_confusable_char(ch);
-            if mapped != ch {
-                changed = true;
-            }
-            mapped
-        })
-        .collect();
-    if changed {
+        .map(crate::scan_view::fold_scan_char)
+        .collect::<Vec<_>>()
+        .concat();
+    if folded != text {
         Cow::Owned(folded)
     } else {
         Cow::Borrowed(text)
     }
 }
 
-/// Cleaned scan view stripping `\0`, `\x08`, zero-width chars, and all ANSI
-/// CSI/OSC escape sequences (with O(1) mapping back to exact UTF-8 byte spans
-/// in the original text).
-pub(crate) struct ObfuscationCleanView<'a> {
-    text: Cow<'a, str>,
-    byte_starts: Option<Vec<usize>>,
-    byte_ends: Option<Vec<usize>>,
-}
+/// Redaction's policy-selected adapter over the shared scan view.
+pub(crate) type ObfuscationCleanView<'a> = crate::scan_view::ScanView<'a>;
 
-impl<'a> ObfuscationCleanView<'a> {
-    #[inline]
-    pub(crate) fn as_str(&self) -> &str {
-        &self.text
-    }
-
-    #[inline]
-    pub(crate) fn is_modified(&self) -> bool {
-        self.byte_starts.is_some()
-    }
-
-    #[inline]
-    pub(crate) fn orig_span(&self, start: usize, end: usize) -> (usize, usize) {
-        match (&self.byte_starts, &self.byte_ends) {
-            (Some(starts), Some(ends)) if start < end && end <= ends.len() => {
-                (starts[start], ends[end - 1])
-            }
-            _ => (start, end),
-        }
-    }
-}
-
-/// Reversed scan view built from cleaned lines/segments containing bidi RLO
-/// (`U+202E`), mapping matched byte spans back to exact original UTF-8 byte
-/// boundaries.
-pub struct ReversedRloView {
-    pub text: String,
-    byte_starts: Vec<usize>,
-    byte_ends: Vec<usize>,
-}
-
-impl ReversedRloView {
-    #[inline]
-    pub fn orig_span(&self, start: usize, end: usize) -> (usize, usize) {
-        if start >= end || end > self.byte_ends.len() {
-            return (0, 0);
-        }
-        let a = self.byte_starts[end - 1];
-        let b = self.byte_ends[start];
-        (a.min(b), a.max(b))
-    }
-}
-
-fn reverse_cleaned_slice(input: &str, base_offset: usize) -> Option<ReversedRloView> {
-    let view = build_obfuscation_view(input, false, false, false);
-    let clean = view.as_str();
-    if clean.is_empty() {
-        return None;
-    }
-    let mut text = String::with_capacity(clean.len());
-    let mut byte_starts = Vec::with_capacity(clean.len());
-    let mut byte_ends = Vec::with_capacity(clean.len());
-    for (cs, ch) in clean.char_indices().rev() {
-        let ce = cs + ch.len_utf8();
-        let (os, oe) = view.orig_span(cs, ce);
-        let os = os + base_offset;
-        let oe = oe + base_offset;
-        text.push(ch);
-        for _ in 0..ch.len_utf8() {
-            byte_starts.push(os);
-            byte_ends.push(oe);
-        }
-    }
-    Some(ReversedRloView {
-        text,
-        byte_starts,
-        byte_ends,
-    })
-}
-
-/// Build reversed cleaned views for lines containing `U+202E` (RLO), plus
-/// disjoint `U+202E..U+202C` (or EOL) sub-segments so RLO-reversed tokens are
-/// caught cleanly without bleeding into adjacent prose.
-pub fn build_reversed_rlo_views(input: &str) -> Vec<ReversedRloView> {
-    if !input.contains('\u{202E}') {
-        return Vec::new();
-    }
-    const MAX_RLO_TOTAL_BYTES: usize = 262_144;
-    let mut views = Vec::new();
-    let mut budget = MAX_RLO_TOTAL_BYTES;
-    let mut line_start = 0usize;
-    let bytes = input.as_bytes();
-    while line_start < bytes.len() && budget > 0 {
-        let mut line_end = line_start;
-        while line_end < bytes.len() && !matches!(bytes[line_end], b'\r' | b'\n') {
-            line_end += 1;
-        }
-        let line = &input[line_start..line_end];
-        if line.contains('\u{202E}') {
-            if line.len() <= budget
-                && let Some(full) = reverse_cleaned_slice(line, line_start)
-            {
-                budget = budget.saturating_sub(line.len());
-                views.push(full);
-            }
-            let mut seg_cursor = 0usize;
-            while let Some(rel) = line[seg_cursor..].find('\u{202E}') {
-                let rlo_end = seg_cursor + rel + '\u{202E}'.len_utf8();
-                let tail = &line[rlo_end..];
-                let seg_len = tail.find(['\u{202C}', '\u{202E}']).unwrap_or(tail.len());
-                let seg_end = rlo_end + seg_len;
-                let seg = &line[rlo_end..seg_end];
-                if !seg.is_empty()
-                    && seg.len() <= budget
-                    && !(seg_cursor == 0 && rel == 0 && seg_end == line.len())
-                    && let Some(rev_seg) = reverse_cleaned_slice(seg, line_start + rlo_end)
-                {
-                    budget = budget.saturating_sub(seg.len());
-                    views.push(rev_seg);
-                }
-                seg_cursor = seg_end;
-            }
-        }
-        let mut next = line_end;
-        while next < bytes.len() && matches!(bytes[next], b'\r' | b'\n') {
-            next += 1;
-        }
-        line_start = next;
-    }
-    views
-}
+pub use crate::scan_view::{ReversedRloView, ReversedRloViews, build_reversed_rlo_views};
 
 /// Returns `true` when `input` contains a bare `\r` not immediately followed
 /// by `\n` (leaving standard CRLF `\r\n` line endings untouched).
@@ -566,100 +407,15 @@ fn build_obfuscation_view<'a>(
     strip_bare_cr: bool,
     fold_confusables: bool,
 ) -> ObfuscationCleanView<'a> {
-    let bytes = input.as_bytes();
-    let has_ctrl = bytes
-        .iter()
-        .any(|&b| matches!(b, 0x00 | 0x08 | 0x0b | 0x0c | 0x1b))
-        || (strip_bare_cr && has_bare_cr(input));
-    let has_obf = !input.is_ascii()
-        && input.chars().any(|c| {
-            is_obfuscation_or_fullwidth(c) || (fold_confusables && fold_confusable_char(c) != c)
-        });
-    if !has_ctrl && !has_obf {
-        return ObfuscationCleanView {
-            text: Cow::Borrowed(input),
-            byte_starts: None,
-            byte_ends: None,
-        };
-    }
-    let mut cleaned = String::with_capacity(input.len());
-    let mut byte_starts = Vec::with_capacity(input.len());
-    let mut byte_ends = Vec::with_capacity(input.len());
-    let mut stripped_any = false;
-    let mut idx = 0;
-    while idx < bytes.len() {
-        let b = bytes[idx];
-        if matches!(b, 0x00 | 0x0b | 0x0c) {
-            stripped_any = true;
-            idx += 1;
-            continue;
-        }
-        if strip_bare_cr && b == b'\r' && bytes.get(idx + 1) != Some(&b'\n') {
-            stripped_any = true;
-            idx += 1;
-            continue;
-        }
-        if b == 0x08 {
-            stripped_any = true;
-            if apply_backspace && let Some(removed) = cleaned.pop() {
-                let drop_len = removed.len_utf8();
-                byte_starts.truncate(byte_starts.len().saturating_sub(drop_len));
-                byte_ends.truncate(byte_ends.len().saturating_sub(drop_len));
-            }
-            idx += 1;
-            continue;
-        }
-        if b == 0x1b
-            && let Some(esc_len) = crate::secret_corpus::ansi_csi_or_osc_len(bytes, idx)
-        {
-            stripped_any = true;
-            idx += esc_len;
-            continue;
-        }
-        if let Some(c1_len) = crate::secret_corpus::c1_escape_len(input, idx) {
-            stripped_any = true;
-            idx += c1_len;
-            continue;
-        }
-        let ch = input[idx..].chars().next().expect("idx < input.len()");
-        let len = ch.len_utf8();
-        if is_obfuscation_invisible(ch) {
-            stripped_any = true;
-            idx += len;
-            continue;
-        }
-        let end = idx + len;
-        let out_ch = if let Some(folded) = fold_fullwidth_ascii(ch) {
-            stripped_any = true;
-            folded
-        } else if fold_confusables {
-            let folded = fold_confusable_char(ch);
-            if folded != ch {
-                stripped_any = true;
-            }
-            folded
-        } else {
-            ch
-        };
-        cleaned.push(out_ch);
-        for _ in 0..out_ch.len_utf8() {
-            byte_starts.push(idx);
-            byte_ends.push(end);
-        }
-        idx = end;
-    }
-    if !stripped_any {
-        return ObfuscationCleanView {
-            text: Cow::Borrowed(input),
-            byte_starts: None,
-            byte_ends: None,
-        };
-    }
-    ObfuscationCleanView {
-        text: Cow::Owned(cleaned),
-        byte_starts: Some(byte_starts),
-        byte_ends: Some(byte_ends),
-    }
+    crate::scan_view::ScanView::with_policy(
+        input,
+        crate::scan_view::ScanViewPolicy {
+            apply_backspace,
+            strip_bare_cr,
+            fold_confusables,
+            ..crate::scan_view::ScanViewPolicy::OBFUSCATION
+        },
+    )
 }
 
 pub(crate) fn strip_obfuscation_view(input: &str) -> ObfuscationCleanView<'_> {
@@ -682,6 +438,10 @@ pub(crate) fn bare_cr_stripped_view(input: &str) -> ObfuscationCleanView<'_> {
 /// (normalizing away zero-width invisibles, NUL, backspace, and ANSI CSI/OSC
 /// sequences while mapping spans back to exact original UTF-8 byte offsets).
 fn mask_canonical_tokens_and_hashes(text: &str) -> String {
+    let rlo_views = build_reversed_rlo_views(text);
+    if rlo_views.bounds_exceeded {
+        return MASK.to_owned();
+    }
     let text = {
         let mut hash_spans: Vec<(usize, usize)> = Vec::new();
         let view = strip_obfuscation_view(text);
@@ -713,8 +473,7 @@ fn mask_canonical_tokens_and_hashes(text: &str) -> String {
                 }
             }
         }
-        let rlo_views = build_reversed_rlo_views(text);
-        for rlo in &rlo_views {
+        for rlo in &rlo_views.views {
             for m in crate::secret_corpus::PASSWORD_HASH_RE.find_iter(&rlo.text) {
                 let (s, e) = rlo.orig_span(m.start(), m.end());
                 if s < e {
@@ -793,7 +552,11 @@ fn mask_canonical_tokens_and_hashes(text: &str) -> String {
             );
         }
     }
-    for rlo in build_reversed_rlo_views(&text) {
+    let rlo_views = build_reversed_rlo_views(&text);
+    if rlo_views.bounds_exceeded {
+        return MASK.to_owned();
+    }
+    for rlo in &rlo_views.views {
         collect_token_spans(&rlo.text, &|s, e| rlo.orig_span(s, e), &mut spans);
     }
 
@@ -805,13 +568,10 @@ fn mask_canonical_tokens_and_hashes(text: &str) -> String {
 }
 
 fn replace_sorted_spans(text: &str, spans: Vec<(usize, usize)>, replacement: &str) -> String {
+    let spans = crate::scan_view::union_byte_spans(text, spans);
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     for (start, end) in spans {
-        if start < cursor {
-            cursor = cursor.max(end);
-            continue;
-        }
         out.push_str(&text[cursor..start]);
         out.push_str(replacement);
         cursor = end;
@@ -1413,6 +1173,11 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
                 let prefix = &caps[1];
                 let key = &caps[2];
                 let raw_val = &caps[3];
+                if crate::scan_view::is_comparison_assignment(prefix, raw_val) {
+                    // Rust's regex engine has no lookahead: reject comparison
+                    // `==` here rather than masking its second byte as RHS.
+                    return caps[0].to_owned();
+                }
                 if should_skip_secret_field_key(key) {
                     return caps[0].to_owned();
                 }
@@ -1901,6 +1666,10 @@ fn collect_obfuscated_spans(
 }
 
 fn mask_obfuscated_spans(text: &str, context: &RedactionContext, operators: Operators) -> String {
+    let rlo_views = build_reversed_rlo_views(text);
+    if rlo_views.bounds_exceeded {
+        return MASK.to_owned();
+    }
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let strip_view = strip_obfuscation_view(text);
     if strip_view.is_modified() {
@@ -1956,7 +1725,7 @@ fn mask_obfuscated_spans(text: &str, context: &RedactionContext, operators: Oper
             );
         }
     }
-    for rlo in build_reversed_rlo_views(text) {
+    for rlo in &rlo_views.views {
         collect_obfuscated_spans(
             text,
             context,
@@ -2090,7 +1859,7 @@ static BRACKETED_SECRET_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]+)((?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+)[ \t]*([=:])[ \t]*)("#,
+        r#"([a-z0-9_.-]+)((?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+)[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*)("#,
         quoted_concat_value_alt!(),
         r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"']+)"#,
     ))
@@ -2102,7 +1871,7 @@ static BRACKETED_SECRET_RULE_KEEP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]+)((?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+)[ \t]*([=:])[ \t]*)("#,
+        r#"([a-z0-9_.-]+)((?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+)[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*)("#,
         quoted_concat_value_alt!(),
         r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
     ))
@@ -2115,7 +1884,7 @@ static URLENCODED_BRACKETED_SECRET_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]+)((?:%5b(?:[^%&"'\s\[\]=]|%(?:[0-46-9a-f][0-9a-f]|5[0-9acef]))+%5d)+)[ \t]*([=:])[ \t]*)("#,
+        r#"([a-z0-9_.-]+)((?:%5b(?:[^%&"'\s\[\]=]|%(?:[0-46-9a-f][0-9a-f]|5[0-9acef]))+%5d)+)[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*)("#,
         quoted_concat_value_alt!(),
         r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"']+)"#,
     ))
@@ -2127,7 +1896,7 @@ static URLENCODED_BRACKETED_SECRET_RULE_KEEP: LazyLock<Regex> = LazyLock::new(||
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]+)((?:%5b(?:[^%&"'\s\[\]=]|%(?:[0-46-9a-f][0-9a-f]|5[0-9acef]))+%5d)+)[ \t]*([=:])[ \t]*)("#,
+        r#"([a-z0-9_.-]+)((?:%5b(?:[^%&"'\s\[\]=]|%(?:[0-46-9a-f][0-9a-f]|5[0-9acef]))+%5d)+)[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*)("#,
         quoted_concat_value_alt!(),
         r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
     ))
@@ -2140,7 +1909,7 @@ static TRIPLE_QUOTE_FIELD_OPEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?i)(?:\\*["']([a-z0-9_.-]+(?:[ \t]+[a-z0-9_.-]+){0,2})\\*["']|"#,
         credential_start!(),
-        r#"([a-z0-9_.-]+(?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+|[a-z0-9_.-]+|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word))[ \t]*([=:])[ \t]*((?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(\\"\\"\\"|"""|'''))"#,
+        r#"([a-z0-9_.-]+(?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+|[a-z0-9_.-]+|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word))[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*((?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(\\"\\"\\"|"""|'''))"#,
     ))
     .expect("static triple quote field open")
 });
@@ -2150,7 +1919,7 @@ static BACKTICK_FIELD_OPEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?i)(?:\\*["']([a-z0-9_.-]+(?:[ \t]+[a-z0-9_.-]+){0,2})\\*["']|"#,
         credential_start!(),
-        r#"([a-z0-9_.-]+(?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+|[a-z0-9_.-]+|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word))[ \t]*([=:])[ \t]*(`)"#,
+        r#"([a-z0-9_.-]+(?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+|[a-z0-9_.-]+|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word))[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*(`)"#,
     ))
     .expect("static backtick field open")
 });
@@ -2160,7 +1929,7 @@ static HEREDOC_ASSIGN_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?i)(?:\\*["']([a-z0-9_.-]+(?:[ \t]+[a-z0-9_.-]+){0,2})\\*["']|"#,
         credential_start!(),
-        r#"([a-z0-9_.-]+(?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+|[a-z0-9_.-]+|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word))[ \t]*([=:])[ \t]*<<-?[ \t]*(\\*["'])?([A-Za-z_][A-Za-z0-9_]*)(?:\\*["'])?[ \t]*$"#,
+        r#"([a-z0-9_.-]+(?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+|[a-z0-9_.-]+|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word))[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*<<-?[ \t]*(\\*["'])?([A-Za-z_][A-Za-z0-9_]*)(?:\\*["'])?[ \t]*$"#,
     ))
     .expect("static heredoc assign header")
 });
@@ -3305,7 +3074,7 @@ pub fn is_sensitive_field_name(key: &str, configured_keys: &[String]) -> bool {
 /// quote at any depth of JSON escaping, and decides by [`quoted_fields`]'s
 /// one predicate.
 const FIELD_PATTERNS: [&str; 2] = [
-    r#"(?i)([a-z0-9_.-]+)(\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
+    r#"(?i)([a-z0-9_.-]+)(\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
     r#"(?i)(--[a-z0-9_.-]+)(\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
 ];
 
@@ -3313,7 +3082,7 @@ const FIELD_PATTERNS: [&str; 2] = [
 /// assignment values also stop at `[`, `]`, `{`, `}`, `,` matching
 /// `judge_mask.rs` so `fn(token=val, y=1)` never eats `,` / `)`.
 const FIELD_PATTERNS_KEEP: [&str; 2] = [
-    r#"(?i)([a-z0-9_.-]+)(\s*[=:]\s*)(?:(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
+    r#"(?i)([a-z0-9_.-]+)(\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)(?:(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
     r#"(?i)(--[a-z0-9_.-]+)(\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
 ];
 
@@ -3342,7 +3111,10 @@ static FIELDS_KEEP: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// superset of that test's names) before it, at any nesting, so it never
 /// decides a quoted field otherwise.
 const NESTED_FORMS: [(&str, Bare); 3] = [
-    (r#"(?i)([a-z0-9_.-]+)(\s*[=:]\s*)"#, Bare::Assignment),
+    (
+        r#"(?i)([a-z0-9_.-]+)(\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)"#,
+        Bare::Assignment,
+    ),
     (r#"(?i)(--[a-z0-9_.-]+)(\s+)"#, Bare::Assignment),
     (
         r#"(?i)("[a-z0-9_.-]+"|'[a-z0-9_.-]+')(\s*:\s*)"#,
@@ -3908,13 +3680,15 @@ fn decoded_view_contains_secret(
             }
         }
     }
-    if let Some((engine, _)) = dlp
-        && engine
-            .scan(s)
-            .iter()
-            .any(|m| matches!(m.category, crate::dlp::DlpCategory::Secret))
-    {
-        return true;
+    if let Some((engine, _)) = dlp {
+        let (matches, bounds_exceeded) = engine.scan_bounded(s);
+        if bounds_exceeded
+            || matches
+                .iter()
+                .any(|m| matches!(m.category, crate::dlp::DlpCategory::Secret))
+        {
+            return true;
+        }
     }
     false
 }
@@ -3935,7 +3709,11 @@ fn decoded_contains_secret(
         return true;
     }
     if text.contains('\u{202E}') {
-        for rlo in build_reversed_rlo_views(text) {
+        let rlo_views = build_reversed_rlo_views(text);
+        if rlo_views.bounds_exceeded {
+            return true;
+        }
+        for rlo in &rlo_views.views {
             if decoded_view_contains_secret(&rlo.text, context, dlp) {
                 return true;
             }
@@ -3952,6 +3730,7 @@ fn check_encoded_bytes(
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
 ) -> bool {
     if bytes.len() > *budget {
+        *budget = 0;
         return false;
     }
     *budget -= bytes.len();
@@ -3968,6 +3747,22 @@ fn check_encoded_bytes(
         return true;
     }
     if depth >= MAX_ENCODED_DEPTH {
+        let trimmed = text.trim();
+        let another_layer = trimmed.len() >= 12
+            && trimmed.len() <= MAX_ENCODED_CANDIDATE_BYTES
+            && [
+                decode_base64_flex(trimmed, MAX_ENCODED_DECODED_BYTES),
+                decode_base32_flex(trimmed, MAX_ENCODED_DECODED_BYTES),
+                decode_hex_flex(trimmed, MAX_ENCODED_DECODED_BYTES),
+                decode_octal_flex(trimmed, MAX_ENCODED_DECODED_BYTES),
+            ]
+            .into_iter()
+            .flatten()
+            .next()
+            .is_some();
+        if another_layer {
+            *budget = 0;
+        }
         return false;
     }
     let rot = rot13_str(text);
@@ -3990,7 +3785,8 @@ fn check_encoded_bytes(
         .flatten()
         {
             if decoded.len() > *budget {
-                continue;
+                *budget = 0;
+                return false;
             }
             *budget -= decoded.len();
             if let Ok(inner) = std::str::from_utf8(&decoded)
@@ -4128,6 +3924,7 @@ fn mask_encoded_secrets(
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut tested = 0usize;
     let mut budget = MAX_ENCODED_TOTAL_DECODED_BYTES;
+    let bounds_spans = std::cell::RefCell::new(Vec::new());
 
     let try_span = |s: usize,
                     e: usize,
@@ -4135,18 +3932,33 @@ fn mask_encoded_secrets(
                     budget: &mut usize,
                     spans: &mut Vec<(usize, usize)>|
      -> bool {
-        if *tested >= MAX_ENCODED_CANDIDATES || *budget == 0 || s >= e || e > text.len() {
+        if s >= e || e > text.len() {
+            return false;
+        }
+        if *tested >= MAX_ENCODED_CANDIDATES || *budget == 0 {
+            bounds_spans.borrow_mut().push((s, e));
             return false;
         }
         let cand = &text[s..e];
-        if cand.len() < 12 || cand.len() > MAX_ENCODED_CANDIDATE_BYTES {
+        if cand.len() < 12 {
+            return false;
+        }
+        if cand.len() > MAX_ENCODED_CANDIDATE_BYTES {
+            bounds_spans.borrow_mut().push((s, e));
             return false;
         }
         if cand.len() > 256 && cand.bytes().all(|b| b == cand.as_bytes()[0]) {
             return false;
         }
         *tested += 1;
-        if encoded_candidate_matches(cand, budget, context, dlp) {
+        let matched = encoded_candidate_matches(cand, budget, context, dlp);
+        if *budget == 0 {
+            // Includes depth/byte rejection inside the recursive decoder, which
+            // exhausts the budget rather than returning a partial clean result.
+            // Mask this candidate, not unrelated clean text around it.
+            bounds_spans.borrow_mut().push((s, e));
+        }
+        if matched {
             spans.push((s, e));
             return true;
         }
@@ -4158,7 +3970,7 @@ fn mask_encoded_secrets(
         || bytes.iter().filter(|&&b| b == b' ').count() >= MIN_HEX_DECODED_BYTES - 1;
     if maybe_sep_encoded {
         let mut i = 0usize;
-        while i < bytes.len() && tested < MAX_ENCODED_CANDIDATES && budget > 0 {
+        while i < bytes.len() {
             if bytes[i] == b'\\' && i + 4 <= bytes.len() {
                 if matches!(bytes[i + 1], b'x' | b'X')
                     && hex_nibble(bytes[i + 2]).is_some()
@@ -4293,7 +4105,7 @@ fn mask_encoded_secrets(
 
     // 2. Contiguous base64/base32/hex runs (including line-wrapped blocks).
     let mut i = 0usize;
-    while i < bytes.len() && tested < MAX_ENCODED_CANDIDATES && budget > 0 {
+    while i < bytes.len() {
         if !is_b64_like_byte(bytes[i]) {
             i += 1;
             continue;
@@ -4304,6 +4116,7 @@ fn mask_encoded_secrets(
         }
         let run_end = i;
         if run_end - run_start > MAX_ENCODED_CANDIDATE_BYTES {
+            bounds_spans.borrow_mut().push((run_start, run_end));
             continue;
         }
         // Check for line-wrapped base64/base32/hex blocks (e.g. `base64 -w 76`).
@@ -4318,7 +4131,11 @@ fn mask_encoded_secrets(
             let mut lines = 1usize;
             let mut last_short_alpha = false;
             let mut scan = run_end;
-            while scan < bytes.len() && block_end - run_start < MAX_ENCODED_CANDIDATE_BYTES {
+            while scan < bytes.len() {
+                if block_end - run_start >= MAX_ENCODED_CANDIDATE_BYTES {
+                    bounds_spans.borrow_mut().push((run_start, block_end));
+                    break;
+                }
                 let mut nl_end = scan;
                 if bytes[nl_end] == b'\r' {
                     nl_end += 1;
@@ -4334,13 +4151,16 @@ fn mask_encoded_secrets(
                     next_end += 1;
                 }
                 let next_len = next_end - next_start;
-                if next_len == 0
-                    || next_len > first_len
-                    || block_end - run_start + next_len + 2 > MAX_ENCODED_CANDIDATE_BYTES
-                {
+                if next_len == 0 || next_len > first_len {
                     break;
                 }
                 if next_end < bytes.len() && !matches!(bytes[next_end], b'\r' | b'\n') {
+                    // Not a continuation line: do not reject or mask its bytes
+                    // as part of this block.
+                    break;
+                }
+                if block_end - run_start + next_len + 2 > MAX_ENCODED_CANDIDATE_BYTES {
+                    bounds_spans.borrow_mut().push((run_start, next_end));
                     break;
                 }
                 prev_end = block_end;
@@ -4370,13 +4190,13 @@ fn mask_encoded_secrets(
         let mut sub_spans = Vec::new();
         collect_eq_split_spans(text, run_start, run_end, &mut sub_spans);
         for (ss, se) in sub_spans {
-            if tested >= MAX_ENCODED_CANDIDATES || budget == 0 {
-                break;
-            }
+            // try_span records every candidate rejected after count/budget
+            // exhaustion, so later uninspected fragments cannot leak.
             try_span(ss, se, &mut tested, &mut budget, &mut spans);
         }
     }
 
+    spans.extend(bounds_spans.into_inner());
     if spans.is_empty() {
         text.to_owned()
     } else {
@@ -5142,7 +4962,11 @@ impl JsonBatchRedactor {
     }
 
     pub fn redact(&self, value: &Value) -> Value {
-        let nested_spans = collect_nested_leaf_splits(value, &self.context, None);
+        let mut bounds = NestedSplitBounds::default();
+        let nested_spans = collect_nested_leaf_splits(value, &self.context, None, &mut bounds);
+        if bounds.requires_whole_value_mask() {
+            return Value::String(MASK.into());
+        }
         redact_node(
             value,
             &self.context,
@@ -5468,7 +5292,7 @@ thread_local! {
 /// Normalize the only permitted difference between the string step and the raw pass: the
 /// quoted-field pass unquotes an already-masked value, at any depth of JSON escaping (R3-names:
 /// `"<redacted>"`, `\"<redacted>\"`, …), so compare with those quotes removed.
-pub(crate) fn normalize_mask(text: &str) -> String {
+pub fn normalize_mask(text: &str) -> String {
     static QUOTED_MASK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"\\*["']<redacted>\\*["']"#).expect("static quoted mask expression")
     });
@@ -5508,6 +5332,25 @@ fn embedded_json_step(
 const MAX_NESTED_SPLIT_DEPTH: usize = 64;
 const MAX_NESTED_SPLIT_LEAVES: usize = 512;
 
+#[derive(Default)]
+struct NestedSplitBounds {
+    depth_exceeded: bool,
+    leaves_exceeded: bool,
+}
+
+impl NestedSplitBounds {
+    fn requires_whole_value_mask(&self) -> bool {
+        match (self.depth_exceeded, self.leaves_exceeded) {
+            // Depth excess whole-masks collected shallow leaves in the
+            // collector and masks omitted deep subtrees in the walk; preserving
+            // the root shape keeps the frozen deep-only reference unchanged.
+            (false, false) | (true, false) => false,
+            // A partial leaf set cannot prove that cross-leaf scans are complete.
+            (_, true) => true,
+        }
+    }
+}
+
 fn is_plausible_cross_break_sk(name: &str, token: &str) -> bool {
     if name != "openai_api_key" {
         return true;
@@ -5536,8 +5379,18 @@ fn collect_json_string_leaves<'a>(
     context: &RedactionContext,
     depth: usize,
     out: &mut Vec<(usize, &'a str)>,
+    bounds: &mut NestedSplitBounds,
 ) {
-    if depth > MAX_NESTED_SPLIT_DEPTH || out.len() >= MAX_NESTED_SPLIT_LEAVES {
+    if depth > MAX_NESTED_SPLIT_DEPTH {
+        // The redaction walk masks this subtree. Keep scanning siblings so
+        // shallow cross-leaf spans are not lost merely because a deep branch
+        // exists elsewhere in the document.
+        bounds.depth_exceeded = true;
+        return;
+    }
+    if out.len() >= MAX_NESTED_SPLIT_LEAVES {
+        // Never turn a partial leaf set into an apparently clean scan.
+        bounds.leaves_exceeded = true;
         return;
     }
     match value {
@@ -5549,14 +5402,16 @@ fn collect_json_string_leaves<'a>(
         Value::Array(items) => {
             for item in items {
                 if out.len() >= MAX_NESTED_SPLIT_LEAVES {
+                    bounds.leaves_exceeded = true;
                     break;
                 }
-                collect_json_string_leaves(item, context, depth + 1, out);
+                collect_json_string_leaves(item, context, depth + 1, out, bounds);
             }
         }
         Value::Object(map) => {
             for (k, v) in map {
                 if out.len() >= MAX_NESTED_SPLIT_LEAVES {
+                    bounds.leaves_exceeded = true;
                     break;
                 }
                 let kind = quoted_fields::ValueKind::of(v);
@@ -5575,7 +5430,7 @@ fn collect_json_string_leaves<'a>(
                 if already_masked {
                     continue;
                 }
-                collect_json_string_leaves(v, context, depth + 1, out);
+                collect_json_string_leaves(v, context, depth + 1, out, bounds);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -5643,18 +5498,31 @@ fn mark_nested_match(
 
 /// Collect exact byte spans of canonical tokens, password hashes, PEM blocks,
 /// and DLP matches spanning >= 2 string leaves anywhere in a nested JSON tree
-/// (`depth <= 64`, `leaves <= 512`), without dropping token-continuation halves
-/// or masking short trailing lowercase words (`"safe"`, `"ok"`).
+/// (`depth <= 64`, `leaves <= 512`). Depth excess preserves exact partial spans
+/// and whole-masks collected shallow leaves because their joined view is
+/// incomplete; the existing redaction walk masks the over-depth subtree. Leaf
+/// excess is different: a partial leaf set cannot prove the cross-leaf scan
+/// complete, so callers must mask the whole value rather than treat it as clean.
 fn collect_nested_leaf_splits(
     root: &Value,
     context: &RedactionContext,
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
+    bounds: &mut NestedSplitBounds,
 ) -> std::collections::HashMap<usize, Vec<(usize, usize)>> {
     let mut result: std::collections::HashMap<usize, Vec<(usize, usize)>> =
         std::collections::HashMap::new();
     let mut leaves = Vec::new();
-    collect_json_string_leaves(root, context, 0, &mut leaves);
-    if leaves.len() < 2 {
+    collect_json_string_leaves(root, context, 0, &mut leaves, bounds);
+    if bounds.depth_exceeded && !bounds.leaves_exceeded {
+        // The joined shallow view is incomplete once a deep branch is omitted.
+        // Whole-mask every collected shallow leaf in original coordinates; the
+        // existing walk masks omitted deep subtrees. Continue scanning below so
+        // matches and audit are preserved, and let span union merge overlaps.
+        for &(addr, raw) in &leaves {
+            result.entry(addr).or_default().push((0, raw.len()));
+        }
+    }
+    if bounds.leaves_exceeded || leaves.len() < 2 {
         return result;
     }
     let mut joined = String::new();
@@ -5729,7 +5597,8 @@ fn collect_nested_leaf_splits(
         }
     }
     if let Some((engine, include_pii)) = dlp {
-        for m in engine.scan(&joined) {
+        let (matches, _, bounds_spans) = engine.scan_bounded_with_spans(&joined);
+        for m in matches {
             if matches!(m.category, crate::dlp::DlpCategory::Secret)
                 || (include_pii && matches!(m.category, crate::dlp::DlpCategory::Pii))
             {
@@ -5740,14 +5609,19 @@ fn collect_nested_leaf_splits(
                     m.start,
                     m.end,
                     Some(&|sub| {
-                        engine.scan(sub).iter().any(|sm| {
-                            matches!(sm.category, crate::dlp::DlpCategory::Secret)
-                                || (include_pii
-                                    && matches!(sm.category, crate::dlp::DlpCategory::Pii))
-                        })
+                        let (sub_matches, sub_bounds_exceeded) = engine.scan_bounded(sub);
+                        sub_bounds_exceeded
+                            || sub_matches.iter().any(|sm| {
+                                matches!(sm.category, crate::dlp::DlpCategory::Secret)
+                                    || (include_pii
+                                        && matches!(sm.category, crate::dlp::DlpCategory::Pii))
+                            })
                     }),
                 );
             }
+        }
+        for (start, end) in bounds_spans {
+            mark_nested_match(&joined, &ranges, &mut result, start, end, None);
         }
     }
     result
@@ -5764,7 +5638,11 @@ fn redact_value_with(
     overlay: bool,
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
 ) -> Value {
-    let nested_spans = collect_nested_leaf_splits(value, context, dlp);
+    let mut bounds = NestedSplitBounds::default();
+    let nested_spans = collect_nested_leaf_splits(value, context, dlp, &mut bounds);
+    if bounds.requires_whole_value_mask() {
+        return Value::String(MASK.into());
+    }
     redact_node(
         value,
         context,
@@ -5917,11 +5795,16 @@ fn redact_node(
                 };
             let trimmed = pre_masked.trim();
             if (trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
-                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                && let Ok(parsed) = crate::scan_view::parse_json_no_duplicates(trimmed)
             {
                 #[cfg(test)]
                 EMBEDDED_JSON_STEPS.with(|count| count.set(count.get() + 1));
-                let inner_nested = collect_nested_leaf_splits(&parsed, context, dlp);
+                let mut inner_bounds = NestedSplitBounds::default();
+                let inner_nested =
+                    collect_nested_leaf_splits(&parsed, context, dlp, &mut inner_bounds);
+                if inner_bounds.requires_whole_value_mask() {
+                    return Value::String(MASK.into());
+                }
                 let projected = redact_node(
                     &parsed,
                     context,
@@ -6149,7 +6032,8 @@ fn redact_array_elements(
                         }
                     }
                     if let Some((engine, include_pii)) = dlp {
-                        for m in engine.scan(haystack) {
+                        let (matches, _, bounds_spans) = engine.scan_bounded_with_spans(haystack);
+                        for m in matches {
                             if matches!(m.category, crate::dlp::DlpCategory::Secret)
                                 || (include_pii
                                     && matches!(m.category, crate::dlp::DlpCategory::Pii))
@@ -6159,17 +6043,26 @@ fn redact_array_elements(
                                     os,
                                     oe,
                                     Some(&|sub| {
-                                        engine.scan(sub).iter().any(|sm| {
-                                            matches!(sm.category, crate::dlp::DlpCategory::Secret)
-                                                || (include_pii
+                                        let (sub_matches, sub_bounds_exceeded) =
+                                            engine.scan_bounded(sub);
+                                        sub_bounds_exceeded
+                                            || sub_matches.iter().any(|sm| {
+                                                matches!(
+                                                    sm.category,
+                                                    crate::dlp::DlpCategory::Secret
+                                                ) || (include_pii
                                                     && matches!(
                                                         sm.category,
                                                         crate::dlp::DlpCategory::Pii
                                                     ))
-                                        })
+                                            })
                                     }),
                                 );
                             }
+                        }
+                        for (start, end) in bounds_spans {
+                            let (os, oe) = map_span(start, end);
+                            mark(os, oe, None);
                         }
                     }
                 };
@@ -9013,5 +8906,46 @@ mod tests {
             redact_text_with_keys(custom_xml, &["my_custom_key".to_string()]),
             "<cfg><my_custom_key><redacted></my_custom_key></cfg>"
         );
+    }
+
+    #[test]
+    fn f1a_encoded_candidate_excess_masks_only_rejected_spans() {
+        // Valid base64-shaped, benign candidates with non-hex `z` sentinels:
+        // the space-separated hex pass ignores them, so this isolates the
+        // encoded scanner's own candidate-count bound from the DLP scanner.
+        let candidate = "zAAAAAAAAAAAAAAz";
+        let candidates = vec![candidate; MAX_ENCODED_CANDIDATES + 1].join(" ");
+        // Surrounding words are short and space-separated, so they are not
+        // additional base64-shaped candidates of their own.
+        let input = format!("clean prefix:\n{candidates}\nclean suffix");
+        let context = RedactionContext::new(&[]);
+        let out = mask_encoded_secrets(&input, &context, None);
+        let expected = format!(
+            "clean prefix:\n{} {}\nclean suffix",
+            vec![candidate; MAX_ENCODED_CANDIDATES].join(" "),
+            MASK
+        );
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn f1a_encoded_block_rejection_ignores_non_continuation_lines() {
+        let started = std::time::Instant::now();
+        let candidate = "zAAAAAAAAAAAAAAz";
+        let first = candidate.repeat(MAX_ENCODED_CANDIDATE_BYTES / candidate.len() - 1);
+        let second = candidate.repeat(2);
+        // The second line would exceed the block byte bound, but `!` means it
+        // is not a continuation. Neither line is secret or independently over
+        // the candidate bound, so the correct result is byte-exact passthrough.
+        let input = format!("{first}\n{second}!tail");
+        let context = RedactionContext::new(&[]);
+        let out = mask_encoded_secrets(&input, &context, None);
+        assert!(
+            out == input,
+            "non-continuation bytes were masked (out {} bytes, input {} bytes)",
+            out.len(),
+            input.len()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }
