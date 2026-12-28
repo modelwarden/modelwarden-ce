@@ -505,6 +505,31 @@ pub fn fold_scan_char(c: char) -> String {
     folded_char(c, &ScanViewPolicy::CLEAN).unwrap_or_else(|| c.to_string())
 }
 
+/// Fold an entire string through [`ScanViewPolicy::CLEAN`]'s scalar fold
+/// rules, borrowing `input` with zero allocations whenever it is pure ASCII or
+/// no scalar changes.
+#[inline]
+pub fn fold_scan_str(input: &str) -> Cow<'_, str> {
+    if input.is_ascii() {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut modified = false;
+    for ch in input.chars() {
+        if let Some(folded) = folded_char(ch, &ScanViewPolicy::CLEAN) {
+            modified = true;
+            out.push_str(&folded);
+        } else {
+            out.push(ch);
+        }
+    }
+    if modified {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
 fn folded_char(c: char, policy: &ScanViewPolicy) -> Option<String> {
     if policy.fold_fullwidth
         && let Some(folded) = fold_fullwidth(c)

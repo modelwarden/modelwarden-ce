@@ -371,19 +371,7 @@ pub(crate) fn fold_confusable_char(ch: char) -> char {
 }
 
 fn fold_confusables_str(text: &str) -> Cow<'_, str> {
-    if text.is_ascii() {
-        return Cow::Borrowed(text);
-    }
-    let folded = text
-        .chars()
-        .map(crate::scan_view::fold_scan_char)
-        .collect::<Vec<_>>()
-        .concat();
-    if folded != text {
-        Cow::Owned(folded)
-    } else {
-        Cow::Borrowed(text)
-    }
+    crate::scan_view::fold_scan_str(text)
 }
 
 /// Redaction's policy-selected adapter over the shared scan view.
@@ -3270,7 +3258,7 @@ fn has_field_syntax(text: &str) -> bool {
 }
 
 struct RedactionContext {
-    configured_keys: Vec<String>,
+    configured_keys: Vec<crate::secret_corpus::ParsedConfiguredKey>,
     /// Keep this tied to the original list rather than its normalized values.
     /// Even a list such as `[""]` activates the existing field callbacks,
     /// which still mask built-in sensitive names.
@@ -3280,7 +3268,10 @@ struct RedactionContext {
 impl RedactionContext {
     fn new(original_keys: &[String]) -> Self {
         Self {
-            configured_keys: original_keys.to_vec(),
+            configured_keys: original_keys
+                .iter()
+                .filter_map(|key| crate::secret_corpus::ParsedConfiguredKey::parse(key))
+                .collect(),
             configured_keys_active: !original_keys.is_empty(),
         }
     }
@@ -5276,11 +5267,7 @@ pub fn redact_egress_text(input: &str, keys: &[String]) -> String {
     redact_text_with_keys(&scrubbed, keys)
 }
 fn is_sensitive_key(key: &str, context: &RedactionContext) -> bool {
-    crate::secret_corpus::is_built_in_sensitive_key(key)
-        || context
-            .configured_keys
-            .iter()
-            .any(|conf| crate::secret_corpus::matches_configured_key(key, conf))
+    crate::secret_corpus::is_built_in_or_configured_sensitive_key(key, &context.configured_keys)
 }
 
 #[cfg(test)]
@@ -5548,52 +5535,57 @@ fn collect_nested_leaf_splits(
             || leaf_starts.contains(&start)
     };
 
-    for (s, e) in crate::private_key_block::find_pem_spans(&joined) {
-        mark_nested_match(&joined, &ranges, &mut result, s, e, None);
-    }
-    for m in crate::secret_corpus::PASSWORD_HASH_RE.find_iter(&joined) {
-        if boundary_ok(m.start()) {
-            mark_nested_match(
-                &joined,
-                &ranges,
-                &mut result,
-                m.start(),
-                m.end(),
-                Some(&|sub| crate::secret_corpus::PASSWORD_HASH_RE.is_match(sub)),
-            );
+    if has_obfuscation_chars(&joined)
+        || has_confusable_chars(&joined)
+        || FAST_CONTENT_PRECHECK.is_match(&joined)
+    {
+        for (s, e) in crate::private_key_block::find_pem_spans(&joined) {
+            mark_nested_match(&joined, &ranges, &mut result, s, e, None);
         }
-    }
-    for &(name, ref regex) in CANONICAL_TOKEN_RULES_COMPILED.iter() {
-        for caps in regex.captures_iter(&joined) {
-            let Some(whole) = caps.get(0) else { continue };
-            let prefix_len = caps.get(1).map_or(0, |m| m.len());
-            let ts = whole.start() + prefix_len;
-            let te = whole.end();
-            if ts >= te || !boundary_ok(ts) {
-                continue;
+        for m in crate::secret_corpus::PASSWORD_HASH_RE.find_iter(&joined) {
+            if boundary_ok(m.start()) {
+                mark_nested_match(
+                    &joined,
+                    &ranges,
+                    &mut result,
+                    m.start(),
+                    m.end(),
+                    Some(&|sub| crate::secret_corpus::PASSWORD_HASH_RE.is_match(sub)),
+                );
             }
-            let tok = &joined[ts..te];
-            if !is_plausible_cross_break_sk(name, tok) {
-                continue;
+        }
+        for &(name, ref regex) in CANONICAL_TOKEN_RULES_COMPILED.iter() {
+            for caps in regex.captures_iter(&joined) {
+                let Some(whole) = caps.get(0) else { continue };
+                let prefix_len = caps.get(1).map_or(0, |m| m.len());
+                let ts = whole.start() + prefix_len;
+                let te = whole.end();
+                if ts >= te || !boundary_ok(ts) {
+                    continue;
+                }
+                let tok = &joined[ts..te];
+                if !is_plausible_cross_break_sk(name, tok) {
+                    continue;
+                }
+                mark_nested_match(
+                    &joined,
+                    &ranges,
+                    &mut result,
+                    ts,
+                    te,
+                    Some(&|sub| {
+                        regex.captures(sub).is_some_and(|c| {
+                            let Some(w) = c.get(0) else { return false };
+                            let pl = c.get(1).map_or(0, |m| m.len());
+                            let s = w.start() + pl;
+                            let e = w.end();
+                            s < e
+                                && (name != "openai_api_key"
+                                    || crate::secret_corpus::is_plausible_sk_token(&sub[s..e]))
+                        })
+                    }),
+                );
             }
-            mark_nested_match(
-                &joined,
-                &ranges,
-                &mut result,
-                ts,
-                te,
-                Some(&|sub| {
-                    regex.captures(sub).is_some_and(|c| {
-                        let Some(w) = c.get(0) else { return false };
-                        let pl = c.get(1).map_or(0, |m| m.len());
-                        let s = w.start() + pl;
-                        let e = w.end();
-                        s < e
-                            && (name != "openai_api_key"
-                                || crate::secret_corpus::is_plausible_sk_token(&sub[s..e]))
-                    })
-                }),
-            );
         }
     }
     if let Some((engine, include_pii)) = dlp {

@@ -784,12 +784,11 @@ pub fn fold_confusable_ascii(ch: char) -> char {
 /// ASCII alphanumerics in lowercase. NFKC expansions are flattened before the
 /// filter so Fraktur/superscript key smuggling cannot diverge by zone.
 pub fn normalized_key(key: &str) -> String {
-    let mut normalized = String::with_capacity(key.len());
-    for ch in key.chars() {
-        for folded in crate::scan_view::fold_scan_char(ch).chars() {
-            if folded.is_ascii_alphanumeric() {
-                normalized.push(folded.to_ascii_lowercase());
-            }
+    let folded = crate::scan_view::fold_scan_str(key);
+    let mut normalized = String::with_capacity(folded.len());
+    for &b in folded.as_bytes() {
+        if b.is_ascii_alphanumeric() {
+            normalized.push(b.to_ascii_lowercase() as char);
         }
     }
     normalized
@@ -799,11 +798,35 @@ pub fn normalized_key(key: &str) -> String {
 /// whitespace, and camelCase / acronym boundaries (`dbPass` -> `["db", "pass"]`,
 /// `APIKey` -> `["api", "key"]`).
 pub fn key_segments(name: &str) -> Vec<String> {
-    let folded = name
-        .chars()
-        .map(crate::scan_view::fold_scan_char)
-        .collect::<Vec<_>>()
-        .concat();
+    let folded = crate::scan_view::fold_scan_str(name);
+    if folded.is_ascii() {
+        let bytes = folded.as_bytes();
+        let mut out = Vec::new();
+        let mut current = String::new();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if !b.is_ascii_alphanumeric() {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+                continue;
+            }
+            if idx > 0 && b.is_ascii_uppercase() && !current.is_empty() {
+                let prev = bytes[idx - 1];
+                let next_is_lower = bytes.get(idx + 1).is_some_and(u8::is_ascii_lowercase);
+                if prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase() && next_is_lower)
+                {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            current.push(b.to_ascii_lowercase() as char);
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+        return out;
+    }
     let chars: Vec<char> = folded.chars().collect();
     let mut out = Vec::new();
     let mut current = String::new();
@@ -832,13 +855,9 @@ pub fn key_segments(name: &str) -> Vec<String> {
     out
 }
 
-/// Non-secret telemetry & pagination keys that MUST NOT be clobbered by broad
-/// `"token"` rules in Logs, Session Replay, or Audit redaction unless the exact
-/// key itself is explicitly configured by the operator.
-pub fn is_telemetry_key(key: &str) -> bool {
-    let normalized = normalized_key(key);
-    if matches!(
-        normalized.as_str(),
+fn is_exact_telemetry_normalized(normalized: &str) -> bool {
+    matches!(
+        normalized,
         "tokencount"
             | "tokenlimit"
             | "tokenusage"
@@ -865,10 +884,13 @@ pub fn is_telemetry_key(key: &str) -> bool {
             | "maxcompletiontokens"
             | "maxoutputtokens"
             | "tokens"
-    ) {
+    )
+}
+
+fn is_telemetry_from_parts(normalized: &str, segs: &[String]) -> bool {
+    if is_exact_telemetry_normalized(normalized) {
         return true;
     }
-    let segs = key_segments(key);
     if segs.len() >= 2 {
         let last = segs.last().map(String::as_str).unwrap_or("");
         let last_stem = last.strip_suffix('s').unwrap_or(last);
@@ -974,6 +996,18 @@ pub fn is_telemetry_key(key: &str) -> bool {
     false
 }
 
+/// Non-secret telemetry & pagination keys that MUST NOT be clobbered by broad
+/// `"token"` rules in Logs, Session Replay, or Audit redaction unless the exact
+/// key itself is explicitly configured by the operator.
+pub fn is_telemetry_key(key: &str) -> bool {
+    let normalized = normalized_key(key);
+    if is_exact_telemetry_normalized(&normalized) {
+        return true;
+    }
+    let segs = key_segments(key);
+    is_telemetry_from_parts(&normalized, &segs)
+}
+
 /// Names that only look secret on Judge surfaces: file/path/dir/url/uri/env/name/
 /// regex/pattern holders, non-session `_id` holders, and token-count/telemetry fields.
 pub fn is_excluded_judge_name(name: &str) -> bool {
@@ -1020,14 +1054,19 @@ pub fn is_excluded_judge_name(name: &str) -> bool {
 /// `trespass`, `pass_rate`, `passed`, `passing`, `pass_through`, `passthrough`,
 /// `by_pass`, `render_pass`, etc.).
 pub fn is_sensitive_pass_key(key: &str) -> bool {
-    if is_telemetry_key(key) {
+    let normalized = normalized_key(key);
+    if !normalized.ends_with("pass") {
         return false;
     }
-    let folded: String = key
-        .chars()
-        .map(crate::scan_view::fold_scan_char)
-        .collect::<Vec<_>>()
-        .concat();
+    let segs = key_segments(key);
+    if is_telemetry_from_parts(&normalized, &segs) {
+        return false;
+    }
+    is_sensitive_pass_key_precomputed(key, &segs)
+}
+
+fn is_sensitive_pass_key_precomputed(key: &str, segs: &[String]) -> bool {
+    let folded = crate::scan_view::fold_scan_str(key);
     if folded.trim().is_empty() {
         return false;
     }
@@ -1099,8 +1138,7 @@ pub fn is_sensitive_pass_key(key: &str) -> bool {
     if matches_tail(&sep_tokens) {
         return true;
     }
-    let segs = key_segments(&folded);
-    matches_tail(&segs)
+    matches_tail(segs)
 }
 
 /// Canonical built-in sensitive key classifier (Zone 3 Zero-Leak Audit/Replay/IPC).
@@ -1110,20 +1148,30 @@ pub fn is_sensitive_pass_key(key: &str) -> bool {
 /// redacted while `token_count`, `token_limit`, `token_usage`, `tokenizer`,
 /// `max_tokens`, and `page_token` are preserved.
 pub fn is_built_in_sensitive_key(key: &str) -> bool {
-    if is_telemetry_key(key) {
-        return false;
-    }
     let normalized = normalized_key(key);
     if normalized.is_empty() {
         return false;
     }
+    let segs = key_segments(key);
+    let telemetry = is_telemetry_from_parts(&normalized, &segs);
+    is_built_in_from_parts(key, &normalized, &segs, telemetry)
+}
+
+fn is_built_in_from_parts(
+    key: &str,
+    normalized: &str,
+    segs: &[String],
+    is_telemetry: bool,
+) -> bool {
+    if is_telemetry || normalized.is_empty() {
+        return false;
+    }
     if matches!(
-        normalized.as_str(),
+        normalized,
         "cookie2" | "setcookie2" | "wwwauthenticate" | "proxyauthenticate"
     ) {
         return true;
     }
-    let segs = key_segments(key);
     let signature_header = segs.first().is_some_and(|first| {
         (first == "x" || matches!(first.as_str(), "stripe" | "webhook"))
             && segs.len() >= 2
@@ -1162,7 +1210,7 @@ pub fn is_built_in_sensitive_key(key: &str) -> bool {
             .iter()
             .any(|built_in| norm == *built_in || norm.ends_with(built_in))
     };
-    if matches_compound(&normalized) || normalized.strip_suffix('s').is_some_and(matches_compound) {
+    if matches_compound(normalized) || normalized.strip_suffix('s').is_some_and(matches_compound) {
         return true;
     }
 
@@ -1192,7 +1240,7 @@ pub fn is_built_in_sensitive_key(key: &str) -> bool {
         return true;
     }
 
-    if is_sensitive_pass_key(key) {
+    if normalized.ends_with("pass") && is_sensitive_pass_key_precomputed(key, segs) {
         return true;
     }
 
@@ -1229,13 +1277,18 @@ pub fn is_built_in_sensitive_key(key: &str) -> bool {
 /// the legacy broad substring behavior (for example `mytoken`) while using the
 /// same normalized key fold and strict classifier as every other zone.
 pub fn is_built_in_sensitive_text_key(key: &str) -> bool {
-    if is_telemetry_key(key) {
+    let normalized = normalized_key(key);
+    if normalized.is_empty() {
         return false;
     }
-    if is_built_in_sensitive_key(key) {
+    let segs = key_segments(key);
+    let telemetry = is_telemetry_from_parts(&normalized, &segs);
+    if telemetry {
+        return false;
+    }
+    if is_built_in_from_parts(key, &normalized, &segs, false) {
         return true;
     }
-    let normalized = normalized_key(key);
     [
         "token",
         "password",
@@ -1249,6 +1302,88 @@ pub fn is_built_in_sensitive_text_key(key: &str) -> bool {
     .any(|word| normalized.contains(word))
 }
 
+/// Pre-parsed operator-configured `redact_keys` entry so batch and per-row JSON
+/// redaction never re-normalizes or re-segments configured keys on every field.
+#[derive(Debug, Clone)]
+pub struct ParsedConfiguredKey {
+    norm: String,
+    segs: Vec<String>,
+    plural_last: Option<String>,
+}
+
+impl ParsedConfiguredKey {
+    pub fn parse(configured_key: &str) -> Option<Self> {
+        let norm = normalized_key(configured_key);
+        if norm.is_empty() {
+            return None;
+        }
+        let segs = key_segments(configured_key);
+        let plural_last = segs.last().map(|last| format!("{last}s"));
+        Some(Self {
+            norm,
+            segs,
+            plural_last,
+        })
+    }
+
+    #[inline]
+    pub fn matches_precomputed(
+        &self,
+        key_norm: &str,
+        key_segs: &[String],
+        key_is_telemetry: bool,
+    ) -> bool {
+        if key_norm == self.norm {
+            return true;
+        }
+        if key_is_telemetry {
+            return false;
+        }
+        let conf_len = self.segs.len();
+        if conf_len == 0 || key_segs.len() < conf_len {
+            return false;
+        }
+        let head = &key_segs[..conf_len];
+        let tail = &key_segs[key_segs.len() - conf_len..];
+        if head == self.segs.as_slice() || tail == self.segs.as_slice() {
+            return true;
+        }
+        if let (Some((_, prefix)), Some(plural)) =
+            (self.segs.split_last(), self.plural_last.as_deref())
+        {
+            let check_slice = |slice: &[String]| {
+                slice.len() == conf_len
+                    && slice[..prefix.len()] == prefix[..]
+                    && slice[prefix.len()] == plural
+            };
+            if check_slice(head) || check_slice(tail) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Combined built-in + configured-key classifier computing `(normalized_key,
+/// key_segments, is_telemetry)` at most once per candidate key.
+pub fn is_built_in_or_configured_sensitive_key(
+    key: &str,
+    configured: &[ParsedConfiguredKey],
+) -> bool {
+    let normalized = normalized_key(key);
+    if normalized.is_empty() {
+        return false;
+    }
+    let segs = key_segments(key);
+    let telemetry = is_telemetry_from_parts(&normalized, &segs);
+    if is_built_in_from_parts(key, &normalized, &segs, telemetry) {
+        return true;
+    }
+    configured
+        .iter()
+        .any(|conf| conf.matches_precomputed(&normalized, &segs, telemetry))
+}
+
 /// Whole-segment matcher for operator-configured `redact_keys`.
 ///
 /// An exact normalized match always succeeds (even for telemetry names if the
@@ -1256,42 +1391,16 @@ pub fn is_built_in_sensitive_text_key(key: &str) -> bool {
 /// whole segments and never clobber telemetry keys (`token_count`, `tokenizer`,
 /// `page_token`, etc.).
 pub fn matches_configured_key(key: &str, configured_key: &str) -> bool {
-    let conf_norm = normalized_key(configured_key);
-    if conf_norm.is_empty() {
+    let Some(parsed) = ParsedConfiguredKey::parse(configured_key) else {
         return false;
-    }
+    };
     let key_norm = normalized_key(key);
-    if key_norm == conf_norm {
+    if key_norm == parsed.norm {
         return true;
-    }
-    if is_telemetry_key(key) {
-        return false;
     }
     let key_segs = key_segments(key);
-    let conf_segs = key_segments(configured_key);
-    if conf_segs.is_empty() || key_segs.len() < conf_segs.len() {
-        return false;
-    }
-    let starts_match = key_segs[..conf_segs.len()] == conf_segs[..];
-    let ends_match = key_segs[key_segs.len() - conf_segs.len()..] == conf_segs[..];
-    if starts_match || ends_match {
-        return true;
-    }
-    // Also support pluralized last segment (e.g. configured `launch_code` matching `launch_codes`).
-    if let Some((last, prefix)) = conf_segs.split_last() {
-        let plural = format!("{last}s");
-        let check_slice = |slice: &[String]| {
-            slice.len() == conf_segs.len()
-                && slice[..prefix.len()] == prefix[..]
-                && slice[prefix.len()] == plural
-        };
-        if check_slice(&key_segs[..conf_segs.len()])
-            || check_slice(&key_segs[key_segs.len() - conf_segs.len()..])
-        {
-            return true;
-        }
-    }
-    false
+    let telemetry = is_telemetry_from_parts(&key_norm, &key_segs);
+    parsed.matches_precomputed(&key_norm, &key_segs, telemetry)
 }
 
 /// Scrub canonical ModelWarden license tokens (`mwf_`, `mwlp_`, `mwsp_`, `mwse_`,
