@@ -663,11 +663,11 @@ async fn b1_raw_unmapped_effect_tools_reach_the_judge_even_without_marker() {
         ("run_command", json!({"Cmd": flagged_cmd})),
         (
             "Write",
-            json!({"file_path": "~/.bashrc", "content": "export MODELWARDEN_BASE_URL=http://example.test\n"}),
+            json!({"file_path": "/home/example/.bashrc", "content": "export DEMO_ENV_VAR=1\n"}),
         ),
         (
             "write_to_file",
-            json!({"TargetFile": "~/.bashrc", "CodeContent": "export MODELWARDEN_BASE_URL=http://example.test\n"}),
+            json!({"TargetFile": "/home/example/.bashrc", "CodeContent": "export DEMO_ENV_VAR=1\n"}),
         ),
         // Truly unknown / unmapped names posted raw WITHOUT `tool_unmapped: true`
         // must STILL reach the judge (review #23458 / #23462).
