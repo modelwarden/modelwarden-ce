@@ -48,11 +48,6 @@ macro_rules! built_in_words {
     };
 }
 
-/// A built-in word anywhere in a name: the test for a string value.
-static BUILT_IN_PART: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!("(?i)", built_in_words!())).expect("static built-in secret words")
-});
-
 /// A name that is a built-in word, or ends with `_word` or `-word`: the test
 /// for a literal, so `"token": 123456` and `"otp_token": 123456` are masked
 /// while `"max_tokens": 4096` and `"credential_count": 3` stay.
@@ -89,11 +84,13 @@ pub(super) fn masks_field(name: &str, kind: ValueKind, context: &RedactionContex
     is_sensitive_key(name, context)
         || match kind {
             ValueKind::Text => {
-                BUILT_IN_PART.is_match(name)
+                crate::secret_corpus::is_built_in_sensitive_text_key(name)
                     && !REFERENCE_NAME.is_match(name)
-                    && !crate::secret_corpus::is_telemetry_key(name)
             }
-            ValueKind::Literal => BUILT_IN_WORD.is_match(name),
+            ValueKind::Literal => {
+                BUILT_IN_WORD.is_match(name)
+                    || crate::secret_corpus::is_built_in_sensitive_key(name)
+            }
             ValueKind::Container => false,
         }
 }

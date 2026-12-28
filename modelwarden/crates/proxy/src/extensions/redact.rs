@@ -75,12 +75,13 @@ static IPC_KNOWN_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Mask all `DlpCategory::Secret` spans unconditionally — zero exemptions for
 /// shell metacharacters, paths, URLs, or quotes.
 fn mask_all_dlp_secrets(text: &str, dlp: &DlpEngine) -> String {
-    let mut spans: Vec<(usize, usize)> = dlp
-        .scan(text)
+    let (hits, _, bounds_spans) = dlp.scan_bounded_with_spans(text);
+    let mut spans: Vec<(usize, usize)> = hits
         .into_iter()
         .filter(|m| m.category == DlpCategory::Secret)
         .map(|m| (m.start, m.end))
         .collect();
+    spans.extend(bounds_spans);
     if spans.is_empty() {
         return text.to_string();
     }

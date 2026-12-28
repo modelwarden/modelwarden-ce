@@ -155,126 +155,9 @@ pub fn c1_escape_len(input: &str, start: usize) -> Option<usize> {
     }
 }
 
-/// A view over an input `&str` with zero-width/filler/variation-selector
-/// invisibles, `\0`/`\x08`/`\x0b`/`\x0c`/`\u{00A0}`, ANSI CSI/OSC and C1 8-bit
-/// escape sequences stripped, and fullwidth/confusable Cyrillic/Greek ASCII
-/// lookalikes folded, with O(1) mapping of any non-empty byte span in the
-/// cleaned text back to exact UTF-8 character boundaries in the original text.
-pub struct CleanScanView<'a> {
-    pub text: Cow<'a, str>,
-    byte_starts: Option<Vec<usize>>,
-    byte_ends: Option<Vec<usize>>,
-}
-
-impl<'a> CleanScanView<'a> {
-    /// Build a scan view. Allocates only when `input` actually contains a
-    /// stripped obfuscation/control sequence or folded lookalike character
-    /// (fast path is zero-copy `Cow::Borrowed`).
-    pub fn new(input: &'a str) -> Self {
-        let bytes = input.as_bytes();
-        let has_ctrl = bytes
-            .iter()
-            .any(|&b| matches!(b, 0x00 | 0x08 | 0x0b | 0x0c | 0x1b));
-        let has_non_ascii_obf = !input.is_ascii()
-            && input.chars().any(|c| {
-                is_zero_width(c)
-                    || matches!(c, '\u{0080}'..='\u{009F}' | '\u{00A0}')
-                    || matches!(c, '\u{FF01}'..='\u{FF5E}' | '\u{3000}')
-                    || fold_confusable_ascii(c) != c
-            });
-        if !has_ctrl && !has_non_ascii_obf {
-            return Self {
-                text: Cow::Borrowed(input),
-                byte_starts: None,
-                byte_ends: None,
-            };
-        }
-        let mut cleaned = String::with_capacity(input.len());
-        let mut byte_starts = Vec::with_capacity(input.len());
-        let mut byte_ends = Vec::with_capacity(input.len());
-        let mut stripped_any = false;
-        let mut idx = 0;
-        while idx < bytes.len() {
-            let b = bytes[idx];
-            if matches!(b, 0x00 | 0x08 | 0x0b | 0x0c) {
-                stripped_any = true;
-                idx += 1;
-                continue;
-            }
-            if b == 0x1b
-                && let Some(esc_len) = ansi_csi_or_osc_len(bytes, idx)
-            {
-                stripped_any = true;
-                idx += esc_len;
-                continue;
-            }
-            if let Some(c1_len) = c1_escape_len(input, idx) {
-                stripped_any = true;
-                idx += c1_len;
-                continue;
-            }
-            let ch = input[idx..].chars().next().expect("idx < input.len()");
-            let len = ch.len_utf8();
-            if is_zero_width(ch) || ch == '\u{00A0}' {
-                stripped_any = true;
-                idx += len;
-                continue;
-            }
-            let end = idx + len;
-            let out_ch = match ch {
-                '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
-                '\u{3000}' => ' ',
-                _ => fold_confusable_ascii(ch),
-            };
-            if out_ch != ch {
-                stripped_any = true;
-            }
-            cleaned.push(out_ch);
-            for _ in 0..out_ch.len_utf8() {
-                byte_starts.push(idx);
-                byte_ends.push(end);
-            }
-            idx = end;
-        }
-        if !stripped_any {
-            return Self {
-                text: Cow::Borrowed(input),
-                byte_starts: None,
-                byte_ends: None,
-            };
-        }
-        Self {
-            text: Cow::Owned(cleaned),
-            byte_starts: Some(byte_starts),
-            byte_ends: Some(byte_ends),
-        }
-    }
-
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        self.text.as_ref()
-    }
-
-    /// Whether any zero-width characters were stripped (i.e. `self.text` differs
-    /// from the original input).
-    #[inline]
-    pub fn is_modified(&self) -> bool {
-        self.byte_starts.is_some()
-    }
-
-    /// Map a byte span `[start, end)` in `self.as_str()` back to exact UTF-8
-    /// boundaries in the original input.
-    #[inline]
-    pub fn orig_span(&self, start: usize, end: usize) -> (usize, usize) {
-        let (Some(starts), Some(ends)) = (&self.byte_starts, &self.byte_ends) else {
-            return (start, end);
-        };
-        if start >= end || start >= starts.len() || end > ends.len() {
-            return (0, 0);
-        }
-        (starts[start], ends[end - 1])
-    }
-}
+/// Canonical clean view. The implementation lives in [`crate::scan_view`] so
+/// secret scanning, redaction, DLP, and hook outcomes share one policy pipeline.
+pub type CleanScanView<'a> = crate::scan_view::ScanView<'a>;
 
 /// Regex matching `<redacted>` or typed placeholders like
 /// `<redacted:pem-block lines=2>` / `<redacted:openai-key>`.
@@ -597,34 +480,53 @@ pub fn is_scheme_regex_or_placeholder(value: &str) -> bool {
     false
 }
 
+static CANONICAL_CHECKERS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    CANONICAL_TOKEN_RULES
+        .iter()
+        .map(|&(name, pat)| (name, Regex::new(pat).expect("static canonical token regex")))
+        .collect()
+});
+
+/// Collect password-hash and `CANONICAL_TOKEN_RULES` spans through one shared
+/// matcher. Callers supply their zone's boundary and plausibility policies;
+/// the token registry and matching order are never duplicated.
+pub fn canonical_spans(
+    haystack: &str,
+    boundary_ok: &dyn Fn(usize) -> bool,
+    token_ok: &dyn Fn(&str, &str) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for m in PASSWORD_HASH_RE.find_iter(haystack) {
+        if boundary_ok(m.start()) {
+            spans.push((m.start(), m.end()));
+        }
+    }
+    for &(name, ref re) in CANONICAL_CHECKERS.iter() {
+        for m in re.find_iter(haystack) {
+            if boundary_ok(m.start()) && token_ok(name, m.as_str()) {
+                spans.push((m.start(), m.end()));
+            }
+        }
+    }
+    spans
+}
+
 /// Fast canonical secret token / hash / PEM check used to ensure regex/code
 /// heuristics NEVER spare strings containing an actual canonical credential.
 pub fn contains_canonical_secret(text: &str) -> bool {
-    static CANONICAL_CHECKERS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
-        CANONICAL_TOKEN_RULES
-            .iter()
-            .map(|&(name, pat)| (name, Regex::new(pat).expect("static canonical token regex")))
-            .collect()
-    });
     let cleaned = CleanScanView::new(text);
     let text = cleaned.as_str();
     if text.contains("PRIVATE KEY-----")
         || text.contains("PRIVATE KEY BLOCK-----")
         || text.contains("SSH2 ENCRYPTED ")
         || text.contains("SSH2 PRIVATE KEY")
-        || PASSWORD_HASH_RE.is_match(text)
     {
         return true;
     }
-    for &(name, ref re) in CANONICAL_CHECKERS.iter() {
-        for m in re.find_iter(text) {
-            if name == "openai_api_key" && !is_plausible_sk_token(m.as_str()) {
-                continue;
-            }
-            return true;
-        }
-    }
-    false
+    !canonical_spans(text, &|_| true, &|name, token| {
+        name != "openai_api_key" || is_plausible_sk_token(token)
+    })
+    .is_empty()
 }
 
 /// Whether `inner` (the body of a Python raw string `r"..."` / `r'...'`)
@@ -860,25 +762,49 @@ pub fn fold_confusable_ascii(ch: char) -> char {
         '\u{0432}' => 'b',
         '\u{0475}' => 'v',
         '\u{0261}' => 'g',
+        // Extended confusables shared by redaction, DLP, and key matching.
+        '\u{051D}' => 'w',
+        '\u{051B}' => 'q',
+        '\u{04AE}' => 'Y',
+        '\u{04AF}' => 'y',
+        '\u{04BA}' => 'H',
+        '\u{04BB}' => 'h',
+        '\u{04C0}' => 'I',
+        '\u{04E8}' => 'O',
+        '\u{04E9}' => 'o',
+        '\u{037F}' => 'J',
+        '\u{03F3}' => 'j',
+        '\u{040D}' => 'N',
+        '\u{045D}' => 'n',
         _ => ch,
     }
 }
 
-/// Normalize a key name by folding common homoglyphs to ASCII and keeping only
-/// ASCII alphanumerics in lowercase.
+/// Normalize a key name through the shared compatibility fold, then keep only
+/// ASCII alphanumerics in lowercase. NFKC expansions are flattened before the
+/// filter so Fraktur/superscript key smuggling cannot diverge by zone.
 pub fn normalized_key(key: &str) -> String {
-    key.chars()
-        .map(fold_confusable_ascii)
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+    let mut normalized = String::with_capacity(key.len());
+    for ch in key.chars() {
+        for folded in crate::scan_view::fold_scan_char(ch).chars() {
+            if folded.is_ascii_alphanumeric() {
+                normalized.push(folded.to_ascii_lowercase());
+            }
+        }
+    }
+    normalized
 }
 
 /// Split a key name into lowercase alphanumeric segments on `_`, `-`, `.`,
 /// whitespace, and camelCase / acronym boundaries (`dbPass` -> `["db", "pass"]`,
 /// `APIKey` -> `["api", "key"]`).
 pub fn key_segments(name: &str) -> Vec<String> {
-    let chars: Vec<char> = name.chars().collect();
+    let folded = name
+        .chars()
+        .map(crate::scan_view::fold_scan_char)
+        .collect::<Vec<_>>()
+        .concat();
+    let chars: Vec<char> = folded.chars().collect();
     let mut out = Vec::new();
     let mut current = String::new();
     for (idx, &ch) in chars.iter().enumerate() {
@@ -1097,7 +1023,11 @@ pub fn is_sensitive_pass_key(key: &str) -> bool {
     if is_telemetry_key(key) {
         return false;
     }
-    let folded: String = key.chars().map(fold_confusable_ascii).collect();
+    let folded: String = key
+        .chars()
+        .map(crate::scan_view::fold_scan_char)
+        .collect::<Vec<_>>()
+        .concat();
     if folded.trim().is_empty() {
         return false;
     }
@@ -1187,6 +1117,24 @@ pub fn is_built_in_sensitive_key(key: &str) -> bool {
     if normalized.is_empty() {
         return false;
     }
+    if matches!(
+        normalized.as_str(),
+        "cookie2" | "setcookie2" | "wwwauthenticate" | "proxyauthenticate"
+    ) {
+        return true;
+    }
+    let segs = key_segments(key);
+    let signature_header = segs.first().is_some_and(|first| {
+        (first == "x" || matches!(first.as_str(), "stripe" | "webhook"))
+            && segs.len() >= 2
+            && segs
+                .iter()
+                .skip(1)
+                .any(|segment| segment.starts_with("signature"))
+    });
+    if signature_header {
+        return true;
+    }
     const EXACT_OR_SUFFIX_COMPOUNDS: &[&str] = &[
         "password",
         "passwordverifier",
@@ -1223,7 +1171,6 @@ pub fn is_built_in_sensitive_key(key: &str) -> bool {
     // never matching `tokenizer`, `monkey`, or metadata/reference fields like
     // `api_key_refs`, `credential_ref`, `password_file`, `secret_url`, or
     // `fixture-secret-suffix`.
-    let segs = key_segments(key);
     let Some(last) = segs.last() else {
         return false;
     };
@@ -1276,6 +1223,30 @@ pub fn is_built_in_sensitive_key(key: &str) -> bool {
     }
 
     false
+}
+
+/// Text-value compatibility policy shared by quoted-field redaction. It keeps
+/// the legacy broad substring behavior (for example `mytoken`) while using the
+/// same normalized key fold and strict classifier as every other zone.
+pub fn is_built_in_sensitive_text_key(key: &str) -> bool {
+    if is_telemetry_key(key) {
+        return false;
+    }
+    if is_built_in_sensitive_key(key) {
+        return true;
+    }
+    let normalized = normalized_key(key);
+    [
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "apikey",
+        "accesskey",
+        "credential",
+    ]
+    .iter()
+    .any(|word| normalized.contains(word))
 }
 
 /// Whole-segment matcher for operator-configured `redact_keys`.
@@ -1652,5 +1623,55 @@ mod tests {
             crate::redaction::redact_text(cyrillic),
             "pre <redacted> post"
         );
+    }
+
+    #[test]
+    fn f1a_shared_view_folds_nfkc_extended_homoglyphs_and_unicode_spaces() {
+        let nfkc = CleanScanView::new("\u{1D504}\u{1D51E}\u{00B2}\u{207F}");
+        assert_eq!(nfkc.as_str(), "Aa2n");
+
+        let spaces = CleanScanView::new("a\u{1680}b\u{2000}c\u{200A}d\u{202F}e\u{205F}f");
+        assert_eq!(spaces.as_str(), "a b c d e f");
+        let (start, end) = spaces.orig_span(1, 2);
+        assert_eq!(
+            &"a\u{1680}b\u{2000}c\u{200A}d\u{202F}e\u{205F}f"[start..end],
+            "\u{1680}"
+        );
+
+        assert_eq!(normalized_key("pass\u{051D}ord"), "password");
+        assert_eq!(normalized_key("ap\u{04C0}key"), "apikey");
+        assert!(contains_canonical_secret(
+            "sk-proj-\u{1D504}BCDEFGHIJKLMNOPQRST"
+        ));
+    }
+
+    #[test]
+    fn f1a_shared_view_strips_del_and_bel_without_deleting_unicode_spaces() {
+        let raw = "pre sk\x07-\x7Fproj-ABCDEFGHIJKLMNOPQRST post";
+        let view = CleanScanView::new(raw);
+        assert_eq!(view.as_str(), "pre sk-proj-ABCDEFGHIJKLMNOPQRST post");
+        assert!(contains_canonical_secret(raw));
+        assert_eq!(crate::redaction::redact_text(raw), "pre <redacted> post");
+    }
+
+    #[test]
+    fn f1a_key_classifier_covers_compound_separators_and_sensitive_headers() {
+        for key in ["api.key", "api__key", "api \t key", "api-key"] {
+            assert!(is_built_in_sensitive_key(key), "{key:?}");
+        }
+        for key in [
+            "x-api-signature",
+            "stripe-signature",
+            "webhook-signature",
+            "cookie2",
+            "set-cookie2",
+            "www-authenticate",
+            "proxy-authenticate",
+        ] {
+            assert!(is_built_in_sensitive_key(key), "{key:?}");
+        }
+        for key in ["signature", "cookie_count", "authentication_method"] {
+            assert!(!is_built_in_sensitive_key(key), "benign {key:?}");
+        }
     }
 }

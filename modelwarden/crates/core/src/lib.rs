@@ -75,6 +75,7 @@ pub mod release_sentinels;
 pub mod repeat_floor;
 pub mod request_fields;
 pub mod review_policy;
+pub mod scan_view;
 pub mod secret_containers;
 pub mod secret_corpus;
 pub mod security_posture;
