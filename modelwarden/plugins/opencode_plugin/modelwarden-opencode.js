@@ -62,7 +62,7 @@ const CACHE_TTL_MS = 3600000;
 const UNKNOWN_CACHE_TTL_MS = 10000;
 const FETCH_TIMEOUT_MS = 10000;
 const LOG_PREFIX = "[mw-plugin]";
-// Terminal identity for ModelWarden's audit log: the conversation,
+// Terminal identity for ModelWarden's Audit and Logs pages: the conversation,
 // this client, its project directory, this machine's host name and the
 // conversation's title. The proxy only displays all but the first; they never
 // change a decision or the judge.
@@ -98,8 +98,8 @@ function displayPathValue(value) {
 }
 
 // A directory outside a git repository belongs to OpenCode's global project,
-// whose worktree is the root; audit logs should show the directory OpenCode
-// runs in instead. Display only: never a verdict input.
+// whose worktree is the root; the dashboard's project label should name the
+// directory OpenCode runs in instead. Display only: never a verdict input.
 function displayProjectDir(worktree, directory) {
     if (worktree !== "/") return worktree;
     return directory && directory !== "/" ? directory : null;
@@ -239,6 +239,11 @@ async function writeCache(models) {
     } catch (e) { console.warn(LOG_PREFIX, "cache write:", e.message); }
 }
 
+// CANARY: Canonical source: crates/dashboard/assets/opencode-plugin.mjs.template.
+// The dashboard serves this file with its API-base placeholder substituted; the
+// standalone copy at modelwarden/plugins/opencode_plugin/modelwarden-opencode.js is a
+// byte-synced mirror enforced by the golden tests in routing.rs. Edit the
+// template first, then re-sync the mirror.
 function mapModel(api) {
     const isReasoning = !!(api.reasoning_effort || api.custom_reasoning || api.reasoning);
     const discovered = api.capabilities || {};
@@ -289,6 +294,13 @@ function mapModel(api) {
     }
     return model;
 }
+
+// Licence warnings (ModelWarden §10.7.1): an OpenCode toast, at once for a
+// new condition and then at most hourly per session. Never part of a prompt.
+const WARNING_CHECK_MS = 60000;
+const WARNING_REPEAT_MS = 3600000;
+const warningChecks = new Map();
+const shownWarnings = new Map();
 
 // Where ModelWarden is and which key the plugin sends, as in the Claude Code
 // plugin (hooks/common.mjs: readDiscovery, resolveSettings, runKeyHelper).
@@ -1894,6 +1906,30 @@ async function modelWardenFetch(path, init = {}, proxy = resolveProxy(), retryOp
     throw lastError ?? new Error("no ModelWarden endpoints available");
 }
 
+async function fetchLicenseWarning() {
+    const { response: res } = await modelWardenFetch("/license-warning", {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    const warning = (await res.json())?.warning;
+    return warning && typeof warning.message === "string"
+        && typeof warning.warning_id === "string" ? warning : null;
+}
+
+// One warning as a toast, at once when it is new and then at most hourly per
+// conversation. It comes from the endpoint above or from a tool-call verdict.
+async function showLicenseWarning(client, sessionID, warning) {
+    if (!warning || typeof warning.message !== "string" || typeof warning.warning_id !== "string") return;
+    const now = Date.now();
+    const shown = shownWarnings.get(sessionID);
+    if (shown && shown.id === warning.warning_id && now - shown.at < WARNING_REPEAT_MS) return;
+    shownWarnings.set(sessionID, { id: warning.warning_id, at: now });
+    if (shownWarnings.size > 256) shownWarnings.delete(shownWarnings.keys().next().value);
+    const message = boundedReason(warning.message);
+    if (message === "") return;
+    await notify(client, message, "warning");
+}
+
 // Whether a TUI is attached. The method alone is not enough: every OpenCode 1
 // SDK client carries the tui namespace, and the toast route answers true even
 // with no TUI. ACP is headless, and `opencode run`/`serve`/`github` are the
@@ -1923,14 +1959,22 @@ async function notify(client, message, variant, log = (text) => console.warn(LOG
     }
 }
 
+async function toastLicenseWarning(client, sessionID) {
+    const now = Date.now();
+    if (now - (warningChecks.get(sessionID) ?? 0) < WARNING_CHECK_MS) return;
+    warningChecks.set(sessionID, now);
+    if (warningChecks.size > 256) warningChecks.delete(warningChecks.keys().next().value);
+    await showLicenseWarning(client, sessionID, await fetchLicenseWarning());
+}
+
 // Tool-call checks: OpenCode runs `tool.execute.before` for every tool, on
 // every provider. Each call goes to ModelWarden (POST /v1/hooks/tool-call)
 // before it runs. "none" lets it run under OpenCode's own permission rules;
 // any other answer throws, so OpenCode never runs the call and the model reads
 // the reason as the tool's result. A call on a ModelWarden route was already
 // checked while it streamed: the proxy answers "none" without checking or
-// auditing it again. A call that needs confirmation is held in the local
-// approvals CLI (mw-proxy approvals) and the proxy answers once it is decided or expires.
+// auditing it again. A call that needs confirmation is held on the dashboard's
+// Approvals page and the proxy answers once it is decided or expires.
 const HOOK_CLIENT = "opencode";
 // MODELWARDEN_HOLD_SECS has Claude Code's clamp and default. When SET it is
 // sent as `hold_secs`, and the proxy caps the hold by it; unset sends nothing
@@ -2046,7 +2090,7 @@ function hookTimeoutMs(env = process.env, budgetMs = undefined) {
         judge + (configured ?? SERVER_HOLD_BUDGET_SECS) * 1000 + EXPIRY_GRACE_MS + NETWORK_GRACE_MS);
 }
 // A verdict slower than this shows one toast: the call may be waiting for a
-// decision on the approvals CLI (mw-proxy approvals).
+// decision on the Approvals page.
 const WAITING_NOTICE_MS = 15000;
 // Tools that act on OpenCode itself (its todo list, a question to the user):
 // never checked, no request.
@@ -2312,7 +2356,8 @@ async function warnIfUnreachable(client, sessionID) {
     await notify(client, `ModelWarden is not reachable at ${displayOrigin(origin)} (${detail}); ${consequence}.`, "warning");
 }
 
-// The verdict's audit event URL on the proxy that answered, when it names one.
+// The verdict's audit event on the dashboard of the proxy that answered, when
+// it names one.
 function auditLink(details, origin) {
     const path = details?.audit_url;
     return typeof path === "string" && AUDIT_PATH.test(path) ? displayOrigin(origin) + path : null;
@@ -2706,6 +2751,57 @@ const commandExpansions = new Map();
 function contextOptedOut() {
     const value = String(process.env.MODELWARDEN_SEND_CONTEXT ?? "").trim().toLowerCase();
     return FALSE_VALUES.includes(value);
+}
+
+const LIVE_PROMPT_HTTP_TIMEOUT_MS = 1_500;
+const LIVE_PROMPT_MAX_BYTES = 16 * 1024;
+
+function shouldSendLivePrompt(env = process.env) {
+    if (contextOptedOut()) return false;
+    if (/^(1|true|yes|on)$/i.test(String(env?.MODELWARDEN_NO_CONTEXT ?? "").trim())) return false;
+    const flag = String(env?.MODELWARDEN_LIVE_PROMPT ?? "").trim();
+    if (/^(0|false|no|off)$/i.test(flag)) return false;
+    if (/^(1|true|yes|on)$/i.test(flag)) return true;
+    try {
+        const file = discoveryFilePath(env);
+        if (!file) return false;
+        const doc = JSON.parse(readOwnedFile(file));
+        return doc?.version === 1 && doc?.live_prompt_ping === true;
+    } catch {
+        return false;
+    }
+}
+
+async function reportLivePromptBestEffort(toolContext, sessionID, text) {
+    try {
+        if (typeof sessionID !== "string" || !sessionID.trim()) return;
+        const trimmed = typeof text === "string" ? text.trim() : "";
+        if (!trimmed || !shouldSendLivePrompt(process.env)) return;
+        if (await offlineFor(toolContext?.client, sessionID)) return;
+        const root = await rootSessionOf(toolContext?.client, sessionID);
+        if (root && root !== sessionID) return;
+        const extraHeaders = correlationHeaders(process.env);
+        const body = {
+            client: HOOK_CLIENT,
+            session_id: root || sessionID,
+            prompt: truncateUtf8Bytes(trimmed, LIVE_PROMPT_MAX_BYTES),
+        };
+        if (toolContext?.directory) body.cwd = toolContext.directory;
+        const proxy = resolveProxy();
+        await modelWardenFetch(
+            "/hooks/live-prompt",
+            {
+                method: "POST",
+                headers: { "Content-Type": "application/json", ...extraHeaders },
+                body: JSON.stringify(body),
+                signal: AbortSignal.timeout(LIVE_PROMPT_HTTP_TIMEOUT_MS),
+            },
+            proxy,
+            { sessionId: root || sessionID, maxBytes: MAX_HOOK_RESPONSE_BYTES },
+        );
+    } catch {
+        // Strictly non-blocking and fail-open.
+    }
 }
 
 function remember(map, key, value) {
@@ -3490,7 +3586,7 @@ async function checkToolCall(context, input, output) {
     const hookTimeout = hookTimeoutMs(process.env, lookupHookBudget(proxy.origin, payload.session_id));
     const waiting = setTimeout(() => {
         notify(context.client, `ModelWarden is still checking a ${tool} call. `
-            + "If it needs your approval, decide via the ModelWarden approvals CLI (mw-proxy approvals).", "info").catch(() => {});
+            + `If it needs your approval, decide on ${displayOrigin(proxy.origin)}/admin/approvals.`, "info").catch(() => {});
     }, WAITING_NOTICE_MS);
     try {
         response = await postToolCall(payload, proxy, hookTimeout);
@@ -3534,6 +3630,8 @@ async function checkToolCall(context, input, output) {
             }
         }
     }
+    // Never delays the call; a failed toast changes nothing.
+    showLicenseWarning(context.client, sessionID, verdict?.license_warning).catch(() => {});
     if (verdict?.decision === "deny" && LICENSE_REFUSAL_CODES.includes(verdict.code)) {
         const refusalReason = typeof verdict.reason === "string"
             ? boundedReason(verdict.reason) : "";
@@ -3666,11 +3764,24 @@ export async function ModelWardenPlugin(pluginInput) {
                 || !/^[\x21-\x7e]+$/.test(sessionID)
                 || !output?.headers) return;
             await setIdentityHeaders(output.headers, sessionID, toolContext);
+            // Never delays the request; a failed check only skips the toast.
+            toastLicenseWarning(pluginInput?.client, sessionID).catch(() => {});
         },
         // Every tool call, on any provider, is checked before it runs.
         "tool.execute.before": async (input, output) => checkToolCall(toolContext, input, output),
-        // Opt-in post-tool secret output redaction.
+        // Opt-in post-tool secret output redaction (`#29869` Phase 2).
         "tool.execute.after": async (input, output) => handleToolExecuteAfterV1(toolContext, input, output),
+        "chat.message": async (input, output) => {
+            const parts = Array.isArray(output?.parts) ? output.parts : [];
+            const text = parts
+                .filter((p) => p && p.type === "text" && typeof p.text === "string")
+                .map((p) => p.text)
+                .join("\n")
+                .trim();
+            if (text && typeof input?.sessionID === "string") {
+                void reportLivePromptBestEffort(toolContext, input.sessionID, text).catch(() => {});
+            }
+        },
         // Every shell command carries the launch marker (OpenCode 1's hook).
         "shell.env": async (_input, output) => markLaunchEnv(output?.env),
         // A /command's template is stored like typed text: remember which it was.
@@ -3764,7 +3875,7 @@ export async function ModelWardenPlugin(pluginInput) {
 // OpenCode 2 loads only the default export's `id` and `setup`. OpenCode 1
 // calls its `server()` and uses the hooks above. It then also calls `setup`,
 // with a partial context that has no tool hook, and `setup` does nothing.
-// On OpenCode 2 notices (such as the wait notice) are log lines,
+// On OpenCode 2 the notices (licence warnings, the wait notice) are log lines,
 // shown only with `opencode --print-logs`; a toast there needs a separately
 // installed TUI plugin.
 let serverStarted = false;
@@ -3780,7 +3891,7 @@ const IS_DUPLICATE = FIRST_COPY !== import.meta.url;
 let duplicateWarned = false;
 const NO_TOOL_HOOK_GRACE_MS = 5000;
 const NO_TOOL_HOOK = "ModelWarden cannot check tool calls in this OpenCode version: its plugin API has no "
-    + "tool hook, so tool calls run unchecked. Update the ModelWarden plugin from the ModelWarden Community Edition repository.";
+    + "tool hook, so tool calls run unchecked. Update the ModelWarden plugin from the dashboard's Plugins page.";
 // Typed messages that reach the Judge (allowlist): the user's words, a
 // shell command the user typed (labelled), and the agent's text and tool calls.
 // Synthetic, system and skill messages, and any type added later, are left out.
@@ -3986,10 +4097,14 @@ function v2Client(ctx) {
                 const all = await messages(path.id);
                 return { data: typeof query?.limit === "number" ? all.slice(-query.limit) : all };
             },
-            get: async ({ path }) => {
-                const info = await ctx.session.get({ sessionID: path.id });
-                return { data: { title: info?.title, parentID: info?.parentID, agent: info?.agent } };
-            },
+            ...(typeof ctx.session?.get === "function"
+                ? {
+                    get: async ({ path }) => {
+                        const info = await ctx.session.get({ sessionID: path.id });
+                        return { data: { title: info?.title, parentID: info?.parentID, agent: info?.agent } };
+                    },
+                }
+                : {}),
         },
     };
 }
@@ -4098,6 +4213,8 @@ async function registerV2Identity(ctx, identity) {
                 || !/^[\x21-\x7e]+$/.test(sessionID)
                 || !event?.headers) return;
             await setIdentityHeaders(event.headers, sessionID, identity);
+            // As in OpenCode 1's chat.headers: never delays the request.
+            toastLicenseWarning(identity.client, sessionID).catch(() => {});
         }, { providerID: PROVIDER_ID });
     }
     if (typeof ctx.event?.subscribe !== "function") return;
@@ -4227,7 +4344,7 @@ async function registerV2SessionModes(ctx) {
     });
 }
 
-// Opt-in post-tool secret output redaction. Inert when off/absent.
+// Opt-in post-tool secret output redaction (`#29869` Phase 2). Inert when off/absent.
 async function requestOutputRedaction(sessionID, toolCallID, toolName, payload, redaction, outcome = "ran") {
     const failClosed = redaction.fail_policy === "fail_closed";
     let encodedBytes = Infinity;

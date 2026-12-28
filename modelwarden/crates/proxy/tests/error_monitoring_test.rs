@@ -360,7 +360,55 @@ async fn removed_pages_and_unregistered_methods_do_not_serve_error_data() {
     let response = fixture
         .send(Method::DELETE, ERRORS, HOST, Some(ADMIN_BEARER))
         .await;
-    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(response).await["code"],
+        "operator_session_required"
+    );
+
+    let login = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/admin/login")
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, format!("http://{HOST}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"password": "fixture-operator-password"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let csrf = login.headers()["x-mw-csrf"].to_str().unwrap().to_string();
+    let session_delete = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(ERRORS)
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, format!("http://{HOST}"))
+                .header(header::COOKIE, cookie)
+                .header("x-mw-csrf", csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session_delete.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
 
 // Process panic capture is exercised through the production hook in
