@@ -551,6 +551,7 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
     let mut uses: Vec<MentionUse> = Vec::new();
     let mut use_folders: Vec<Option<PathBuf>> = Vec::new();
     let mut var_bindings: Vec<VarBinding> = Vec::new();
+    let mut pre_checks: Vec<(usize, usize)> = Vec::new();
     let mut post_cleanup: Vec<((usize, usize), usize)> = Vec::new();
     let mut word_mentions: Vec<WordMention> = Vec::new();
     record_list_word_mentions(text, facts, list, false, &mut word_mentions);
@@ -619,12 +620,15 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
             record_uses(text, facts, simple, index, &mut uses);
             use_folders.resize(uses.len(), walk.folder.clone());
             record_var_bindings(simple, &mut var_bindings);
-            if pipeline.commands.len() == 1 && !pipeline.negated {
-                record_post_cleanup(simple, index, &mut post_cleanup);
+            if pipeline.commands.len() == 1 {
+                record_pre_checks(simple, &mut pre_checks);
+                if !pipeline.negated {
+                    record_post_cleanup(simple, index, &mut post_cleanup);
+                }
             }
             if ordered && !pipeline.negated {
                 update_errexit(simple, &mut errexit);
-            } else {
+            } else if simple_may_change_errexit(simple) {
                 errexit = false;
             }
             if changes_folder(simple) {
@@ -675,14 +679,16 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
     }
     for file in &mut written {
         if file.content.is_some()
-            && !mentioned_only_as_uses(
+            && (!mentioned_only_as_uses(
                 text,
                 file,
                 &uses,
                 &var_bindings,
+                &pre_checks,
                 &post_cleanup,
                 &word_mentions,
-            )
+            ) || !last_later_use_pipeline(file, &uses)
+                .is_none_or(|lu| runner_pipeline_stages_safe(list, lu, file, &uses)))
         {
             file.content = None;
             file.replaces_existing = false;
@@ -734,6 +740,7 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
                     file,
                     &uses,
                     &var_bindings,
+                    &pre_checks,
                     &post_cleanup,
                     &word_mentions,
                 )
@@ -927,6 +934,18 @@ fn moves_folder(compound: &FactsCompound) -> bool {
         })
 }
 
+fn simple_may_change_errexit(simple: &FactsSimple) -> bool {
+    simple.program.as_ref().is_some_and(|program| {
+        if !program.literal {
+            return !(program.expansions.is_empty() && matches!(program.raw.as_str(), "[" | "[["));
+        }
+        matches!(
+            base_name(program),
+            Some("set" | "builtin" | "command" | "eval" | "source" | ".")
+        )
+    })
+}
+
 fn compound_may_change_errexit(compound: &FactsCompound) -> bool {
     compound
         .bodies
@@ -934,13 +953,7 @@ fn compound_may_change_errexit(compound: &FactsCompound) -> bool {
         .flat_map(|body| &body.pipelines)
         .flat_map(|pipeline| &pipeline.commands)
         .any(|command| match command {
-            FactsCommand::Simple(simple) => simple.program.as_ref().is_some_and(|program| {
-                !program.literal
-                    || matches!(
-                        base_name(program),
-                        Some("set" | "builtin" | "command" | "eval" | "source" | ".")
-                    )
-            }),
+            FactsCommand::Simple(simple) => simple_may_change_errexit(simple),
             FactsCommand::Compound(inner) => compound_may_change_errexit(inner),
         })
 }
@@ -949,6 +962,15 @@ fn command_has_shell_mutator(command: &FactsCommand) -> bool {
     match command {
         FactsCommand::Simple(simple) => simple.program.as_ref().is_some_and(|program| {
             if !program.literal {
+                if program.expansions.is_empty() && program.raw == "[" {
+                    return false;
+                }
+                if program.expansions.is_empty()
+                    && program.raw == "[["
+                    && is_benign_pre_check_simple(simple)
+                {
+                    return false;
+                }
                 return true;
             }
             let name = if word_is(program, "builtin") || word_is(program, "command") {
@@ -1013,6 +1035,12 @@ fn changes_folder(simple: &FactsSimple) -> bool {
     let Some(program) = simple.program.as_ref() else {
         return false;
     };
+    if !program.literal
+        && program.expansions.is_empty()
+        && matches!(program.raw.as_str(), "[" | "[[")
+    {
+        return false;
+    }
     let name = if word_is(program, "builtin") || word_is(program, "command") {
         simple.args.first().map(|word| word.value.as_str())
     } else {
@@ -1286,10 +1314,17 @@ fn is_benign_post_simple(simple: &FactsSimple) -> bool {
     let Some(program) = simple.program.as_ref() else {
         return false;
     };
-    if !program.literal || !program.expansions.is_empty() {
+    if !program.expansions.is_empty() {
         return false;
     }
-    let Some(name) = base_name(program) else {
+    let name = if program.literal {
+        base_name(program)
+    } else if program.raw == "[" {
+        Some("[")
+    } else {
+        None
+    };
+    let Some(name) = name else {
         return false;
     };
     let allowed = matches!(name, "rm" | "unlink" | "echo" | "printf" | "true" | ":");
@@ -1318,6 +1353,71 @@ fn record_post_cleanup(
     for arg in &simple.args {
         if arg.expansions.is_empty() {
             cleanup.push(((arg.span.start, arg.span.end), pipeline_index));
+        }
+    }
+}
+
+/// Whether `simple` is a pure pre-write existence/file-attribute check or
+/// pre-write deletion (`test ! -e "$E/stage.py"`, `[ ! -e "$E/stage.py" ]`,
+/// unary operator-free `[[ ! -e "$E/stage.py" ]]`, `rm -f "$E/stage.py"`,
+/// `unlink "$E/stage.py"`) that never executes the file, writes bytes to
+/// disk, or mutates shell variables.
+fn is_benign_pre_check_simple(simple: &FactsSimple) -> bool {
+    if !simple.assignments.is_empty()
+        || !simple.redirections.iter().all(harmless_cleanup_redirection)
+    {
+        return false;
+    }
+    let Some(program) = simple.program.as_ref() else {
+        return false;
+    };
+    if !program.expansions.is_empty() {
+        return false;
+    }
+    if !simple.args.iter().all(|arg| arg.expansions.is_empty()) {
+        return false;
+    }
+    let name = if program.literal {
+        base_name(program)
+    } else if matches!(program.raw.as_str(), "[" | "[[") {
+        Some(program.raw.as_str())
+    } else {
+        None
+    };
+    let Some(name) = name else {
+        return false;
+    };
+    match name {
+        "test" | "[" | "rm" | "unlink" => true,
+        "[[" => {
+            let Some((close, rest)) = simple.args.split_last() else {
+                return false;
+            };
+            close.expansions.is_empty()
+                && close.raw == "]]"
+                && !rest.is_empty()
+                && rest.iter().all(|arg| {
+                    if arg.literal {
+                        matches!(
+                            arg.value.as_str(),
+                            "!" | "-e" | "-f" | "-d" | "-s" | "-r" | "-w" | "-x" | "-L" | "-h"
+                        ) || !arg.raw.contains(['=', '['])
+                    } else {
+                        !arg.raw.contains(['=', '['])
+                    }
+                })
+        }
+        _ => false,
+    }
+}
+
+fn record_pre_checks(simple: &FactsSimple, pre_checks: &mut Vec<(usize, usize)>) {
+    if !is_benign_pre_check_simple(simple) {
+        return;
+    }
+    for arg in &simple.args {
+        if arg.expansions.is_empty() {
+            pre_checks.push((arg.span.start, arg.span.end));
         }
     }
 }
@@ -1637,12 +1737,17 @@ fn use_matches_name(raw: &str, resolved_name: Option<&str>, name: &str) -> bool 
             .is_some_and(|word_name| word_name == name)
 }
 
+fn is_filename_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
 /// Every mention of the file's name (literal OR via a resolved/bound `$VAR`
 /// reference) in the command is its own writer's, a pure literal variable
-/// binding (`SCRIPT=script.py`), a later read or run of it, or a benign
-/// post-execution cleanup/status command strictly after the last use
-/// (`&& rm -f script.py`, `; rm -f script.py`, `&& echo done`). Any pre-write
-/// use (`python3 "$SCRIPT"; cat > "$SCRIPT"`), untracked mutator
+/// binding (`SCRIPT=script.py`), a benign pre-write existence/cleanup check
+/// (`test ! -e "$E/script.py"`, `[ ! -e ... ]`, `rm -f ...`), a later read or
+/// run of it, or a benign post-execution cleanup/status command strictly after
+/// the last use (`&& rm -f script.py`, `; rm -f script.py`, `&& echo done`).
+/// Any pre-write use (`python3 "$SCRIPT"; cat > "$SCRIPT"`), untracked mutator
 /// (`curl -o "$SCRIPT"`), compound mention, or variable alias (`OTHER="$SCRIPT"`)
 /// wipes `file.content` so `PriorWriter` fails closed.
 fn mentioned_only_as_uses(
@@ -1650,6 +1755,7 @@ fn mentioned_only_as_uses(
     file: &WrittenFile,
     uses: &[MentionUse],
     var_bindings: &[VarBinding],
+    pre_checks: &[(usize, usize)],
     post_cleanup: &[((usize, usize), usize)],
     word_mentions: &[WordMention],
 ) -> bool {
@@ -1662,12 +1768,19 @@ fn mentioned_only_as_uses(
         return false;
     };
     let last_use = last_later_use_pipeline(file, uses);
+    let bytes = text.as_bytes();
     // 1. Every literal occurrence of `name` in the command text must be covered.
     let literals_ok = text.match_indices(name).all(|(start, _)| {
         let end = start + name.len();
+        if (start > 0 && is_filename_word_byte(bytes[start - 1]))
+            || (end < bytes.len() && is_filename_word_byte(bytes[end]))
+        {
+            return true;
+        }
         let inside = |&(from, to): &(usize, usize)| from <= start && end <= to;
         file.own.iter().any(inside)
             || var_bindings.iter().any(|b| inside(&b.span))
+            || (end <= file.writer_start && pre_checks.iter().any(inside))
             || (start > file.writer_start
                 && uses.iter().any(|(span, raw, resolved_name, _)| {
                     inside(span) && use_matches_name(raw, resolved_name.as_deref(), name)
@@ -1689,8 +1802,9 @@ fn mentioned_only_as_uses(
     }
     // 3. Every non-literal / `$VAR` mention that resolves to `name` OR
     //    references any bound variable whose literal value contains `name`
-    //    must lie strictly in `file.own`, a post-writer `uses` span, or a
-    //    post-`last_use` `post_cleanup` span (never inside a compound).
+    //    must lie strictly in `file.own`, a pre-write check span, a post-writer
+    //    `uses` span, or a post-`last_use` `post_cleanup` span (never inside a
+    //    compound).
     let bound_vars: Vec<&str> = var_bindings
         .iter()
         .filter(|b| b.value.contains(name))
@@ -1710,6 +1824,7 @@ fn mentioned_only_as_uses(
         let (start, end) = mention.span;
         let inside = |&(from, to): &(usize, usize)| from <= start && end <= to;
         file.own.iter().any(inside)
+            || (end <= file.writer_start && pre_checks.iter().any(inside))
             || (start > file.writer_start
                 && uses.iter().any(|(span, raw, resolved_name, _)| {
                     inside(span) && use_matches_name(raw, resolved_name.as_deref(), name)
@@ -2724,10 +2839,17 @@ fn is_intervening_content_safe(simple: &FactsSimple) -> bool {
     let Some(program) = simple.program.as_ref() else {
         return false;
     };
-    if !program.literal || !program.expansions.is_empty() {
+    if !program.expansions.is_empty() {
         return false;
     }
-    let Some(name) = base_name(program) else {
+    let name = if program.literal {
+        base_name(program)
+    } else if program.raw == "[" {
+        Some("[")
+    } else {
+        None
+    };
+    let Some(name) = name else {
         return false;
     };
     let benign_non_writer = matches!(
@@ -2769,9 +2891,25 @@ fn is_intervening_content_safe(simple: &FactsSimple) -> bool {
             | "id"
             | "nproc"
             | "uname"
+            | "cut"
+            | "sort"
+            | "uniq"
+            | "tr"
     );
     if benign_non_writer {
         return simple.redirections.iter().all(harmless_cleanup_redirection);
+    }
+    if matches!(name, "sh" | "bash" | "dash" | "zsh" | "ksh") {
+        return simple.assignments.is_empty()
+            && simple.redirections.iter().all(harmless_cleanup_redirection)
+            && matches!(
+                simple.args.as_slice(),
+                [flag, script]
+                    if flag.literal
+                        && flag.value == "-n"
+                        && script.expansions.is_empty()
+                        && !script.raw.starts_with('-')
+            );
     }
     if matches!(name, "cat" | "tee") {
         // Safe if read-only (`cat file`) or writing a literal heredoc/here-string.
@@ -2813,6 +2951,7 @@ pub(super) fn collect_same_cwd_heredocs(
     let mut raw_uses: Vec<MentionUse> = Vec::new();
     let mut use_epochs: Vec<usize> = Vec::new();
     let mut var_bindings: Vec<VarBinding> = Vec::new();
+    let mut pre_checks: Vec<(usize, usize)> = Vec::new();
     let mut post_cleanup: Vec<((usize, usize), usize)> = Vec::new();
     let mut pipeline_meta: Vec<(usize, bool)> = Vec::with_capacity(list.pipelines.len());
 
@@ -2927,12 +3066,15 @@ pub(super) fn collect_same_cwd_heredocs(
             record_uses(text, facts, simple, index, &mut raw_uses);
             use_epochs.resize(raw_uses.len(), cwd_epoch);
             record_var_bindings(simple, &mut var_bindings);
-            if pipeline.commands.len() == 1 && !pipeline.negated {
-                record_post_cleanup(simple, index, &mut post_cleanup);
+            if pipeline.commands.len() == 1 {
+                record_pre_checks(simple, &mut pre_checks);
+                if !pipeline.negated {
+                    record_post_cleanup(simple, index, &mut post_cleanup);
+                }
             }
             if ordered && !pipeline.negated {
                 update_errexit(simple, &mut errexit);
-            } else {
+            } else if simple_may_change_errexit(simple) {
                 errexit = false;
             }
             if changes_folder(simple) {
@@ -2962,6 +3104,7 @@ pub(super) fn collect_same_cwd_heredocs(
             &wf,
             &raw_uses,
             &var_bindings,
+            &pre_checks,
             &post_cleanup,
             &word_mentions,
         ) {
@@ -2973,6 +3116,9 @@ pub(super) fn collect_same_cwd_heredocs(
         let Some(last_use) = last_later_use_pipeline(&wf, &raw_uses) else {
             continue;
         };
+        if !runner_pipeline_stages_safe(list, last_use, &wf, &raw_uses) {
+            continue;
+        }
         let has_background_by_last_use = list
             .operators
             .iter()
@@ -3094,12 +3240,43 @@ pub(super) fn retain_causally_isolated_heredocs(
             if !intervening_safe {
                 return false;
             }
-            matches!(
-                list.pipelines[last_use].commands.as_slice(),
-                [FactsCommand::Simple(s)] if !changes_folder(s)
-            )
+            runner_pipeline_stages_safe(list, last_use, file, &uses)
         })
         .collect()
+}
+
+fn runner_pipeline_stages_safe(
+    list: &FactsList,
+    last_use: usize,
+    file: &WrittenFile,
+    uses: &[MentionUse],
+) -> bool {
+    let Some(pipeline) = list.pipelines.get(last_use) else {
+        return false;
+    };
+    let file_name = file.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    match pipeline.commands.as_slice() {
+        [FactsCommand::Simple(s)] => !changes_folder(s),
+        [FactsCommand::Simple(runner), rest @ ..] => {
+            let r_span = (runner.span.start, runner.span.end);
+            let runner_has_use = uses.iter().any(|(u_span, raw, resolved, p_idx)| {
+                *p_idx == last_use
+                    && r_span.0 <= u_span.0
+                    && u_span.1 <= r_span.1
+                    && use_matches_name(raw, resolved.as_deref(), file_name)
+            });
+            !changes_folder(runner)
+                && runner_has_use
+                && rest.iter().all(|c| {
+                    matches!(
+                        c,
+                        FactsCommand::Simple(s)
+                            if !changes_folder(s) && is_intervening_content_safe(s)
+                    )
+                })
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

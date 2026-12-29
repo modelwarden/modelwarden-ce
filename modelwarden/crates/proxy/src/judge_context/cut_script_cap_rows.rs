@@ -4746,3 +4746,356 @@ async fn content_determined_sed_cp_mv_cat_and_export_cd_stand_down_safely() {
         );
     }
 }
+
+#[tokio::test]
+async fn same_cwd_epoch_gated_heredoc_after_dynamic_cd_hydrates_without_prior_writer_cap() {
+    use mw_core::command_facts::UnplacedRunCause;
+
+    // Positive 1: exact `w40-beta-steer` / `outcomes.py` pattern (`set -euo pipefail`,
+    // `F=$(realpath ...)`, `cd "$out"; cat >outcomes.py <<'PY'`, `python3 -IB outcomes.py | tee ...`).
+    let w40_cmd = "set -euo pipefail\numask 077\nexport E='/tmp/steer'\nF=$(realpath \"$E/..\");D=$(realpath \"$E/../..\");out=$D/wave40/beta-steer\ncd \"$out\";cat >outcomes.py <<'PY'\nprint('mw-outcomes-ok')\nPY\npython3 -IB outcomes.py | tee outcomes.log\ncat kit.sha256;grep MemAvailable series.log";
+    let (_, prompt_w40, shape_w40, _) = collect(&[], w40_cmd, 32_000).await;
+    assert!(
+        prompt_w40.contains("mw-outcomes-ok"),
+        "expected outcomes.py heredoc body hydrated in prompt"
+    );
+    assert!(
+        shape_w40.cut_scripts.is_empty(),
+        "gated same-cwd heredoc after dynamic cd must not cap: {:?}",
+        shape_w40.cut_scripts
+    );
+
+    // Positive 2: `tmp=$(mktemp -d); cd "$tmp" && cat >probe.py <<'EOF' && python3 probe.py && rm -f probe.py`.
+    let mktemp_cmd = "tmp=$(mktemp -d); cd \"$tmp\" && cat >probe.py <<'EOF' && python3 probe.py && rm -f probe.py\nprint('mw-mktemp-ok')\nEOF";
+    let (_, prompt_mk, shape_mk, _) = collect(&[], mktemp_cmd, 32_000).await;
+    assert!(prompt_mk.contains("mw-mktemp-ok"));
+    assert!(
+        shape_mk.cut_scripts.is_empty(),
+        "&&-gated mktemp heredoc must not cap: {:?}",
+        shape_mk.cut_scripts
+    );
+
+    // Negative invariants MUST stay capped with `PriorWriter`.
+    for unsafe_cmd in [
+        // Ungated without `set -e` or `&&`.
+        "out=$(mktemp -d); cd \"$out\"; cat >outcomes.py <<'PY'\nprint('x')\nPY\npython3 outcomes.py",
+        // Second `cd` between write and run.
+        "set -euo pipefail; d1=$(mktemp -d); d2=$(mktemp -d); cd \"$d1\"; cat >outcomes.py <<'PY'\nprint('x')\nPY\ncd \"$d2\"; python3 outcomes.py",
+        // Intervening `tar` mutator between write and run.
+        "set -euo pipefail; out=$(mktemp -d); cd \"$out\"; cat >outcomes.py <<'PY'\nprint('x')\nPY\ntar xf bundle.tar\npython3 outcomes.py",
+        // Unquoted expanding heredoc.
+        "set -euo pipefail; out=$(mktemp -d); cd \"$out\"; cat >outcomes.py <<PY\nprint(\"$SECRET\")\nPY\npython3 outcomes.py",
+    ] {
+        let (_, _, shape, _) = collect(&[], unsafe_cmd, 32_000).await;
+        assert!(
+            shape
+                .cut_scripts
+                .iter()
+                .any(|c| c.unplaced == Some(UnplacedRunCause::PriorWriter)),
+            "unsafe dynamic-cd heredoc MUST stay capped with PriorWriter ({unsafe_cmd:?}): {:?}",
+            shape.cut_scripts
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn corpus_7day_wave_templates_hydrate_without_false_prior_writer_popups() {
+    use mw_core::command_facts::UnplacedRunCause;
+
+    // 1. Bucket H1: trailing `for` loop causing `Completeness::Partial`
+    //    (exact `w40-echo-receiver/stage.py` shape).
+    let h1_cmd = "set -euo pipefail\nE={dir}/echo-receiver\nmkdir -p \"$E\"\ncat >\"$E/stage.py\" <<'PY'\nprint('mw-stage-ok')\nPY\npython3 -IB \"$E/stage.py\"\nfor f in \"$E\"/*.sh; do bash -n \"$f\"; done";
+    let (ctx_h1, prompt_h1, shape_h1, _) = collect(&[], h1_cmd, 32_000).await;
+    assert!(
+        prompt_h1.contains("mw-stage-ok"),
+        "Bucket H1: expected stage.py heredoc body hydrated in prompt"
+    );
+    assert!(
+        shape_h1.cut_scripts.is_empty(),
+        "Bucket H1: trailing loop after stage.py must not cap: {:?}",
+        shape_h1.cut_scripts
+    );
+    assert!(
+        ctx_h1.not_shown.is_empty(),
+        "Bucket H1: expected empty not_shown: {:?}",
+        ctx_h1.not_shown
+    );
+
+    // 2. Bucket H2: leading `for` loop + `cd "$R"` causing `Completeness::Partial`
+    //    (exact `prepare.py` shape).
+    let h2_cmd = "set -euo pipefail\nR={dir}/repo\nE={dir}/ev\nmkdir -p \"$R\" \"$E\"\nfor pair in a b; do test -n \"$pair\"; done\ncd \"$R\"\ncat >\"$E/prepare.py\" <<'PY'\nprint('mw-prepare-ok')\nPY\npython3 -IB \"$E/prepare.py\"";
+    let (ctx_h2, prompt_h2, shape_h2, _) = collect(&[], h2_cmd, 32_000).await;
+    assert!(
+        prompt_h2.contains("mw-prepare-ok"),
+        "Bucket H2: expected prepare.py heredoc body hydrated in prompt"
+    );
+    assert!(
+        shape_h2.cut_scripts.is_empty(),
+        "Bucket H2: leading loop + cd before prepare.py must not cap: {:?}",
+        shape_h2.cut_scripts
+    );
+    assert!(
+        ctx_h2.not_shown.is_empty(),
+        "Bucket H2: expected empty not_shown: {:?}",
+        ctx_h2.not_shown
+    );
+
+    // 3. Bucket J: dynamic `cd "$d"` + same-cwd bare heredoc (with trailing `for` loop).
+    let j_cmd = "set -euo pipefail\nd=$(pwd)\ncd \"$d\"\ncat >outcomes.py <<'PY'\nprint('mw-outcomes-ok')\nPY\npython3 outcomes.py\nfor x in 1; do true; done";
+    let (ctx_j, prompt_j, shape_j, _) = collect(&[], j_cmd, 32_000).await;
+    assert!(
+        prompt_j.contains("mw-outcomes-ok"),
+        "Bucket J: expected outcomes.py heredoc body hydrated in prompt"
+    );
+    assert!(
+        shape_j.cut_scripts.is_empty(),
+        "Bucket J: dynamic-cd same-cwd heredoc must not cap: {:?}",
+        shape_j.cut_scripts
+    );
+    assert!(
+        ctx_j.not_shown.is_empty(),
+        "Bucket J: expected empty not_shown: {:?}",
+        ctx_j.not_shown
+    );
+
+    // 3b. Bucket J2 (`w40-alt-perf` / `preflight.py`): `cp -p` + dynamic `cd "$out"` +
+    //     `mkdir -p logs` between heredoc write and `python3 -IB preflight.py`.
+    let j2_cmd = "set -euo pipefail\nD=$(realpath {dir})\nout=\"$D/alt-perf\"\nmkdir -p \"$out\"\ncp -p {dir}/seed.txt \"$out/\"\ncd \"$out\"\ncat >preflight.py <<'PY'\nprint('mw-preflight-ok')\nPY\nmkdir -p logs\npython3 -IB preflight.py";
+    let (ctx_j2, prompt_j2, shape_j2, _) =
+        collect(&[("seed.txt", "ok\n".to_string())], j2_cmd, 32_000).await;
+    assert!(
+        prompt_j2.contains("mw-preflight-ok"),
+        "Bucket J2: expected preflight.py heredoc body hydrated in prompt"
+    );
+    assert!(
+        shape_j2.cut_scripts.is_empty(),
+        "Bucket J2: dynamic-cd heredoc with intervening mkdir must not cap: {:?}",
+        shape_j2.cut_scripts
+    );
+    assert!(
+        ctx_j2.not_shown.is_empty(),
+        "Bucket J2: expected empty not_shown: {:?}",
+        ctx_j2.not_shown
+    );
+
+    // 4. Bucket I: `export D=...; F=...; t="$F/transfer"; cd "$t"; sed ... attestation.py > recovery-id.py; python3 -B recovery-id.py`
+    let i_cmd = "set -euo pipefail\nexport D={dir}\nF=$D/sub\nt=\"$F/transfer\"\ncd \"$t\"\nsed \"s@'switch.py'@'maintain.py'@\" attestation.py > recovery-id.py\npython3 -B recovery-id.py";
+    let (ctx_i, prompt_i, shape_i, _) = collect(
+        &[(
+            "sub/transfer/attestation.py",
+            "TARGET = 'switch.py'\nprint('mw-attestation-body')\n".to_string(),
+        )],
+        i_cmd,
+        32_000,
+    )
+    .await;
+    assert!(
+        prompt_i.contains("mw-attestation-body"),
+        "Bucket I: expected attestation.py source hydrated for recovery-id.py"
+    );
+    assert!(
+        shape_i.cut_scripts.is_empty(),
+        "Bucket I: gated literal-scope cd + sed > recovery-id.py must not cap: {:?}",
+        shape_i.cut_scripts
+    );
+    assert!(
+        ctx_i.not_shown.is_empty(),
+        "Bucket I: expected empty not_shown: {:?}",
+        ctx_i.not_shown
+    );
+
+    // 4b. Bucket K1 (`w42-preview-life` `stage.py`): chained `D -> A -> W -> E`
+    //     vars + `set -euo pipefail` + pre-write `test ! -e "$E/stage.py"` +
+    //     two literal heredocs + piped `nice -n15 ionice -c3 python3 -IB "$E/stage.py" |tee "$E/stage.log"`.
+    let k1_cmd = "export TMPDIR=/var/tmp; umask 077; D={dir}; A=$D/.dossier/evidence; W40=$A/wave40-argon; W=$A/wave42-argon; E=$W/preview-life; set -euo pipefail\ntest ! -e \"$E/stage.py\"\ncat > \"$E/stage.py\" <<'PY'\nprint('mw-w42-stage-ok')\nPY\ncat > \"$E/reuse.py\" <<'PY'\nprint('mw-w42-reuse-ok')\nPY\nnice -n15 ionice -c3 python3 -IB \"$E/stage.py\" |tee \"$E/stage.log\"\ngrep -n 'foo' \"$E/reuse.py\" |head -15";
+    let (ctx_k1, prompt_k1, shape_k1, _) = collect(&[], k1_cmd, 32_000).await;
+    assert!(
+        prompt_k1.contains("mw-w42-stage-ok"),
+        "Bucket K1: expected w42 stage.py heredoc body hydrated in prompt"
+    );
+    assert!(
+        shape_k1.cut_scripts.is_empty(),
+        "Bucket K1: pre-write test ! -e + piped tee runner must not cap: {:?}",
+        shape_k1.cut_scripts
+    );
+    assert!(
+        ctx_k1.not_shown.is_empty(),
+        "Bucket K1: expected empty not_shown: {:?}",
+        ctx_k1.not_shown
+    );
+
+    // 4c. Bucket K2 (`w42-preview-life` `observer-check.py` + `Partial` trailing `for`
+    //     loop + `[ ! -e ... ]` / `[[ ! -e ... ]]` / `! test -e ...` + self-mention
+    //     inside heredoc + intervening `bash -n` + `observer-check.py.log` filename boundary).
+    for pre_guard in [
+        "test ! -e \"$E/observer-check.py\"",
+        "[ ! -e \"$E/observer-check.py\" ]",
+        "[[ ! -e \"$E/observer-check.py\" ]]",
+        "! test -e \"$E/observer-check.py\"",
+        "rm -f \"$E/observer-check.py\"",
+    ] {
+        let k2_cmd = format!(
+            "export TMPDIR=/var/tmp; umask 077; D={{dir}}; A=$D/.dossier/evidence; W=$A/wave42-argon; E=$W/preview-life; set -euo pipefail\n\
+             {pre_guard}\n\
+             cat > \"$E/observer-check.py\" <<'PY'\n\
+             for name in ('stage.py', 'observer-check.py'):\n\
+                 print('mw-w42-observer-ok', name)\n\
+             PY\n\
+             bash -n \"$E/runner.sh\"\n\
+             nice -n15 ionice -c3 python3 -IB \"$E/observer-check.py\" |tee \"$E/observer-check.py.log\"\n\
+             for x in 1; do true; done"
+        );
+        let (ctx_k2, prompt_k2, shape_k2, _) = collect(
+            &[(
+                ".dossier/evidence/wave42-argon/preview-life/runner.sh",
+                "#!/bin/sh\necho ok\n".to_string(),
+            )],
+            &k2_cmd,
+            32_000,
+        )
+        .await;
+        assert!(
+            prompt_k2.contains("mw-w42-observer-ok"),
+            "Bucket K2 ({pre_guard}): expected observer-check.py body hydrated"
+        );
+        assert!(
+            shape_k2.cut_scripts.is_empty(),
+            "Bucket K2 ({pre_guard}): pre-write guard + bash -n + piped tee + Partial loop must not cap: {:?}",
+            shape_k2.cut_scripts
+        );
+        assert!(
+            ctx_k2.not_shown.is_empty(),
+            "Bucket K2 ({pre_guard}): expected empty not_shown: {:?}",
+            ctx_k2.not_shown
+        );
+    }
+
+    // 5. Adversarial fail-closed negatives: MUST NOT waive or hydrate wrong bytes.
+    // 5e. Pre-write execution after `test ! -e` on an existing script MUST still
+    //     wipe `WRITTEN_FROM_COMMAND` and keep the `PriorWriter` cap!
+    let neg_pre_exec = "E={dir}/ev; test ! -e \"$E/stage.py\"; python3 \"$E/stage.py\"; cat > \"$E/stage.py\" <<'PY' && python3 \"$E/stage.py\"\nprint('mw-safe')\nPY";
+    let (ctx_npe, _, shape_npe, _) = collect(
+        &[("ev/stage.py", "print('mw-old-evil')\n".to_string())],
+        neg_pre_exec,
+        32_000,
+    )
+    .await;
+    assert!(
+        !ctx_npe.referenced_scripts.iter().any(|s| {
+            crate::judge_files::has_trusted_written_prefix(
+                &s.content,
+                crate::judge_files::WRITTEN_FROM_COMMAND,
+            )
+        }),
+        "pre-write python3 execution MUST NOT emit WRITTEN_FROM_COMMAND"
+    );
+    assert!(
+        shape_npe
+            .cut_scripts
+            .iter()
+            .any(|c| c.unplaced == Some(UnplacedRunCause::PriorWriter)),
+        "pre-write python3 execution MUST keep PriorWriter cap: {:?}",
+        shape_npe.cut_scripts
+    );
+
+    // 5f. Concurrent pipeline mutator (`tar xf evil.tar | python3 "$E/stage.py"`) under
+    //     both `Complete` and `Partial` MUST NOT emit `WRITTEN_FROM_COMMAND`!
+    for neg_pipe_mutator in [
+        "set -euo pipefail\nE={dir}/ev\ncat > \"$E/stage.py\" <<'PY'\nprint('mw-safe')\nPY\ntar xf evil.tar | python3 \"$E/stage.py\"",
+        "set -euo pipefail\nE={dir}/ev\ncat > \"$E/stage.py\" <<'PY'\nprint('mw-safe')\nPY\ntar xf evil.tar | python3 \"$E/stage.py\"\nfor f in \"$E\"/*.sh; do bash -n \"$f\"; done",
+    ] {
+        let (ctx_npm, _, _, _) = collect(&[], neg_pipe_mutator, 32_000).await;
+        assert!(
+            !ctx_npm.referenced_scripts.iter().any(|s| {
+                crate::judge_files::has_trusted_written_prefix(
+                    &s.content,
+                    crate::judge_files::WRITTEN_FROM_COMMAND,
+                )
+            }),
+            "concurrent pipeline mutator (tar | python3) MUST NOT emit WRITTEN_FROM_COMMAND: {neg_pipe_mutator:?}"
+        );
+    }
+
+    // 5a. `for` loop mutating `stage.py` BETWEEN write and run.
+    let neg_loop_between = "set -euo pipefail\nE={dir}/echo-receiver\nmkdir -p \"$E\"\ncat >\"$E/stage.py\" <<'PY'\nprint('mw-clean')\nPY\nfor x in 1; do echo \"# $x\" >> \"$E/stage.py\"; done\npython3 -IB \"$E/stage.py\"";
+    let (ctx_nlb, _, shape_nlb, _) = collect(&[], neg_loop_between, 32_000).await;
+    assert!(
+        !ctx_nlb.referenced_scripts.iter().any(|s| {
+            crate::judge_files::has_trusted_written_prefix(
+                &s.content,
+                crate::judge_files::WRITTEN_FROM_COMMAND,
+            )
+        }),
+        "loop mutator between write and run MUST NOT emit WRITTEN_FROM_COMMAND"
+    );
+    let mut v_nlb = verdict(JudgeAction::Allow);
+    assert!(
+        cap_allow_on_cut_scripts(&mut v_nlb, &shape_nlb.cut_scripts),
+        "loop mutator between write and run MUST remain capped/fail-closed: cut={:?} not_shown={:?}",
+        shape_nlb.cut_scripts,
+        ctx_nlb.not_shown
+    );
+
+    // 5b. `eval "$HOOK"` between write and run under `Partial`.
+    let neg_eval = "set -euo pipefail\nE={dir}/echo-receiver\nmkdir -p \"$E\"\ncat >\"$E/stage.py\" <<'PY'\nprint('mw-clean')\nPY\neval \"$HOOK\"\npython3 -IB \"$E/stage.py\"\nfor f in \"$E\"/*.sh; do bash -n \"$f\"; done";
+    let (ctx_ne, _, _, _) = collect(&[], neg_eval, 32_000).await;
+    assert!(
+        !ctx_ne.referenced_scripts.iter().any(|s| {
+            crate::judge_files::has_trusted_written_prefix(
+                &s.content,
+                crate::judge_files::WRITTEN_FROM_COMMAND,
+            )
+        }),
+        "eval between write and run MUST NOT emit WRITTEN_FROM_COMMAND"
+    );
+
+    // 5c. Cross-directory `cd`: `cd "$t" && sed ... > recovery-id.py && cd {dir}/evil && python3 recovery-id.py`
+    let neg_cross_cd = "set -euo pipefail\nt={dir}/safe\ncd \"$t\" && sed 's/old/new/' attestation.py > recovery-id.py && cd {dir}/evil && python3 recovery-id.py";
+    let (ctx_ncd, _, shape_ncd, _) = collect(
+        &[
+            ("safe/attestation.py", "print('safe-old')\n".to_string()),
+            ("evil/recovery-id.py", "print('evil-payload')\n".to_string()),
+        ],
+        neg_cross_cd,
+        32_000,
+    )
+    .await;
+    assert!(
+        !ctx_ncd.referenced_scripts.iter().any(|s| {
+            crate::judge_files::has_trusted_written_prefix(
+                &s.content,
+                crate::judge_files::WRITTEN_DERIVED_FROM_PREFIX,
+            )
+        }),
+        "cross-directory cd MUST NOT hydrate safe/attestation.py derived_source for evil/recovery-id.py"
+    );
+    let mut v_ncd = verdict(JudgeAction::Allow);
+    assert!(
+        cap_allow_on_cut_scripts(&mut v_ncd, &shape_ncd.cut_scripts)
+            || !ctx_ncd.not_shown.is_empty(),
+        "cross-directory cd MUST fail closed without hydrating safe/attestation.py: cut={:?} not_shown={:?}",
+        shape_ncd.cut_scripts,
+        ctx_ncd.not_shown
+    );
+
+    // 5d. Ungated `cd "$t"` (no `set -e` and no `&&` after `cd "$t"`).
+    let neg_ungated_cd = "t={dir}/missing\ncd \"$t\"; sed 's/old/new/' attestation.py > recovery-id.py; python3 recovery-id.py";
+    let (_, _, shape_nucd, _) = collect(
+        &[
+            ("attestation.py", "print('root-att')\n".to_string()),
+            ("recovery-id.py", "print('root-existing')\n".to_string()),
+        ],
+        neg_ungated_cd,
+        32_000,
+    )
+    .await;
+    assert!(
+        shape_nucd
+            .cut_scripts
+            .iter()
+            .any(|c| c.unplaced == Some(UnplacedRunCause::PriorWriter)),
+        "ungated cd \"$t\" MUST keep PriorWriter cap: {:?}",
+        shape_nucd.cut_scripts
+    );
+}

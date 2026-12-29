@@ -238,6 +238,7 @@ Run `mw-proxy init --preset battle-tested` (or choose `recommended`, `battle-tes
 - `approvals.held_call` (default `"end_turn"`): ends the model turn cleanly when a held call waits for human confirmation so coding agents pause visibly instead of spinning silently.
 - `approvals.buffered_hold_enabled` (default `false`): opt-in synchronous holds for non-streaming (buffered) LLM responses when `approvals.mode` is `"hold"` and `approvals.held_call` is `"continue"`.
 - `approvals.buffered_hold_max_secs` (default `30`, range `1..=300` and `<= hold_ttl_secs`): maximum seconds a buffered response parks waiting for an operator decision before expiring fail-closed.
+- `approvals.desktop_screen` (default `"active"`): monitor placement preference (`"active"`, `"primary"`, `"left"`, or `"right"`) accepted in the shared config schema and applied by commercial builds with desktop approval overlay cards.
 
 Resolve pending calls locally with:
 
@@ -246,6 +247,31 @@ mw-proxy approvals list
 mw-proxy approve <token>
 mw-proxy deny <token>
 ```
+
+### Agent-Invisible Operator Session Control
+
+Operators can inspect live sessions, toggle temporary modes (`audit`, `heuristics-only`, `on`), manage global overrides, and set session goals from a separate terminal **outside** the agent's transcript so running agents never see mode changes in their context window:
+
+```sh
+# Launch the interactive 3-tab terminal picker (Local Folder | All Sessions | Global & Settings)
+mw-proxy sessions
+
+# Inspect active modes or set a global timed mode across all sessions
+mw-proxy status
+mw-proxy global audit 30m
+mw-proxy global heuristics-only 30m
+mw-proxy global on
+mw-proxy global end-all
+
+# Manage per-session goals or hide in-chat slash-command stealth reminders
+mw-proxy goal set "Only touch crates/core"
+mw-proxy goal show
+mw-proxy goal clear
+mw-proxy tips off
+mw-proxy tips on
+```
+
+*(If `mw` is symlinked to `mw-proxy`, every subcommand above also works via `mw ...`. Agent-spawned shells are blocked from invoking operator mode-control commands by the `owner_mode_state_tamper` guard.)*
 
 ---
 
