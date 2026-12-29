@@ -1523,6 +1523,15 @@ fn build_router_inner(
                 .layer(DefaultBodyLimit::max(128 * 1024)),
         )
         .route(
+            "/v1/hooks/operator/sessions",
+            get(crate::hook_gateway::operator_sessions::handle_operator_sessions_list),
+        )
+        .route(
+            "/v1/hooks/operator/global-mode",
+            post(crate::hook_gateway::operator_sessions::handle_operator_global_mode)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
             "/v1/hooks/session-goal",
             post(crate::hook_gateway::session_goal::handle_hook_session_goal)
                 .delete(crate::hook_gateway::session_goal::handle_hook_session_goal_delete)

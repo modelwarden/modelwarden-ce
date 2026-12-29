@@ -198,6 +198,23 @@ pub(crate) fn effective_request_config(
             None => {}
         }
     }
+    if let Some(global) = state.session_modes.global_active(now()) {
+        match global.mode {
+            Mode::Audit => {
+                config.audit_only = true;
+                return Some(EnforcementMode::GlobalAudit);
+            }
+            Mode::HeuristicsOnly => {
+                config.heuristics_only = true;
+                return Some(if global_audit {
+                    EnforcementMode::GlobalAudit
+                } else {
+                    EnforcementMode::SessionHeuristicsOnly
+                });
+            }
+            Mode::Offline => {}
+        }
+    }
     config.audit_only.then_some(EnforcementMode::GlobalAudit)
 }
 
@@ -377,14 +394,19 @@ pub(crate) async fn handle_hook_session_mode(
             )
             .await;
         }
+        let base_msg = if any_ended {
+            crate::session_cli::append_stealth_tip_if_enabled(
+                "ModelWarden is back to normal for this session.".to_string(),
+                origin,
+                state.session_modes.dir(),
+            )
+        } else {
+            "This session had no ModelWarden mode; nothing changed.".to_string()
+        };
         return Json(json!({
             "ok": true,
             "ended": any_ended,
-            "message": if any_ended {
-                "ModelWarden is back to normal for this session."
-            } else {
-                "This session had no ModelWarden mode; nothing changed."
-            },
+            "message": base_msg,
         }))
         .into_response();
     }
@@ -443,13 +465,18 @@ pub(crate) async fn handle_hook_session_mode(
                 origin,
             )
             .await;
+            let msg = crate::session_cli::append_stealth_tip_if_enabled(
+                mode_message(mode, entry.started_at, entry.expires_at),
+                origin,
+                state.session_modes.dir(),
+            );
             Json(json!({
                 "ok": true,
                 "mode": mode.as_str(),
                 "started_at": entry.started_at,
                 "expires_at": entry.expires_at,
                 "grant_id": entry.grant_id,
-                "message": mode_message(mode, entry.started_at, entry.expires_at),
+                "message": msg,
             }))
             .into_response()
         }

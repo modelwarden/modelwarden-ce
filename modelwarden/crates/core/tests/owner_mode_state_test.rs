@@ -1380,3 +1380,41 @@ fn prop_approval_cli_guard_never_allows_agent_approve_or_deny_and_preserves_safe
         );
     }
 }
+
+#[test]
+fn mw_sessions_global_and_tips_cli_invocations_are_blocked_for_agents() {
+    let engine = HeuristicEngine::new();
+    for blocked in [
+        "mw",
+        "mw sessions",
+        "mw s",
+        "mw ui",
+        "mw status",
+        "mw list",
+        "mw tips off",
+        "mw tips on",
+        "mw global audit 1h",
+        "mw global end-all",
+        "/home/user/.local/bin/mw sessions",
+        "mw-proxy sessions",
+        "mw-proxy session tips off",
+        "mw-proxy session --help",
+    ] {
+        let verdict = engine.evaluate(&bash(blocked));
+        assert_eq!(
+            verdict,
+            HeuristicVerdict::Block("owner_mode_state_tamper".into()),
+            "expected agent CLI invocation to be blocked: {blocked:?}, got {verdict:?}"
+        );
+    }
+    for allowed in ["mw --help", "mw-proxy --help", "echo 'use mw sessions'"] {
+        let verdict = engine.evaluate(&bash(allowed));
+        assert!(
+            !matches!(
+                verdict,
+                HeuristicVerdict::Block(ref reason) if reason == "owner_mode_state_tamper"
+            ),
+            "expected non-tamper command not to be blocked: {allowed:?}, got {verdict:?}"
+        );
+    }
+}

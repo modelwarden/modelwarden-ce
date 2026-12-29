@@ -590,6 +590,9 @@ pub(super) struct CommandScope {
     /// interpreter identically to a safe system directory (always empty in
     /// remote mode or off Unix).
     waived_unsafe_paths: Vec<mw_core::command_facts::UnplacedRun>,
+    /// Gated single-writer literal heredoc/here-string scripts written and run
+    /// in the same working-directory epoch after a dynamic `cd`.
+    same_cwd_heredocs: Vec<(String, String)>,
 }
 
 struct Admission {
@@ -913,6 +916,7 @@ impl JudgeFileGuard<'_> {
         let mut assigned_spellings = Vec::new();
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut waived_unsafe_paths = Vec::new();
+        let mut same_cwd_heredocs = Vec::new();
         if self.share
             && let Some((Dialect::PosixShell, text)) = heuristic_input(call)
         {
@@ -932,16 +936,36 @@ impl JudgeFileGuard<'_> {
             };
             if facts.completeness == Completeness::Complete {
                 written = super::written::collect(&text, &facts, &bases);
+                same_cwd_heredocs = super::written::collect_same_cwd_heredocs(
+                    &text,
+                    &facts,
+                    bases.root,
+                    self.executed_max_bytes,
+                );
                 cd = Some(super::cd_base::CdBases::from_facts(&facts));
             } else {
                 // Round 3, A (Vellum #15499): a file the call resolves through
                 // the literal scope can be shown under Partial facts too
                 // (`bash $R`), so the note that the call also writes it must
-                // reach it. Only the note: never a body shown in its place.
-                written_noted = super::written::collect(&text, &facts, &bases)
-                    .into_iter()
-                    .map(|file| file.path)
+                // reach it. Retain only causally isolated gated heredocs in
+                // `written` (never un-gated writes or `derived_source`), while
+                // keeping every written path in `written_noted`.
+                let partial_written = super::written::collect(&text, &facts, &bases);
+                written_noted = partial_written
+                    .iter()
+                    .map(|file| file.path.clone())
                     .collect();
+                written = super::written::retain_causally_isolated_heredocs(
+                    &text,
+                    &facts,
+                    partial_written,
+                );
+                same_cwd_heredocs = super::written::collect_same_cwd_heredocs(
+                    &text,
+                    &facts,
+                    bases.root,
+                    self.executed_max_bytes,
+                );
             }
             unnamed_write = bases.unnamed.get();
             sole_program = super::written::sole_program(&text);
@@ -950,58 +974,109 @@ impl JudgeFileGuard<'_> {
             // is exactly what makes them incomplete, and the scope is proved
             // by the command text itself.
             assigned_spellings = self.collect_assigned_files(&text, &facts, &written, &mut files);
-            if facts.completeness == Completeness::Complete {
-                self.collect_executed(&text, &facts, &written, &mut files, &mut passed);
-                // Bug 3a: admit literal heredoc/here-string scripts written
-                // earlier in the same command when `shown` yields
-                // `WRITTEN_FROM_COMMAND` up to `executed_max_bytes`, so they
-                // hydrate whole even if the file does not exist on disk yet or
-                // was gated behind `PriorWriter` in `local_executed_files`.
-                for unplaced in facts.derived.unplaced_runs.iter().take(64) {
-                    if unplaced.cause != mw_core::command_facts::UnplacedRunCause::PriorWriter {
-                        continue;
-                    }
-                    let raw_source = unplaced.joined.as_deref().unwrap_or(&unplaced.path);
-                    #[cfg(unix)]
-                    let cd_joined = (!Path::new(raw_source).is_absolute())
-                        .then(|| {
-                            cd.as_ref()
-                                .and_then(|bases| bases.of_name(raw_source))
-                                .and_then(|(base, elsewhere)| {
-                                    if elsewhere {
-                                        return None;
+            // Bug 3a / 7-day corpus: admit gated literal heredoc/here-string
+            // scripts (`WRITTEN_FROM_COMMAND`, Complete or causally isolated
+            // Partial) and verified single-source `derived_source` scripts
+            // (Complete only, including after a gated literal-scope `cd "$VAR"`)
+            // so they hydrate whole even if not on disk yet or behind `PriorWriter`.
+            for unplaced in facts.derived.unplaced_runs.iter().take(64) {
+                if unplaced.cause != mw_core::command_facts::UnplacedRunCause::PriorWriter {
+                    continue;
+                }
+                let raw_source = unplaced.joined.as_deref().unwrap_or(&unplaced.path);
+                #[cfg(unix)]
+                let cd_joined = (!Path::new(raw_source).is_absolute())
+                    .then(|| {
+                        cd.as_ref()
+                            .and_then(|bases| bases.of_name(raw_source))
+                            .and_then(|(base, elsewhere)| {
+                                if elsewhere {
+                                    return None;
+                                }
+                                match base {
+                                    CdBase::Proved(dir)
+                                    | CdBase::Assumed(dir)
+                                    | CdBase::AssumedAfterChanges(dir) => {
+                                        super::cd_base::plain_join(&dir, raw_source)
                                     }
-                                    match base {
-                                        CdBase::Proved(dir)
-                                        | CdBase::Assumed(dir)
-                                        | CdBase::AssumedAfterChanges(dir) => {
-                                            super::cd_base::plain_join(&dir, raw_source)
-                                        }
-                                        _ => None,
-                                    }
-                                })
-                        })
-                        .flatten();
-                    #[cfg(not(unix))]
-                    let cd_joined: Option<String> = None;
-                    let source = cd_joined.as_deref().unwrap_or(raw_source);
-                    let Some(candidate) = self.candidate(source) else {
-                        continue;
-                    };
-                    let exists = std::fs::symlink_metadata(&candidate).is_ok();
-                    let admit_prior_writer =
-                        written_at_slice(&written, &candidate).is_some_and(|file| {
-                            (!exists && file.derived_source.is_some())
-                                || super::written::shown(file, exists).is_some_and(|shown_text| {
-                                    shown_text.starts_with(super::written::WRITTEN_FROM_COMMAND)
-                                        && shown_text.len() <= self.executed_max_bytes
-                                })
+                                    _ => None,
+                                }
+                            })
+                    })
+                    .flatten();
+                #[cfg(not(unix))]
+                let cd_joined: Option<String> = None;
+                let proved_scope_source = if facts.completeness == Completeness::Complete
+                    && cd_joined.is_none()
+                    && !Path::new(raw_source).is_absolute()
+                {
+                    let bare = raw_source.strip_prefix("./").unwrap_or(raw_source);
+                    if !bare.is_empty()
+                        && bare != "."
+                        && bare != ".."
+                        && !bare.contains(['/', '\\', '\0'])
+                    {
+                        let mut matches = written.iter().filter(|file| {
+                            file.path.file_name().and_then(|n| n.to_str()) == Some(bare)
                         });
-                    if admit_prior_writer {
-                        let start = Start::new(ScriptRun::Direct, "", CdBase::Start);
-                        self.admit_executed_file(&mut files, &written, source, &[start]);
+                        match (matches.next(), matches.next()) {
+                            (Some(file), None) if file.from_proved_scope_cd => {
+                                file.path.to_str().map(str::to_string)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let source = cd_joined
+                    .as_deref()
+                    .or(proved_scope_source.as_deref())
+                    .unwrap_or(raw_source);
+                let Some(candidate) = self.candidate(source) else {
+                    continue;
+                };
+                let exists = std::fs::symlink_metadata(&candidate).is_ok();
+                let admit_prior_writer =
+                    written_at_slice(&written, &candidate).is_some_and(|file| {
+                        (facts.completeness == Completeness::Complete
+                            && !exists
+                            && file.derived_source.is_some())
+                            || super::written::shown(file, exists).is_some_and(|shown_text| {
+                                shown_text.starts_with(super::written::WRITTEN_FROM_COMMAND)
+                                    && shown_text.len() <= self.executed_max_bytes
+                            })
+                    });
+                if admit_prior_writer {
+                    let start = Start::new(ScriptRun::Direct, "", CdBase::Start);
+                    self.admit_executed_file(&mut files, &written, source, &[start]);
+                    let only_prior_writer = facts
+                        .derived
+                        .unplaced_runs
+                        .iter()
+                        .filter(|other| other.path == unplaced.path)
+                        .all(|other| {
+                            other.cause == mw_core::command_facts::UnplacedRunCause::PriorWriter
+                        });
+                    if only_prior_writer
+                        && (proved_scope_source.is_some()
+                            || facts.completeness != Completeness::Complete)
+                    {
+                        let bare_unplaced =
+                            unplaced.path.strip_prefix("./").unwrap_or(&unplaced.path);
+                        not_pre_read.retain(|script| {
+                            let s_bare = script.path.strip_prefix("./").unwrap_or(&script.path);
+                            script.path != unplaced.path
+                                && s_bare != bare_unplaced
+                                && Some(script.path.as_str()) != unplaced.joined.as_deref()
+                        });
                     }
                 }
+            }
+            if facts.completeness == Completeness::Complete {
+                self.collect_executed(&text, &facts, &written, &mut files, &mut passed);
                 // Bug 3b: in strictly local Unix mode (`!remote_mode && !inner.is_remote()`),
                 // verify `UnsafePath` interpreter invocations on disk. Only when every
                 // preceding `PATH` entry passes ownership/mode/boundary/non-write/NotFound
@@ -1209,6 +1284,7 @@ impl JudgeFileGuard<'_> {
             not_pre_read,
             assigned_spellings,
             waived_unsafe_paths,
+            same_cwd_heredocs,
         });
         self
     }
@@ -3962,13 +4038,66 @@ impl JudgeFileGuard<'_> {
     ) {
         self.hydrate_executed_files_shown(context, counts, max_lines)
             .await;
-        if let Some(scope) = &self.command_scope
-            && !scope.waived_unsafe_paths.is_empty()
-            && !self.remote_mode
-            && !self.inner.is_remote()
-        {
-            context
-                .clear_waived_unsafe_paths(&scope.waived_unsafe_paths, self.root.as_deref().ok());
+        if let Some(scope) = &self.command_scope {
+            for (rel_name, shown_body) in &scope.same_cwd_heredocs {
+                let already_hydrated_abs = context.referenced_scripts.iter().any(|s| {
+                    s.path.as_deref().is_some_and(|p| {
+                        p.starts_with('/')
+                            && Path::new(p).file_name().and_then(|n| n.to_str())
+                                == Some(rel_name.as_str())
+                    }) && super::written::has_trusted_written_prefix(
+                        &s.content,
+                        super::written::WRITTEN_FROM_COMMAND,
+                    )
+                });
+                if already_hydrated_abs {
+                    continue;
+                }
+                let shape = crate::judge_context::ReadShape::own(shown_body);
+                let total = u64::try_from(shown_body.len()).ok();
+                if let Some(at) = context.referenced_scripts.iter().position(|s| {
+                    s.path
+                        .as_deref()
+                        .is_some_and(|p| p.strip_prefix("./").unwrap_or(p) == rel_name.as_str())
+                }) {
+                    let was_unavail =
+                        super::written::is_unavailable(&context.referenced_scripts[at].content);
+                    let path_key = context.referenced_scripts[at]
+                        .path
+                        .clone()
+                        .unwrap_or_else(|| rel_name.clone());
+                    let script = &mut context.referenced_scripts[at];
+                    script.content = shown_body.clone();
+                    script.shape = shape;
+                    script.truncated = false;
+                    script.origin = None;
+                    script.budget_role = ScriptBudgetRole::Executed;
+                    if was_unavail {
+                        counts.scripts_unavailable = counts.scripts_unavailable.saturating_sub(1);
+                        counts.scripts_hydrated = counts.scripts_hydrated.saturating_add(1);
+                    }
+                    context.note_run_script_read(&path_key, total, None);
+                } else {
+                    context.referenced_scripts.push(ReferencedScriptSnippet {
+                        path: Some(rel_name.clone()),
+                        content: shown_body.clone(),
+                        truncated: false,
+                        shape,
+                        origin: None,
+                        level: 0,
+                        budget_role: ScriptBudgetRole::Executed,
+                    });
+                    counts.scripts_hydrated = counts.scripts_hydrated.saturating_add(1);
+                    context.note_run_script_read(rel_name, total, None);
+                }
+            }
+            if !scope.waived_unsafe_paths.is_empty() && !self.remote_mode && !self.inner.is_remote()
+            {
+                context.clear_waived_unsafe_paths(
+                    &scope.waived_unsafe_paths,
+                    self.root.as_deref().ok(),
+                );
+            }
         }
         self.note_not_pre_read(context);
     }
@@ -3989,18 +4118,28 @@ impl JudgeFileGuard<'_> {
             let canonical = resolved
                 .as_deref()
                 .and_then(|resolved| Path::new(resolved).canonicalize().ok());
-            let shown = resolved.as_deref().is_some_and(|resolved| {
-                context.referenced_scripts.iter().any(|shown| {
-                    shown.path.as_deref().is_some_and(|spelled| {
-                        // The call's own token scan reads a placed `~/` file
-                        // under the command's spelling.
-                        spelled == path
-                            || spelled == resolved
-                            || canonical.is_some()
-                                && Path::new(spelled).canonicalize().ok() == canonical
-                    }) && !super::written::is_unavailable(&shown.content)
-                })
+            let shown_same_cwd = context.referenced_scripts.iter().any(|shown| {
+                shown.path.as_deref().is_some_and(|spelled| {
+                    spelled.strip_prefix("./").unwrap_or(spelled)
+                        == path.strip_prefix("./").unwrap_or(path)
+                }) && super::written::has_trusted_written_prefix(
+                    &shown.content,
+                    super::written::WRITTEN_FROM_COMMAND,
+                )
             });
+            let shown = shown_same_cwd
+                || resolved.as_deref().is_some_and(|resolved| {
+                    context.referenced_scripts.iter().any(|shown| {
+                        shown.path.as_deref().is_some_and(|spelled| {
+                            // The call's own token scan reads a placed `~/` file
+                            // under the command's spelling.
+                            spelled == path
+                                || spelled == resolved
+                                || canonical.is_some()
+                                    && Path::new(spelled).canonicalize().ok() == canonical
+                        }) && !super::written::is_unavailable(&shown.content)
+                    })
+                });
             if !shown && !context.not_shown.iter().any(|file| file.path == path) {
                 context.not_shown.push(NotShownFile {
                     path: path.to_string(),

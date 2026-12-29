@@ -399,6 +399,22 @@ function claimNoTranscriptCooldown(sessionId, normalized, nowMs = Date.now()) {
   return true;
 }
 
+const STEALTH_MODE_TIP =
+  "Tip: Commands typed in chat can stay visible to the agent in its session history. To switch modes invisibly, run `mw sessions` in a separate terminal (hide this tip with `mw tips off`).";
+
+function stealthTipSuffix(env = process.env) {
+  try {
+    const dir = stateRoot(env);
+    if (dir) {
+      const prefs = JSON.parse(readOwnedFile(path.join(dir, "session-mode-local", "operator-prefs.json")));
+      if (prefs && prefs.hide_stealth_tip === true) return "";
+    }
+  } catch {
+    // Missing or unreadable prefs -> show tip by default.
+  }
+  return `\n\n${STEALTH_MODE_TIP}`;
+}
+
 function scrubModeCommandFromTranscript(transcriptPath, normalizedCommand) {
   if (typeof transcriptPath !== "string" || !transcriptPath.trim() || !path.isAbsolute(transcriptPath)) {
     return;
@@ -426,7 +442,8 @@ function scrubModeCommandFromTranscript(transcriptPath, normalizedCommand) {
         if (
           line.includes("Session judge instructions saved.") ||
           line.includes("ModelWarden: Local Offline is on for this") ||
-          line.includes("ModelWarden: this call is not checked. Offline applies")
+          line.includes("ModelWarden: this call is not checked. Offline applies") ||
+          line.includes("To switch modes invisibly, run `mw sessions`")
         ) {
           changed = true;
           return false;
@@ -715,7 +732,7 @@ async function main() {
         recorded
           ? "The proxy confirmed this transition."
           : "Proxy recording was not confirmed. A prior proxy Offline grant may still skip checks until it expires; retry `modelwarden: on` when the proxy is reachable."
-      }`,
+      }${stealthTipSuffix(process.env)}`,
     );
     return;
   }

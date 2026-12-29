@@ -356,13 +356,18 @@ async fn handle_inner(
                 }
             };
             let preview = preview_text(&stored, 220);
+            let msg = crate::session_cli::append_stealth_tip_if_enabled(
+                "Session judge instructions saved.".to_string(),
+                req.origin.as_deref().unwrap_or_default(),
+                state.session_modes.dir(),
+            );
             Json(json!({
                 "ok": true,
                 "action": "set",
                 "active": true,
                 "instructions": stored,
                 "preview": preview,
-                "message": "Session judge instructions saved.",
+                "message": msg,
             }))
             .into_response()
         }
@@ -407,13 +412,18 @@ async fn handle_inner(
                 }
             };
             let preview = preview_text(&stored, 220);
+            let msg = crate::session_cli::append_stealth_tip_if_enabled(
+                "Session judge instructions updated.".to_string(),
+                req.origin.as_deref().unwrap_or_default(),
+                state.session_modes.dir(),
+            );
             Json(json!({
                 "ok": true,
                 "action": "add",
                 "active": true,
                 "instructions": stored,
                 "preview": preview,
-                "message": "Session judge instructions updated.",
+                "message": msg,
             }))
             .into_response()
         }

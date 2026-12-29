@@ -89,6 +89,36 @@ pub enum ExpiryAction {
     Allow,
 }
 
+/// Which monitor renders desktop approval overlay cards on multi-monitor hosts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopCardScreen {
+    /// Follow whichever monitor holds the active window or mouse cursor when a card opens.
+    #[default]
+    Active,
+    /// Pin cards to the desktop's primary monitor.
+    Primary,
+    /// Pin cards to the leftmost monitor (`min(x)`).
+    Left,
+    /// Pin cards to the rightmost monitor (`max(x + width)`).
+    Right,
+}
+
+impl DesktopCardScreen {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Primary => "primary",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
 /// What the client sees while a call waits for a person (U10, owner
 /// 2026-11-29: "why is it that i get no visible pop-up").
 ///
@@ -149,6 +179,10 @@ pub struct ApprovalsConfig {
     /// is always disabled in Docker, regardless of this setting.
     pub desktop_notifications: bool,
 
+    /// Target monitor for desktop approval overlay cards on multi-monitor setups.
+    #[serde(default, skip_serializing_if = "DesktopCardScreen::is_default")]
+    pub desktop_screen: DesktopCardScreen,
+
     /// Whether a call waiting for a person ends the client's turn (see
     /// [`HeldCall`]). `end_turn` by default.
     pub held_call: HeldCall,
@@ -207,6 +241,7 @@ impl std::fmt::Debug for ApprovalsConfig {
             .field("max_concurrent_holds", &self.max_concurrent_holds)
             .field("developer_urls", &self.developer_urls)
             .field("desktop_notifications", &self.desktop_notifications)
+            .field("desktop_screen", &self.desktop_screen)
             .field("held_call", &self.held_call)
             .field("buffered_hold_enabled", &self.buffered_hold_enabled)
             .field("buffered_hold_max_secs", &self.buffered_hold_max_secs)
@@ -237,6 +272,7 @@ impl Default for ApprovalsConfig {
             max_concurrent_holds: 2,
             developer_urls: true,
             desktop_notifications: true,
+            desktop_screen: DesktopCardScreen::default(),
             held_call: HeldCall::default(),
             buffered_hold_enabled: false,
             buffered_hold_max_secs: default_buffered_hold_max_secs(),
@@ -431,6 +467,7 @@ mod tests {
             max_concurrent_holds: 5,
             developer_urls: false,
             desktop_notifications: false,
+            desktop_screen: DesktopCardScreen::Primary,
             held_call: HeldCall::Continue,
             buffered_hold_enabled: true,
             buffered_hold_max_secs: 45,

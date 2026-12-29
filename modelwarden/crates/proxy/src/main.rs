@@ -1422,7 +1422,10 @@ impl Args {
                 tui: false,
             });
         }
-        if args.get(storage_index).is_some_and(|arg| arg == "session") {
+        if args
+            .get(storage_index)
+            .is_some_and(|arg| matches!(arg.as_str(), "session" | "sessions"))
+        {
             let mut leading_config: Option<PathBuf> = None;
             let mut i = 0;
             while i + 1 < storage_index {
@@ -1431,9 +1434,14 @@ impl Args {
                 }
                 i += 2;
             }
-            let (session_args, sub_cfg) = mw_proxy::session_cli::parse_session_cli_args(
-                args[storage_index + 1..].iter().cloned(),
-            )?;
+            let rest: Vec<String> = if args[storage_index] == "sessions" {
+                std::iter::once("sessions".to_string())
+                    .chain(args[storage_index + 1..].iter().cloned())
+                    .collect()
+            } else {
+                args[storage_index + 1..].to_vec()
+            };
+            let (session_args, sub_cfg) = mw_proxy::session_cli::parse_session_cli_args(rest)?;
             if leading_config.is_some() && sub_cfg.is_some() {
                 return Err("session accepts --config only once".into());
             }

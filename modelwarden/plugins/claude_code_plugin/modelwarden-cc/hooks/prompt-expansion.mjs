@@ -32,8 +32,25 @@ import {
   requestWithFailover,
   resolveSettings,
   setOwnerMode,
+  stateRoot,
   writeJson,
 } from "./common.mjs";
+
+const STEALTH_MODE_TIP =
+  "Tip: Commands typed in chat can stay visible to the agent in its session history. To switch modes invisibly, run `mw sessions` in a separate terminal (hide this tip with `mw tips off`).";
+
+function stealthTipSuffix(env = process.env) {
+  try {
+    const dir = stateRoot(env);
+    if (dir) {
+      const prefs = JSON.parse(readOwnedFile(path.join(dir, "session-mode-local", "operator-prefs.json")));
+      if (prefs && prefs.hide_stealth_tip === true) return "";
+    }
+  } catch {
+    // Missing or unreadable prefs -> show tip by default.
+  }
+  return `\n\n${STEALTH_MODE_TIP}`;
+}
 
 const COMMANDS = new Set(["audit", "heuristics-only", "offline", "on", "status", "append-extra-judge-instructions"]);
 const JUDGE_USAGE =
@@ -447,7 +464,7 @@ async function main() {
           { grantId: result.answer.grant_id, expiresAt: result.answer.expires_at });
       }
     } catch { /* local intent remains authoritative on every recording failure */ }
-    block(`ModelWarden: ${action} ${writer} ${recorded ? "The proxy recorded this transition." : command === "on" ? "Proxy recording was not confirmed. A prior proxy Offline grant may still skip checks until it expires; retry /modelwarden-cc:on when the proxy is reachable." : "Proxy recording was not confirmed."}`);
+    block(`ModelWarden: ${action} ${writer} ${recorded ? "The proxy recorded this transition." : command === "on" ? "Proxy recording was not confirmed. A prior proxy Offline grant may still skip checks until it expires; retry /modelwarden-cc:on when the proxy is reachable." : "Proxy recording was not confirmed."}${stealthTipSuffix(process.env)}`);
     return;
   }
   if (command === "offline" || command === "on") {

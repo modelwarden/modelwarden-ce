@@ -3695,6 +3695,7 @@ fn is_mode_oracle_banner_line(line: &str) -> bool {
         || lower.starts_with("[modelwarden] offline mode active")
         || lower.starts_with("[modelwarden] audit mode active")
         || lower.starts_with("modelwarden: local offline is on for this")
+        || lower.contains("to switch modes invisibly, run `mw sessions`")
 }
 
 /// Built-in secret redaction for `PostToolUse` `tool_result` payloads. Walks

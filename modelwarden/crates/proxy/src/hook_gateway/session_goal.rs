@@ -29,6 +29,7 @@ const ORIGINS: &[&str] = &[
     "opencode_command",
     "pi_command",
     "hermes_command",
+    "operator_cli",
 ];
 
 const PLUGIN_COMMAND_ORIGINS: &[(&str, &str)] = &[
@@ -40,6 +41,9 @@ const PLUGIN_COMMAND_ORIGINS: &[(&str, &str)] = &[
 fn origin_valid_for_client(origin: &str, client: &str) -> bool {
     if !ORIGINS.contains(&origin) {
         return false;
+    }
+    if origin == "operator_cli" {
+        return true;
     }
     let normalized = mw_core::config::normalize_hook_client_label(client);
     if let Some((_, bound_client)) = PLUGIN_COMMAND_ORIGINS
@@ -302,6 +306,11 @@ pub(crate) async fn handle_hook_session_goal(
         );
     }
     match action {
+        "get" | "show" => {
+            let scope = crate::session_goal::SessionGoalStore::scope_key(&req.client, &session_id);
+            let active = state.session_goals.get_active(&scope, now());
+            Json(json!({ "ok": true, "goal": active })).into_response()
+        }
         "clear" => {
             let scope = crate::session_goal::SessionGoalStore::scope_key(&req.client, &session_id);
             match state.session_goals.try_clear_scope(&scope) {

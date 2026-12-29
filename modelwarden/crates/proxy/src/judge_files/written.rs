@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use mw_core::command_ast::RedirectionKind;
 use mw_core::command_facts::CommandFacts;
 use mw_core::command_facts::syntax::{
-    Budget, FactsCommand, FactsCompound, FactsList, FactsListOp, FactsRedirection, FactsSimple,
-    FactsWord, parse_tolerant,
+    Budget, FactsCommand, FactsCompound, FactsList, FactsListOp, FactsPipeline, FactsRedirection,
+    FactsSimple, FactsWord, parse_tolerant,
 };
 
 /// The start of every label this module writes. A real file whose text
@@ -206,6 +206,10 @@ pub(super) struct WrittenFile {
     /// Single-writer content-determined source (`cp`/`mv`/`cat >`/literal
     /// self-contained `sed >`): `(resolved_src_path, spelled_src, is_exact_copy)`.
     pub(super) derived_source: Option<(PathBuf, String, bool)>,
+    /// True when this relative target was resolved through a gated literal-scope
+    /// `cd "$VAR"` (`proved_scope_cd`), so `collect` verifies all later uses run
+    /// in the same directory before keeping `content` or `derived_source`.
+    pub(super) from_proved_scope_cd: bool,
     /// The writer's own target words and body, where the name may appear.
     own: Vec<(usize, usize)>,
 }
@@ -523,6 +527,9 @@ struct Walk<'a, 'b> {
     pipeline_index: Option<usize>,
     /// Whether `set -e` / `errexit` is active at this command.
     errexit: bool,
+    /// True when `folder` came from a gated literal-scope `cd "$VAR"` rather
+    /// than `CdBase::Start` / `CdBase::Proved`.
+    from_proved_scope_cd: bool,
 }
 
 /// One recorded read/run mention of a written file: `(byte_span, raw_word,
@@ -542,12 +549,14 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
     let list = &parsed.list;
     let mut written = Vec::new();
     let mut uses: Vec<MentionUse> = Vec::new();
+    let mut use_folders: Vec<Option<PathBuf>> = Vec::new();
     let mut var_bindings: Vec<VarBinding> = Vec::new();
     let mut post_cleanup: Vec<((usize, usize), usize)> = Vec::new();
     let mut word_mentions: Vec<WordMention> = Vec::new();
     record_list_word_mentions(text, facts, list, false, &mut word_mentions);
     let mut cwd_settled = true;
     let mut errexit = false;
+    let mut proved_scope_cd: Option<PathBuf> = None;
     // D-10 repair, review F1: under the plain-form condition nothing the
     // walker reads can move the folder except `cd`s to the start, so a
     // command with no program word (`cd START; > x.txt`) resolves its
@@ -567,16 +576,34 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
                 if let FactsCommand::Compound(compound) = command {
                     let settled = stays || cwd_settled && !moves_folder(compound);
                     collect_compound(text, facts, bases, compound, settled, &mut written);
+                    if moves_folder(compound) {
+                        proved_scope_cd = None;
+                    }
+                    if compound_may_change_errexit(compound) {
+                        errexit = false;
+                    }
+                } else {
+                    proved_scope_cd = None;
+                    errexit = false;
                 }
                 cwd_settled = false;
-                errexit = false;
                 continue;
             };
-            let folder = match folder_of(facts, simple, bases.root) {
-                Some(folder) => folder,
-                None => (cwd_settled || stays)
-                    .then(|| bases.root.map(Path::to_path_buf))
-                    .flatten(),
+            let (folder, from_proved_scope_cd) = match folder_of(facts, simple, bases.root) {
+                Some(Some(dir)) => (Some(dir), false),
+                Some(None) => match (!stays).then_some(proved_scope_cd.as_ref()).flatten() {
+                    Some(dir) => (Some(dir.clone()), true),
+                    None => (None, false),
+                },
+                None => {
+                    if cwd_settled || stays {
+                        (bases.root.map(Path::to_path_buf), false)
+                    } else if let Some(dir) = proved_scope_cd.as_ref() {
+                        (Some(dir.clone()), true)
+                    } else {
+                        (None, false)
+                    }
+                }
             };
             let walk = Walk {
                 text,
@@ -586,9 +613,11 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
                 ordered,
                 pipeline_index,
                 errexit,
+                from_proved_scope_cd,
             };
             collect_simple(&walk, simple, &mut written);
             record_uses(text, facts, simple, index, &mut uses);
+            use_folders.resize(uses.len(), walk.folder.clone());
             record_var_bindings(simple, &mut var_bindings);
             if pipeline.commands.len() == 1 && !pipeline.negated {
                 record_post_cleanup(simple, index, &mut post_cleanup);
@@ -600,6 +629,47 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
             }
             if changes_folder(simple) {
                 cwd_settled = false;
+                proved_scope_cd = resolve_proved_scope_cd(
+                    text, facts, list, index, pipeline, simple, ordered, errexit,
+                );
+            }
+        }
+    }
+    for file in &mut written {
+        if file.from_proved_scope_cd {
+            let writer_idx = file.writer_pipeline.unwrap_or(usize::MAX);
+            let file_base = file.path.file_name().and_then(|n| n.to_str());
+            let mut saw_later_use = false;
+            let mut all_same_folder = true;
+            for (u_idx, (span, raw, resolved_name, p_idx)) in uses.iter().enumerate() {
+                if *p_idx <= writer_idx || span.0 <= file.writer_start {
+                    continue;
+                }
+                let matches_file = file_base
+                    .is_some_and(|name| use_matches_name(raw, resolved_name.as_deref(), name));
+                if !matches_file {
+                    continue;
+                }
+                saw_later_use = true;
+                let explicit_abs_match =
+                    mw_core::heuristic::resolve_literal_scope_path(text, facts, raw, span.0)
+                        .is_some_and(|p| normal(Path::new(&p)) == file.path);
+                let folder_match = use_folders
+                    .get(u_idx)
+                    .and_then(|f| f.as_deref())
+                    .is_some_and(|dir| Some(dir) == file.path.parent());
+                if !explicit_abs_match && !folder_match {
+                    all_same_folder = false;
+                    break;
+                }
+            }
+            if !saw_later_use || !all_same_folder {
+                file.content = None;
+                file.derived_source = None;
+                file.replaces_existing = false;
+                file.literal_replace_only = false;
+                file.literal_append_only = false;
+                file.from_proved_scope_cd = false;
             }
         }
     }
@@ -800,6 +870,7 @@ fn collect_compound(
         ordered: false,
         pipeline_index: None,
         errexit: false,
+        from_proved_scope_cd: false,
     };
     for redirection in compound.redirections.iter().filter(|redirection| {
         matches!(
@@ -820,6 +891,7 @@ fn collect_compound(
                 None,
                 compound.span.start,
                 None,
+                false,
                 false,
                 false,
                 false,
@@ -853,6 +925,88 @@ fn moves_folder(compound: &FactsCompound) -> bool {
             FactsCommand::Simple(simple) => changes_folder(simple),
             FactsCommand::Compound(inner) => moves_folder(inner),
         })
+}
+
+fn compound_may_change_errexit(compound: &FactsCompound) -> bool {
+    compound
+        .bodies
+        .iter()
+        .flat_map(|body| &body.pipelines)
+        .flat_map(|pipeline| &pipeline.commands)
+        .any(|command| match command {
+            FactsCommand::Simple(simple) => simple.program.as_ref().is_some_and(|program| {
+                !program.literal
+                    || matches!(
+                        base_name(program),
+                        Some("set" | "builtin" | "command" | "eval" | "source" | ".")
+                    )
+            }),
+            FactsCommand::Compound(inner) => compound_may_change_errexit(inner),
+        })
+}
+
+fn command_has_shell_mutator(command: &FactsCommand) -> bool {
+    match command {
+        FactsCommand::Simple(simple) => simple.program.as_ref().is_some_and(|program| {
+            if !program.literal {
+                return true;
+            }
+            let name = if word_is(program, "builtin") || word_is(program, "command") {
+                simple.args.first().and_then(base_name)
+            } else {
+                base_name(program)
+            };
+            matches!(name, Some("eval" | "source" | "." | "alias"))
+        }),
+        FactsCommand::Compound(compound) => compound
+            .bodies
+            .iter()
+            .flat_map(|body| &body.pipelines)
+            .flat_map(|pipeline| &pipeline.commands)
+            .any(command_has_shell_mutator),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_proved_scope_cd(
+    text: &str,
+    facts: &CommandFacts,
+    list: &FactsList,
+    index: usize,
+    pipeline: &FactsPipeline,
+    simple: &FactsSimple,
+    ordered: bool,
+    errexit: bool,
+) -> Option<PathBuf> {
+    if !ordered || pipeline.negated {
+        return None;
+    }
+    let gated = errexit || list.operators.get(index) == Some(&FactsListOp::And);
+    if !gated {
+        return None;
+    }
+    if !simple.program.as_ref().is_some_and(|p| word_is(p, "cd"))
+        || !simple.assignments.is_empty()
+        || !simple.redirections.is_empty()
+    {
+        return None;
+    }
+    let dir_word = match simple.args.as_slice() {
+        [arg] if !(arg.raw.starts_with('-') || arg.literal && arg.value.starts_with('-')) => arg,
+        [flag, arg] if word_is(flag, "--") => arg,
+        _ => return None,
+    };
+    let resolved = mw_core::heuristic::resolve_literal_scope_path(
+        text,
+        facts,
+        &dir_word.raw,
+        dir_word.span.start,
+    )?;
+    let path = Path::new(&resolved);
+    if !path.is_absolute() || through_dot_dot(path) || resolved.contains(['*', '?', '[', '\0']) {
+        return None;
+    }
+    Some(normal(path))
 }
 
 fn changes_folder(simple: &FactsSimple) -> bool {
@@ -1790,7 +1944,7 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
             _ => continue,
         };
         let target = &redirection.target;
-        if let Some(path) = resolve(walk, target) {
+        if let Some((path, from_scope_cd)) = resolve_with_origin(walk, target) {
             let fresh = !out.iter().any(|file| file.path == path);
             let destination = path.clone();
             let (content, own) = writer(&[(target.span.start, target.span.end)], body);
@@ -1807,6 +1961,7 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
                 walk.errexit,
                 replaces_existing,
                 literal_append_only,
+                from_scope_cd,
                 own,
             );
             if fresh
@@ -1826,7 +1981,7 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
         Some("tee") => {
             let mode = tee_mode(&simple.args);
             for word in &operands {
-                if let Some(path) = resolve(walk, word) {
+                if let Some((path, from_scope_cd)) = resolve_with_origin(walk, word) {
                     let (content, own) =
                         writer(&[(word.span.start, word.span.end)], stdin.as_ref());
                     let replaces_existing = mode == TeeMode::Truncate
@@ -1842,6 +1997,7 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
                         walk.errexit,
                         replaces_existing,
                         literal_append_only,
+                        from_scope_cd,
                         own,
                     );
                 }
@@ -1876,14 +2032,15 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
             // checked (Quill #22979), so the destination is recorded
             // unprobed and may also be a folder.
             if let Some(word) = files.last()
-                && let Some(path) = resolve(walk, word).filter(|path| {
-                    let named = !(walk.bases.refused)(path)
-                        && !super::pinned_fs::is_existing_dir_no_follow(path);
-                    if !named {
-                        walk.bases.unnamed.set(true);
-                    }
-                    named
-                })
+                && let Some((path, from_scope_cd)) =
+                    resolve_with_origin(walk, word).filter(|(path, _)| {
+                        let named = !(walk.bases.refused)(path)
+                            && !super::pinned_fs::is_existing_dir_no_follow(path);
+                        if !named {
+                            walk.bases.unnamed.set(true);
+                        }
+                        named
+                    })
             {
                 let fresh = !out.iter().any(|file| file.path == path);
                 let destination = path.clone();
@@ -1896,6 +2053,7 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
                     walk.errexit,
                     false,
                     false,
+                    from_scope_cd,
                     vec![(word.span.start, word.span.end)],
                 );
                 if fresh
@@ -1921,7 +2079,7 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
                 perl_in_place_files(&simple.args)
             };
             for word in files {
-                if let Some(path) = resolve(walk, word) {
+                if let Some((path, from_scope_cd)) = resolve_with_origin(walk, word) {
                     push(
                         out,
                         path,
@@ -1931,6 +2089,7 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
                         false,
                         false,
                         false,
+                        from_scope_cd,
                         vec![(word.span.start, word.span.end)],
                     );
                 }
@@ -2139,14 +2298,18 @@ fn stdin_body(redirections: &[FactsRedirection]) -> Option<(String, (usize, usiz
 /// ([`mw_core::heuristic::resolve_literal_scope_path`]), so the reader is
 /// never wider than the grant.
 fn resolve(walk: &Walk<'_, '_>, word: &FactsWord) -> Option<PathBuf> {
-    let path = resolve_named(walk, word);
-    if path.is_none() {
-        walk.bases.unnamed.set(true);
-    }
-    path
+    resolve_with_origin(walk, word).map(|(path, _)| path)
 }
 
-fn resolve_named(walk: &Walk<'_, '_>, word: &FactsWord) -> Option<PathBuf> {
+fn resolve_with_origin(walk: &Walk<'_, '_>, word: &FactsWord) -> Option<(PathBuf, bool)> {
+    let resolved = resolve_named(walk, word);
+    if resolved.is_none() {
+        walk.bases.unnamed.set(true);
+    }
+    resolved
+}
+
+fn resolve_named(walk: &Walk<'_, '_>, word: &FactsWord) -> Option<(PathBuf, bool)> {
     let spelled = if word.literal {
         PathBuf::from(&word.value)
     } else if let Some(rest) = super::home_relative(&word.raw)
@@ -2177,14 +2340,14 @@ fn resolve_named(walk: &Walk<'_, '_>, word: &FactsWord) -> Option<PathBuf> {
     if spelled.as_os_str().is_empty() || through_dot_dot(&spelled) {
         return None;
     }
-    let absolute = if spelled.is_absolute() {
-        spelled
+    let (absolute, from_scope_cd) = if spelled.is_absolute() {
+        (spelled, false)
     } else if let Some(folder) = &walk.folder {
-        folder.join(spelled)
+        (folder.join(spelled), walk.from_proved_scope_cd)
     } else {
         return None;
     };
-    Some(normal(&absolute))
+    Some((normal(&absolute), from_scope_cd))
 }
 
 fn plain_spelled_path(word: &FactsWord, resolved_path: &Path) -> Option<String> {
@@ -2524,6 +2687,7 @@ fn push(
     writer_errexit: bool,
     replaces_existing: bool,
     literal_append_only: bool,
+    from_proved_scope_cd: bool,
     own: Vec<(usize, usize)>,
 ) {
     if let Some(existing) = out.iter_mut().find(|file| file.path == path) {
@@ -2534,6 +2698,7 @@ fn push(
         existing.literal_replace_only = false;
         existing.literal_append_only = false;
         existing.derived_source = None;
+        existing.from_proved_scope_cd = false;
         existing.own.extend(own);
         return;
     }
@@ -2547,8 +2712,394 @@ fn push(
         literal_replace_only: replaces_existing,
         literal_append_only,
         derived_source: None,
+        from_proved_scope_cd,
         own,
     });
+}
+
+fn is_intervening_content_safe(simple: &FactsSimple) -> bool {
+    if simple.program.is_none() {
+        return simple.redirections.iter().all(harmless_cleanup_redirection);
+    }
+    let Some(program) = simple.program.as_ref() else {
+        return false;
+    };
+    if !program.literal || !program.expansions.is_empty() {
+        return false;
+    }
+    let Some(name) = base_name(program) else {
+        return false;
+    };
+    let benign_non_writer = matches!(
+        name,
+        "head"
+            | "tail"
+            | "less"
+            | "wc"
+            | "ls"
+            | "stat"
+            | "file"
+            | "diff"
+            | "cmp"
+            | "sha256sum"
+            | "md5sum"
+            | "chmod"
+            | "test"
+            | "["
+            | "echo"
+            | "printf"
+            | "true"
+            | ":"
+            | "date"
+            | "umask"
+            | "set"
+            | "export"
+            | "local"
+            | "readonly"
+            | "declare"
+            | "typeset"
+            | "grep"
+            | "rg"
+            | "mkdir"
+            | "realpath"
+            | "dirname"
+            | "basename"
+            | "readlink"
+            | "pwd"
+            | "id"
+            | "nproc"
+            | "uname"
+    );
+    if benign_non_writer {
+        return simple.redirections.iter().all(harmless_cleanup_redirection);
+    }
+    if matches!(name, "cat" | "tee") {
+        // Safe if read-only (`cat file`) or writing a literal heredoc/here-string.
+        return simple.redirections.iter().all(harmless_cleanup_redirection)
+            || stdin_body(&simple.redirections).is_some();
+    }
+    false
+}
+
+/// Collect gated, single-writer truncating literal heredoc/here-string scripts
+/// written and executed in the **same working-directory epoch** after a dynamic
+/// `cd` (`CdBase::Unknown`, e.g. `cd "$out"; cat >outcomes.py <<'PY' ... PY\n
+/// python3 -IB outcomes.py` or `tmp=$(mktemp -d); cd "$tmp" && cat >p.py <<'EOF'
+/// && python3 p.py`).
+///
+/// Zero filesystem access is performed: the bytes come 100% from the command's
+/// own literal heredoc body already visible to the judge. Fail-closed invariants:
+/// - `facts.completeness == Complete`, zero parse gaps, single bare filename.
+/// - Gated against write failure (`set -e` or `&&` via `existing_replace_is_gated`).
+/// - Every mention of the filename passes `mentioned_only_as_uses` (single writer).
+/// - Every post-writer use runs in the exact same `cwd_epoch` as the writer, and
+///   every intervening pipeline between writer and `last_use` is content-safe
+///   (no `cd`, compound, `tar`/`git`/`curl`/runner that could mutate cwd files).
+pub(super) fn collect_same_cwd_heredocs(
+    text: &str,
+    facts: &CommandFacts,
+    root: Option<&Path>,
+    max_bytes: usize,
+) -> Vec<(String, String)> {
+    let parsed = parse_tolerant(text, &mut Budget::for_input(text.len()));
+    if parsed.budget_exhausted || !parsed.gaps.is_empty() {
+        return Vec::new();
+    }
+    let list = &parsed.list;
+    let mut word_mentions: Vec<WordMention> = Vec::new();
+    record_list_word_mentions(text, facts, list, false, &mut word_mentions);
+
+    let mut candidates: Vec<(WrittenFile, usize, bool)> = Vec::new();
+    let mut raw_uses: Vec<MentionUse> = Vec::new();
+    let mut use_epochs: Vec<usize> = Vec::new();
+    let mut var_bindings: Vec<VarBinding> = Vec::new();
+    let mut post_cleanup: Vec<((usize, usize), usize)> = Vec::new();
+    let mut pipeline_meta: Vec<(usize, bool)> = Vec::with_capacity(list.pipelines.len());
+
+    let mut cwd_settled = true;
+    let mut cwd_epoch: usize = 0;
+    let mut errexit = false;
+    let stays =
+        root.is_some_and(|r| super::cd_base::stays_in_start(facts.only_cd_targets.as_deref(), r));
+
+    for (index, pipeline) in list.pipelines.iter().enumerate() {
+        let ordered = pipeline.commands.len() == 1 && in_order(list, index);
+        let pipeline_index = (ordered && !pipeline.negated).then_some(index);
+        let start_epoch = cwd_epoch;
+        let mut pipe_safe = !pipeline.negated;
+
+        for command in &pipeline.commands {
+            let FactsCommand::Simple(simple) = command else {
+                pipe_safe = false;
+                cwd_settled = false;
+                if let FactsCommand::Compound(compound) = command {
+                    if compound_may_change_errexit(compound) {
+                        errexit = false;
+                    }
+                } else {
+                    errexit = false;
+                }
+                cwd_epoch += 1;
+                continue;
+            };
+            if !is_intervening_content_safe(simple) {
+                pipe_safe = false;
+            }
+            let known_folder = match folder_of(facts, simple, root) {
+                Some(folder) => folder,
+                None => (cwd_settled || stays)
+                    .then(|| root.map(Path::to_path_buf))
+                    .flatten(),
+            };
+            if known_folder.is_none()
+                && pipeline_index.is_some()
+                && let Some(program) = simple.program.as_ref().and_then(base_name)
+                && let Some((body, body_span)) = stdin_body(&simple.redirections)
+            {
+                let is_option = |word: &&FactsWord| {
+                    word.literal && word.value.starts_with('-') && word.value != "-"
+                };
+                let operands: Vec<&FactsWord> =
+                    simple.args.iter().filter(|word| !is_option(word)).collect();
+                let target_word: Option<&FactsWord> = match program {
+                    "cat" if operands.iter().all(|w| word_is(w, "-")) => {
+                        let last_stdout = simple.redirections.iter().rposition(moves_stdout);
+                        last_stdout.and_then(|ri| {
+                            let redir = &simple.redirections[ri];
+                            (matches!(redir.fd, None | Some(1))
+                                && matches!(
+                                    redir.kind,
+                                    RedirectionKind::Output | RedirectionKind::Clobber
+                                ))
+                            .then_some(&redir.target)
+                        })
+                    }
+                    "tee"
+                        if tee_mode(&simple.args) == TeeMode::Truncate
+                            && operands.len() == 1
+                            && simple.redirections.iter().all(harmless_cleanup_redirection) =>
+                    {
+                        Some(operands[0])
+                    }
+                    _ => None,
+                };
+                if let Some(target) = target_word
+                    && target.literal
+                    && target.expansions.is_empty()
+                {
+                    let bare = target.value.strip_prefix("./").unwrap_or(&target.value);
+                    if !bare.is_empty()
+                        && bare != "."
+                        && bare != ".."
+                        && !bare.contains(['/', '\\', '\0'])
+                    {
+                        let target_span = (target.span.start, target.span.end);
+                        if let Some((existing, _, dup)) = candidates
+                            .iter_mut()
+                            .find(|(wf, _, _)| wf.path == Path::new(bare))
+                        {
+                            *dup = true;
+                            existing.own.push(target_span);
+                            existing.own.push(body_span);
+                        } else {
+                            candidates.push((
+                                WrittenFile {
+                                    path: PathBuf::from(bare),
+                                    content: Some(body),
+                                    writer_start: simple.span.start,
+                                    writer_pipeline: pipeline_index,
+                                    writer_errexit: errexit,
+                                    replaces_existing: true,
+                                    literal_replace_only: false,
+                                    literal_append_only: false,
+                                    derived_source: None,
+                                    from_proved_scope_cd: false,
+                                    own: vec![target_span, body_span],
+                                },
+                                cwd_epoch,
+                                false,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            record_uses(text, facts, simple, index, &mut raw_uses);
+            use_epochs.resize(raw_uses.len(), cwd_epoch);
+            record_var_bindings(simple, &mut var_bindings);
+            if pipeline.commands.len() == 1 && !pipeline.negated {
+                record_post_cleanup(simple, index, &mut post_cleanup);
+            }
+            if ordered && !pipeline.negated {
+                update_errexit(simple, &mut errexit);
+            } else {
+                errexit = false;
+            }
+            if changes_folder(simple) {
+                cwd_settled = false;
+                cwd_epoch += 1;
+            }
+        }
+        pipeline_meta.push((start_epoch, pipe_safe && cwd_epoch == start_epoch));
+    }
+
+    let mut out = Vec::new();
+    for (wf, writer_epoch, dup) in candidates {
+        if dup {
+            continue;
+        }
+        let (Some(body), Some(writer_idx), Some(bare)) =
+            (wf.content.as_deref(), wf.writer_pipeline, wf.path.to_str())
+        else {
+            continue;
+        };
+        let shown_text = format!("{WRITTEN_FROM_COMMAND}\n{body}");
+        if shown_text.len() > max_bytes {
+            continue;
+        }
+        if !mentioned_only_as_uses(
+            text,
+            &wf,
+            &raw_uses,
+            &var_bindings,
+            &post_cleanup,
+            &word_mentions,
+        ) {
+            continue;
+        }
+        if !existing_replace_is_gated(list, &wf, &raw_uses) {
+            continue;
+        }
+        let Some(last_use) = last_later_use_pipeline(&wf, &raw_uses) else {
+            continue;
+        };
+        let has_background_by_last_use = list
+            .operators
+            .iter()
+            .take(last_use)
+            .any(|op| *op == FactsListOp::Background)
+            || (if last_use + 1 < list.pipelines.len() {
+                list.operators.get(last_use).copied()
+            } else {
+                list.trailing_operator
+            }) == Some(FactsListOp::Background);
+        if has_background_by_last_use
+            || list.pipelines[..=last_use]
+                .iter()
+                .flat_map(|p| &p.commands)
+                .any(command_has_shell_mutator)
+        {
+            continue;
+        }
+        let all_uses_same_epoch =
+            raw_uses
+                .iter()
+                .enumerate()
+                .all(|(i, (span, raw, resolved_name, p_idx))| {
+                    if *p_idx > writer_idx
+                        && span.0 > wf.writer_start
+                        && use_matches_name(raw, resolved_name.as_deref(), bare)
+                    {
+                        use_epochs.get(i).copied() == Some(writer_epoch)
+                    } else {
+                        true
+                    }
+                });
+        if !all_uses_same_epoch {
+            continue;
+        }
+        if pipeline_meta.get(last_use).map(|(ep, _)| *ep) != Some(writer_epoch) {
+            continue;
+        }
+        let intervening_safe = ((writer_idx + 1)..last_use)
+            .all(|p| pipeline_meta.get(p) == Some(&(writer_epoch, true)));
+        if !intervening_safe {
+            continue;
+        }
+        out.push((bare.to_string(), shown_text));
+    }
+    out
+}
+
+/// Retain causally isolated single-writer gated literal heredocs under
+/// `Completeness::Partial` (e.g. a trailing `for f in "$E"/*.sh; do bash -n "$f"; done`
+/// after `python3 -IB "$E/stage.py"`, or a leading `for pair in ...` before
+/// `cat >"$E/prepare.py" <<'PY'`).
+///
+/// Never retains `derived_source` or un-gated writes, and fails closed if any
+/// background `&` or shell mutator (`eval`/`source`/`.`/`alias`/dynamic program)
+/// runs at or before `last_use`, or if anything other than a content-safe,
+/// folder-preserving top-level `Simple` pipeline runs in `(writer_idx + 1)..last_use`.
+pub(super) fn retain_causally_isolated_heredocs(
+    text: &str,
+    facts: &CommandFacts,
+    written: Vec<WrittenFile>,
+) -> Vec<WrittenFile> {
+    let parsed = parse_tolerant(text, &mut Budget::for_input(text.len()));
+    if parsed.budget_exhausted || !parsed.gaps.is_empty() {
+        return Vec::new();
+    }
+    let list = &parsed.list;
+    let mut uses: Vec<MentionUse> = Vec::new();
+    for (index, pipeline) in list.pipelines.iter().enumerate() {
+        for command in &pipeline.commands {
+            if let FactsCommand::Simple(simple) = command {
+                record_uses(text, facts, simple, index, &mut uses);
+            }
+        }
+    }
+    written
+        .into_iter()
+        .filter(|file| {
+            if file.content.is_none() || !file.replaces_existing || file.derived_source.is_some() {
+                return false;
+            }
+            let Some(writer_idx) = file.writer_pipeline else {
+                return false;
+            };
+            let Some(last_use) = last_later_use_pipeline(file, &uses) else {
+                return false;
+            };
+            if last_use <= writer_idx || last_use >= list.pipelines.len() {
+                return false;
+            }
+            let has_background_by_last_use = list
+                .operators
+                .iter()
+                .take(last_use)
+                .any(|op| *op == FactsListOp::Background)
+                || (if last_use + 1 < list.pipelines.len() {
+                    list.operators.get(last_use).copied()
+                } else {
+                    list.trailing_operator
+                }) == Some(FactsListOp::Background);
+            if has_background_by_last_use {
+                return false;
+            }
+            if list.pipelines[..=last_use]
+                .iter()
+                .flat_map(|p| &p.commands)
+                .any(command_has_shell_mutator)
+            {
+                return false;
+            }
+            let intervening_safe = list.pipelines[(writer_idx + 1)..last_use].iter().all(|p| {
+                !p.negated
+                    && matches!(
+                        p.commands.as_slice(),
+                        [FactsCommand::Simple(s)]
+                            if is_intervening_content_safe(s) && !changes_folder(s)
+                    )
+            });
+            if !intervening_safe {
+                return false;
+            }
+            matches!(
+                list.pipelines[last_use].commands.as_slice(),
+                [FactsCommand::Simple(s)] if !changes_folder(s)
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

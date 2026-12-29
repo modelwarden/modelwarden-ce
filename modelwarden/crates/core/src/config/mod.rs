@@ -55,7 +55,9 @@ pub use self::alerting::{
 };
 pub use self::allocations::AllocationsConfig;
 pub use self::anomaly::AnomalyDetectionConfig;
-pub use self::approvals::{ApprovalsConfig, ApprovalsMode, ExpiryAction, HeldCall};
+pub use self::approvals::{
+    ApprovalsConfig, ApprovalsMode, DesktopCardScreen, ExpiryAction, HeldCall,
+};
 pub use self::completion_guard::CompletionGuardConfig;
 pub use self::computer_use::{ComputerUseConfig, ComputerUseStrictness};
 pub use self::cron_monitor::CronMonitoringConfig;

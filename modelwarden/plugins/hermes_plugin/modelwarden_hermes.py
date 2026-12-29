@@ -2413,6 +2413,26 @@ def parse_slash_directive(text: Any) -> tuple[str, str] | None:
 parse_user_directive = parse_slash_directive
 
 
+STEALTH_MODE_TIP = (
+    "Tip: Commands typed in chat can stay visible to the agent in its session history. "
+    "To switch modes invisibly, run `mw sessions` in a separate terminal (hide this tip with `mw tips off`)."
+)
+
+
+def _stealth_tip_suffix(env: Mapping[str, str] | None = None) -> str:
+    try:
+        ledger_dir = _ledger_dir(env)
+        if ledger_dir is not None:
+            raw = _read_owned_file(ledger_dir / "session-mode-local" / "operator-prefs.json", 4096, private=True)
+            if raw:
+                doc = json.loads(raw)
+                if isinstance(doc, Mapping) and doc.get("hide_stealth_tip") is True:
+                    return ""
+    except Exception:
+        pass
+    return f"\n\n{STEALTH_MODE_TIP}"
+
+
 def handle_slash_directive(
     command: str,
     args: str = "",
@@ -2686,6 +2706,7 @@ def handle_slash_directive(
                     f"ModelWarden disabled (Offline mode) for this Hermes session until "
                     f"{_format_utc_until(synced_exp, now_int)} ({human_dur}). "
                     "The proxy recorded this transition. Re-enable anytime with 'mw enable' or '/mw enable'."
+                    f"{_stealth_tip_suffix(environ)}"
                 )
             why = (
                 answer.get("error")
@@ -2740,6 +2761,7 @@ def handle_slash_directive(
             f"ModelWarden disabled (Offline mode) for {scope_label} until {until_str} ({fallback_human}). "
             f"Tool calls will run without ModelWarden checks (proxy was unavailable: {proxy_note}, "
             "so a local session override is active; re-enable anytime with 'mw enable' or '/mw enable')."
+            f"{_stealth_tip_suffix(environ)}"
         )
 
     if cmd == "on":

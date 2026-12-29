@@ -272,6 +272,8 @@ fn approval_cli_occurrences(text: &str) -> usize {
         let mut steps = 0usize;
         let mut in_known_flag_value = false;
         let mut after_unknown_flag = false;
+        let mut saw_help = false;
+        let mut saw_mw_subcommand = false;
         let mut state = ApprovalCliState::Root;
         while cursor < tokens.len() && steps < 128 {
             steps += 1;
@@ -296,6 +298,7 @@ fn approval_cli_occurrences(text: &str) -> usize {
                 continue;
             }
             if !after_unknown_flag && matches!(normalized.as_str(), "-h" | "--help") {
+                saw_help = true;
                 break;
             }
             if normalized.starts_with('-') {
@@ -305,20 +308,32 @@ fn approval_cli_occurrences(text: &str) -> usize {
                 continue;
             }
             if is_mw_alias {
+                saw_mw_subcommand = true;
                 if matches!(
                     normalized.as_str(),
                     "session"
+                        | "sessions"
+                        | "s"
+                        | "ui"
+                        | "list"
+                        | "ls"
                         | "status"
                         | "audit"
                         | "heuristics-only"
+                        | "heuristics_only"
                         | "heuristics"
                         | "offline"
+                        | "disable"
                         | "on"
                         | "normal"
                         | "enforce"
                         | "clear"
+                        | "enable"
                         | "instructions"
                         | "judge"
+                        | "tips"
+                        | "tip"
+                        | "global"
                 ) {
                     count += 1;
                     break;
@@ -327,7 +342,10 @@ fn approval_cli_occurrences(text: &str) -> usize {
             }
             match state {
                 ApprovalCliState::Root => {
-                    if matches!(normalized.as_str(), "approve" | "deny" | "session") {
+                    if matches!(
+                        normalized.as_str(),
+                        "approve" | "deny" | "session" | "sessions"
+                    ) {
                         count += 1;
                         break;
                     }
@@ -401,6 +419,21 @@ fn approval_cli_occurrences(text: &str) -> usize {
                 continue;
             }
             break;
+        }
+        if is_mw_alias && !saw_help && !saw_mw_subcommand {
+            let in_cmd_pos = index == 0
+                || matches!(tokens.get(index - 1), Some(CliGuardToken::Sep))
+                || matches!(
+                    tokens.get(index - 1),
+                    Some(CliGuardToken::Word(prev))
+                        if matches!(
+                            prev.to_ascii_lowercase().as_str(),
+                            "exec" | "command" | "env" | "nohup" | "sudo" | "time"
+                        )
+                );
+            if in_cmd_pos {
+                count += 1;
+            }
         }
         index += 1;
     }

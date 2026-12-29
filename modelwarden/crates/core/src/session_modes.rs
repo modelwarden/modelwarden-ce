@@ -90,6 +90,11 @@ pub const OFFLINE_HARNESSES: &[&str] = &[
     "vibe",
     "hermes",
 ];
+/// Reserved internal key for timed runtime global modes (`mw global audit` /
+/// `mw global heuristics-only`), filtered out of per-session `list()` views.
+pub const GLOBAL_HARNESS: &str = "__global__";
+/// Reserved internal session id paired with [`GLOBAL_HARNESS`].
+pub const GLOBAL_SESSION_ID: &str = "__all__";
 /// Active modes kept at once; a new one beyond this is refused.
 pub const MAX_ACTIVE: usize = 64;
 
@@ -503,14 +508,84 @@ impl SessionModes {
             .map(|entry| entry.mode)
     }
 
-    /// Every active mode, soonest expiry first.
+    /// Set (or replace) a timed runtime global mode (`Audit` or `HeuristicsOnly`)
+    /// applying across all sessions without mutating `config.json`.
+    pub fn set_global(
+        &self,
+        mode: Mode,
+        duration_secs: u64,
+        origin: &str,
+        now: u64,
+    ) -> Result<ModeEntry, SetError> {
+        if mode == Mode::Offline {
+            return Err(SetError::OfflineUnsupported);
+        }
+        if !(MIN_DURATION_SECS..=MAX_DURATION_SECS).contains(&duration_secs) {
+            return Err(SetError::InvalidDuration);
+        }
+        if origin.contains(['\n', '\r']) {
+            return Err(SetError::InvalidSessionId);
+        }
+        let mut entry = ModeEntry {
+            harness: GLOBAL_HARNESS.to_string(),
+            session_id: GLOBAL_SESSION_ID.to_string(),
+            mode,
+            started_at: now,
+            expires_at: now.saturating_add(duration_secs),
+            grant_id: uuid::Uuid::new_v4().to_string(),
+            origin: origin.chars().take(64).collect(),
+            signature: None,
+        };
+        if self.signed {
+            let Some(key) = self.signing.as_ref() else {
+                return Err(SetError::SigningUnavailable);
+            };
+            entry.signature = Some(hex(&key.sign(signed_message(&entry).as_bytes()).to_bytes()));
+        }
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| SetError::Persist("ledger lock poisoned".into()))?;
+        entries.retain(|_, existing| existing.is_active(now));
+        let key = (entry.harness.clone(), entry.session_id.clone());
+        let previous = entries.insert(key.clone(), entry.clone());
+        if let Err(error) = self.persist(&entries) {
+            match previous {
+                Some(previous) => entries.insert(key, previous),
+                None => entries.remove(&key),
+            };
+            return Err(SetError::Persist(error.to_string()));
+        }
+        Ok(entry)
+    }
+
+    /// The active timed runtime global mode, if any.
+    pub fn global_active(&self, now: u64) -> Option<ModeEntry> {
+        let entries = self.entries.lock().ok()?;
+        entries
+            .get(&(GLOBAL_HARNESS.to_string(), GLOBAL_SESSION_ID.to_string()))
+            .filter(|entry| entry.is_active(now))
+            .cloned()
+    }
+
+    /// End the timed runtime global mode, if active.
+    pub fn end_global(&self, now: u64) -> io::Result<bool> {
+        self.end(GLOBAL_HARNESS, GLOBAL_SESSION_ID, now)
+    }
+
+    /// Raw 32-byte Ed25519 signing seed used by loopback operator HMAC proof.
+    pub fn signing_key_bytes(&self) -> Option<[u8; 32]> {
+        self.signing.as_ref().map(SigningKey::to_bytes)
+    }
+
+    /// Every active per-session mode (excluding the internal global entry), soonest expiry first.
     pub fn list(&self, now: u64) -> Vec<ModeEntry> {
         let Ok(entries) = self.entries.lock() else {
             return Vec::new();
         };
         let mut active: Vec<ModeEntry> = entries
             .values()
-            .filter(|entry| entry.is_active(now))
+            .filter(|entry| entry.is_active(now) && entry.harness != GLOBAL_HARNESS)
             .cloned()
             .collect();
         active.sort_by_key(|entry| entry.expires_at);
@@ -901,7 +976,8 @@ pub fn valid_session_id(value: &str) -> bool {
 }
 
 fn valid_key(harness: &str, session_id: &str) -> bool {
-    HARNESSES.contains(&harness) && valid_session_id(session_id)
+    (harness == GLOBAL_HARNESS && session_id == GLOBAL_SESSION_ID)
+        || (HARNESSES.contains(&harness) && valid_session_id(session_id))
 }
 
 /// The only way the derived switch becomes true (Coordinator #9004, Reviewer
@@ -2038,5 +2114,36 @@ mod tests {
         let mut nl_entry = audit;
         nl_entry.grant_id = "bad\ngrant".into();
         assert!(!verify_entry_signature(&nl_entry, None));
+    }
+
+    #[test]
+    fn global_timed_modes_roundtrip_persist_and_exclude_from_session_list() {
+        let dir = dir();
+        let modes = SessionModes::open(dir.path(), true, NOW);
+        assert_eq!(
+            modes.set_global(Mode::Offline, 600, "operator_cli", NOW),
+            Err(SetError::OfflineUnsupported)
+        );
+        let entry = modes
+            .set_global(Mode::Audit, 600, "operator_cli", NOW)
+            .unwrap();
+        assert!(entry.signature.is_some());
+        assert_eq!(entry.harness, GLOBAL_HARNESS);
+        assert_eq!(entry.session_id, GLOBAL_SESSION_ID);
+        assert_eq!(modes.global_active(NOW).map(|e| e.mode), Some(Mode::Audit));
+        assert!(
+            modes.list(NOW).iter().all(|e| e.harness != GLOBAL_HARNESS),
+            "per-session list must exclude internal global entry"
+        );
+
+        // Survives reopen from disk
+        let reopened = SessionModes::open(dir.path(), true, NOW + 60);
+        assert_eq!(
+            reopened.global_active(NOW + 60).map(|e| e.mode),
+            Some(Mode::Audit)
+        );
+        assert!(reopened.global_active(NOW + 601).is_none());
+        assert!(reopened.end_global(NOW + 60).unwrap());
+        assert!(reopened.global_active(NOW + 60).is_none());
     }
 }

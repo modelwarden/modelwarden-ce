@@ -277,6 +277,7 @@ fn judge_context_messages(context: &Value, config: &ModelWardenConfig) -> Value 
 mod dedupe;
 pub(crate) mod delegation;
 pub(crate) mod operator_audit;
+pub(crate) mod operator_sessions;
 mod outcome;
 mod permission_hold;
 pub(crate) mod session_goal;

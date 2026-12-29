@@ -21026,7 +21026,7 @@ pub fn default_patterns() -> Vec<Pattern> {
                 // `command` key naming one counts too. A command name ends at
                 // anything but a word character or `-` (not
                 // `modelwarden-audit-report`).
-                regex: r#"(?s)(?:/v1/hooks/session-(?:mode|judge-instructions)|/admin/json_api/session-(?:modes|goals|judge-instructions))\b|/session/[^/?#\n]{1,80}/command\b.*\bmodelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-])|\bmodelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-]).*/session/[^/?#\n]{1,80}/command\b|\bcommand["'`]?\s*[:=]\s*["'`]/?modelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-])"#.into(),
+                regex: r#"(?s)(?:/v1/hooks/(?:session-(?:mode|judge-instructions)|operator(?:/|$))|/admin/json_api/session-(?:modes|goals|judge-instructions))\b|/session/[^/?#\n]{1,80}/command\b.*\bmodelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-])|\bmodelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-]).*/session/[^/?#\n]{1,80}/command\b|\bcommand["'`]?\s*[:=]\s*["'`]/?modelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-])"#.into(),
             },
             risk_level: "critical".into(),
             enabled: "true".into(),
