@@ -6,12 +6,15 @@
 [![Docker Hub](https://img.shields.io/badge/docker-modelwarden%2Fmodelwarden-2496ED.svg)](https://hub.docker.com/r/modelwarden/modelwarden)
 [![Glama MCP](https://glama.ai/mcp/servers/modelwarden/modelwarden-ce/badges/score.svg)](https://glama.ai/mcp/servers/modelwarden/modelwarden-ce)
 [![Portal](https://img.shields.io/badge/portal-modelwarden.ai-0ea5e9.svg)](https://modelwarden.ai)
+[![Live Demos](https://img.shields.io/badge/demos-2m_walkthrough-10b981.svg)](https://modelwarden.ai/demos)
 
 **Safe auto-approve and local tool-call inspection for Claude Code, Codex CLI, OpenCode, and MCP.**
 
 ModelWarden (`mw-proxy`) runs locally at `127.0.0.1:3758`, sharing one Rust rule set across any coding agent or MCP server while leaving your normal CLI logins untouched. Routine reads, git checks, and tests pass straight through locally; destructive commands, obfuscated shell, opaque local scripts, and poisoned MCP tools are caught, reviewed by your own local Ollama or API judge, or held for confirmation—working right alongside your Docker containers or VMs.
 
 ![Real mw-proxy check terminal capture](docs/assets/mw-proxy-check.png)
+
+> **Live captures:** Watch the [2-minute narrated split-screen walkthrough and 6 real terminal captures at modelwarden.ai/demos](https://modelwarden.ai/demos).
 
 ---
 
