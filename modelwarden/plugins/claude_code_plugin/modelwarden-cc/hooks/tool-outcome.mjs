@@ -2,6 +2,7 @@
 // ModelWarden Claude Code plugin: tool-outcome report (PostToolUse,
 // PostToolUseFailure, PermissionDenied).
 //
+// CANARY: Canonical source is crates/dashboard/assets/claude-code-plugin/.
 //
 // After a tool call that ModelWarden asked about, Claude Code tells the user's
 // choice by which event fires: PostToolUse / PostToolUseFailure when the call

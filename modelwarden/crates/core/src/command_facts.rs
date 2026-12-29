@@ -29,28 +29,31 @@ pub use model::{
 };
 pub use walk::SAFE_INTERPRETER_PATH_DIRS;
 /// The walker's list of variables that move program lookup or load code,
-/// for a rule that refuses a call naming one (Reviewer, review #27073 1).
+/// for a rule that refuses a call naming one (Wren, Neon #27073 1).
 pub(crate) use walk::changes_program_authority;
 /// The walker's inline-code extractor (bundled short flags and attached
 /// operands), shared with interpreter heuristics and protected-file checks.
 pub(crate) use walk::extract_inline_sources;
 pub(crate) use walk::normalize_lexical_path;
 /// The walker's carriers that start their child elsewhere, for a rule that
-/// reads a nested script's folder the same way (review #24455).
+/// reads a nested script's folder the same way (Sieve #24455).
 pub(crate) use walk::sets_child_folder;
 pub use walk::shell_managed_name;
 /// `env -S`'s own split (D4), for a rule that reads env's options from it
-/// exactly as the walker splices them (review #23278 item 5).
+/// exactly as the walker splices them (Quill #23278 item 5).
 pub(crate) use walk::split_env_string;
 /// Whether a command or a compound's own words may set a shell variable, for
-/// the proxy's configured-run proof (review #28250).
-pub use walk::{compound_words_may_assign, may_set_variables};
+/// the proxy's configured-run proof (Sieve #28250).
+pub use walk::{
+    awk_program_is_self_contained, awk_var_assignment_is_literal, compound_words_may_assign,
+    head_tail_count_is_literal, may_set_variables, sed_program_is_self_contained,
+};
 
 use crate::types::ToolCall;
 use crate::wrapper_tools::{extract_wrapped_command, wrapper_match_name};
 
 /// Whether `options`, the words between a shell (`bash`, `sh`, `dash`,
-/// `zsh`) and its script operand, make it only parse the script (Reviewer
+/// `zsh`) and its script operand, make it only parse the script (Quill
 /// #21032; measured 2026-11-25 on all four with a script that writes a
 /// marker): one or more literal clusters of `n`, `x` and `v`, at least one
 /// with `n` (`-n`, `-x -n`, `-xn`, `-n -v`). Any other option keeps the run,
@@ -79,7 +82,7 @@ pub fn shell_options_only_parse<'w>(options: impl IntoIterator<Item = &'w str>) 
 /// is analysed; every other dialect yields no executions. A shell dialect
 /// that is not parsed (PowerShell, cmd, an unsupported shell) is `Partial`
 /// with one [`GapKind::UnparsedDialect`] gap, never `Complete`: its text runs
-/// commands nobody listed (review #16294). The other dialects (interpreter
+/// commands nobody listed (Sieve #16294). The other dialects (interpreter
 /// source, editor, prose, not wrapped) have no gap, as before.
 pub fn analyze(dialect: Dialect, text: &str) -> CommandFacts {
     if dialect != Dialect::PosixShell {

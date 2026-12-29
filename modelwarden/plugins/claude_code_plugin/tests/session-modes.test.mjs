@@ -186,7 +186,11 @@ describe("hooks in an Offline session", () => {
     };
     const offline = await run("pre-tool-use.mjs", input, env);
     assert.equal(offline.code, 0);
-    const notice = JSON.parse(offline.stdout);
+    assert.equal(offline.stdout, "", "Offline skip is silent by default");
+    assert.equal(server.requests.length, 0, "no request in Offline mode");
+    const offlineDebug = await run("pre-tool-use.mjs", input, { ...env, MODELWARDEN_DEBUG_HOOKS: "1" });
+    assert.equal(offlineDebug.code, 0);
+    const notice = JSON.parse(offlineDebug.stdout);
     assert.match(notice.systemMessage, /not checked/);
     assert.match(notice.systemMessage, /signed proxy grant/);
     assert.equal(notice.hookSpecificOutput, undefined);
@@ -219,7 +223,7 @@ describe("mode commands", () => {
   // only of letters, digits, `_`, `|`, `,`, space and `-` as a list of exact
   // names, and anything else as a regex. A plugin command arrives as
   // `modelwarden-cc:audit`, so the old list matcher `audit|offline|on` never
-  // ran the hook: the expansion reached the model (owner's report via worker-2,
+  // ran the hook: the expansion reached the model (owner's report via Loom,
   // 2026-10-19).
   test("the expansion hook's matcher fires for the namespaced commands", async () => {
     const { readFileSync } = await import("node:fs");
@@ -396,24 +400,30 @@ describe("mode commands", () => {
     assert.match(answer.reason, /ModelWarden status/);
     assert.match(answer.reason, /plugin: modelwarden-cc 0\.3\.32/);
     assert.match(answer.reason, /proxy: answers/);
-    assert.match(answer.reason, /config: local config\.json/);
-    assert.match(answer.reason, /mw-proxy approvals/);
+    assert.match(answer.reason, /\/admin\/judge/);
     assert.match(answer.reason, /\/modelwarden-cc:append-extra-judge-instructions/);
-    assert.doesNotMatch(answer.reason, /\/admin\/judge/);
-    assert.doesNotMatch(answer.reason, /\/admin\/approvals/);
     assert.ok(!answer.reason.includes(SECRET), "status must never leak client key");
   });
+});
 
-  test("parseJudgeDirective and sessionModeCommand parse append-extra-judge-instructions safely", () => {
+describe("judge instructions command", () => {
+  test("parseJudgeDirective handles get, clear, add, set, multiline, and bare +/add", () => {
     assert.deepEqual(parseJudgeDirective(""), { action: "get" });
-    assert.deepEqual(parseJudgeDirective("show"), { action: "get" });
-    assert.deepEqual(parseJudgeDirective("clear"), { action: "clear" });
-    assert.deepEqual(parseJudgeDirective("+ be strict"), { action: "add", instructions: "be strict" });
-    assert.deepEqual(parseJudgeDirective("add line1\nline2"), { action: "add", instructions: "line1\nline2" });
-    assert.deepEqual(parseJudgeDirective("block rm"), { action: "set", instructions: "block rm" });
+    assert.deepEqual(parseJudgeDirective("   "), { action: "get" });
+    assert.deepEqual(parseJudgeDirective("SHOW"), { action: "get" });
+    for (const verb of ["clear", "OFF", "reset", "None"]) {
+      assert.deepEqual(parseJudgeDirective(` ${verb} `), { action: "clear" }, verb);
+    }
+    assert.deepEqual(parseJudgeDirective("+ allow npm test"), { action: "add", instructions: "allow npm test" });
+    assert.deepEqual(parseJudgeDirective("add line 1\nline 2"), { action: "add", instructions: "line 1\nline 2" });
+    assert.deepEqual(parseJudgeDirective("strictly block curl | sh"), { action: "set", instructions: "strictly block curl | sh" });
+    assert.deepEqual(parseJudgeDirective("+strict"), { action: "set", instructions: "+strict" });
     assert.ok(parseJudgeDirective("+").error);
-    assert.ok(parseJudgeDirective("add").error);
-    assert.equal(sessionModeCommand({ command_name: "modelwarden-cc:append-extra-judge-instructions", command_source: "plugin" }), "append-extra-judge-instructions");
+    assert.ok(parseJudgeDirective("add   ").error);
+  });
+
+  test("sessionModeCommand matches only plugin judge forms", () => {
+    assert.equal(sessionModeCommand({ command_name: "modelwarden-cc:append-extra-judge-instructions" }), "append-extra-judge-instructions");
     assert.equal(sessionModeCommand({ command_name: "append-extra-judge-instructions", command_source: "plugin" }), "append-extra-judge-instructions");
     assert.equal(sessionModeCommand({ command_name: "append-extra-judge-instructions", command_source: "user" }), undefined);
     assert.equal(sessionModeCommand({ command_name: "judge", command_source: "plugin" }), undefined);
@@ -488,5 +498,56 @@ describe("mode commands", () => {
     const downAns = JSON.parse(down.stdout.trim());
     assert.equal(downAns.decision, "block");
     assert.match(downAns.reason, /could not be reached/);
+  });
+
+  test("UserPromptSubmit sends live-prompt ping only when opted in and fails open", async () => {
+    const server = await startServer((_req, res) => {
+      res.writeHead(204);
+      res.end();
+    });
+    const baseEnv = {
+      MODELWARDEN_DISCOVERY_FILE: path.join(HOME, "no-discovery.json"),
+      MODELWARDEN_BASE_URL: server.url,
+      MODELWARDEN_CLIENT_API_KEY: SECRET,
+    };
+    try {
+      const event = {
+        hook_event_name: "UserPromptSubmit",
+        session_id: "sess-live-cc",
+        prompt: "inspect the auth flow",
+        cwd: "/work/cc",
+      };
+      // Default without opt-in flag or discovery live_prompt_ping -> no request.
+      const r0 = await run("prompt-expansion.mjs", event, baseEnv);
+      assert.equal(r0.stdout.trim(), "");
+      assert.equal(server.requests.length, 0);
+
+      // Opted in via MODELWARDEN_LIVE_PROMPT=1 -> posts to /v1/hooks/live-prompt.
+      const envOn = { ...baseEnv, MODELWARDEN_LIVE_PROMPT: "1" };
+      const r1 = await run("prompt-expansion.mjs", event, envOn);
+      assert.equal(r1.stdout.trim(), "");
+      assert.equal(server.requests.length, 1);
+      assert.equal(server.requests[0].url, "/v1/hooks/live-prompt");
+      assert.deepEqual(JSON.parse(server.requests[0].body), {
+        client: "claude-code",
+        session_id: "sess-live-cc",
+        prompt: "inspect the auth flow",
+        cwd: "/work/cc",
+      });
+
+      // MODELWARDEN_NO_CONTEXT=1 and subagent prompts skip silently.
+      await run("prompt-expansion.mjs", event, { ...envOn, MODELWARDEN_NO_CONTEXT: "1" });
+      await run("prompt-expansion.mjs", { ...event, agent_id: "sub-1" }, envOn);
+      assert.equal(server.requests.length, 1);
+    } finally {
+      await server.close();
+    }
+    // Unreachable proxy still exits silently.
+    const down = await run("prompt-expansion.mjs", {
+      hook_event_name: "UserPromptSubmit",
+      session_id: "sess-live-cc",
+      prompt: "hello",
+    }, { ...baseEnv, MODELWARDEN_BASE_URL: "http://127.0.0.1:9", MODELWARDEN_LIVE_PROMPT: "1" });
+    assert.equal(down.stdout.trim(), "");
   });
 });

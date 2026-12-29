@@ -76,7 +76,7 @@ pub(crate) fn open(canonical: &Path, directory: bool) -> io::Result<File> {
                 ));
             } else {
                 use std::os::unix::fs::MetadataExt;
-                if meta.nlink() != 1 {
+                if meta.nlink() != 1 && !is_immutable_system_binary(canonical, &meta) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "opened path must have a single link (multiple hard links refused)",
@@ -106,6 +106,30 @@ pub(crate) fn open(canonical: &Path, directory: bool) -> io::Result<File> {
         Mode::empty(),
     )?
     .into())
+}
+
+#[cfg(unix)]
+fn is_immutable_system_binary(canonical: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+        return false;
+    }
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "/usr/bin/",
+        "/usr/sbin/",
+        "/usr/lib/",
+        "/usr/lib64/",
+        "/usr/libexec/",
+        "/bin/",
+        "/sbin/",
+        "/lib/",
+        "/lib64/",
+        "/nix/store/",
+    ];
+    let Some(path) = canonical.to_str() else {
+        return false;
+    };
+    SYSTEM_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
 }
 
 #[cfg(unix)]
@@ -176,13 +200,30 @@ pub(crate) fn windows_file_link_count(file: &File) -> io::Result<u32> {
 }
 
 #[cfg(windows)]
+fn is_windows_system_binary(canonical: &Path) -> bool {
+    let lower = canonical
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_ascii_lowercase();
+    lower.starts_with(r"c:\windows\system32\")
+        || lower.starts_with(r"c:\windows\syswow64\")
+        || lower.starts_with(r"c:\windows\winsxs\")
+}
+
+#[cfg(windows)]
 pub(crate) fn open(canonical: &Path, directory: bool) -> io::Result<File> {
     let file = windows::open(canonical, directory)?;
-    if !directory && !matches!(windows_file_link_count(&file), Ok(1)) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "opened path must have a single link (multiple hard links refused)",
-        ));
+    if !directory {
+        match windows_file_link_count(&file) {
+            Ok(1) => {}
+            Ok(n) if n > 1 && is_windows_system_binary(canonical) => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "opened path must have a single link (multiple hard links refused)",
+                ));
+            }
+        }
     }
     Ok(file)
 }
@@ -298,5 +339,36 @@ mod tests {
         assert_eq!(err_orig.kind(), std::io::ErrorKind::InvalidInput);
         let err_alias = super::open(&alias, false).unwrap_err();
         assert_eq!(err_alias.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn immutable_root_owned_multicall_system_binary_opens() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let user_file = dir.path().join("u.bin");
+        std::fs::write(&user_file, "x").unwrap();
+        let user_meta = std::fs::metadata(&user_file).unwrap();
+        assert!(!super::is_immutable_system_binary(
+            std::path::Path::new("/usr/bin/fake"),
+            &user_meta
+        ));
+        assert!(!super::is_immutable_system_binary(&user_file, &user_meta));
+
+        for candidate in [
+            "/usr/bin/realpath",
+            "/usr/lib/git-core/git",
+            "/usr/bin/git",
+            "/bin/busybox",
+        ] {
+            let Ok(canon) = std::fs::canonicalize(candidate) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&canon) else {
+                continue;
+            };
+            if meta.is_file() && meta.uid() == 0 && (meta.mode() & 0o022) == 0 && meta.nlink() > 1 {
+                assert!(super::open(&canon, false).is_ok());
+            }
+        }
     }
 }

@@ -2400,9 +2400,18 @@ pub fn lookup(name: &str) -> Option<&'static WrapperSpec> {
         .iter()
         .find(|spec| spec.name.eq_ignore_ascii_case(base))
         .or_else(|| {
-            // `python3.12`, `pypy3` and similar.
+            // `python3.12`, `pypy3` and similar versioned interpreter names
+            // only — never match unrelated utilities like `python-config` or `pythonize`.
             let lower = base.to_ascii_lowercase();
-            (lower.starts_with("python") || lower.starts_with("pypy"))
+            let suffix = lower
+                .strip_prefix("python")
+                .or_else(|| lower.strip_prefix("pypy"));
+            let is_versioned_interpreter = suffix.is_some_and(|rest| {
+                rest.is_empty()
+                    || (rest.as_bytes()[0].is_ascii_digit()
+                        && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+            });
+            is_versioned_interpreter
                 .then(|| REGISTRY.iter().find(|spec| spec.name == "python3"))
                 .flatten()
         })

@@ -89,6 +89,7 @@ pub mod thinking_learned;
 pub mod tls;
 pub mod tool_access;
 pub mod tool_chains;
+pub mod tool_supply_chain;
 pub mod types;
 pub mod v4a;
 pub mod wrapper_credentials;

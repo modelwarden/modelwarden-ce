@@ -169,7 +169,7 @@ describe("ask markers", () => {
     const out = await askedCall(dir, "toolu_marker_1");
     assert.match(
       out.hookSpecificOutput.permissionDecisionReason,
-      /While this confirmation dialog is open, the same call is also listed in the ModelWarden approvals CLI \(mw-proxy approvals\); an unanswered dialog is denied after 4 minutes\. Without a dialog \(claude -p\) the call is refused and nothing waits for approval\.$/,
+      /While this confirmation dialog is open, the same call is also listed on the ModelWarden Approvals page; an unanswered dialog is denied after 4 minutes\. Without a dialog \(claude -p\) the call is refused and nothing waits for approval\.$/,
     );
     const root = markerRoot(envFor(dir));
     // Wave 4 hardening (commit b2c3cf99): markerKey binds toolName ("Bash").
@@ -288,10 +288,45 @@ describe("permission-request hook", () => {
     assert.ok(!("transcript_path" in body));
   });
 
+  test("a licence warning in the hold's answer is shown once an hour and never changes the answer", async () => {
+    const dir = home();
+    const WARNING = {
+      code: "license_cutoff",
+      message: "ModelWarden license: proxying stops on 5 Nov 2026 12:00 UTC unless the license is renewed.",
+      cutoff_at: 1_793_000_000,
+      cutoff: "2026-11-05T12:00:00Z",
+      consequence: "proxying_stops",
+      warning_id: "0123456789abcdef",
+    };
+    await askedCall(dir, "toolu_warn_allow");
+    let srv = await startServer((_q, res) =>
+      json(res, 200, { answer: "allow", status: "approved", ttl_secs: 235, license_warning: WARNING }),
+    );
+    let r = await run("permission-request", { stdin: permInput(), env: envFor(dir, srv) });
+    await srv.close();
+    let out = JSON.parse(r.stdout);
+    assert.deepEqual(out.hookSpecificOutput, {
+      hookEventName: "PermissionRequest",
+      decision: { behavior: "allow" },
+    });
+    assert.equal(out.systemMessage, WARNING.message);
+
+    await askedCall(dir, "toolu_warn_deny");
+    srv = await startServer((_q, res) =>
+      json(res, 200, { answer: "deny", status: "denied", reason: "placeholder deny", ttl_secs: 235, license_warning: WARNING }),
+    );
+    r = await run("permission-request", { stdin: permInput(), env: envFor(dir, srv) });
+    await srv.close();
+    out = JSON.parse(r.stdout);
+    assert.equal(out.hookSpecificOutput.decision.behavior, "deny");
+    assert.match(out.hookSpecificOutput.decision.message, /placeholder deny/);
+    assert.ok(!("systemMessage" in out), "the same warning is suppressed within the hour");
+  });
+
   test("an operator deny or an expiry denies with the right message", async () => {
     const dir = home();
     await askedCall(dir, "toolu_deny");
-    let srv = await startServer((_q, res) => json(res, 200, { answer: "deny", status: "denied", reason: "The operator denied this call via the ModelWarden approvals CLI.", ttl_secs: 235 }));
+    let srv = await startServer((_q, res) => json(res, 200, { answer: "deny", status: "denied", reason: "The operator denied this call on the ModelWarden Approvals page.", ttl_secs: 235 }));
     let r = await run("permission-request", { stdin: permInput(), env: envFor(dir, srv) });
     await srv.close();
     let decision = permDecision(r.stdout);

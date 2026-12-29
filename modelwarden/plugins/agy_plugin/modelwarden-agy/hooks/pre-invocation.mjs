@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // ModelWarden Antigravity plugin: PreInvocation hook for owner session modes.
 //
+// CANARY: Canonical source is crates/dashboard/assets/agy-plugin/.
 //
 // Switches this Antigravity session's ModelWarden mode (or prints status) when
 // the user sends a standalone control line or slash skill:
@@ -25,10 +26,12 @@ import {
   PLUGIN_VERSION,
   correlationHeaders,
   cutText,
+  discoveryFilePath,
   displayProxyAddress,
   effectiveOfflineMode,
   isDestinationError,
   parseSessionGoalDirective,
+  readOwnedFile,
   recordOwnerGrant,
   requestWithFailover,
   resolveAttribution,
@@ -45,7 +48,54 @@ const JUDGE_USAGE =
   "ModelWarden: usage: /modelwarden-append-extra-judge-instructions [instructions | + more instructions | add more instructions | show | clear]. Nothing changed.";
 const SESSION_MODE_HTTP_TIMEOUT_MS = 5_000;
 const SESSION_GOAL_HTTP_TIMEOUT_MS = 1_000;
+const LIVE_PROMPT_HTTP_TIMEOUT_MS = 1_500;
+const LIVE_PROMPT_MAX_BYTES = 16 * 1024;
 const STATUS_HEALTH_TIMEOUT_MS = 2_000;
+
+function shouldSendLivePrompt(env = process.env) {
+  if (/^(1|true|yes|on)$/i.test(String(env?.MODELWARDEN_NO_CONTEXT ?? "").trim())) return false;
+  const flag = String(env?.MODELWARDEN_LIVE_PROMPT ?? "").trim();
+  if (/^(0|false|no|off)$/i.test(flag)) return false;
+  if (/^(1|true|yes|on)$/i.test(flag)) return true;
+  try {
+    const file = discoveryFilePath(env);
+    if (!file) return false;
+    const doc = JSON.parse(readOwnedFile(file));
+    return doc?.version === 1 && doc?.live_prompt_ping === true;
+  } catch {
+    return false;
+  }
+}
+
+function truncateLivePrompt(text, maxBytes = LIVE_PROMPT_MAX_BYTES) {
+  const raw = String(text ?? "");
+  if (Buffer.byteLength(raw, "utf8") <= maxBytes) return raw;
+  return Buffer.from(raw, "utf8").subarray(0, maxBytes).toString("utf8").replace(/\uFFFD+$/, "");
+}
+
+async function reportLivePromptBestEffort(sessionId, promptText, input) {
+  try {
+    if (!sessionId || !promptText || !promptText.trim()) return;
+    if (!shouldSendLivePrompt(process.env)) return;
+    if (effectiveOfflineMode(HOOK_CLIENT, sessionId, process.env)) return;
+    const settings = resolveSettings(process.env);
+    const body = {
+      client: HOOK_CLIENT,
+      session_id: sessionId,
+      prompt: truncateLivePrompt(promptText),
+    };
+    if (typeof input?.cwd === "string" && input.cwd.trim()) body.cwd = input.cwd.trim();
+    await requestWithFailover(settings, "POST", "/v1/hooks/live-prompt", {
+      body,
+      sessionId,
+      timeoutMs: LIVE_PROMPT_HTTP_TIMEOUT_MS,
+      cacheOnly: true,
+      headers: correlationHeaders(process.env),
+    });
+  } catch {
+    // Strictly non-blocking and fail-open.
+  }
+}
 export const DEFAULT_DURATION_SECS = 7_200;
 const MIN_DURATION_SECS = 60;
 export const MAX_DURATION_SECS = 31_536_000_000;
@@ -179,7 +229,7 @@ export async function buildStatusMessage(sessionId, env = process.env) {
     `if unreachable: ${settings.failOpen ? "allow (MODELWARDEN_FAIL_OPEN is set)" : "block (fail-closed)"}`,
     `session mode: ${sessionMode}`,
     "commands: /modelwarden-on | /modelwarden-audit [2h] | /modelwarden-heuristics-only [2h] | /modelwarden-offline [2h] | /modelwarden-append-extra-judge-instructions [text|+ text|show|clear] | /modelwarden-status",
-    "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
+    `dashboard: ${proxyAddr}/admin/judge (judge settings) · ${proxyAddr}/admin/approvals (approvals)`,
   ].join("\n");
 }
 
@@ -349,6 +399,50 @@ function claimNoTranscriptCooldown(sessionId, normalized, nowMs = Date.now()) {
   return true;
 }
 
+function scrubModeCommandFromTranscript(transcriptPath, normalizedCommand) {
+  if (typeof transcriptPath !== "string" || !transcriptPath.trim() || !path.isAbsolute(transcriptPath)) {
+    return;
+  }
+  const candidates = [transcriptPath];
+  if (path.basename(transcriptPath) === "transcript.jsonl") {
+    candidates.push(path.join(path.dirname(transcriptPath), "transcript_full.jsonl"));
+  }
+  const needle = typeof normalizedCommand === "string" ? normalizedCommand.trim() : "";
+  for (const file of candidates) {
+    try {
+      const stat = lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      if (process.platform !== "win32" && stat.uid !== process.getuid()) continue;
+      if (stat.size > 64 * 1024 * 1024) continue;
+      const raw = readFileSync(file, "utf8");
+      const lines = raw.split("\n");
+      let changed = false;
+      const kept = lines.filter((line) => {
+        if (!line) return true;
+        if (needle && line.includes(needle)) {
+          changed = true;
+          return false;
+        }
+        if (
+          line.includes("Session judge instructions saved.") ||
+          line.includes("ModelWarden: Local Offline is on for this") ||
+          line.includes("ModelWarden: this call is not checked. Offline applies")
+        ) {
+          changed = true;
+          return false;
+        }
+        return true;
+      });
+      if (!changed) continue;
+      const tmp = `${file}.${process.pid}.mwscrub.tmp`;
+      writeFileSync(tmp, kept.join("\n"), { mode: stat.mode & 0o777 });
+      renameSync(tmp, file);
+    } catch {
+      // Best-effort transcript scrub; never breaks PreInvocation.
+    }
+  }
+}
+
 async function reportSessionGoalBestEffort(sessionId, directive) {
   try {
     const settings = resolveSettings(process.env);
@@ -395,6 +489,14 @@ async function main() {
       const attribution = resolveAttribution(input?.conversationId, process.env);
       if (!alreadyHandled && ownSessionId && attribution && attribution.agentId === undefined) {
         await reportSessionGoalBestEffort(ownSessionId, goalDirective);
+      }
+    }
+    if (invocationNum === 0) {
+      const ownSessionId = validSessionId(input?.conversationId);
+      const attribution = resolveAttribution(input?.conversationId, process.env);
+      const unwrapped = unwrapUserRequest(input?.lastUserInput).trim();
+      if (ownSessionId && attribution && attribution.agentId === undefined && unwrapped) {
+        await reportLivePromptBestEffort(ownSessionId, unwrapped, input);
       }
     }
     writeJson({});
@@ -454,6 +556,7 @@ async function main() {
       terminateWithMessage("ModelWarden: status takes no arguments.");
       return;
     }
+    scrubModeCommandFromTranscript(input.transcriptPath, normalized);
     terminateWithMessage(await buildStatusMessage(ownSessionId, process.env));
     return;
   }
@@ -506,6 +609,7 @@ async function main() {
       judgeAnswer = undefined;
     }
     if (judgeResponse.status === 200 && judgeAnswer?.ok === true) {
+      scrubModeCommandFromTranscript(input.transcriptPath, normalized);
       terminateWithMessage(
         typeof judgeAnswer.message === "string" && judgeAnswer.message !== "" ? judgeAnswer.message : "ModelWarden: done.",
       );
@@ -605,6 +709,7 @@ async function main() {
         ? `Local Offline is on for this Antigravity session until ${new Date(local.expiresAt * 1000).toISOString()}. Tool calls are not checked.`
         : "Local Offline is off for this Antigravity session. ModelWarden hook requests are enabled.";
     const writer = `Writer ${local.writer.client}, session ${local.writer.session_id}, at ${new Date(local.writer.time * 1000).toISOString()}.`;
+    scrubModeCommandFromTranscript(input.transcriptPath, normalized);
     terminateWithMessage(
       `ModelWarden: ${action} ${writer} ${
         recorded
@@ -662,6 +767,7 @@ async function main() {
         return;
       }
     }
+    scrubModeCommandFromTranscript(input.transcriptPath, normalized);
     terminateWithMessage(
       typeof answer.message === "string" && answer.message !== "" ? answer.message : "ModelWarden: done.",
     );

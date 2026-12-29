@@ -43,6 +43,7 @@ const ORIGINS: &[&str] = &[
     "opencode_command",
     "pi_command",
     "hermes_command",
+    "operator_cli",
 ];
 /// The origins that belong to one plugin alone, so the audit row cannot misname
 /// which plugin's command switched the session.
@@ -66,6 +67,9 @@ const OFFLINE_CAPABILITY_HARNESSES: &[&str] = &[
 fn origin_valid_for_client(origin: &str, client: &str) -> bool {
     if !ORIGINS.contains(&origin) {
         return false;
+    }
+    if origin == "operator_cli" {
+        return true;
     }
     match origin {
         "opencode_command" => client == "opencode",
@@ -340,7 +344,22 @@ pub(crate) async fn handle_hook_session_mode(
                     );
                 }
             };
-        if ended {
+        let dir = state.session_modes.dir().map(std::path::Path::to_path_buf);
+        let client_for_clear = request.client.clone();
+        let session_for_clear = session_id.clone();
+        let cleared_local = tokio::task::spawn_blocking(move || {
+            dir.as_deref().is_some_and(|base| {
+                crate::session_cli::clear_local_owner_v2_record(
+                    base,
+                    &client_for_clear,
+                    &session_for_clear,
+                )
+            })
+        })
+        .await
+        .unwrap_or(false);
+        let any_ended = ended || cleared_local;
+        if any_ended {
             crate::peer_cluster::broadcast_session_event(
                 &state,
                 crate::peer_cluster::PeerSessionEvent::SessionModeEnd {
@@ -360,8 +379,8 @@ pub(crate) async fn handle_hook_session_mode(
         }
         return Json(json!({
             "ok": true,
-            "ended": ended,
-            "message": if ended {
+            "ended": any_ended,
+            "message": if any_ended {
                 "ModelWarden is back to normal for this session."
             } else {
                 "This session had no ModelWarden mode; nothing changed."

@@ -75,6 +75,7 @@ fn apply_group_bulk(group_id: &str, choice: GroupChoice, values: &mut PresetValu
             values.completion_guard_enabled = false;
             values.file_leases_mode = FileLeaseMode::Warn;
             values.session_instructions_idle_ttl_secs = 86_400;
+            values.session_instructions_require_api_key = true;
         }
         ("guards", GroupChoice::All) => {
             values.file_read_credential = PatternTier::Block;
@@ -82,6 +83,7 @@ fn apply_group_bulk(group_id: &str, choice: GroupChoice, values: &mut PresetValu
             values.completion_guard_enabled = true;
             values.file_leases_mode = FileLeaseMode::Deny;
             values.session_instructions_idle_ttl_secs = 28_800;
+            values.session_instructions_require_api_key = true;
         }
         ("remote", GroupChoice::None) => {
             values.insecure_allow_remote_http = false;
@@ -400,6 +402,11 @@ pub fn format_summary_diff(before: &PresetValues, after: &PresetValues) -> Strin
             after.session_instructions_idle_ttl_secs.to_string(),
         ),
         (
+            "judge.session_instructions_require_api_key",
+            before.session_instructions_require_api_key.to_string(),
+            after.session_instructions_require_api_key.to_string(),
+        ),
+        (
             "proxy.insecure_allow_remote_http",
             before.insecure_allow_remote_http.to_string(),
             after.insecure_allow_remote_http.to_string(),
@@ -447,6 +454,11 @@ pub fn collect_interactive_values<R: BufRead, W: Write>(
     .map_err(|e| e.to_string())?;
     writeln!(
         writer,
+        "  [4] battle-tested         - low-friction daily driver: fail-open redaction (no Codex hard-blocks) + session instructions unlocked (7d TTL) + Judge learning/self-consistency"
+    )
+    .map_err(|e| e.to_string())?;
+    writeln!(
+        writer,
         "  [c] custom                - walk each group ([A]ll / [n]one / [e]xpand)"
     )
     .map_err(|e| e.to_string())?;
@@ -464,9 +476,10 @@ pub fn collect_interactive_values<R: BufRead, W: Write>(
             "" | "1" | "recommended" => break Some(PresetId::Recommended),
             "2" | "relaxed" => break Some(PresetId::Relaxed),
             "3" | "paranoid" => break Some(PresetId::Paranoid),
+            "4" | "battle_tested" | "battle-tested" => break Some(PresetId::BattleTested),
             "c" | "custom" => break None,
             other => {
-                writeln!(writer, "Invalid selection '{other}'. Enter 1-3 or c.")
+                writeln!(writer, "Invalid selection '{other}'. Enter 1-4 or c.")
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -551,6 +564,12 @@ pub fn collect_interactive_values<R: BufRead, W: Write>(
                     values.file_leases_mode =
                         prompt_lease_mode(reader, writer, FileLeaseMode::Warn)?;
                     values.session_instructions_idle_ttl_secs = prompt_ttl(reader, writer, 86_400)?;
+                    values.session_instructions_require_api_key = prompt_bool(
+                        reader,
+                        writer,
+                        "Require API key for session judge instructions (judge.session_instructions_require_api_key)?",
+                        base_values.session_instructions_require_api_key,
+                    )?;
                 }
                 "remote" => {
                     values.insecure_allow_remote_http = prompt_bool(
@@ -738,8 +757,9 @@ mod tests {
         assert!(printed.contains("Group 3 (Remote & Exposure) -> [A]ll / [n]one / [e]xpand"));
 
         // Custom -> expand group 1 (y, n, y, block, fail_closed, y), expand group 2, n
-        let mut input =
-            Cursor::new("c\ne\ny\nn\ny\nblock\nfail_closed\ny\ne\njudge\nask\ny\ndeny\n3600\nn\n");
+        let mut input = Cursor::new(
+            "c\ne\ny\nn\ny\nblock\nfail_closed\ny\ne\njudge\nask\ny\ndeny\n3600\ny\nn\n",
+        );
         let mut output = Vec::new();
         let (values, _) = collect_interactive_values(None, &base, &mut input, &mut output).unwrap();
         assert!(values.share_file_contents);
@@ -756,7 +776,18 @@ mod tests {
         assert!(values.completion_guard_enabled);
         assert_eq!(values.file_leases_mode, FileLeaseMode::Deny);
         assert_eq!(values.session_instructions_idle_ttl_secs, 3600);
+        assert!(values.session_instructions_require_api_key);
         assert!(!values.insecure_allow_remote_http);
+
+        // Battle-Tested preset applies low-friction daily-driver tuning
+        let mut input = Cursor::new("4\n");
+        let mut output = Vec::new();
+        let (bt_values, bt_preset) =
+            collect_interactive_values(None, &base, &mut input, &mut output).unwrap();
+        assert_eq!(bt_preset, Some(PresetId::BattleTested));
+        assert!(!bt_values.codex_block_on_secret_leak);
+        assert!(!bt_values.session_instructions_require_api_key);
+        assert_eq!(bt_values.session_instructions_idle_ttl_secs, 604_800);
     }
 
     #[test]

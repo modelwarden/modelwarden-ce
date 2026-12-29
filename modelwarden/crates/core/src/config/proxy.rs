@@ -286,6 +286,10 @@ pub struct ProxyConfig {
     /// ModelWarden itself is unreachable. Off by default.
     #[serde(default)]
     pub session_modes: SessionModesConfig,
+    /// Optional `proxy.virtual_context` override matching `modelwarden-binary`
+    /// and portal documentation; falls back to top-level `virtual_context` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_context: Option<crate::config::VirtualContextConfig>,
 }
 
 /// Local Offline while ModelWarden is down (Coordinator #9004, Reviewer
@@ -460,6 +464,7 @@ impl Default for ProxyConfig {
             peer_cluster: PeerClusterConfig::default(),
             expose_cost_headers: false,
             session_modes: SessionModesConfig::default(),
+            virtual_context: None,
         }
     }
 }

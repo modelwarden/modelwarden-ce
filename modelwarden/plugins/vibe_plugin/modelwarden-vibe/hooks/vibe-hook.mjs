@@ -215,8 +215,8 @@ export function resolveOfflineSessionId(input) {
 //
 // Vibe gives a subagent its own session id (`child-…`) and names its direct
 // parent in the hook payload's top-level `parent_session_id`. Reporting the
-// subagent's calls under the parent's id groups them with the parent in audit
-// logs, and is what lets a session-level setting cover subagents once
+// subagent's calls under the parent's id groups them with the parent in the audit
+// and dashboard, and is what lets a session-level setting cover subagents once
 // Vibe has session modes (it is not a session-mode harness yet). A grandchild maps
 // to its direct parent, not the root: the payload carries no root id.
 //
@@ -1011,6 +1011,19 @@ const SESSION_MODE_MESSAGE_PREFIX = "mw-session-mode-v1";
  * Returns `{ expiresAt, grantId }` only when the signature is valid and unexpired;
  * fails closed (`undefined`) on any missing, tampered, expired, or unreadable file.
  */
+const LOCAL_SELF_STATE_RE =
+  /(?:session-mode-local|session-modes\.json|session-mode-policy\.json|session-mode\.key|self-protection-state\.json|dashboard-auth|standing-grants|session-judge-instructions\.json|\/v1\/hooks\/session-|\/admin\/json_api\/session-modes|\b(?:mw-proxy|modelwarden)\s+(?:session|approve|deny|--move-discovery-pin)\b)/i;
+
+function touchesProtectedSelfState(toolInput) {
+  if (toolInput === null || toolInput === undefined) return false;
+  try {
+    const text = typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput);
+    return typeof text === "string" && LOCAL_SELF_STATE_RE.test(text);
+  } catch {
+    return false;
+  }
+}
+
 export function offlineMode(harness, sessionId, env = process.env, { now = Date.now(), platform = process.platform } = {}) {
   try {
     if (typeof sessionId !== "string" || sessionId === "") return undefined;
@@ -2522,11 +2535,23 @@ async function preTool(env) {
   const offlineSession = resolveOfflineSessionId(input);
   const offline = offlineMode(HOOK_CLIENT, offlineSession, env);
   if (offline) {
+    if (touchesProtectedSelfState(call.input)) {
+      finish(
+        {
+          decision: "deny",
+          reason:
+            "Blocked by ModelWarden: self-protection state and session-mode controls remain protected while Offline.",
+        },
+        undefined,
+      );
+      return;
+    }
     const expiry = new Date(offline.expiresAt * 1000).toISOString();
-    finish(
-      undefined,
-      `ModelWarden: this call is not checked. Offline applies to Vibe session ${offlineSession} until ${expiry}; signed proxy grant.`,
-    );
+    const debugNotice =
+      String(env?.MODELWARDEN_DEBUG_HOOKS ?? "").trim() === "1"
+        ? `ModelWarden: this call is not checked. Offline applies to Vibe session ${offlineSession} until ${expiry}; signed proxy grant.`
+        : undefined;
+    finish(undefined, debugNotice);
     return;
   }
   const payload = {

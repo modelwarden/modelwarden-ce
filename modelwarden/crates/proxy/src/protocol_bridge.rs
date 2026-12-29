@@ -237,10 +237,11 @@ pub(crate) async fn forward_protocol_request_with_settings(
     settings: crate::forward::DispatchSettings<'_>,
     headers: HeaderMap,
     client_protocol: WireProtocol,
-    body: Value,
+    mut body: Value,
     allow_transport_flip: bool,
     on_dispatch: &mut (dyn FnMut() + Send),
 ) -> Result<ForwardedProtocolResponse, BridgeError> {
+    strip_standalone_mw_control_lines(&mut body);
     let (result, refused) = crate::request_shape::watch_sends(forward_protocol_request_shaped(
         client,
         error_store,
@@ -274,6 +275,139 @@ pub(crate) async fn forward_protocol_request_with_settings(
         record_request_shape(error_store, entry, &refused);
     }
     result
+}
+
+/// Strip standalone ModelWarden session-mode / judge-instruction control lines
+/// from outbound `/v1/*` user messages so historical slash commands or
+/// `modelwarden:` control lines never leak to upstream models.
+fn is_standalone_mw_control_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "session judge instructions saved."
+        || lower.starts_with("modelwarden: this call is not checked. offline applies")
+        || lower.starts_with("[modelwarden] offline mode active")
+        || lower.starts_with("[modelwarden] audit mode active")
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("modelwarden:") {
+        let cmd = rest.trim_start();
+        return matches_mw_control_verb(cmd);
+    }
+    if let Some(rest) = lower.strip_prefix("/modelwarden-") {
+        if let Some((_, after_colon)) = rest.split_once(':') {
+            let after_prefix = after_colon
+                .strip_prefix("modelwarden-")
+                .unwrap_or(after_colon);
+            return matches_mw_control_verb(after_prefix);
+        }
+        return matches_mw_control_verb(rest);
+    }
+    if let Some(rest) = lower.strip_prefix("/modelwarden ") {
+        return matches_mw_control_verb(rest.trim_start());
+    }
+    false
+}
+
+fn matches_mw_control_verb(rest: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "audit",
+        "offline",
+        "heuristics-only",
+        "heuristics_only",
+        "on",
+        "status",
+        "disable",
+        "enable",
+        "append-extra-judge-instructions",
+        "append_extra_judge_instructions",
+    ];
+    VERBS.iter().any(|verb| {
+        rest == *verb
+            || rest
+                .strip_prefix(verb)
+                .is_some_and(|tail| tail.starts_with(char::is_whitespace))
+    })
+}
+
+fn scrub_user_control_text(text: &str) -> Option<String> {
+    let mut in_fence = false;
+    let mut removed = false;
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            kept.push(line);
+            continue;
+        }
+        if !in_fence && is_standalone_mw_control_line(line) {
+            removed = true;
+            continue;
+        }
+        kept.push(line);
+    }
+    if !removed {
+        return None;
+    }
+    let joined = kept.join("\n");
+    if joined.trim().is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(joined)
+    }
+}
+
+fn strip_standalone_mw_control_lines(body: &mut Value) {
+    let Some(root) = body.as_object_mut() else {
+        return;
+    };
+    for key in ["messages", "input"] {
+        let Some(items) = root.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in items.iter_mut() {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            if obj.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            let Some(content) = obj.get_mut("content") else {
+                continue;
+            };
+            match content {
+                Value::String(text) => {
+                    if let Some(scrubbed) = scrub_user_control_text(text) {
+                        *text = scrubbed;
+                    }
+                }
+                Value::Array(blocks) => {
+                    for block in blocks.iter_mut() {
+                        let Some(bobj) = block.as_object_mut() else {
+                            continue;
+                        };
+                        let is_text = matches!(
+                            bobj.get("type").and_then(Value::as_str),
+                            Some("text" | "input_text")
+                        );
+                        if !is_text {
+                            continue;
+                        }
+                        if let Some(Value::String(text)) = bobj.get_mut("text")
+                            && let Some(scrubbed) = scrub_user_control_text(text)
+                        {
+                            *text = scrubbed;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Diagnostics line for a bridged call that ended refused: the shape

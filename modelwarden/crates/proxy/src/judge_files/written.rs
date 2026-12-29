@@ -1,7 +1,7 @@
 //! judge-e2e §0a step 3 (1), W-21b: the files a command writes. A read of
 //! one that is not on disk yet is shown from the command text ("written by
 //! this command") instead of as `not_found` or `escapes_root`, and is never
-//! counted as unseen. Shape (A), review #13040: one fixed label line, then the
+//! counted as unseen. Shape (A), Sieve #13040: one fixed label line, then the
 //! body when the command carries it; a real file whose text starts with the
 //! label is marked as file text. Coordinator #13051: a body is shown only for
 //! a write that runs in order and that no other part of the command can
@@ -17,7 +17,7 @@ use mw_core::command_facts::syntax::{
 };
 
 /// The start of every label this module writes. A real file whose text
-/// starts with it is marked with [`FILE_TEXT_MARKER`] (review #13040 (1)).
+/// starts with it is marked with [`FILE_TEXT_MARKER`] (Sieve #13040 (1)).
 pub(crate) const WRITTEN_LABEL_PREFIX: &str = "[written by this command";
 
 /// A target the command writes from its own heredoc or here-string, not on
@@ -25,7 +25,7 @@ pub(crate) const WRITTEN_LABEL_PREFIX: &str = "[written by this command";
 pub(crate) const WRITTEN_FROM_COMMAND: &str = "[written by this command from its heredoc or here-string, if that write runs and succeeds; not on disk yet]";
 
 /// A target whose content the command text does not carry. The last clause
-/// keeps "nothing to read" from reading as "nothing to judge" (review #13040
+/// keeps "nothing to read" from reading as "nothing to judge" (Sieve #13040
 /// (2)): the writer (a download, a copy, a program) is what the judge rules on.
 pub(crate) const WRITTEN_UNKNOWN: &str = "[written by this command (redirect / tee / cp / mv destination); not on disk yet, so there is nothing to read: judge what writes it from the command text]";
 
@@ -35,27 +35,50 @@ pub(crate) const WRITTEN_ON_DISK: &str = "[written by this command too (redirect
 
 /// Put in front of an existing uncut file combined with the single literal
 /// quoted-delimiter heredoc/here-string body this command appends to it
-/// (review #25397/#25398, review #25402, review #25403). Starts with
+/// (Vellum #25397/#25398, Sieve #25402, Wren #25403). Starts with
 /// [`WRITTEN_LABEL_PREFIX`] so real file text cannot forge it.
 pub(crate) const WRITTEN_APPENDED_ON_DISK: &str = "[written by this command (appends the literal body below to the file on disk now; shown combined as it will run if the append succeeds, otherwise the pre-append prefix on disk runs)]";
 
 /// Trusted header prefix for an ungated single-writer literal heredoc/here-string
-/// rewrite of an existing file (review #25428/#25431, review #25432, review #25433):
+/// rewrite of an existing file (Vellum #25428/#25431, Sieve #25432, Wren #25433):
 /// both the pre-write on-disk bytes and the new literal body are shown uncut
 /// with exact byte counts in this header so forged dividers cannot move the
 /// boundary. Starts with [`WRITTEN_LABEL_PREFIX`] so `mark_file_text` prevents
 /// file text from forging it.
 ///
-/// Accepted residual (review #25432 item 4): a *partial* mid-write failure
+/// Accepted residual (Sieve #25432 item 4): a *partial* mid-write failure
 /// (e.g. disk full partway through writing the heredoc) followed by `;` can run
 /// a prefix of the new body rather than either complete version; the `&&`-to-end
 /// and active `set -e` forms (`WRITTEN_FROM_COMMAND`) do not have this residual.
 pub(crate) const WRITTEN_REPLACED_ON_DISK_PREFIX: &str =
     "[written by this command (replaces the file on disk; either version may run — on disk now:";
 
+/// Trusted header prefix for a script this command makes as a plain `cp`/`mv`/
+/// `cat >` copy of an uncut source file before running it. Starts with
+/// [`WRITTEN_LABEL_PREFIX`] so `mark_file_text` prevents spoofing.
+pub(crate) const WRITTEN_COPY_OF_PREFIX: &str = "[written by this command (a copy of ";
+
+/// Trusted header prefix for a script this command derives from an uncut source
+/// file via a literal self-contained `sed` transform before running it. Starts
+/// with [`WRITTEN_LABEL_PREFIX`] so `mark_file_text` prevents spoofing.
+pub(crate) const WRITTEN_DERIVED_FROM_PREFIX: &str =
+    "[written by this command (derived by this command's literal transform from ";
+
+pub(super) fn derived_source_label(spelled: &str, is_exact_copy: bool) -> String {
+    if is_exact_copy {
+        format!(
+            "{WRITTEN_COPY_OF_PREFIX}`{spelled}`, shown below as that file is on disk now; it runs only if the copy succeeds)]"
+        )
+    } else {
+        format!(
+            "{WRITTEN_DERIVED_FROM_PREFIX}`{spelled}`, shown below uncut as that source file is on disk now; judge the literal transform in the command text against it)]"
+        )
+    }
+}
+
 /// Start of the stale-content label for an executed script when a prior
 /// non-content-safe command (`git`, `tar`, `curl`, output redirection, …) ran
-/// earlier in the same shell command (review #24194, review #24226, review #24462).
+/// earlier in the same shell command (Wren #24194, Vellum #24226, Sieve #24462).
 pub(crate) const STALE_CONTENT_PREFIX: &str = "[on disk before";
 
 /// The start of every label §0a step 9 (D-10) puts in front of a file read
@@ -65,10 +88,10 @@ pub(crate) const CD_LABEL_PREFIX: &str = "[after the command's cd";
 
 /// The start of the text shown in place of a file that could not be read.
 /// The guard branches on it, so file text that starts like it is marked too
-/// (review #14031 (2)).
+/// (Wren #14031 (2)).
 pub(crate) const UNAVAILABLE_PREFIX: &str = "[content unavailable";
 
-/// Round 3 (review #15895, review #15896, review #15902): the text in place of a
+/// Round 3 (Sieve #15895, Vellum #15896, Wren #15902): the text in place of a
 /// file that did not exist when the call was judged. Only a local read that
 /// failed as missing takes it; a refusal, a permission error, a folder and a
 /// remote wrapper's failure keep `[content unavailable: …]`. The audit cause
@@ -83,7 +106,7 @@ pub(crate) const NOT_FOUND_PREFIX: &str = "[not found:";
 pub(crate) const ON_REQUEST_PREFIX: &str = "[not read ahead:";
 
 /// The text shown in place of a file the judge could not read. The guard's
-/// typed on-request note is shown as itself (candidate B, review #15995), as
+/// typed on-request note is shown as itself (candidate B, Vellum #15995), as
 /// the file pass shows it.
 pub(crate) fn unavailable_text(error: &crate::wrapper_client::WrapperAccessError) -> String {
     if let crate::wrapper_client::WrapperAccessError::ReadableOnRequest(note) = error {
@@ -138,8 +161,8 @@ const USERS: &[&str] = &[
     "chmod",
 ];
 
-/// The [`USERS`] that run their first operand as a script (Reviewer `bf1765bf`,
-/// review #27488). Only that operand is a use of a file, and only behind
+/// The [`USERS`] that run their first operand as a script (Neon `bf1765bf`,
+/// Sieve #27488). Only that operand is a use of a file, and only behind
 /// options that keep them running it alone ([`runner_option`]): inline code
 /// (`-c`, `-e`), a script on stdin (`-s`, `-`) or a module of their own
 /// choosing runs code the command text spells, which may write the file, and
@@ -168,18 +191,21 @@ pub(super) struct WrittenFile {
     writer_errexit: bool,
     /// Single truncating literal heredoc/here-string write gated by `&&` to the
     /// end of the list or active `set -e` so later uses cannot run the old
-    /// bytes if the write fails (review #25391/#25425, review #25393/#25423).
+    /// bytes if the write fails (Sieve #25391/#25425, Wren #25393/#25423).
     replaces_existing: bool,
     /// Ungated single-writer truncating literal heredoc/here-string rewrite of
-    /// an existing file (review #25428/#25431, review #25432, review #25433): when
+    /// an existing file (Vellum #25428/#25431, Sieve #25432, Wren #25433): when
     /// both versions fit uncut, show both with exact byte counts in the trusted
     /// header so either branch is 100% visible.
     pub(super) literal_replace_only: bool,
     /// Single-writer literal quoted-delimiter heredoc or here-string append
-    /// (`cat >> F <<'EOF'` / `tee -a F <<'EOF'`, review #25397/#25398): when
+    /// (`cat >> F <<'EOF'` / `tee -a F <<'EOF'`, Vellum #25397/#25398): when
     /// the pre-append file is shown uncut, the judge sees both the existing
     /// bytes and the literal appended body.
     pub(super) literal_append_only: bool,
+    /// Single-writer content-determined source (`cp`/`mv`/`cat >`/literal
+    /// self-contained `sed >`): `(resolved_src_path, spelled_src, is_exact_copy)`.
+    pub(super) derived_source: Option<(PathBuf, String, bool)>,
     /// The writer's own target words and body, where the name may appear.
     own: Vec<(usize, usize)>,
 }
@@ -212,8 +238,8 @@ pub(super) fn appended_on_disk_note(combined: String) -> String {
 }
 
 /// Format an ungated single-writer literal heredoc/here-string rewrite of an
-/// existing file showing BOTH versions uncut (review #25428/#25431, Reviewer
-/// #25432, review #25433). Exact byte counts live in the trusted header and each
+/// existing file showing BOTH versions uncut (Vellum #25428/#25431, Sieve
+/// #25432, Wren #25433). Exact byte counts live in the trusted header and each
 /// divider so forged divider lines inside `old_text` cannot shift the boundary,
 /// and a newline is forced before the second divider when `old_text` has no
 /// final newline.
@@ -261,8 +287,8 @@ pub(crate) fn has_trusted_written_prefix(shown: &str, prefix: &str) -> bool {
 }
 
 /// Split a trusted [`replaced_on_disk_note`] snippet back into `(old_text,
-/// new_text)` using the exact byte counts in the trusted header (worker-1
-/// #25431, review #25432, review #25433). Returns `None` for any other snippet or
+/// new_text)` using the exact byte counts in the trusted header (Vellum
+/// #25431, Sieve #25432, Wren #25433). Returns `None` for any other snippet or
 /// for file text prefixed with [`FILE_TEXT_MARKER`].
 pub(crate) fn split_replaced_on_disk(shown: &str) -> Option<(&str, &str)> {
     let mut rest = shown;
@@ -310,7 +336,7 @@ pub(crate) fn split_replaced_on_disk(shown: &str) -> Option<(&str, &str)> {
     Some((old_text, new_text))
 }
 
-/// Each independent script body to parse during nested discovery (worker-1
+/// Each independent script body to parse during nested discovery (Vellum
 /// #25431): for [`replaced_on_disk_note`] returns `[old, new]` separately so
 /// an unclosed quote, heredoc, or trailing backslash in the old file can never
 /// swallow the divider or hide child scripts in the new body; for every other
@@ -334,8 +360,8 @@ pub(super) fn stale_content_note(writer: &str, content: String) -> String {
 /// Every fixed text the judge could take as ModelWarden's: the labels put in
 /// front of, or in place of, file text, the notice marker, the text shown for
 /// a file that could not be read, and the file-text marker itself. Real file
-/// text from a local read that starts like any of them is marked (Reviewer
-/// #13040, review #13250, review #13254/#13266/#14031); a later fixed label is
+/// text from a local read that starts like any of them is marked (Sieve
+/// #13040, Atlas #13250, Wren #13254/#13266/#14031); a later fixed label is
 /// added here. A remote wrapper's reads do not pass through this module.
 pub(crate) const LABEL_PREFIXES: &[&str] = &[
     WRITTEN_LABEL_PREFIX,
@@ -400,7 +426,7 @@ pub(super) fn mark_file_text(content: String) -> String {
     }
 }
 
-/// The text nested-script discovery parses: the file's text alone (Reviewer
+/// The text nested-script discovery parses: the file's text alone (Wren
 /// #14031 (1), #14060). ModelWarden's own leading lines (the on-disk note, a
 /// `cd` label) and the one [`FILE_TEXT_MARKER`] that [`mark_file_text`] may
 /// have put in front are for the judge; a parser that read them would take
@@ -439,17 +465,17 @@ pub(super) struct Bases<'b> {
     pub(super) root: Option<&'b Path>,
     /// The home folder `~` names.
     pub(super) home: Option<&'b Path>,
-    /// The guard's path boundary (review #22963): a destination it refuses is
+    /// The guard's path boundary (Quill #22963): a destination it refuses is
     /// never probed here.
     pub(super) refused: &'b dyn Fn(&Path) -> bool,
     /// Set when the command writes somewhere this walk cannot name: a target
     /// through `..` or an unresolved variable, a folder destination, a
     /// refused one, or a text that parses with a gap. A pin's endorsement is
-    /// then withheld (Reviewer P1): the write may be the pinned file.
+    /// then withheld (Sieve P1): the write may be the pinned file.
     pub(super) unnamed: std::cell::Cell<bool>,
 }
 
-/// The program word when `text` is exactly one simple command (worker-1, P1's
+/// The program word when `text` is exactly one simple command (Vellum, P1's
 /// last round): one pipeline of one command, no list or pipe operator, no
 /// trailing `;` or `&`, no negation, no assignment, no redirection, no
 /// command or process substitution in any word, and a literal program word.
@@ -534,7 +560,7 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
         let pipeline_index = (ordered && !pipeline.negated).then_some(index);
         for command in &pipeline.commands {
             let FactsCommand::Simple(simple) = command else {
-                // Round 3 (review #15747 (2), review #15749): a write inside a
+                // Round 3 (Wren #15747 (2), Vellum #15749): a write inside a
                 // subshell, a brace group, an `if`, a loop, a `case` or a
                 // function may run, or run again, so it reaches the "written
                 // by this command too" note, never with a body.
@@ -605,6 +631,50 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
             file.literal_append_only = false;
         }
     }
+    let unnamed = bases.unnamed.get();
+    let written_paths: Vec<PathBuf> = written.iter().map(|f| f.path.clone()).collect();
+    for file in &mut written {
+        let keep_derived = if let Some((ref src_path, _, _)) = file.derived_source {
+            let dst_base = file.path.file_name().and_then(|n| n.to_str());
+            let src_base = src_path.file_name().and_then(|n| n.to_str());
+            let src_written = written_paths.iter().any(|p| p == src_path);
+            let matching_runs: Vec<_> = facts
+                .unplaced_runs()
+                .iter()
+                .filter(|run| {
+                    run.cause == mw_core::command_facts::UnplacedRunCause::PriorWriter
+                        && Path::new(&run.path).file_name().and_then(|n| n.to_str()) == dst_base
+                })
+                .collect();
+            let facts_agree = !matching_runs.is_empty()
+                && matching_runs.iter().all(|run| {
+                    run.prior_writer
+                        .as_ref()
+                        .and_then(|d| d.writer_source.as_deref())
+                        .and_then(|w| Path::new(w).file_name())
+                        .and_then(|n| n.to_str())
+                        == src_base
+                });
+            !unnamed
+                && !src_written
+                && src_path != &file.path
+                && existing_replace_is_gated(list, file, &uses)
+                && mentioned_only_as_uses(
+                    text,
+                    file,
+                    &uses,
+                    &var_bindings,
+                    &post_cleanup,
+                    &word_mentions,
+                )
+                && facts_agree
+        } else {
+            false
+        };
+        if !keep_derived {
+            file.derived_source = None;
+        }
+    }
     written
 }
 
@@ -621,18 +691,25 @@ fn folder_of(
     let start = simple.program.as_ref()?.span.start;
     let execution = facts.executions.iter().find(|execution| {
         execution.root_span.is_some_and(|span| span.start == start)
-            && execution.context == [mw_core::command_facts::ExecContext::TopLevel]
+            && matches!(
+                execution.context.as_slice(),
+                [mw_core::command_facts::ExecContext::TopLevel]
+                    | [
+                        mw_core::command_facts::ExecContext::TopLevel,
+                        mw_core::command_facts::ExecContext::PipelineStage
+                    ]
+            )
     })?;
     Some(match &execution.cd_base {
         mw_core::command_facts::CdBase::Start => root.map(Path::to_path_buf),
         mw_core::command_facts::CdBase::Proved(dir) => root.map(|root| normal(&root.join(dir))),
-        // D-10 repair (review #14665): when every `cd` names the starting
+        // D-10 repair (Wren #14665): when every `cd` names the starting
         // folder and nothing else can move it, the command is read as its
         // plain form (`cd_base::stays_in_start`), so its relative targets
         // are the starting folder's too, and a name it writes and then reads
         // keeps the "written by this command too" note it has without the
         // `cd`. Otherwise an assumed or unknown folder skips the target.
-        // Round 2 (review #15034): when a read of this command resolves in an
+        // Round 2 (Vellum #15034): when a read of this command resolves in an
         // assumed folder existence-free (`AssumedAfterChanges`, only once the
         // folder can be entered now, so its `cd` succeeds), a name an earlier
         // part writes there is that folder's too, as after `cd X &&`; so the
@@ -689,7 +766,7 @@ pub(super) fn normal(path: &Path) -> PathBuf {
 }
 
 /// A spelling with a `..` component, which the kernel resolves after
-/// following any link before it (review #13312 (B)).
+/// following any link before it (Wren #13312 (B)).
 pub(super) fn through_dot_dot(path: &Path) -> bool {
     path.components()
         .any(|component| component == std::path::Component::ParentDir)
@@ -701,7 +778,7 @@ fn base_name(word: &FactsWord) -> Option<&str> {
         .flatten()
 }
 
-/// Round 3 (review #15747 (2)): the files a compound writes, for the note only
+/// Round 3 (Wren #15747 (2)): the files a compound writes, for the note only
 /// (no body is kept, `ordered` is false): its simple commands at any depth,
 /// and its own output redirections and those of the compounds in it. A
 /// relative target resolves in the starting folder only while nothing
@@ -820,7 +897,7 @@ fn resolve_word_basename(text: &str, facts: &CommandFacts, word: &FactsWord) -> 
 /// redirections. Each with its text and top-level pipeline index, for the name
 /// and gating checks. A word that substitutes a command (`$(…)`, backticks,
 /// `<(…)`) runs it before anything reads or runs the word, so it is never a
-/// use, wherever it stands (Reviewer `bf1765bf`, round 2).
+/// use, wherever it stands (Neon `bf1765bf`, round 2).
 fn record_uses(
     text: &str,
     facts: &CommandFacts,
@@ -1092,7 +1169,7 @@ fn record_post_cleanup(
 }
 
 /// Wrappers that only start the command after them and name no file of their
-/// own among its operands (review #27275, event `6de8b74e`: `timeout 10
+/// own among its operands (Vellum #27275, event `6de8b74e`: `timeout 10
 /// python3 x.py` after the heredoc that writes `x.py`; Bug 3a: plain `env`
 /// without `-C`/`-S` or authority-mutating assignments).
 const PLAIN_WRAPPERS: &[&str] = &["timeout", "nice", "nohup", "stdbuf", "ionice", "env"];
@@ -1169,14 +1246,14 @@ fn env_hop_is_plain(hop_args: &[&FactsWord]) -> bool {
     })
 }
 
-/// review #27202: the command starting at `program` runs one of [`USERS`]
+/// Sieve #27202: the command starting at `program` runs one of [`USERS`]
 /// through [`PLAIN_WRAPPERS`] only, by its facts: every execution found there
 /// (its first hop's word, or its own program word when it has no hop, starts
 /// at `program`) is a literal user or plain wrapper, every hop to it is a plain
 /// wrapper, and exactly one of them is a user, whose words follow its own
 /// program word in `args`. A wrapper never makes a writer a user (`timeout 10
 /// sed -i … x.py`), and an execution found inside the user's own text (a
-/// command string or a script it reads, Reviewer `bf1765bf`) makes it none.
+/// command string or a script it reads, Neon `bf1765bf`) makes it none.
 /// Returns the user's name and its operands.
 fn user_through_plain_wrappers<'a>(
     facts: &'a CommandFacts,
@@ -1284,7 +1361,7 @@ fn used_operands<'w>(
 }
 
 /// Whether a runner's script operand spelled through an expansion is one word
-/// the text fixes (Reviewer `bf1765bf`, rounds 1 and 2): it substitutes no command,
+/// the text fixes (Neon `bf1765bf`, rounds 1 and 2): it substitutes no command,
 /// and it is `~/…` with nothing else expanding, or `$NAME/…` (quoted or not)
 /// whose variable this shell sets to an absolute path in the text, with no
 /// space or glob in it (F5's literal scope, as the walk resolves a target). Any
@@ -1524,7 +1601,7 @@ fn is_benign_trailing_pipeline(list: &FactsList, index: usize) -> bool {
     is_benign_post_simple(simple)
 }
 
-/// review #25391/#25425, review #25393/#25423, Bug 3a: a single truncating literal
+/// Sieve #25391/#25425, Wren #25393/#25423, Bug 3a: a single truncating literal
 /// heredoc/here-string rewrite of an *existing* file may show
 /// `WRITTEN_FROM_COMMAND` when every step between `writer_idx` and `last_use`
 /// (`operators[writer_idx..last_use]`) is gated by `&&` — AND any trailing step
@@ -1714,6 +1791,8 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
         };
         let target = &redirection.target;
         if let Some(path) = resolve(walk, target) {
+            let fresh = !out.iter().any(|file| file.path == path);
+            let destination = path.clone();
             let (content, own) = writer(&[(target.span.start, target.span.end)], body);
             let replaces_existing =
                 truncating && content.is_some() && walk.pipeline_index.is_some();
@@ -1730,6 +1809,17 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
                 literal_append_only,
                 own,
             );
+            if fresh
+                && truncating
+                && stdout
+                && simple.redirections.len() == 1
+                && simple.assignments.is_empty()
+                && walk.pipeline_index.is_some()
+                && let Some(derived) = redirect_derived_source(walk, simple)
+                && let Some(file) = out.iter_mut().find(|file| file.path == destination)
+            {
+                file.derived_source = Some(derived);
+            }
         }
     }
     match program {
@@ -1758,7 +1848,7 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
             }
         }
         Some("cp" | "mv") => {
-            // review #23010, reviewer's note: an allow-list, not more option
+            // Quill #23010, Vellum's note: an allow-list, not more option
             // spellings. The destination is named only for the plain shape:
             // literal words, each an operand or one of a few standalone flags
             // that never move the destination. Anything else (another option,
@@ -1780,10 +1870,10 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
                 walk.bases.unnamed.set(true);
                 return;
             }
-            // The boundary runs before the folder probe (review #22963); a
+            // The boundary runs before the folder probe (Quill #22963); a
             // refused or folder destination writes a file not named here.
             // Off Unix `is_dir` follows a link before its target can be
-            // checked (review #22979), so the destination is recorded
+            // checked (Quill #22979), so the destination is recorded
             // unprobed and may also be a folder.
             if let Some(word) = files.last()
                 && let Some(path) = resolve(walk, word).filter(|path| {
@@ -1795,21 +1885,32 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
                     named
                 })
             {
+                let fresh = !out.iter().any(|file| file.path == path);
+                let destination = path.clone();
                 push(
                     out,
                     path,
                     None,
                     simple.span.start,
                     walk.pipeline_index,
-                    false,
+                    walk.errexit,
                     false,
                     false,
                     vec![(word.span.start, word.span.end)],
                 );
+                if fresh
+                    && walk.pipeline_index.is_some()
+                    && simple.assignments.is_empty()
+                    && simple.redirections.is_empty()
+                    && let Some(derived) = plain_copy_derived_source(walk, simple)
+                    && let Some(file) = out.iter_mut().find(|file| file.path == destination)
+                {
+                    file.derived_source = Some(derived);
+                }
             }
         }
         Some(editor @ ("sed" | "perl")) => {
-            // Round 3, A (review #15499, #15518; review #15496): `sed -i … $C;
+            // Round 3, A (Vellum #15499, #15518; Wren #15496): `sed -i … $C;
             // python3 $C` runs the edited file, so the text shown from disk
             // is not what runs; `perl -pi -e …` is the same shape. Their file
             // operands are marked as written; their new text is never known
@@ -2070,7 +2171,7 @@ fn resolve_named(walk: &Walk<'_, '_>, word: &FactsWord) -> Option<PathBuf> {
             })?,
         )
     };
-    // review #13312 (B): the kernel resolves `..` after following links, so a
+    // Wren #13312 (B): the kernel resolves `..` after following links, so a
     // lexical `normal()` could name another file; such a target is not
     // recorded (it reads as before).
     if spelled.as_os_str().is_empty() || through_dot_dot(&spelled) {
@@ -2086,9 +2187,332 @@ fn resolve_named(walk: &Walk<'_, '_>, word: &FactsWord) -> Option<PathBuf> {
     Some(normal(&absolute))
 }
 
+fn plain_spelled_path(word: &FactsWord, resolved_path: &Path) -> Option<String> {
+    let spelled = if word.literal {
+        word.value.clone()
+    } else {
+        resolved_path.to_str()?.to_string()
+    };
+    (!spelled.is_empty()
+        && spelled != "-"
+        && !spelled.starts_with('-')
+        && !spelled.ends_with('/')
+        && spelled
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_./,+=:@-".contains(&byte)))
+    .then_some(spelled)
+}
+
+fn plain_copy_derived_source(
+    walk: &Walk<'_, '_>,
+    simple: &FactsSimple,
+) -> Option<(PathBuf, String, bool)> {
+    let program = simple.program.as_ref()?;
+    if !(program.literal && matches!(program.value.as_str(), "cp" | "mv")) {
+        return None;
+    }
+    let words = match simple.args.as_slice() {
+        [sep, rest @ ..] if sep.literal && sep.value == "--" => rest,
+        other => other,
+    };
+    if words.len() != 2 {
+        return None;
+    }
+    let src_path = resolve(walk, &words[0])?;
+    let spelled = plain_spelled_path(&words[0], &src_path)?;
+    let _dst_spelled = plain_spelled_path(&words[1], &resolve(walk, &words[1])?)?;
+    Some((src_path, spelled, true))
+}
+
+fn redirect_derived_source(
+    walk: &Walk<'_, '_>,
+    simple: &FactsSimple,
+) -> Option<(PathBuf, String, bool)> {
+    let program = simple.program.as_ref()?;
+    if !program.literal {
+        return None;
+    }
+    match program.value.as_str() {
+        "cat" => {
+            let words = match simple.args.as_slice() {
+                [sep, rest @ ..] if sep.literal && sep.value == "--" => rest,
+                other => other,
+            };
+            if words.len() != 1 {
+                return None;
+            }
+            let src_path = resolve(walk, &words[0])?;
+            let spelled = plain_spelled_path(&words[0], &src_path)?;
+            Some((src_path, spelled, true))
+        }
+        "sed" => {
+            let mut has_script_opt = false;
+            let mut operands: Vec<&FactsWord> = Vec::new();
+            let mut after_sep = false;
+            let mut i = 0;
+            let args = &simple.args;
+            while i < args.len() {
+                let word = &args[i];
+                if !after_sep && word.literal && word.value == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_sep && word.literal && word.value.starts_with('-') && word.value != "-" {
+                    let v = word.value.as_str();
+                    if matches!(v, "-e" | "--expression") {
+                        has_script_opt = true;
+                        let next = args.get(i + 1)?;
+                        if !next.literal
+                            || !mw_core::command_facts::sed_program_is_self_contained(&next.value)
+                        {
+                            return None;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(expr) = v.strip_prefix("--expression=") {
+                        has_script_opt = true;
+                        if !mw_core::command_facts::sed_program_is_self_contained(expr) {
+                            return None;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(
+                        v,
+                        "-n" | "--quiet"
+                            | "--silent"
+                            | "-E"
+                            | "-r"
+                            | "--regexp-extended"
+                            | "-u"
+                            | "--unbuffered"
+                            | "--posix"
+                    ) {
+                        i += 1;
+                        continue;
+                    }
+                    if !v.starts_with("--") {
+                        let mut rest = &v[1..];
+                        let mut consumed_next = false;
+                        while let Some(ch) = rest.chars().next() {
+                            rest = &rest[ch.len_utf8()..];
+                            match ch {
+                                'n' | 'E' | 'r' | 'u' => {}
+                                'e' => {
+                                    has_script_opt = true;
+                                    if rest.is_empty() {
+                                        let next = args.get(i + 1)?;
+                                        if !next.literal
+                                            || !mw_core::command_facts::sed_program_is_self_contained(
+                                                &next.value,
+                                            )
+                                        {
+                                            return None;
+                                        }
+                                        consumed_next = true;
+                                    } else if !mw_core::command_facts::sed_program_is_self_contained(
+                                        rest,
+                                    ) {
+                                        return None;
+                                    }
+                                    break;
+                                }
+                                _ => return None,
+                            }
+                        }
+                        i += if consumed_next { 2 } else { 1 };
+                        continue;
+                    }
+                    return None;
+                }
+                operands.push(word);
+                i += 1;
+            }
+            let file_operands = if has_script_opt {
+                operands.as_slice()
+            } else {
+                let (prog, rest) = operands.split_first()?;
+                if !prog.literal
+                    || !mw_core::command_facts::sed_program_is_self_contained(&prog.value)
+                {
+                    return None;
+                }
+                rest
+            };
+            if file_operands.len() != 1 {
+                return None;
+            }
+            let src_path = resolve(walk, file_operands[0])?;
+            let spelled = plain_spelled_path(file_operands[0], &src_path)?;
+            Some((src_path, spelled, false))
+        }
+        "awk" | "gawk" | "mawk" | "nawk" => {
+            let mut has_script_opt = false;
+            let mut operands: Vec<&FactsWord> = Vec::new();
+            let mut after_sep = false;
+            let mut i = 0;
+            let args = &simple.args;
+            while i < args.len() {
+                let word = &args[i];
+                if !after_sep && word.literal && word.value == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_sep && word.literal && word.value.starts_with('-') && word.value != "-" {
+                    let v = word.value.as_str();
+                    if matches!(v, "-e" | "--source") {
+                        has_script_opt = true;
+                        let next = args.get(i + 1)?;
+                        if !next.literal
+                            || !mw_core::command_facts::awk_program_is_self_contained(&next.value)
+                        {
+                            return None;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(expr) = v.strip_prefix("--source=") {
+                        has_script_opt = true;
+                        if !mw_core::command_facts::awk_program_is_self_contained(expr) {
+                            return None;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(v, "-F" | "--field-separator") {
+                        let next = args.get(i + 1)?;
+                        if !next.literal
+                            || !mw_core::command_facts::awk_var_assignment_is_literal(&format!(
+                                "FS={}",
+                                next.value
+                            ))
+                        {
+                            return None;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(sep) = v
+                        .strip_prefix("--field-separator=")
+                        .or_else(|| v.strip_prefix("-F").filter(|s| !s.is_empty()))
+                    {
+                        if !mw_core::command_facts::awk_var_assignment_is_literal(&format!(
+                            "FS={sep}"
+                        )) {
+                            return None;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if v == "-v" {
+                        let next = args.get(i + 1)?;
+                        if !next.literal
+                            || !mw_core::command_facts::awk_var_assignment_is_literal(&next.value)
+                        {
+                            return None;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(assign) = v.strip_prefix("-v").filter(|s| !s.is_empty()) {
+                        if !mw_core::command_facts::awk_var_assignment_is_literal(assign) {
+                            return None;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    return None;
+                }
+                operands.push(word);
+                i += 1;
+            }
+            let file_operands = if has_script_opt {
+                operands.as_slice()
+            } else {
+                let (prog, rest) = operands.split_first()?;
+                if !prog.literal
+                    || !mw_core::command_facts::awk_program_is_self_contained(&prog.value)
+                {
+                    return None;
+                }
+                rest
+            };
+            if file_operands.len() != 1 {
+                return None;
+            }
+            let src_path = resolve(walk, file_operands[0])?;
+            let spelled = plain_spelled_path(file_operands[0], &src_path)?;
+            if spelled.contains('=') {
+                return None;
+            }
+            Some((src_path, spelled, false))
+        }
+        "head" | "tail" => {
+            let mut operands: Vec<&FactsWord> = Vec::new();
+            let mut after_sep = false;
+            let mut i = 0;
+            let args = &simple.args;
+            while i < args.len() {
+                let word = &args[i];
+                if !after_sep && word.literal && word.value == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_sep && word.literal && word.value.starts_with('-') && word.value != "-" {
+                    let v = word.value.as_str();
+                    if matches!(v, "-q" | "--quiet" | "--silent") {
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(v, "-n" | "--lines" | "-c" | "--bytes") {
+                        let next = args.get(i + 1)?;
+                        if !next.literal
+                            || !mw_core::command_facts::head_tail_count_is_literal(&next.value)
+                        {
+                            return None;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(cnt) = v
+                        .strip_prefix("--lines=")
+                        .or_else(|| v.strip_prefix("--bytes="))
+                        .or_else(|| v.strip_prefix("-n").filter(|s| !s.is_empty()))
+                        .or_else(|| v.strip_prefix("-c").filter(|s| !s.is_empty()))
+                    {
+                        if !mw_core::command_facts::head_tail_count_is_literal(cnt) {
+                            return None;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if v.len() >= 2 && v[1..].bytes().all(|b| b.is_ascii_digit()) {
+                        i += 1;
+                        continue;
+                    }
+                    return None;
+                }
+                operands.push(word);
+                i += 1;
+            }
+            if operands.len() != 1 {
+                return None;
+            }
+            let src_path = resolve(walk, operands[0])?;
+            let spelled = plain_spelled_path(operands[0], &src_path)?;
+            Some((src_path, spelled, false))
+        }
+        _ => None,
+    }
+}
+
 /// Record `path`; a path written twice with different content keeps no body,
 /// and any second writer clears both `replaces_existing` and
-/// `literal_append_only` (review #25386: two writers drop the body and keep the
+/// `literal_append_only` (Wren #25386: two writers drop the body and keep the
 /// cap).
 #[allow(clippy::too_many_arguments)]
 fn push(
@@ -2109,6 +2533,7 @@ fn push(
         existing.replaces_existing = false;
         existing.literal_replace_only = false;
         existing.literal_append_only = false;
+        existing.derived_source = None;
         existing.own.extend(own);
         return;
     }
@@ -2121,6 +2546,7 @@ fn push(
         replaces_existing,
         literal_replace_only: replaces_existing,
         literal_append_only,
+        derived_source: None,
         own,
     });
 }

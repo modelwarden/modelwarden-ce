@@ -162,7 +162,8 @@ pub(crate) fn register_owner_mode_paths(config: &ModelWardenConfig, config_path:
         client_key,
         home.as_deref(),
     )
-    .with_config_anchored_secrets(config_path, config);
+    .with_config_anchored_secrets(config_path, config)
+    .with_stealth_runtime_secrets(config_path, &discovery, config);
     add_approvals_grants_file(&mut owner_modes, config_path, &discovery);
     if let Some(pin) = mw_core::discovery_pin::pin_file(config_path) {
         owner_modes = owner_modes.with_discovery_pin(&pin);

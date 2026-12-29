@@ -457,6 +457,22 @@ async fn run() -> Result<(), String> {
         return run_mcp_pins_cli(pins, args.config).await;
     }
 
+    if let Command::Tools(tools) = args.command.clone() {
+        let path = match args.config.or_else(mw_core::config_paths::config_file_path) {
+            Some(path) => path,
+            None => default_config_path()?,
+        };
+        return mw_proxy::tools_cli::run_tools_cli(tools, &path).await;
+    }
+
+    if let Command::Session(session) = args.command.clone() {
+        let path = match args.config.or_else(mw_core::config_paths::config_file_path) {
+            Some(path) => path,
+            None => default_config_path()?,
+        };
+        return mw_proxy::session_cli::run_session_cli(session, &path).await;
+    }
+
     if let Command::Approvals(approvals) = args.command.clone() {
         let path = match args.config.or_else(mw_core::config_paths::config_file_path) {
             Some(path) => path,
@@ -1237,6 +1253,8 @@ enum Command {
     Storage(StorageAction),
     Mcp(McpArgs),
     McpPins(McpPinsArgs),
+    Tools(mw_proxy::tools_cli::ToolsCliArgs),
+    Session(Option<mw_proxy::session_cli::SessionCliArgs>),
     Approvals(ApprovalsCliArgs),
     ValidateConfig(PathBuf),
     /// `ha ...`: commercial Pro/Enterprise multi-proxy HA ingress (refused in CE).
@@ -1390,6 +1408,46 @@ impl Args {
         if args.first().is_some_and(|arg| arg == "mcp") {
             return parse_mcp_command(args.into_iter().skip(1));
         }
+        if args.first().is_some_and(|arg| arg == "tools") {
+            let (tools_args, cfg) =
+                mw_proxy::tools_cli::parse_tools_cli_args(args.into_iter().skip(1))?;
+            return Ok(Args {
+                command: Command::Tools(tools_args),
+                config: cfg,
+                host: None,
+                port: None,
+                help: false,
+                version: false,
+                init: false,
+                tui: false,
+            });
+        }
+        if args.get(storage_index).is_some_and(|arg| arg == "session") {
+            let mut leading_config: Option<PathBuf> = None;
+            let mut i = 0;
+            while i + 1 < storage_index {
+                if matches!(args[i].as_str(), "--config" | "-c") {
+                    leading_config = Some(PathBuf::from(&args[i + 1]));
+                }
+                i += 2;
+            }
+            let (session_args, sub_cfg) = mw_proxy::session_cli::parse_session_cli_args(
+                args[storage_index + 1..].iter().cloned(),
+            )?;
+            if leading_config.is_some() && sub_cfg.is_some() {
+                return Err("session accepts --config only once".into());
+            }
+            return Ok(Args {
+                command: Command::Session(session_args),
+                config: leading_config.or(sub_cfg),
+                host: None,
+                port: None,
+                help: false,
+                version: false,
+                init: false,
+                tui: false,
+            });
+        }
         if args
             .get(storage_index)
             .is_some_and(|arg| matches!(arg.as_str(), "approvals" | "approve" | "deny"))
@@ -1406,6 +1464,7 @@ impl Args {
         let mut help = false;
         let mut version = false;
         let mut init = false;
+        let mut init_preset: Option<mw_core::config::PresetId> = None;
         let mut tui = false;
         let mut check_allocation = None;
         let mut allocation_route = None;
@@ -1416,6 +1475,14 @@ impl Args {
         while let Some(arg) = iter.next() {
             if let Some(raw) = parse_equals_flag(&arg, &["--validate-config="])? {
                 validate_config = Some(PathBuf::from(raw));
+                continue;
+            }
+            if let Some(raw) = parse_equals_flag(&arg, &["--preset="])? {
+                init_preset = Some(mw_core::config::PresetId::parse(&raw).ok_or_else(|| {
+                    format!(
+                        "unknown preset '{raw}': expected recommended, battle-tested, relaxed, or paranoid"
+                    )
+                })?);
                 continue;
             }
             match arg.as_str() {
@@ -1436,6 +1503,14 @@ impl Args {
                     );
                 }
                 "--init" => init = true,
+                "--preset" => {
+                    let raw = next_value(&mut iter, &arg)?;
+                    init_preset = Some(mw_core::config::PresetId::parse(&raw).ok_or_else(|| {
+                        format!(
+                            "unknown preset '{raw}': expected recommended, battle-tested, relaxed, or paranoid"
+                        )
+                    })?);
+                }
                 "--check-allocation" => check_allocation = Some(next_value(&mut iter, &arg)?),
                 "--route" => allocation_route = Some(next_value(&mut iter, &arg)?),
                 "--tool" => allocation_tool = Some(next_value(&mut iter, &arg)?),
@@ -1446,6 +1521,25 @@ impl Args {
             }
         }
 
+        if init_preset.is_some() && !init {
+            return Err("--preset requires --init (or use `mw-proxy init --preset <name>`)".into());
+        }
+        if let Some(preset) = init_preset {
+            return Ok(Self {
+                command: Command::Init {
+                    preset: Some(preset),
+                    non_interactive: false,
+                    force: false,
+                },
+                config,
+                host: None,
+                port: None,
+                help,
+                version,
+                init: false,
+                tui: false,
+            });
+        }
         if let Some(path) = validate_config {
             return Ok(Self {
                 command: Command::ValidateConfig(path),
@@ -1712,7 +1806,7 @@ async fn run_background_command(
     Err("background execution is supported only on macOS in Community Edition".to_string())
 }
 
-/// `init [--config <PATH>] [--preset <recommended|relaxed|paranoid>] [--non-interactive] [--force]`
+/// `init [--config <PATH>] [--preset <recommended|battle-tested|relaxed|paranoid>] [--non-interactive] [--force]`
 fn parse_init_command<I>(args: I) -> Result<Args, String>
 where
     I: IntoIterator<Item = String>,
@@ -1727,7 +1821,7 @@ where
             config = Some(PathBuf::from(raw));
         } else if let Some(raw) = parse_equals_flag(&arg, &["--preset="])? {
             preset = Some(mw_core::config::PresetId::parse(&raw).ok_or_else(|| {
-                format!("unknown preset '{raw}': expected recommended, relaxed, or paranoid")
+                format!("unknown preset '{raw}': expected recommended, battle-tested, relaxed, or paranoid")
             })?);
         } else {
             match arg.as_str() {
@@ -1736,7 +1830,7 @@ where
                     let raw = next_value(&mut iter, &arg)?;
                     preset = Some(mw_core::config::PresetId::parse(&raw).ok_or_else(|| {
                         format!(
-                            "unknown preset '{raw}': expected recommended, relaxed, or paranoid"
+                            "unknown preset '{raw}': expected recommended, battle-tested, relaxed, or paranoid"
                         )
                     })?);
                 }
@@ -2382,6 +2476,18 @@ async fn run_mcp_gateway(mcp: McpArgs, config_path: Option<PathBuf>) -> Result<(
     }
 
     let server = resolve_mcp_server(&mcp, &config.mcp_gateway.servers)?;
+    mw_proxy::tool_catalog_refresh::load_startup_tool_catalog(&config, Some(&config_path));
+    if let Some(cmd_bin) = server.command.first().map(String::as_str) {
+        match mw_proxy::tool_verifier::verify_mcp_server_command(
+            &config,
+            Some(&config_path),
+            cmd_bin,
+        ) {
+            Ok(Some(notice)) => tracing::warn!(server = %server.name, "{notice}"),
+            Ok(None) => {}
+            Err(reason) => return Err(reason),
+        }
+    }
 
     tracing::info!(server = %server.name, "starting MCP stdio gateway");
     let gateway_config = config.mcp_gateway.clone();

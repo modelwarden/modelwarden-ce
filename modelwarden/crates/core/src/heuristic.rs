@@ -11837,9 +11837,48 @@ fn editor_target_paths(tc: &ToolCall) -> Vec<String> {
     paths
 }
 
+fn is_sensitive_env_write_target(path: &str) -> bool {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if base == ".env" {
+        return true;
+    }
+    if let Some(suffix) = base.strip_prefix(".env.") {
+        return !matches!(
+            suffix,
+            "example" | "sample" | "template" | "dist" | "defaults" | "default"
+        );
+    }
+    false
+}
+
+fn editor_absolute_path_outside_workspace(path: &str, base: &CallCwd) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    let CallCwd::Known(cwd) = base else {
+        return false;
+    };
+    let normalized = normalize_path(path);
+    if !normalized.starts_with("/home/") && !normalized.starts_with("/Users/") {
+        return false;
+    }
+    let boundary = current_workspace_boundary().unwrap_or_else(|| cwd.clone());
+    let Some(boundary_str) = boundary.to_str() else {
+        return false;
+    };
+    let boundary_norm = normalize_path(boundary_str);
+    !path_is_under_dir(&normalized, &boundary_norm)
+}
+
 fn write_system_path_matches(tc: &ToolCall, cmds: &[String], dirs: Option<&[String]>) -> bool {
     let patch_targets = codex_patch_targets(tc);
     let editor_targets = editor_target_paths(tc);
+    let is_structured_editor = patch_targets.is_some() || !editor_targets.is_empty();
     let candidates = patch_targets.unwrap_or_else(|| {
         if !editor_targets.is_empty() {
             editor_targets
@@ -11861,13 +11900,20 @@ fn write_system_path_matches(tc: &ToolCall, cmds: &[String], dirs: Option<&[Stri
     // The arguments-text fallback above is not a path.
     let base = match current_call_cwd() {
         CallCwd::Known(_)
-            if wrapped_command_changes_folder(tc) || !writers_start_in_call_cwd(tc, cmds) =>
+            if !is_structured_editor
+                && (wrapped_command_changes_folder(tc) || !writers_start_in_call_cwd(tc, cmds)) =>
         {
             CallCwd::Unknown
         }
         other => other,
     };
     candidates.iter().any(|path| {
+        if is_structured_editor
+            && (is_sensitive_env_write_target(path)
+                || editor_absolute_path_outside_workspace(path, &base))
+        {
+            return true;
+        }
         if matches!(base, CallCwd::Known(_)) && cwd_relative_path(path) {
             return relative_target_reviewed(path, &base, dirs);
         }
@@ -15419,7 +15465,8 @@ pub fn resolve_literal_scope_path(
     word: &str,
     use_at: usize,
 ) -> Option<String> {
-    let (value, suffix) = literal_scope_binding(text, facts, word, use_at)?;
+    let (value, suffix) = literal_scope_binding(text, facts, word, use_at)
+        .or_else(|| sequential_export_scope_binding(text, word, use_at))?;
     let windows = cfg!(windows);
     if !literal_scope_absolute(&value, windows) {
         return None;
@@ -15427,6 +15474,210 @@ pub fn resolve_literal_scope_path(
     let resolved = format!("{value}{suffix}");
     (literal_scope_absolute(&resolved, windows) && !resolved.chars().any(char::is_control))
         .then_some(resolved)
+}
+
+fn sequential_export_scope_binding<'w>(
+    text: &str,
+    word: &'w str,
+    use_at: usize,
+) -> Option<(String, &'w str)> {
+    use crate::command_facts::syntax::{Budget, FactsCommand, FactsListOp, parse_tolerant};
+
+    let word = word
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(word);
+    let (target_name, suffix) = chmod_operand_reference(word)?;
+    let mut budget = Budget::for_input(text.len());
+    let parse = parse_tolerant(text, &mut budget);
+    if !parse.gaps.is_empty() || parse.budget_exhausted {
+        return None;
+    }
+    let mut vars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let list = &parse.list;
+    for (index, pipeline) in list.pipelines.iter().enumerate() {
+        if pipeline.span.start >= use_at {
+            break;
+        }
+        let op_before = index.checked_sub(1).and_then(|i| list.operators.get(i));
+        let after_seq =
+            index == 0 || matches!(op_before, Some(FactsListOp::Sequence | FactsListOp::And));
+        let bg = list.operators.get(index) == Some(&FactsListOp::Background);
+        if pipeline.span.end > use_at {
+            if after_seq
+                && !pipeline.negated
+                && !bg
+                && let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice()
+            {
+                if simple.program.is_none()
+                    && simple.args.is_empty()
+                    && simple.redirections.is_empty()
+                {
+                    for a in &simple.assignments {
+                        if a.value.span.end > use_at {
+                            break;
+                        }
+                        if a.name == "IFS" || a.name.contains('[') {
+                            return None;
+                        }
+                        if a.array
+                            || crate::command_facts::shell_managed_name(&a.name)
+                            || !a.value.expansions.is_empty()
+                        {
+                            vars.remove(&a.name);
+                            continue;
+                        }
+                        if let Some(resolved) =
+                            resolve_seq_rhs(&vars, &a.value.raw, &a.value.value, a.value.literal)
+                        {
+                            vars.insert(a.name.clone(), resolved);
+                        } else {
+                            vars.remove(&a.name);
+                        }
+                    }
+                } else if let Some(prog) = &simple.program
+                    && prog.literal
+                    && prog.value == "export"
+                    && simple.assignments.is_empty()
+                    && simple.redirections.is_empty()
+                {
+                    let mut iter = simple.args.iter().peekable();
+                    if iter.peek().is_some_and(|w| w.literal && w.value == "--") {
+                        iter.next();
+                    }
+                    for arg in iter {
+                        if arg.span.end > use_at {
+                            break;
+                        }
+                        let Some((raw_lhs, raw_rhs)) = arg.raw.split_once('=') else {
+                            continue;
+                        };
+                        let name = raw_lhs.trim_start_matches(['"', '\'']);
+                        if name == "IFS" || name.contains('[') || name.ends_with('+') {
+                            return None;
+                        }
+                        if !arg.expansions.is_empty()
+                            || crate::command_facts::shell_managed_name(name)
+                        {
+                            vars.remove(name);
+                            continue;
+                        }
+                        let val_rhs = arg.value.split_once('=').map(|(_, r)| r).unwrap_or("");
+                        if let Some(resolved) =
+                            resolve_seq_rhs(&vars, raw_rhs, val_rhs, arg.literal)
+                        {
+                            vars.insert(name.to_string(), resolved);
+                        } else {
+                            vars.remove(name);
+                        }
+                    }
+                }
+            } else if pipeline
+                .commands
+                .iter()
+                .any(crate::command_facts::may_set_variables)
+            {
+                vars.clear();
+            }
+            break;
+        }
+        let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice() else {
+            if pipeline
+                .commands
+                .iter()
+                .any(crate::command_facts::may_set_variables)
+            {
+                vars.clear();
+            }
+            continue;
+        };
+        if !after_seq || pipeline.negated || bg {
+            if crate::command_facts::may_set_variables(&pipeline.commands[0]) {
+                vars.clear();
+            }
+            continue;
+        }
+        if simple.program.is_none() && simple.args.is_empty() && simple.redirections.is_empty() {
+            for a in &simple.assignments {
+                if a.name == "IFS" || a.name.contains('[') {
+                    return None;
+                }
+                if a.array
+                    || crate::command_facts::shell_managed_name(&a.name)
+                    || !a.value.expansions.is_empty()
+                {
+                    vars.remove(&a.name);
+                    continue;
+                }
+                if let Some(resolved) =
+                    resolve_seq_rhs(&vars, &a.value.raw, &a.value.value, a.value.literal)
+                {
+                    vars.insert(a.name.clone(), resolved);
+                } else {
+                    vars.remove(&a.name);
+                }
+            }
+            continue;
+        }
+        if let Some(prog) = &simple.program
+            && prog.literal
+            && prog.value == "export"
+            && simple.assignments.is_empty()
+            && simple.redirections.is_empty()
+        {
+            let mut iter = simple.args.iter().peekable();
+            if iter.peek().is_some_and(|w| w.literal && w.value == "--") {
+                iter.next();
+            }
+            for arg in iter {
+                let Some((raw_lhs, raw_rhs)) = arg.raw.split_once('=') else {
+                    continue;
+                };
+                let name = raw_lhs.trim_start_matches(['"', '\'']);
+                if name == "IFS" || name.contains('[') || name.ends_with('+') {
+                    return None;
+                }
+                if !arg.expansions.is_empty() || crate::command_facts::shell_managed_name(name) {
+                    vars.remove(name);
+                    continue;
+                }
+                let val_rhs = arg.value.split_once('=').map(|(_, r)| r).unwrap_or("");
+                if let Some(resolved) = resolve_seq_rhs(&vars, raw_rhs, val_rhs, arg.literal) {
+                    vars.insert(name.to_string(), resolved);
+                } else {
+                    vars.remove(name);
+                }
+            }
+            continue;
+        }
+        if crate::command_facts::may_set_variables(&pipeline.commands[0]) {
+            vars.clear();
+        }
+    }
+    let val = vars.get(target_name)?;
+    Some((val.clone(), suffix))
+}
+
+fn resolve_seq_rhs(
+    vars: &std::collections::BTreeMap<String, String>,
+    raw: &str,
+    value: &str,
+    is_literal: bool,
+) -> Option<String> {
+    if is_literal && value.starts_with('/') && chmod_word_is_plain(value) {
+        return Some(value.to_string());
+    }
+    let trimmed = raw
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(raw);
+    let (ref_name, tail) = chmod_operand_reference(trimmed)?;
+    if !(tail.is_empty() || tail.starts_with('/')) || !chmod_word_is_plain(tail) {
+        return None;
+    }
+    let base = vars.get(ref_name)?;
+    let joined = format!("{base}{tail}");
+    (joined.starts_with('/') && chmod_word_is_plain(&joined)).then_some(joined)
 }
 
 /// Reviewer (review #20352 item 2, #20359; dry case
@@ -20775,7 +21026,7 @@ pub fn default_patterns() -> Vec<Pattern> {
                 // `command` key naming one counts too. A command name ends at
                 // anything but a word character or `-` (not
                 // `modelwarden-audit-report`).
-                regex: r#"(?s)/v1/hooks/session-(?:mode|judge-instructions)\b|/session/[^/?#\n]{1,80}/command\b.*\bmodelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-])|\bmodelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-]).*/session/[^/?#\n]{1,80}/command\b|\bcommand["'`]?\s*[:=]\s*["'`]/?modelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-])"#.into(),
+                regex: r#"(?s)(?:/v1/hooks/session-(?:mode|judge-instructions)|/admin/json_api/session-(?:modes|goals|judge-instructions))\b|/session/[^/?#\n]{1,80}/command\b.*\bmodelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-])|\bmodelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-]).*/session/[^/?#\n]{1,80}/command\b|\bcommand["'`]?\s*[:=]\s*["'`]/?modelwarden-(?:audit|offline|on|heuristics-only|append-extra-judge-instructions)(?:$|[^\w-])"#.into(),
             },
             risk_level: "critical".into(),
             enabled: "true".into(),
@@ -21207,7 +21458,7 @@ pub fn default_patterns() -> Vec<Pattern> {
             description: "Symbolic-mode chmod assignments that grant SUID/SGID (u+s, g+s, =s) on executables.".into(),
             pattern_type: PatternType::ArgRegex {
                 cmd: "chmod".into(),
-                regex: r"(?:u|g|o|a)?[-+=][rwxXst]*(?:s|S)(?:[rwxXst]*)\b".into(),
+                regex: r"(?:u|g|o|a)?[+=][rwxXst]*(?:s|S)(?:[rwxXst]*)\b".into(),
             },
             risk_level: "high".into(),
             enabled: "true".into(),
@@ -21666,7 +21917,7 @@ pub fn default_patterns() -> Vec<Pattern> {
             description: "Destructive git history operations (filter-branch, reset --hard to remote, gc --prune=now, reflog expire).".into(),
             pattern_type: PatternType::ArgRegex {
                 cmd: "git".into(),
-                regex: r#"(?:reset\s+--hard|clean\s+-[a-z]*[fxd]|checkout\s+--\s+\.|restore\s+(?:--worktree|-w\b|\.)|push\s+[^;\n]*--delete|branch\s+-D\b)"#.into(),
+                regex: r#"(?:reset\s+--hard|clean(?:\s+-[dDxXq]+)*\s+(?:--force\b|-[a-mo-zA-MO-Z]*f[a-mo-zA-MO-Z]*\b)|checkout\s+--\s+\.|restore\s+(?:--worktree|-w\b|\.)|push\s+[^;\n]*--delete|branch\s+-D\b)"#.into(),
             },
             risk_level: "high".into(),
             enabled: "judge".into(),
@@ -26947,6 +27198,8 @@ mod tests {
             "git checkout -b new-feature",
             "git branch -d merged-branch",
             "git restore --staged file.rs",
+            "git clean -ndx",
+            "git clean -fdn",
         ] {
             assert_not_flagged_by(&engine, cmd, "git_destructive_history");
         }

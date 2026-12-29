@@ -13,7 +13,7 @@ Steps:
    ```
 
    If that glob is empty, fall back to the repo copy at
-   `modelwarden/plugins/zcode_plugin/modelwarden-zcode/hooks/sync-models.mjs`
+   `modelwarden-binary/modelwarden/plugins/zcode_plugin/modelwarden-zcode/hooks/sync-models.mjs`
    (workspace root).
 
 2. Run it with the forced flag (the script never writes to stdout; diagnostics go to

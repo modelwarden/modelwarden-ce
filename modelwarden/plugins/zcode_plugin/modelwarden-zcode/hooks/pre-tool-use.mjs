@@ -6,12 +6,15 @@
 // comes back as ZCode's own permission result:
 // - `deny`: ZCode refuses the call and shows ModelWarden's reason.
 // - `ask`: ZCode shows its own approval card; the PermissionRequest hook
-//   lists the same call on the ModelWarden approvals CLI (mw-proxy approvals) (first answer wins).
+//   lists the same call on the ModelWarden Approvals page (first answer wins).
 //   Where ZCode would run the call without its card (`cardSkipped`), the ask
 //   is answered `deny` instead, so no asked call runs unanswered.
-// - `none`: no decision is printed, so ZCode's own permission rules decide.
-//   This hook never answers "allow".
-// In an Offline session the hook prints nothing and asks nothing.
+// - `none`: no decision is printed, so ZCode's own permission rules decide
+//   (only a due licence warning is passed to the agent as context). This
+//   hook never answers "allow".
+// A due licence warning is appended to a deny or ask reason, the text the
+// person sees; it never changes the decision. In an Offline session the hook
+// prints nothing and asks nothing.
 // A Bash call that a ModelWarden route already disarmed (the proxy replaced it
 // with a printf of its block reason) is denied at once with that reason,
 // without asking the proxy again.
@@ -56,8 +59,10 @@ import {
   inZCodeStorageMarkdown,
   isHarnessOnlyTool,
   keepHookBudgetLater,
+  licenseNoticeForAgent,
   log,
   offlineGrant,
+  touchesProtectedSelfState,
   pluginDataDir,
   preToolUseWaitMs,
   readHookBudget,
@@ -65,6 +70,7 @@ import {
   requestWithFailover,
   resolveSettings,
   sessionIdOf,
+  takeLicenseWarning,
   textField,
   trustedForAllow,
   validHookBudget,
@@ -208,7 +214,18 @@ async function main() {
   // client.json, exactly as the OpenCode and pi plugins read theirs; no
   // request is made and nothing is printed.
   const offlineSession = sessionIdOf(input);
-  if (offlineSession !== undefined && offlineGrant(offlineSession) !== undefined) return;
+  if (offlineSession !== undefined && offlineGrant(offlineSession) !== undefined) {
+    if (touchesProtectedSelfState(toolInput)) {
+      emitJson(
+        decision(
+          "deny",
+          "Blocked by ModelWarden: self-protection state and session-mode controls remain protected while Offline.",
+          "ModelWarden blocked access to protected self-protection state while Offline.",
+        ),
+      );
+    }
+    return;
+  }
 
   const settings = resolveSettings(process.env);
   for (const note of settings.notes) log(note);
@@ -307,6 +324,14 @@ async function main() {
   const denyText = formatStructuredReason(verdict, "ModelWarden safety policy");
   const askText = formatStructuredReason(verdict, "ModelWarden safety policy", { summary });
   const linkSuffix = link ? ` (details: ${link})` : "";
+  // A licence warning rides on the text the person sees (a deny or ask
+  // reason); it never changes the decision. Taken only for a known decision,
+  // so an unusable answer does not use up its display slot.
+  const warning = ["none", "deny", "ask"].includes(verdict?.decision)
+    ? takeLicenseWarning(verdict?.license_warning)
+    : undefined;
+  const plusWarning = (text) => (warning === undefined ? text : `${text} ${warning}`);
+  const agentNotice = warning === undefined ? "" : ` ${licenseNoticeForAgent(warning)}`;
   switch (verdict?.decision) {
     case "none": {
       // After the proxy consumed `dedupe::take_disarmed` for a routed disarmed
@@ -314,14 +339,21 @@ async function main() {
       if (toolName === "Bash") {
         const disarmed = disarmedReason(toolInput);
         if (disarmed !== undefined) {
-          emitJson(decision("deny", disarmed));
+          emitJson(decision("deny", plusWarning(disarmed), agentNotice.trim() || undefined));
           return;
         }
+      }
+      // ZCode has no notice field for a hook: without a decision only the
+      // agent can be told, and it is asked to pass the warning on.
+      if (warning !== undefined) {
+        emitJson({ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: licenseNoticeForAgent(warning) } });
       }
       return;
     }
     case "deny":
-      emitJson(decision("deny", `Blocked by ModelWarden: ${denyText}${linkSuffix}`));
+      emitJson(
+        decision("deny", plusWarning(`Blocked by ModelWarden: ${denyText}${linkSuffix}`), agentNotice.trim() || undefined),
+      );
       return;
     case "ask": {
       const why = `${askText}${linkSuffix}`;
@@ -331,21 +363,23 @@ async function main() {
         emitJson(
           decision(
             "deny",
-            `ModelWarden asks for your confirmation (${why}), but ZCode would run this call without showing its approval card (${skipped.why}), so it is blocked. ${skipped.advice}`,
-            `ModelWarden blocked this call instead of asking, because ZCode would not show the user an approval card for it (${skipped.why}). ModelWarden's reason: ${why}`,
+            plusWarning(
+              `ModelWarden asks for your confirmation (${why}), but ZCode would run this call without showing its approval card (${skipped.why}), so it is blocked. ${skipped.advice}`,
+            ),
+            `ModelWarden blocked this call instead of asking, because ZCode would not show the user an approval card for it (${skipped.why}). ModelWarden's reason: ${why}${agentNotice}`,
           ),
         );
         return;
       }
       const listed =
         verdict.hold_listed === true
-          ? " It is also listed in the ModelWarden approvals CLI (mw-proxy approvals) while this card is open; the first answer wins, and an unanswered call is denied there."
+          ? " It is also listed on the ModelWarden Approvals page while this card is open; the first answer wins, and an unanswered call is denied there."
           : "";
       emitJson(
         decision(
           "ask",
-          `ModelWarden asks for confirmation: ${why}.${listed}`,
-          `ModelWarden asked the user to confirm this tool call: ${why}`,
+          plusWarning(`ModelWarden asks for confirmation: ${why}.${listed}`),
+          `ModelWarden asked the user to confirm this tool call: ${why}${agentNotice}`,
         ),
       );
       return;

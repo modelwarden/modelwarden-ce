@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // ModelWarden Claude Code plugin: PreToolUse hook.
 //
+// CANARY: Canonical source is crates/dashboard/assets/claude-code-plugin/.
 //
 // Sends the tool call Claude Code is about to run to the local ModelWarden
 // proxy (POST /v1/hooks/tool-call) and returns ModelWarden's verdict as Claude
@@ -40,18 +41,20 @@
 //    shows `reason` as before. The decision itself never depends on details.
 // 9. Before printing `ask`, the hook writes the call's ask marker (written,
 //    synced and closed first), so the PermissionRequest hook can list the
-//    same call on the ModelWarden approvals CLI (mw-proxy approvals). If the marker cannot be
+//    same call on the ModelWarden Approvals page. If the marker cannot be
 //    written the call is denied, even with fail_open. Any other verdict
 //    clears unclaimed markers of the same call.
 // 10. With send_host_identity on (the default), the call also carries this
 //    machine's host name as the OS reports it (`host`) and Claude Code's
 //    project root from CLAUDE_PROJECT_DIR (`project_dir`, only when set), so
-//    audit logs can tell terminals and machines apart. Both are display
+//    the dashboard can tell terminals and machines apart. Both are display
 //    only, never verdict inputs. CLAUDE_PROJECT_DIR is the only environment
 //    value read for the payload; a missing or empty value is left out. Off
 //    sends neither; `cwd`, `agent_id` and `agent_type` are sent either way.
-// 11. A verdict `notice` reaches the user as top-level `systemMessage` and
-//    never changes the decision.
+// 11. A `license_warning` the proxy marks due and a verdict `notice` reach the
+//    user as top-level `systemMessage`: one unchanged warning at most hourly
+//    per machine, from state in the plugin's data directory. Neither changes
+//    the decision.
 // 12. Offline while ModelWarden is down (off by default): only when the
 //    request failed because the proxy was unreachable (refused, or a timeout
 //    before the socket connected) does the fail-closed path consult this
@@ -96,12 +99,14 @@ import {
   readHookBudget,
   readOutputRedaction,
   reportOffline,
+  touchesProtectedSelfState,
   readTranscriptContext,
   requestWithFailover,
   resolveSettings,
   sameOutputRedaction,
   sanitizeLabel,
   sweepAskMarkers,
+  takeLicenseWarning,
   trustedForAllow,
   unreachableKind,
   validHookBudget,
@@ -164,11 +169,15 @@ function decision(kind, reason, systemMessage) {
   return output;
 }
 
-/** The user-visible line for a verdict notice. Never changes the decision. */
+/** The user-visible line(s) for a verdict: its licence warning when due, and
+ *  a notice. Neither is a decision. */
 function userMessage(verdict) {
-  return typeof verdict?.notice === "string" && verdict.notice.trim() !== ""
-    ? boundedReason(verdict.notice)
-    : undefined;
+  const warning = takeLicenseWarning(verdict?.license_warning);
+  const notice =
+    typeof verdict?.notice === "string" && verdict.notice.trim() !== ""
+      ? boundedReason(verdict.notice)
+      : undefined;
+  return [warning, notice].filter((text) => text !== undefined).join("\n") || undefined;
 }
 
 function fail(settings, why, offline) {
@@ -258,7 +267,17 @@ async function main() {
   }
   // The owner's Offline mode for this session (plan session-modes.md):
   // act as if ModelWarden were not installed. No request, no verdict.
-  if (reportOffline("claude-code", input.session_id)) return;
+  if (reportOffline("claude-code", input.session_id)) {
+    if (touchesProtectedSelfState(input.tool_input)) {
+      writeJson(
+        preToolUse(
+          "deny",
+          "Blocked by ModelWarden: self-protection state and session-mode controls remain protected while Offline.",
+        ),
+      );
+    }
+    return;
+  }
   // Harness-only tools act on Claude Code itself: no check, no network call.
   if (isHarnessOnlyTool(input.tool_name)) return;
   const settings = resolveSettings(process.env);
@@ -383,8 +402,6 @@ async function main() {
     fail(settings, "ModelWarden returned an unreadable verdict");
     return;
   }
-  // The proxy's time for a call, kept for this session's next check once the
-  // answer is written (below main), never before it.
   // The proxy's time for a call and optional output-redaction capability,
   // kept for this session's next check. Only update or clear output_redaction
   // when the verdict came over a trusted transport (loopback HTTP or HTTPS) and

@@ -12,7 +12,7 @@ const MASK: &str = "<redacted>";
 /// Where a credential rule may start: at a word boundary, or right after a JSON
 /// escape that ends in a word character (`\n`, `\t`, `\u00e9`), the way a raw
 /// request, tool-output or error body carries a line break or a non-ASCII
-/// character before a token (review #26483).
+/// character before a token (Sieve #26483).
 macro_rules! credential_start {
     () => {
         r"(?:\b|(?-i:\\[bfnrt]|\\u[0-9A-Fa-f]{4}))"
@@ -47,39 +47,127 @@ static CANONICAL_TOKEN_RULES_COMPILED: LazyLock<Vec<(&'static str, Regex)>> = La
         .collect()
 });
 
+/// X14 backslash line-continuation sequence: raw `\` + `\r?\n` + optional
+/// horizontal indentation, or JSON-escaped `\\` + `(?:\r)?\n` + optional spaces
+/// or `\t` escapes.
+macro_rules! bs_line_cont {
+    () => {
+        r"(?:\\\r?\n[ \t]*|(?-i:\\\\(?:\\r)?\\n(?:[ \t]|\\t)*))"
+    };
+}
+
+/// RFC 7230 HTTP obs-fold line continuation (`\r?\n[ \t]+` or JSON-escaped
+/// `(?:\r)?\n(?:[ \t]|\t)+`), with optional trailing horizontal whitespace before
+/// the line break (Y11).
+macro_rules! http_obs_fold {
+    () => {
+        r"(?:(?:[ \t]|(?-i:\\t))*(?:\r?\n|(?-i:(?:\\r)?\\n))(?:[ \t]|(?-i:\\t))+)"
+    };
+}
+
+/// Start boundary for standalone auth-scheme tokens (`Bearer`/`Basic`/`Token`):
+/// word boundary, JSON escape, or URL percent-encoded separator (`%20`, `%09`,
+/// `%0A`, `%0D`, `%3A`, `%3D`, `%22`, `%27`, `%26`, `%3B`, `%2C`).
+macro_rules! scheme_start {
+    () => {
+        r"(?:\b|(?-i:\\[bfnrt]|\\u[0-9A-Fa-f]{4})|%(?:20|09|0a|0d|3a|3d|22|27|26|3b|2c))"
+    };
+}
+
+/// One token character after an auth scheme, allowing URL percent-encoded token
+/// characters (`%2B`, `%2D`, `%2E`, `%2F`, `%3D`, `%5F`, `%7E`, alphanumerics)
+/// while stopping before percent-encoded delimiters (`%20`, `%09`, `%0A`, `%0D`,
+/// `%26`, `%22`, `%27`, `%3B`).
+macro_rules! pct_scheme_tok_ch {
+    () => {
+        r"(?:[A-Za-z0-9+/_=.~-]|%(?:2[bdef]|3[0-9abd]|4[0-9a-f]|5[0-9af]|6[1-9a-f]|7[0-9ae]))"
+    };
+}
+
+/// Bare secret field value for Zero-Leak (`Operators::Mask`) supporting X14
+/// single- and multi-line backslash continuations without swallowing blank lines
+/// or trailing JSON closing quotes.
+macro_rules! bare_val_mask {
+    () => {
+        concat!(
+            r#"(?:[^\s;&|<>"'\\]|"#,
+            bs_line_cont!(),
+            r#"+[^\s;&|<>"'\\]|\\(?:[^\s;&|<>"'\r\n]|$))+"#,
+        )
+    };
+}
+
+/// Bare secret field value for Judge surfaces (`Operators::Keep`) supporting X14
+/// backslash continuations while stopping at `,`, `[`, `]`, `{`, `}`.
+macro_rules! bare_val_keep {
+    () => {
+        concat!(
+            r#"(?:[^\s;&|<>"',\[\]{}\\]|"#,
+            bs_line_cont!(),
+            r#"+[^\s;&|<>"',\[\]{}\\]|\\(?:[^\s;&|<>"',\[\]{}\r\n]|$))+"#,
+        )
+    };
+}
+
+/// Bounded whitespace/line-break separator for wrapped PEM/SSH2 armor headers
+/// and footers (blue-2 Wave V15 F1).
+macro_rules! pem_armor_ws {
+    () => {
+        r"(?:(?:[ \t]|(?-i:\\t))+|(?:[ \t]|(?-i:\\t))*(?:\r?\n|(?-i:(?:\\r)?\\n))(?:[ \t]|(?-i:\\t))*)"
+    };
+}
+
 /// `Authorization: <scheme> <value>` header line — always masked (even for
 /// short credentials where standalone `basic <word>` prose guards apply).
+/// Supports RFC 7230 obs-fold continuations (Y11) and percent-encoded / `+`
+/// scheme separators (`Bearer%20`, `Bearer+`, `Basic%20`, `Token%20`).
 static AUTH_HEADER_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"(?:proxy-)?authorization(?:[ \t]|(?-i:\\t))*(?::=|=>|\+=|\|\|=|\?\?=|=|:)(?:[ \t]|(?-i:\\t))*)(\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|(?:[A-Za-z]+(?:[ \t]|(?-i:\\t))+)?[^\s;&|<>"']+)"#,
+        r#"(?:proxy-)?authorization(?:[ \t]|(?-i:\\t))*(?::=|=>|\+=|\|\|=|\?\?=|=|:)(?:[ \t]|(?-i:\\t))*)((?:"#,
+        http_obs_fold!(),
+        r#"+)?(?:\\"[^"\r\n]*?\\"|"(?:[^"\\\r\n]|\\(?:\r?\n|.))*"|'(?:[^'\\\r\n]|\\\r?\n|\\)*'|(?:[A-Za-z]+(?:(?:[ \t]|(?-i:\\t))+|"#,
+        http_obs_fold!(),
+        r#"+|%20|%09|\+))?[^\s;&|<>"']+))"#,
     ))
     .expect("static authorization header rule")
 });
 
-/// Standalone `Bearer`/`Basic` followed by a credential-like token (guarded by
-/// `is_credential_like_scheme_value` so `"basic concepts"` and
-/// `"basic /etc/config/settings.json"` are untouched — BUG-014-09, BUG-014-15).
+/// Standalone `Bearer`/`Basic` (and percent-/`+`-separated `Token%20`/`Token+`)
+/// followed by a credential-like token (guarded by
+/// `is_credential_like_scheme_value_for` so `"basic concepts"`, `"Token%20expired"`,
+/// and `"basic /etc/config/settings.json"` are untouched — BUG-014-09,
+/// BUG-014-15, Y11, iter2-qa-23).
 static SCHEME_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
-        credential_start!(),
-        r"(bearer|basic)(?:[ \t]|(?-i:\\t))+)([A-Za-z0-9+/_=.~-]+)",
+        scheme_start!(),
+        r"(?:(bearer|basic)(?:(?:[ \t]|(?-i:\\t))+|",
+        http_obs_fold!(),
+        r"+|%20|%09|\+)|(token)(?:%20|%09|\+)))((?:",
+        pct_scheme_tok_ch!(),
+        r")+)",
     ))
     .expect("static auth scheme rule")
 });
 
 /// Secret-named assignments (`password=...`, `token: ...`, etc.), anchored at
 /// `credential_start!()` so `\npassword=secret` inside JSON strings matches
-/// while preserving `\n` (BUG-014-15).
+/// while preserving `\n` (BUG-014-15). Supports X14 backslash-continuation
+/// multiline quoted and bare values (including multi-line continuations) and
+/// `hmac_key*` variants (FB-R4).
 static SECRET_FIELD_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|[a-z0-9_.-]*pass\b|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word)\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)("#,
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|[a-z0-9_.-]*pass\b|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word|[a-z0-9_.-]*hmac[_ \t.-]*key[a-z0-9_.-]*|x[.-][a-z0-9_.-]*signature[a-z0-9_.-]*)\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)((?:"#,
+        bs_line_cont!(),
+        r#"+)?(?:"#,
         quoted_concat_value_alt!(),
-        r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"']+)"#,
+        r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"(?:[^"\\\r\n]|\\(?:\r?\n|.))*"|'(?:[^'\\\r\n]|\\\r?\n|\\)*')|"#,
+        bare_val_mask!(),
+        r"))",
     ))
     .expect("static secret field rule")
 });
@@ -91,43 +179,141 @@ static SECRET_FIELD_RULE_KEEP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|[a-z0-9_.-]*pass\b|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word)\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)("#,
+        r#"([a-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|credential)[a-z0-9_.-]*|[a-z0-9_.-]*pass\b|(?:api|access|secret|private|signing|encryption|master)[ \t]+key|(?:auth|access|refresh|session|bearer|csrf|reset|api)[ \t]+token|client[ \t]+secret|pass[ \t]+word|[a-z0-9_.-]*hmac[_ \t.-]*key[a-z0-9_.-]*|x[.-][a-z0-9_.-]*signature[a-z0-9_.-]*)\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)((?:"#,
+        bs_line_cont!(),
+        r#"+)?(?:"#,
         quoted_concat_value_alt!(),
-        r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
+        r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"(?:[^"\\\r\n]|\\(?:\r?\n|.))*"|'(?:[^'\\\r\n]|\\\r?\n|\\)*')|"#,
+        bare_val_keep!(),
+        r"))",
     ))
     .expect("static secret field keep rule")
 });
 
-/// Skip telemetry keys and non-secret words ending in `pass` (e.g. `bypass`,
-/// `compass`, `render_pass`) matched only via the `pass\b` branch of
+/// Line-start `sig=<token>` / `signature=<token>` assignments (V2-H4),
+/// guarded by [`is_signature_token_value`] so benign short words (`sig=ok`,
+/// `sig=SIGTERM`, `sig=15`, `signature=none`) stay untouched.
+static LINE_START_SIG_RULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?im)((?:^|[\r\n]|(?-i:\\[rn]))[ \t]*(?:sig|signature)[ \t]*(?::=|=>|\+=|\|\|=|\?\?=|=|:)[ \t]*)((?:"#,
+        bs_line_cont!(),
+        r#"+)?(?:\\"[^"\r\n]*?\\"|"#,
+        r#""(?:[^"\\\r\n]|\\(?:\r?\n|.))*"|'(?:[^'\\\r\n]|\\\r?\n|\\)*'|"#,
+        bare_val_mask!(),
+        r"))",
+    ))
+    .expect("static line start sig rule")
+});
+
+/// Skip telemetry keys, non-secret `hmac_key_*` metadata fields, and
+/// non-secret words ending in `pass` (e.g. `bypass`, `compass`, `render_pass`)
+/// matched only via the `pass\b` / `hmac*key*` branches of
 /// [`SECRET_FIELD_RULE`], without altering any other sensitive stem.
 fn should_skip_secret_field_key(key: &str) -> bool {
     if crate::secret_corpus::is_telemetry_key(key) {
         return true;
     }
     let lower = key.to_ascii_lowercase();
-    lower.ends_with("pass")
-        && !["token", "password", "passwd", "secret", "credential"]
-            .iter()
-            .any(|stem| lower.contains(stem))
-        && !lower.contains("api_key")
-        && !lower.contains("api-key")
-        && !lower.contains("apikey")
-        && !lower.contains("access_key")
-        && !lower.contains("access-key")
-        && !lower.contains("accesskey")
+    let has_other_stem = ["token", "password", "passwd", "secret", "credential"]
+        .iter()
+        .any(|stem| lower.contains(stem))
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("access_key")
+        || lower.contains("access-key")
+        || lower.contains("accesskey");
+    if lower.ends_with("pass")
+        && !has_other_stem
         && !crate::secret_corpus::is_sensitive_pass_key(key)
+    {
+        return true;
+    }
+    if lower.contains("hmac")
+        && lower.contains("key")
+        && !has_other_stem
+        && !crate::secret_corpus::is_built_in_sensitive_key(key)
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether a line-start `sig=` / `signature=` value looks like a real crypto,
+/// HMAC, or webhook signature token rather than a benign short word (`ok`,
+/// `SIGTERM`, `15`, `none`, `invalid`, `sha256`).
+fn is_signature_token_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || crate::secret_corpus::is_redaction_marker(trimmed)
+        || crate::secret_corpus::looks_like_path_or_url(trimmed)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    if crate::secret_corpus::contains_canonical_secret(trimmed)
+        || crate::secret_corpus::PASSWORD_HASH_RE.is_match(trimmed)
+    {
+        return true;
+    }
+    // Strip well-known signature algorithm/version prefixes (`sha256=`, `v1=`,
+    // `t=...,v1=`, `hmac-sha256=`, `ed25519:`) before shape checking.
+    let candidate = if let Some((_, after_v1)) = trimmed.split_once(",v1=") {
+        after_v1
+    } else if let Some((algo, rest)) = trimmed.split_once('=')
+        && matches!(
+            algo.to_ascii_lowercase().as_str(),
+            "sha1" | "sha256" | "sha384" | "sha512" | "hmac-sha256" | "v0" | "v1" | "v2"
+        )
+    {
+        rest
+    } else if let Some((algo, rest)) = trimmed.split_once(':')
+        && matches!(
+            algo.to_ascii_lowercase().as_str(),
+            "sha256" | "sha512" | "ed25519" | "rsa" | "ecdsa" | "hmac"
+        )
+    {
+        rest
+    } else {
+        trimmed
+    };
+    let bytes = candidate.as_bytes();
+    if bytes.len() < 10 {
+        return false;
+    }
+    let has_upper = bytes.iter().any(u8::is_ascii_uppercase);
+    let has_lower = bytes.iter().any(u8::is_ascii_lowercase);
+    let has_digit = bytes.iter().any(u8::is_ascii_digit);
+    let has_b64_punct = bytes.iter().any(|&b| matches!(b, b'+' | b'/' | b'='));
+    let all_alpha = bytes.iter().all(u8::is_ascii_alphabetic);
+    if all_alpha && !(has_upper && has_lower && bytes.len() >= 16) {
+        return false;
+    }
+    if bytes.iter().all(u8::is_ascii_digit) && bytes.len() < 16 {
+        return false;
+    }
+    let hex_only = bytes.iter().all(u8::is_ascii_hexdigit);
+    if hex_only && bytes.len() >= 16 && has_digit && (has_lower || has_upper) {
+        return true;
+    }
+    (has_digit && (has_lower || has_upper))
+        || (has_b64_punct && (has_lower || has_upper || has_digit))
+        || (has_upper && has_lower && bytes.len() >= 16)
 }
 
 /// Secret-named CLI flags (`--password ...`, `--token ...`), anchored at
-/// `credential_start!()` or `--`.
+/// `credential_start!()` or `--`. Supports X14 backslash line-continuations.
 static SECRET_FLAG_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)((?:",
         credential_start!(),
-        r#")?--(?:token|password|passwd|secret|api-key|access-key|credential)\s+)("#,
+        r#")?--(?:token|password|passwd|secret|api-key|access-key|credential)\s+)((?:"#,
+        bs_line_cont!(),
+        r#"+)?(?:"#,
         quoted_concat_value_alt!(),
-        r#"|\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
+        r#"|\\"[^"\r\n]*?\\"|"[^"\r\n]*"|'[^'\r\n]*'|"#,
+        bare_val_mask!(),
+        r"))",
     ))
     .expect("static secret flag rule")
 });
@@ -172,7 +358,7 @@ static QUERY_SECRET_RULE: LazyLock<Regex> = LazyLock::new(|| {
 const COOKIE_LINE: &str = concat!(
     r"(?im)(",
     credential_start!(),
-    r"(?:cookie|set-cookie)(?:[ \t]|(?-i:\\t))*:(?:[ \t]|(?-i:\\t))*)(?:[^\r\n\\]|\\(?:(?-i:[^rn\r\n])|$))+"
+    r"(?:cookie2?|set-cookie2?|www-authenticate|proxy-authenticate)(?:[ \t]|(?-i:\\t))*:(?:[ \t]|(?-i:\\t))*)(?:[^\r\n\\]|\\(?:(?-i:[^rn\r\n])|$))+"
 );
 
 static COOKIE_LINE_RULE: LazyLock<Regex> =
@@ -185,7 +371,7 @@ static COOKIE_HEADER_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?im)(",
         credential_start!(),
-        r"(?:cookie|set-cookie)(?:[ \t]|(?-i:\\t))*:(?:[ \t]|(?-i:\\t))*)",
+        r"(?:cookie2?|set-cookie2?|www-authenticate|proxy-authenticate)(?:[ \t]|(?-i:\\t))*:(?:[ \t]|(?-i:\\t))*)",
     ))
     .expect("static cookie header prefix rule")
 });
@@ -195,7 +381,7 @@ static COOKIE_HEADER_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
 /// and `replay_mask::mask_stream` (BUG-014-14).
 static FAST_CONTENT_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
-        r"PRIVATE KEY(?: BLOCK)?-----|SSH2 (?:ENCRYPTED (?:PRIVATE )?|PRIVATE )KEY",
+        r"PRIVATE(?:[\s]|\\r|\\n)+KEY(?:(?:[\s]|\\r|\\n)+BLOCK)?-----|SSH2(?:[\s]|\\r|\\n)+(?:ENCRYPTED(?:(?:[\s]|\\r|\\n)+PRIVATE)?|PRIVATE)(?:[\s]|\\r|\\n)+KEY",
         r"(?i)(?:mwf|mwlp|mwsp|mwse|mwle)_",
         r"(?:AKIA|ASIA)[0-9A-Z]{16}",
         r"(?i)(?:sk|rk)_live_",
@@ -203,12 +389,13 @@ static FAST_CONTENT_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
         r"github_pat_|gh[pousr]_|glpat-|AIza|xox[abprse]-|xoxe\.|xapp-|dckr_pat_|AGE-SECRET-KEY-1|hf_|npm_|pypi-|pdl_ntfset_|pdl_(?:live|sdbx)_apikey_|eyJ",
         r"\$argon2|\$2[aby]\$",
         r"(?i)(?:bearer|basic)",
-        r"(?i)(?:token|password|passwd|passphrase|pass\b|pass[ \t]+word|secret|api[_ \t.-]*key|access[_ \t.-]*key|secret[_ \t.-]*key|private[_ \t.-]*key|signing[_ \t.-]*key|encryption[_ \t.-]*key|master[_ \t.-]*key|credential|authorization|cookie2?|set-cookie2|www-authenticate|proxy-authenticate|x-[a-z0-9_-]*signature|stripe-signature|webhook-signature|cookie|privatekey|hmac[_-]?key|hmackey|admin[_-]?bearer)",
+        r"(?i)(?:token|password|passwd|passphrase|pass\b|pass[ \t]+word|secret|api[_ \t.-]*key|access[_ \t.-]*key|secret[_ \t.-]*key|private[_ \t.-]*key|signing[_ \t.-]*key|encryption[_ \t.-]*key|master[_ \t.-]*key|credential|authorization|cookie2?|set-cookie2|www-authenticate|proxy-authenticate|x[.-][a-z0-9_.-]*signature|stripe-signature|webhook-signature|cookie|privatekey|hmac[_ \t.-]*key|hmackey|admin[_-]?bearer)",
         r"://[^\s/]+@",
         r"(?i)(?:https?|wss?|ftp|ftps|smtps?):(?:\\|/\\|\\/)[^\s/]*@",
         r"//[^\s/\\:@]*:[^\s/\\]+@",
         r#"(?i)[?&][^\s=&"'<>]*(?:token|password|passwd|secret|key|signature|credential|code)[^\s=&"'<>]*="#,
-        r"(?i)%5b[^\s=]*%5d[ \t]*[=:]",
+        r"(?i)%5b[^\s=]*%5d[ \t]*(?::=|=>|\+=|\|\|=|\?\?=|[=:]|%3[da])",
+        r"(?i)\bsig(?:nature)?[ \t]*(?::=|=>|\+=|\|\|=|\?\?=|[=:])",
     ])
     .expect("static fast content precheck")
 });
@@ -219,7 +406,7 @@ static FAST_CONTENT_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
 /// parsing (BUG-014-14).
 static FAST_REPLAY_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
-        r"PRIVATE KEY(?: BLOCK)?-----|SSH2 (?:ENCRYPTED (?:PRIVATE )?|PRIVATE )KEY",
+        r"PRIVATE(?:[\s]|\\r|\\n)+KEY(?:(?:[\s]|\\r|\\n)+BLOCK)?-----|SSH2(?:[\s]|\\r|\\n)+(?:ENCRYPTED(?:(?:[\s]|\\r|\\n)+PRIVATE)?|PRIVATE)(?:[\s]|\\r|\\n)+KEY",
         r"(?i)(?:mwf|mwlp|mwsp|mwse|mwle)_",
         r"(?:AKIA|ASIA)[0-9A-Z]{16}",
         r"(?i)(?:sk|rk)_live_",
@@ -231,7 +418,8 @@ static FAST_REPLAY_PRECHECK: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?i)(?:https?|wss?|ftp|ftps|smtps?):(?:\\|/\\|\\/)[^\s/]*@",
         r"//[^\s/\\:@]*:[^\s/\\]+@",
         r#"(?i)[?&][^\s=&"'<>]*(?:token|password|passwd|secret|key|signature|credential|code)[^\s=&"'<>]*="#,
-        r"(?i)%5b[^\s=]*%5d[ \t]*[=:]",
+        r"(?i)%5b[^\s=]*%5d[ \t]*(?::=|=>|\+=|\|\|=|\?\?=|[=:]|%3[da])",
+        r"(?i)\bsig[ \t]*(?::=|=>|\+=|\|\|=|\?\?=|[=:])",
     ])
     .expect("static fast replay precheck")
 });
@@ -568,6 +756,50 @@ fn replace_sorted_spans(text: &str, spans: Vec<(usize, usize)>, replacement: &st
     out
 }
 
+/// Strip leading X14 backslash line-continuations (`\\\r?\n[ \t]*` or
+/// JSON-escaped `\\\\(?:\\r)?\\n(?:[ \t]|\\t)*`) from a matched field value so
+/// quote, path, shell-expression, and marker checks inspect the actual value.
+fn strip_leading_bs_continuations(mut raw: &str) -> &str {
+    loop {
+        let bytes = raw.as_bytes();
+        if bytes.first() != Some(&b'\\') {
+            break;
+        }
+        if bytes.get(1) == Some(&b'\r') && bytes.get(2) == Some(&b'\n') {
+            raw = raw[3..].trim_start_matches([' ', '\t']);
+            continue;
+        }
+        if bytes.get(1) == Some(&b'\n') {
+            raw = raw[2..].trim_start_matches([' ', '\t']);
+            continue;
+        }
+        if bytes.get(1) == Some(&b'\\') && bytes.get(2) == Some(&b'\\') {
+            let next = if bytes.get(3..6) == Some(b"r\\n") {
+                Some(6)
+            } else if bytes.get(3) == Some(&b'n') {
+                Some(4)
+            } else {
+                None
+            };
+            if let Some(mut i) = next {
+                while i < bytes.len() {
+                    if matches!(bytes[i], b' ' | b'\t') {
+                        i += 1;
+                    } else if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b't') {
+                        i += 2;
+                    } else {
+                        break;
+                    }
+                }
+                raw = &raw[i..];
+                continue;
+            }
+        }
+        break;
+    }
+    raw
+}
+
 /// Unquote a single `"..."`, `'...'`, or JSON-escaped `\"...\"` literal and
 /// report whether it was single-quoted. Concatenated quote tokens such as
 /// `""SECRET""`, `''SECRET''`, or `""SECRET` are returned unsplit as
@@ -764,7 +996,7 @@ fn mask_cookie_pairs_keep<'t>(text: &'t str) -> Cow<'t, str> {
     Cow::Owned(out)
 }
 
-/// review #15706, review #15705: a quoted value holding only whitespace is no
+/// Vellum #15706, Wren #15705: a quoted value holding only whitespace is no
 /// value. It is the gap between two strings (`grep "token=" "$file"`), and
 /// masking it would join them.
 fn blank_quoted(value: &str) -> bool {
@@ -790,7 +1022,7 @@ enum Operators {
 }
 
 /// The shell operators a mask must never take from a file's contents shown to
-/// the judge (review #15700, review #15701): masking one could hide a redirect,
+/// the judge (Wren #15700, Vellum #15701): masking one could hide a redirect,
 /// a pipe or a second command, as the judge's own call rule already holds.
 pub const SHELL_OPERATORS: [char; 5] = ['<', '>', '|', ';', '&'];
 
@@ -810,7 +1042,7 @@ fn holds_operator(text: &str) -> bool {
     clean.contains(SHELL_OPERATORS)
 }
 
-/// review #15752: on a file's contents shown to the judge, a value that holds
+/// Vellum #15752: on a file's contents shown to the judge, a value that holds
 /// a shell operator keeps each operator in place, and each run between them
 /// is masked. The value's outer quotes stay, the whitespace around a run
 /// stays, and an empty or blank run stays as it is, so a value of operators
@@ -841,7 +1073,7 @@ pub fn mask_segments(value: &str) -> String {
 }
 
 /// [`mask_segments`] on text with no mask in it. Every run that is not
-/// blank is masked whole, its inner spaces with it (review #15754: no word
+/// blank is masked whole, its inner spaces with it (Wren #15754: no word
 /// count, and no run judged again as a number or a word). In a value an
 /// earlier rule already masked (`beside_mask`), a run of quotes, brackets,
 /// parentheses and commas alone is the shape around that mask
@@ -879,7 +1111,7 @@ fn file_mask(value: &str) -> String {
     }
 }
 
-/// review #15754: a value starting at a quote that closes an enclosing string
+/// Wren #15754: a value starting at a quote that closes an enclosing string
 /// (`echo "password=" | tee -a "$F"`, whose rule reads `" | tee -a "`) is
 /// command text, not a value. Split, it would hide the command after the
 /// operator, so it is left as it is, as the secret-named rule leaves it.
@@ -908,7 +1140,7 @@ pub struct QuoteScan {
 
 impl QuoteScan {
     /// Read on to `to` and say whether `quote` there would close a string
-    /// (review #15700, review #15701: such a quote never opens a value).
+    /// (Wren #15700, Vellum #15701: such a quote never opens a value).
     pub fn closes(&mut self, text: &str, to: usize, quote: char) -> bool {
         if to > self.at {
             for (offset, ch) in text[self.at..to].char_indices() {
@@ -964,31 +1196,48 @@ fn cannot_match_any_text_rule(input: &str) -> bool {
             && !input
                 .as_bytes()
                 .iter()
-                .any(|&b| matches!(b, b':' | b'=' | b' ' | b'\t' | b'\n' | b'\r')))
+                .any(|&b| matches!(b, b':' | b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'%' | b'+')))
 }
 
 fn redact_text_inner(input: &str, operators: Operators) -> String {
     if cannot_match_any_text_rule(input) {
         return input.to_owned();
     }
+    let built_in = RedactionContext::new(&[]);
+    // Mask YAML block scalars BEFORE `mask_secret_containers_with_policy` so a
+    // nested YAML block scalar under a sensitive parent key (e.g.
+    // `secrets:\n  api_key: |\n    <tok>`) has its indented body masked before
+    // container scanning can rewrite the `|` indicator (W14).
+    let yaml_pre: Cow<'_, str> = if input.contains(':')
+        && (input.contains('|') || input.contains('>'))
+        && (input.contains(['\n', '\r']) || input.contains("\\n") || input.contains("\\r"))
+    {
+        let masked = mask_yaml_block_scalars(input, &built_in, operators);
+        if masked == input {
+            Cow::Borrowed(input)
+        } else {
+            Cow::Owned(masked)
+        }
+    } else {
+        Cow::Borrowed(input)
+    };
     // Only invoke the container masker when the input can syntactically hold a
     // bracketed list/map (`key: [...]`), YAML block (`key:\n  - ...`), or
     // comma-joined assignment (`KEY=a,b`) — avoids heap allocation and regex
     // scans on millions of short audit/telemetry strings.
-    let needs_containers = input.contains([':', '='])
-        && (input.contains(['[', '{', ','])
-            || input.contains(['\n', '\r'])
-            || input.contains("\\n")
-            || input.contains("\\r"));
+    let needs_containers = yaml_pre.contains([':', '='])
+        && (yaml_pre.contains(['[', '{', ','])
+            || yaml_pre.contains(['\n', '\r'])
+            || yaml_pre.contains("\\n")
+            || yaml_pre.contains("\\r"));
     let text: Cow<'_, str> = if needs_containers {
-        let built_in = RedactionContext::new(&[]);
         let container_policy = match operators {
             Operators::Mask => crate::secret_containers::UnclosedPolicy::ToEndOfText,
             Operators::Keep => crate::secret_containers::UnclosedPolicy::SingleLine,
         };
         Cow::Owned(
             crate::secret_containers::mask_secret_containers_with_policy(
-                input,
+                &yaml_pre,
                 MASK,
                 container_policy,
                 |name| match operators {
@@ -1013,7 +1262,7 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
             ),
         )
     } else {
-        Cow::Borrowed(input)
+        yaml_pre
     };
     // Fast path when no content rule can match and no zero-width/combining/
     // variation-selector/filler/C1/bidi/fullwidth/NUL/backspace/ANSI/confusable obfuscation exists.
@@ -1023,17 +1272,23 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
         return text.into_owned();
     }
 
-    // 1. Structural PEM private key blocks (never swallows fake PEM commands or paths).
+    // 1. Structural PEM private key blocks:
+    //    1a. Comment-tolerating PEM blocks (X11: `#`, `//`, `Comment:`, `Version:`
+    //        inside genuine PEM blocks; leaves prose/fake PEM untouched).
+    //    1b. Canonical structural PEM masker (`private_key_block`).
+    //    1c. Standalone `-----END ... PRIVATE KEY-----` / SSH2 END footers
+    //        (plus any immediately preceding strict PEM base64 lines, X11).
+    let text = mask_pem_blocks_with_comments(&text, operators);
     let text = crate::private_key_block::mask_private_key_blocks(
         &text,
         crate::private_key_block::PemMaskStyle::ZeroLeak,
     );
+    let text = mask_standalone_pem_ends(&text);
     // 2. Canonical secret tokens & password hashes (with obfuscation normalization).
     let text = mask_canonical_tokens_and_hashes(&text);
-    let built_in = RedactionContext::new(&[]);
     // 2b. Obfuscated headers/fields/PEM/cookies/URLs/queries with interleaved
     // ANSI CSI/OSC, C1 escapes, `\x08` backspace, `\0`, zero-width/combining/
-    // VS/filler/bidi, fullwidth ASCII, or combined homoglyphs (R13-02,
+    // VS/filler/bidi, fullwidth ASCII, or combined homoglyphs (#30182, R13-02,
     // R14-03, R16-01, R17-05, H12-10). Run BEFORE raw field rules so
     // `;`/whitespace/quotes inside ANSI sequences cannot split a secret value
     // and leave the tail unmasked.
@@ -1042,57 +1297,27 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
     } else {
         text
     };
-    // 3. Explicit Authorization header (`Authorization: Bearer <val>` / `Basic <val>`).
-    let text = AUTH_HEADER_RULE
-        .replace_all(&text, |caps: &regex::Captures<'_>| {
-            let prefix = &caps[1];
-            let raw_val = &caps[2];
-            let (open, inner, close, single_quoted) = split_value_quotes(raw_val);
-            if inner.trim().is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
-                return caps[0].to_owned();
-            }
-            if operators == Operators::Keep
-                && (blank_quoted(raw_val)
-                    || crate::judge_mask::contains_shell_expression(inner, single_quoted))
-            {
-                return caps[0].to_owned();
-            }
-            if let Some((scheme, rest)) = inner.split_once([' ', '\t'])
-                && !rest.trim().is_empty()
-                && scheme.chars().all(|c| c.is_ascii_alphabetic())
-            {
-                let rest_trimmed = rest.trim();
-                if crate::secret_corpus::is_redaction_marker(rest_trimmed) {
-                    return caps[0].to_owned();
-                }
-                if operators == Operators::Keep
-                    && (crate::judge_mask::contains_shell_expression(rest_trimmed, single_quoted)
-                        || crate::secret_corpus::is_scheme_regex_or_placeholder(rest_trimmed))
-                {
-                    return caps[0].to_owned();
-                }
-                let masked = match operators {
-                    Operators::Mask => MASK.to_owned(),
-                    Operators::Keep => file_mask(rest_trimmed),
-                };
-                return format!("{prefix}{open}{scheme} {masked}{close}");
-            }
-            let masked = match operators {
-                Operators::Mask => MASK.to_owned(),
-                Operators::Keep => file_mask(raw_val),
-            };
-            if operators == Operators::Mask {
-                format!("{prefix}{open}{masked}{close}")
-            } else {
-                format!("{prefix}{masked}")
-            }
-        })
-        .into_owned();
-    // 4. Standalone `Bearer`/`Basic` scheme credentials (guarded against prose & paths).
+    // 3. Explicit Authorization header (`Authorization: Bearer <val>` / `Basic <val>`),
+    //    resumable past `==` (FB-R2), masking secret-shaped comparisons (V4-H7),
+    //    and absorbing HTTP obs-fold continuation lines under `Operators::Mask`.
+    let text = mask_auth_headers_resumable(&text, operators);
+    // 4. Standalone `Bearer`/`Basic` (and percent-/`+`-separated `Token%20`/`Token+`)
+    //    scheme credentials (guarded against prose, paths, and non-folded headers).
     let text = SCHEME_RULE
         .replace_all(&text, |caps: &regex::Captures<'_>| {
-            let scheme = &caps[2];
-            let value = &caps[3];
+            let (Some(whole), Some(prefix_m), Some(scheme_m), Some(val_m)) = (
+                caps.get(0),
+                caps.get(1),
+                caps.get(2).or_else(|| caps.get(3)),
+                caps.get(4),
+            ) else {
+                return caps[0].to_owned();
+            };
+            let scheme = scheme_m.as_str();
+            let value = val_m.as_str();
+            if !is_valid_scheme_obs_fold(&text, whole.start(), prefix_m.end(), val_m.end()) {
+                return caps[0].to_owned();
+            }
             if !crate::secret_corpus::is_credential_like_scheme_value_for(scheme, value) {
                 return caps[0].to_owned();
             }
@@ -1106,7 +1331,7 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
                 Operators::Mask => MASK.to_owned(),
                 Operators::Keep => file_mask(value),
             };
-            format!("{}{masked}", &caps[1])
+            format!("{}{masked}", prefix_m.as_str())
         })
         .into_owned();
     // 4b. Multiline secret assignments (triple-quoted `"""`/`'''`/`\"\"\"`,
@@ -1115,12 +1340,16 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
     // never gets sliced off leaving the multiline secret verbatim.
     let text = mask_multiline_secret_assignments(&text, &built_in, operators);
     // 4c. Bracket-indexed and URL-encoded secret key chains (`auth[token]=VAL`,
-    // `env['SECRET_KEY']=VAL`, `auth%5Btoken%5D=VAL`, NEW-H39-01).
+    // `env['SECRET_KEY']=VAL`, `auth%5Btoken%5D=VAL`, `auth%5Bapi_key%5D%3DVAL`,
+    // NEW-H39-01 / V2-H6).
     let text = mask_bracketed_secret_assignments(&text, &built_in, operators);
     // 4d. XML secret-named tags (`<api_key>VAL</api_key>`, H89-03).
     let text = mask_xml_secret_tags(&text, &built_in, operators);
+    // 4e. Nested JSON k/v objects (`{"k":"api_key","v":"..."}`,
+    // `[{"name":"password","value":"..."}]`, X15).
+    let text = mask_kv_pair_objects(&text, &built_in, operators);
     // A field under a quoted name, at any depth of JSON escaping (R3-names,
-    // review #27158), by the one predicate every path uses.
+    // Sieve #27158), by the one predicate every path uses.
     let text = match quoted_fields::mask_quoted_fields(&text, &built_in, operators) {
         Cow::Owned(masked) => masked,
         Cow::Borrowed(_) => text,
@@ -1150,81 +1379,17 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
     } else {
         text
     };
-    let text = {
-        let mut scan = QuoteScan::default();
-        let secret_rule = match operators {
-            Operators::Mask => &*SECRET_FIELD_RULE,
-            Operators::Keep => &*SECRET_FIELD_RULE_KEEP,
-        };
-        secret_rule
-            .replace_all(&text, |caps: &regex::Captures<'_>| {
-                let prefix = &caps[1];
-                let key = &caps[2];
-                let raw_val = &caps[3];
-                if crate::scan_view::is_comparison_assignment(prefix, raw_val) {
-                    // Rust's regex engine has no lookahead: reject comparison
-                    // `==` here rather than masking its second byte as RHS.
-                    return caps[0].to_owned();
-                }
-                if should_skip_secret_field_key(key) {
-                    return caps[0].to_owned();
-                }
-                let (open, inner, _, single_quoted) = split_value_quotes(raw_val);
-                let quoted = !open.is_empty();
-                let (effective_inner, trailing_parens) = if quoted {
-                    (inner, "")
-                } else {
-                    crate::judge_mask::trim_unbalanced_trailing_parens(inner)
-                };
-                if crate::secret_corpus::is_redaction_marker(effective_inner) {
-                    return caps[0].to_owned();
-                }
-                match operators {
-                    Operators::Mask => format!("{prefix}{MASK}"),
-                    Operators::Keep => {
-                        let val_end = caps.get(3).map_or(text.len(), |m| m.end());
-                        let trailing = &text[val_end - trailing_parens.len()..];
-                        let effective_raw = &raw_val[..raw_val.len() - trailing_parens.len()];
-                        if blank_quoted(raw_val)
-                            || effective_inner.is_empty()
-                            || crate::secret_corpus::is_excluded_judge_name(key)
-                            || crate::secret_corpus::looks_like_path_or_url(effective_inner)
-                            || crate::judge_mask::contains_shell_expression(
-                                effective_inner,
-                                single_quoted,
-                            )
-                            || crate::judge_mask::is_benign_python_prefixed_literal(effective_raw)
-                            || (!quoted
-                                && crate::judge_mask::is_code_expression_rhs(
-                                    effective_inner,
-                                    trailing,
-                                ))
-                        {
-                            return caps[0].to_owned();
-                        }
-                        let whole_start = caps.get(0).map_or(0, |m| m.start());
-                        let value_at = whole_start + prefix.len();
-                        if holds_operator(effective_raw) {
-                            if opens_at_closing_quote(&mut scan, &text, value_at, effective_raw) {
-                                return caps[0].to_owned();
-                            }
-                            format!("{prefix}{}{trailing_parens}", mask_segments(effective_raw))
-                        } else {
-                            format!("{prefix}{MASK}{trailing_parens}")
-                        }
-                    }
-                }
-            })
-            .into_owned()
-    };
+    let text = mask_secret_fields_resumable(&text, operators);
+    // 5a. Line-start `sig=<token>` / `signature=<token>` (V2-H4).
+    let text = mask_line_start_signatures(&text, operators);
     // 5b. Homoglyph-obfuscated secret field names (`pаssword=`, `tоken=`, R2-2).
     let text = if has_confusable {
         mask_homoglyph_secret_fields(&text, &built_in, operators)
     } else {
         text
     };
-    // 5c. YAML block scalars (`password: |\n  ...` and `>`, R2-1).
-    let text = mask_yaml_block_scalars(&text, operators);
+    // 5c. YAML block scalars (`api_key: |\n  ...` and `>`, R2-1 / V2-H5).
+    let text = mask_yaml_block_scalars(&text, &built_in, operators);
     // 6. Built-in secret-named CLI flags (`--password ...`, `--token ...`).
     let text = {
         let mut scan = QuoteScan::default();
@@ -1232,26 +1397,28 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
             .replace_all(&text, |caps: &regex::Captures<'_>| {
                 let prefix = &caps[1];
                 let raw_val = &caps[2];
-                let (_, inner, _, single_quoted) = split_value_quotes(raw_val);
+                let core_val = strip_leading_bs_continuations(raw_val);
+                let (_, inner, _, single_quoted) = split_value_quotes(core_val);
                 if crate::secret_corpus::is_redaction_marker(inner) {
                     return caps[0].to_owned();
                 }
                 match operators {
                     Operators::Mask => format!("{prefix}{MASK}"),
                     Operators::Keep => {
-                        if blank_quoted(raw_val)
+                        if blank_quoted(core_val)
                             || crate::secret_corpus::looks_like_path_or_url(inner)
                             || crate::judge_mask::contains_shell_expression(inner, single_quoted)
                         {
                             return caps[0].to_owned();
                         }
                         let whole_start = caps.get(0).map_or(0, |m| m.start());
-                        let value_at = whole_start + prefix.len();
-                        if holds_operator(raw_val) {
-                            if opens_at_closing_quote(&mut scan, &text, value_at, raw_val) {
+                        let value_at =
+                            whole_start + prefix.len() + (raw_val.len() - core_val.len());
+                        if holds_operator(core_val) {
+                            if opens_at_closing_quote(&mut scan, &text, value_at, core_val) {
                                 return caps[0].to_owned();
                             }
-                            format!("{prefix}{}", mask_segments(raw_val))
+                            format!("{prefix}{}", mask_segments(core_val))
                         } else {
                             format!("{prefix}{MASK}")
                         }
@@ -1352,13 +1519,1540 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
             format!("{prefix}{masked}")
         })
         .into_owned();
-    // 9. Cookie headers: whole line on Zero-Leak sinks; per-pair on Judge surfaces.
+    // 9. Cookie headers: whole line (+ HTTP obs-fold continuations) on
+    //    Zero-Leak sinks; per-pair on Judge surfaces.
     match operators {
-        Operators::Mask => COOKIE_LINE_RULE
-            .replace_all(&text, "${1}<redacted>")
-            .into_owned(),
+        Operators::Mask => mask_cookie_lines_with_folds(&text),
         Operators::Keep => mask_cookie_pairs_keep(&text).into_owned(),
     }
+}
+
+#[inline]
+fn advance_pos_boundary(text: &str, pos: usize, target: usize) -> usize {
+    text.ceil_char_boundary(target.max(pos.saturating_add(1)).min(text.len()))
+}
+
+/// Detect whether `line` starts a new HTTP/YAML header (`Header-Name: ...`).
+fn line_starts_new_header_name(trimmed: &str) -> bool {
+    let Some((name, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let name = name.trim_end_matches([' ', '\t']);
+    !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Compute the horizontal leading indentation (counting `' '`, `'\t'`, and
+/// JSON-escaped `\t` after an escaped newline) of the logical line containing
+/// `match_start`.
+fn logical_line_indent_at(text: &str, match_start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut line_start = match_start;
+    let mut escaped_break = false;
+    while line_start > 0 && !matches!(bytes[line_start - 1], b'\n' | b'\r') {
+        if line_start >= 2
+            && bytes[line_start - 2] == b'\\'
+            && matches!(bytes[line_start - 1], b'n' | b'r')
+        {
+            let mut bs = 0usize;
+            let mut k = line_start - 2;
+            while bytes[k] == b'\\' {
+                bs += 1;
+                if k == 0 {
+                    break;
+                }
+                k -= 1;
+            }
+            if !bs.is_multiple_of(2) {
+                escaped_break = true;
+                break;
+            }
+        }
+        line_start -= 1;
+    }
+    let mut indent = 0usize;
+    let mut i = line_start;
+    while i < match_start {
+        if matches!(bytes[i], b' ' | b'\t') {
+            indent += 1;
+            i += 1;
+        } else if escaped_break && bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b't') {
+            indent += 1;
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    indent
+}
+
+/// Count leading horizontal indentation (`' '`, `'\t'`, and JSON-escaped `\t`
+/// when `escaped_nl` is true) starting at `start`, returning
+/// `(indent_count, first_non_ws_index)`.
+fn count_continuation_indent(bytes: &[u8], start: usize, escaped_nl: bool) -> (usize, usize) {
+    let mut i = start;
+    let mut indent = 0usize;
+    while i < bytes.len() {
+        if matches!(bytes[i], b' ' | b'\t') {
+            indent += 1;
+            i += 1;
+        } else if escaped_nl && bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b't') {
+            indent += 1;
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    (indent, i)
+}
+
+/// Validate RFC 7230 obs-fold newlines inside `text[val_start..val_end]`: if a
+/// folded line does not indent strictly deeper than `match_start`'s logical
+/// line or begins a new `Header-Name:` header, truncate right before that line
+/// break (stripping trailing horizontal whitespace on the preceding line).
+fn trim_invalid_auth_obs_fold(
+    text: &str,
+    match_start: usize,
+    val_start: usize,
+    val_end: usize,
+) -> usize {
+    let bytes = text.as_bytes();
+    let header_indent = logical_line_indent_at(text, match_start);
+    let mut i = val_start;
+    let mut bs = 0usize;
+    while i < val_end {
+        let (nl_end, escaped_nl) = if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            (i + 2, false)
+        } else if matches!(bytes[i], b'\r' | b'\n') {
+            (i + 1, false)
+        } else if bytes[i] == b'\\' {
+            if bs.is_multiple_of(2) {
+                if bytes.get(i + 1..i + 4) == Some(b"r\\n") {
+                    (i + 4, true)
+                } else if matches!(bytes.get(i + 1), Some(b'n' | b'r')) {
+                    (i + 2, true)
+                } else {
+                    bs += 1;
+                    i += 1;
+                    continue;
+                }
+            } else {
+                bs += 1;
+                i += 1;
+                continue;
+            }
+        } else {
+            bs = 0;
+            i += 1;
+            continue;
+        };
+        let (cont_indent, content_start) = count_continuation_indent(bytes, nl_end, escaped_nl);
+        let mut line_end = content_start;
+        let mut lbs = 0usize;
+        while line_end < bytes.len() {
+            let b = bytes[line_end];
+            if matches!(b, b'\r' | b'\n') {
+                break;
+            }
+            if escaped_nl && b == b'"' && lbs.is_multiple_of(2) {
+                break;
+            }
+            if b == b'\\' {
+                if lbs.is_multiple_of(2)
+                    && (bytes.get(line_end + 1..line_end + 4) == Some(b"r\\n")
+                        || matches!(bytes.get(line_end + 1), Some(b'n' | b'r')))
+                {
+                    break;
+                }
+                lbs += 1;
+            } else {
+                lbs = 0;
+            }
+            line_end += 1;
+        }
+        let cont_trimmed = text[content_start..line_end].trim_end_matches([' ', '\t']);
+        if cont_indent == 0
+            || cont_indent <= header_indent
+            || cont_trimmed.is_empty()
+            || line_starts_new_header_name(cont_trimmed)
+        {
+            let mut trim_end = i;
+            while trim_end > val_start && matches!(bytes[trim_end - 1], b' ' | b'\t') {
+                trim_end -= 1;
+            }
+            return trim_end;
+        }
+        bs = 0;
+        i = content_start;
+    }
+    val_end
+}
+
+/// True when any obs-fold newline inside a `SCHEME_RULE` match is a genuine
+/// folded continuation (indented deeper than the scheme's line and not a new
+/// HTTP header like `  X-Api-Version: 2`).
+fn is_valid_scheme_obs_fold(
+    text: &str,
+    match_start: usize,
+    prefix_end: usize,
+    val_end: usize,
+) -> bool {
+    let prefix = &text[match_start..prefix_end];
+    if !prefix.contains(['\r', '\n']) && !prefix.contains("\\n") && !prefix.contains("\\r") {
+        return true;
+    }
+    trim_invalid_auth_obs_fold(text, match_start, match_start, val_end) == val_end
+}
+
+/// Strip leading horizontal whitespace, raw obs-fold line breaks, or JSON
+/// `\r`/`\n`/`\t` escapes from an `Authorization` value, returning
+/// `(stripped_leading, rest)`.
+fn strip_leading_auth_ws(s: &str) -> (bool, &str) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        } else if bytes[i] == b'\\' && matches!(bytes.get(i + 1), Some(b'r' | b'n' | b't')) {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    (i > 0, &s[i..])
+}
+
+/// Split an `Authorization` inner value into `(scheme, separator_to_emit, rest_trimmed)`,
+/// supporting spaces, tabs, RFC 7230 obs-fold (`\r?\n[ \t]+` / JSON `\n\t`),
+/// and percent-encoded / `+` separators (`Bearer%20`, `Bearer+`, `Basic%20`,
+/// `Token%20`, Y11 / iter2-qa-23).
+fn split_auth_scheme_and_token(inner: &str) -> Option<(&str, &str, &str)> {
+    let (_, trimmed) = strip_leading_auth_ws(inner);
+    let scheme_len = trimmed.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if scheme_len == 0 || scheme_len >= trimmed.len() {
+        return None;
+    }
+    let scheme = &trimmed[..scheme_len];
+    let after_scheme = &trimmed[scheme_len..];
+    let (had_ws, after_ws) = strip_leading_auth_ws(after_scheme);
+    if had_ws {
+        let rest_trimmed = after_ws.trim();
+        return (!rest_trimmed.is_empty()).then_some((scheme, " ", rest_trimmed));
+    }
+    if after_scheme.len() >= 3
+        && after_scheme.as_bytes()[0] == b'%'
+        && (after_scheme[1..3].eq_ignore_ascii_case("20")
+            || after_scheme[1..3].eq_ignore_ascii_case("09"))
+    {
+        let sep = &after_scheme[..3];
+        let rest_trimmed = after_scheme[3..].trim();
+        return (!rest_trimmed.is_empty()).then_some((scheme, sep, rest_trimmed));
+    }
+    if let Some(rest) = after_scheme.strip_prefix('+') {
+        let rest_trimmed = rest.trim();
+        return (!rest_trimmed.is_empty()).then_some((scheme, "+", rest_trimmed));
+    }
+    None
+}
+
+/// Advance `end` across any immediately following HTTP obs-fold continuation
+/// lines (raw `\r?\n` or JSON-escaped `\r?\n` followed by indentation strictly
+/// greater than `header_indent`, non-empty, and not starting a new header or
+/// closing JSON quote/delimiter). Tolerates trailing horizontal whitespace on
+/// the current line immediately before the obs-fold break (Y11) and JSON `\t`
+/// indentation on escaped continuation lines.
+fn absorb_folded_header_continuations(text: &str, match_start: usize, mut end: usize) -> usize {
+    let bytes = text.as_bytes();
+    let header_indent = logical_line_indent_at(text, match_start);
+
+    loop {
+        if end >= bytes.len() {
+            break;
+        }
+        // Skip optional trailing horizontal whitespace immediately preceding a
+        // line break (e.g. `Authorization: Bearer \n\t<tok>`, Y11), without
+        // advancing `end` unless a real continuation line follows.
+        let mut probe = end;
+        while probe < bytes.len() {
+            if matches!(bytes[probe], b' ' | b'\t') {
+                probe += 1;
+            } else if bytes[probe] == b'\\' && bytes.get(probe + 1) == Some(&b't') {
+                let mut bs = 0usize;
+                let mut k = probe;
+                while k > 0 && bytes[k - 1] == b'\\' {
+                    bs += 1;
+                    k -= 1;
+                }
+                if bs.is_multiple_of(2) {
+                    probe += 2;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if probe >= bytes.len() {
+            break;
+        }
+        let (nl_end, escaped_nl) = if bytes[probe] == b'\r' && bytes.get(probe + 1) == Some(&b'\n')
+        {
+            (probe + 2, false)
+        } else if matches!(bytes[probe], b'\r' | b'\n') {
+            (probe + 1, false)
+        } else if bytes[probe] == b'\\' {
+            let mut bs = 0usize;
+            let mut k = probe;
+            while k > 0 && bytes[k - 1] == b'\\' {
+                bs += 1;
+                k -= 1;
+            }
+            if bs.is_multiple_of(2) {
+                if bytes.get(probe + 1..probe + 4) == Some(b"r\\n") {
+                    (probe + 4, true)
+                } else if matches!(bytes.get(probe + 1), Some(b'n' | b'r')) {
+                    (probe + 2, true)
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        };
+
+        let (cont_indent, i) = count_continuation_indent(bytes, nl_end, escaped_nl);
+        if cont_indent == 0 || cont_indent <= header_indent || i >= bytes.len() {
+            break;
+        }
+        // Find end of this continuation line.
+        let mut line_end = i;
+        let mut bs = 0usize;
+        while line_end < bytes.len() {
+            let b = bytes[line_end];
+            if matches!(b, b'\r' | b'\n') {
+                break;
+            }
+            if escaped_nl && b == b'"' && bs.is_multiple_of(2) {
+                break;
+            }
+            if b == b'\\' {
+                if bs.is_multiple_of(2)
+                    && (bytes.get(line_end + 1..line_end + 4) == Some(b"r\\n")
+                        || matches!(bytes.get(line_end + 1), Some(b'n' | b'r')))
+                {
+                    break;
+                }
+                bs += 1;
+            } else {
+                bs = 0;
+            }
+            line_end += 1;
+        }
+        let trimmed = text[i..line_end].trim_end_matches([' ', '\t']);
+        if trimmed.is_empty()
+            || line_starts_new_header_name(trimmed)
+            || trimmed.starts_with(['"', '}', ']'])
+        {
+            break;
+        }
+        end = line_end;
+    }
+    end
+}
+
+fn mask_cookie_lines_with_folds(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+    while pos < text.len()
+        && let Some(caps) = COOKIE_LINE_RULE.captures_at(text, pos)
+    {
+        let whole = caps.get(0).expect("cookie line match");
+        let prefix = caps.get(1).expect("cookie prefix");
+        let end = absorb_folded_header_continuations(text, whole.start(), whole.end());
+        out.push_str(&text[copied..prefix.end()]);
+        out.push_str(MASK);
+        copied = end;
+        pos = advance_pos_boundary(text, pos, end);
+    }
+    if copied == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Inspect a `==` / `===` comparison's RHS in `text` starting at `val_start`
+/// (`raw_val` begins with `=`). Returns `Some((rhs_start, rhs_end, replacement))`
+/// if the RHS is secret-shaped (V4-H7) and should be masked while preserving
+/// `==`, or `None` if it is benign (in which case callers advance to
+/// `val_start + eq_len` so FB-R2 chained assignments are still matched).
+fn comparison_secret_replacement(
+    text: &str,
+    val_start: usize,
+    raw_val: &str,
+    operators: Operators,
+    is_auth: bool,
+) -> (usize, Option<(usize, usize, String)>) {
+    let eq_len = raw_val.bytes().take_while(|&b| b == b'=').count().max(1);
+    let after_eq = val_start + eq_len;
+    let Some((rhs_start, rhs_end)) = crate::scan_view::comparison_rhs_value_span(text, after_eq)
+    else {
+        return (after_eq, None);
+    };
+    let rhs = &text[rhs_start..rhs_end];
+    let (open, inner, close, single_quoted) = split_value_quotes(rhs);
+    if is_auth
+        && open.is_empty()
+        && ["bearer", "basic", "digest", "token", "negotiate", "ntlm"]
+            .iter()
+            .any(|s| inner.eq_ignore_ascii_case(s))
+    {
+        if let Some((tok_start, tok_end)) =
+            crate::scan_view::comparison_rhs_value_span(text, rhs_end)
+        {
+            let tok_raw = &text[tok_start..tok_end];
+            let (t_open, t_inner, t_close, t_sq) = split_value_quotes(tok_raw);
+            if crate::scan_view::is_comparison_secret_value(t_inner)
+                && (operators == Operators::Mask
+                    || !crate::judge_mask::contains_shell_expression(t_inner, t_sq))
+            {
+                let masked = match operators {
+                    Operators::Mask => MASK.to_owned(),
+                    Operators::Keep => file_mask(t_inner),
+                };
+                let rep = if operators == Operators::Mask && t_open.is_empty() {
+                    masked
+                } else {
+                    format!("{t_open}{masked}{t_close}")
+                };
+                return (after_eq, Some((tok_start, tok_end, rep)));
+            }
+        }
+        return (after_eq, None);
+    }
+    if is_auth
+        && let Some((scheme, rest)) = inner.split_once([' ', '\t'])
+        && scheme.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        let rest_trimmed = rest.trim();
+        if crate::scan_view::is_comparison_secret_value(rest_trimmed)
+            && (operators == Operators::Mask
+                || !crate::judge_mask::contains_shell_expression(rest_trimmed, single_quoted))
+        {
+            let masked = match operators {
+                Operators::Mask => MASK.to_owned(),
+                Operators::Keep => file_mask(rest_trimmed),
+            };
+            return (
+                after_eq,
+                Some((
+                    rhs_start,
+                    rhs_end,
+                    format!("{open}{scheme} {masked}{close}"),
+                )),
+            );
+        }
+        return (after_eq, None);
+    }
+    if crate::scan_view::is_comparison_secret_value(inner)
+        && (operators == Operators::Mask
+            || !crate::judge_mask::contains_shell_expression(inner, single_quoted))
+    {
+        let masked = match operators {
+            Operators::Mask => MASK.to_owned(),
+            Operators::Keep => file_mask(inner),
+        };
+        let rep = if operators == Operators::Mask && open.is_empty() {
+            masked
+        } else if open == "\\\"" {
+            format!("\\\"{masked}\\\"")
+        } else if operators == Operators::Mask {
+            masked
+        } else {
+            format!("{open}{masked}{close}")
+        };
+        return (after_eq, Some((rhs_start, rhs_end, rep)));
+    }
+    (after_eq, None)
+}
+
+fn mask_auth_headers_resumable(text: &str, operators: Operators) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+    while pos < text.len()
+        && let Some(caps) = AUTH_HEADER_RULE.captures_at(text, pos)
+    {
+        let whole = caps.get(0).expect("auth match");
+        let prefix_m = caps.get(1).expect("auth prefix");
+        let val_m = caps.get(2).expect("auth val");
+        let prefix = prefix_m.as_str();
+        let eff_val_end =
+            trim_invalid_auth_obs_fold(text, whole.start(), val_m.start(), val_m.end());
+        if eff_val_end <= val_m.start() {
+            pos = advance_pos_boundary(text, pos, val_m.start());
+            continue;
+        }
+        let raw_val = &text[val_m.start()..eff_val_end];
+        if crate::scan_view::is_comparison_assignment(prefix, raw_val) {
+            let (after_eq, secret_rep) =
+                comparison_secret_replacement(text, val_m.start(), raw_val, operators, true);
+            if let Some((rs, re, rep)) = secret_rep {
+                out.push_str(&text[copied..rs]);
+                out.push_str(&rep);
+                copied = re;
+                pos = advance_pos_boundary(text, pos, re);
+            } else {
+                pos = advance_pos_boundary(text, pos, after_eq);
+            }
+            continue;
+        }
+        let (had_lead_ws, core_val) = strip_leading_auth_ws(raw_val);
+        let (open, inner, close, single_quoted) = split_value_quotes(core_val);
+        if inner.trim().is_empty() || crate::secret_corpus::is_redaction_marker(inner.trim()) {
+            pos = advance_pos_boundary(text, pos, eff_val_end);
+            continue;
+        }
+        // Y11 idempotency: `AUTH_HEADER_RULE`'s bare value class excludes `<`,
+        // so on a second pass `"Authorization: Bearer <redacted>"` matches
+        // `"Bearer"` alone immediately before `<redacted>`. Preserve an
+        // already-redacted scheme header instead of re-masking `"Bearer"`.
+        if open.is_empty() && inner.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let rem = &text[eff_val_end..];
+            let after_sep = if let Some(rest) = rem.strip_prefix("%20") {
+                Some(rest)
+            } else if let Some(rest) = rem.strip_prefix("%09") {
+                Some(rest)
+            } else if let Some(rest) = rem.strip_prefix('+') {
+                Some(rest)
+            } else {
+                let stripped = rem.trim_start_matches([' ', '\t']);
+                (stripped.len() < rem.len()).then_some(stripped)
+            };
+            if let Some(after_sep) = after_sep {
+                let next_tok = after_sep
+                    .split(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}' | ')' | ']')
+                    })
+                    .next()
+                    .unwrap_or("");
+                let rest_after_tok = &after_sep[next_tok.len()..];
+                let has_folded_continuation = rest_after_tok.starts_with("\r\n ")
+                    || rest_after_tok.starts_with("\r\n\t")
+                    || rest_after_tok.starts_with("\n ")
+                    || rest_after_tok.starts_with("\n\t")
+                    || rest_after_tok.starts_with("\\r\\n ")
+                    || rest_after_tok.starts_with("\\r\\n\\t")
+                    || rest_after_tok.starts_with("\\n ")
+                    || rest_after_tok.starts_with("\\n\\t")
+                    || (operators == Operators::Mask
+                        && open.is_empty()
+                        && absorb_folded_header_continuations(text, whole.start(), eff_val_end)
+                            > eff_val_end);
+                if crate::secret_corpus::is_redaction_marker(next_tok) && !has_folded_continuation {
+                    pos = advance_pos_boundary(text, pos, eff_val_end);
+                    continue;
+                }
+            }
+        }
+        if operators == Operators::Keep
+            && (blank_quoted(core_val)
+                || crate::judge_mask::contains_shell_expression(inner, single_quoted))
+        {
+            pos = advance_pos_boundary(text, pos, val_m.start());
+            continue;
+        }
+        let fold_end = if operators == Operators::Mask && open.is_empty() {
+            absorb_folded_header_continuations(text, whole.start(), eff_val_end)
+        } else {
+            eff_val_end
+        };
+        let sep_pad = if had_lead_ws && !prefix.ends_with([' ', '\t']) {
+            " "
+        } else {
+            ""
+        };
+        if let Some((scheme, sep_out, rest_trimmed)) = split_auth_scheme_and_token(inner) {
+            if crate::secret_corpus::is_redaction_marker(rest_trimmed) {
+                pos = advance_pos_boundary(text, pos, fold_end);
+                continue;
+            }
+            if operators == Operators::Keep
+                && (crate::judge_mask::contains_shell_expression(rest_trimmed, single_quoted)
+                    || crate::secret_corpus::is_scheme_regex_or_placeholder(rest_trimmed))
+            {
+                pos = advance_pos_boundary(text, pos, val_m.start());
+                continue;
+            }
+            let masked = match operators {
+                Operators::Mask => MASK.to_owned(),
+                Operators::Keep => file_mask(rest_trimmed),
+            };
+            out.push_str(&text[copied..whole.start()]);
+            out.push_str(&format!(
+                "{prefix}{sep_pad}{open}{scheme}{sep_out}{masked}{close}"
+            ));
+            copied = fold_end;
+            pos = advance_pos_boundary(text, pos, fold_end);
+            continue;
+        }
+        let masked = match operators {
+            Operators::Mask => MASK.to_owned(),
+            Operators::Keep => file_mask(core_val),
+        };
+        out.push_str(&text[copied..whole.start()]);
+        if operators == Operators::Mask {
+            out.push_str(&format!("{prefix}{sep_pad}{open}{masked}{close}"));
+        } else {
+            out.push_str(&format!("{prefix}{sep_pad}{masked}"));
+        }
+        copied = fold_end;
+        pos = advance_pos_boundary(text, pos, fold_end);
+    }
+    if copied == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn mask_secret_fields_resumable(text: &str, operators: Operators) -> String {
+    let mut scan = QuoteScan::default();
+    let secret_rule = match operators {
+        Operators::Mask => &*SECRET_FIELD_RULE,
+        Operators::Keep => &*SECRET_FIELD_RULE_KEEP,
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+    while pos < text.len()
+        && let Some(caps) = secret_rule.captures_at(text, pos)
+    {
+        let whole = caps.get(0).expect("secret field match");
+        let prefix_m = caps.get(1).expect("secret field prefix");
+        let key_m = caps.get(2).expect("secret field key");
+        let val_m = caps.get(3).expect("secret field val");
+        let prefix = prefix_m.as_str();
+        let key = key_m.as_str();
+        let raw_val = val_m.as_str();
+        if crate::scan_view::is_comparison_assignment(prefix, raw_val) {
+            if should_skip_secret_field_key(key)
+                || (operators == Operators::Keep
+                    && crate::secret_corpus::is_excluded_judge_name(key))
+            {
+                let eq_len = raw_val.bytes().take_while(|&b| b == b'=').count().max(1);
+                pos = advance_pos_boundary(text, pos, val_m.start() + eq_len);
+                continue;
+            }
+            let (after_eq, secret_rep) =
+                comparison_secret_replacement(text, val_m.start(), raw_val, operators, false);
+            if let Some((rs, re, rep)) = secret_rep {
+                out.push_str(&text[copied..rs]);
+                out.push_str(&rep);
+                copied = re;
+                pos = advance_pos_boundary(text, pos, re);
+            } else {
+                // FB-R2: advance only past `==` / `===` so chained assignments
+                // like `password==token=synSecret` and `API_KEYS==x,api_key=synSecret`
+                // are matched and masked on the next iteration.
+                pos = advance_pos_boundary(text, pos, after_eq);
+            }
+            continue;
+        }
+        if should_skip_secret_field_key(key) {
+            pos = advance_pos_boundary(text, pos, val_m.start());
+            continue;
+        }
+        let core_val = strip_leading_bs_continuations(raw_val);
+        let (open, inner, _, single_quoted) = split_value_quotes(core_val);
+        let quoted = !open.is_empty();
+        let (effective_inner, trailing_parens) = if quoted {
+            (inner, "")
+        } else {
+            crate::judge_mask::trim_unbalanced_trailing_parens(inner)
+        };
+        if crate::secret_corpus::is_redaction_marker(effective_inner) {
+            pos = advance_pos_boundary(text, pos, whole.end());
+            continue;
+        }
+        let replacement = match operators {
+            Operators::Mask => Some(format!("{prefix}{MASK}")),
+            Operators::Keep => {
+                let val_end = val_m.end();
+                let trailing = &text[val_end - trailing_parens.len()..];
+                let effective_raw = &core_val[..core_val.len() - trailing_parens.len()];
+                if blank_quoted(core_val)
+                    || effective_inner.is_empty()
+                    || crate::secret_corpus::is_excluded_judge_name(key)
+                    || crate::secret_corpus::looks_like_path_or_url(effective_inner)
+                    || crate::judge_mask::contains_shell_expression(effective_inner, single_quoted)
+                    || crate::judge_mask::is_benign_python_prefixed_literal(effective_raw)
+                    || (!quoted
+                        && crate::judge_mask::is_code_expression_rhs(effective_inner, trailing))
+                {
+                    None
+                } else if holds_operator(effective_raw) {
+                    let value_at = whole.start() + prefix.len() + (raw_val.len() - core_val.len());
+                    if opens_at_closing_quote(&mut scan, text, value_at, effective_raw) {
+                        None
+                    } else {
+                        Some(format!(
+                            "{prefix}{}{trailing_parens}",
+                            mask_segments(effective_raw)
+                        ))
+                    }
+                } else {
+                    Some(format!("{prefix}{MASK}{trailing_parens}"))
+                }
+            }
+        };
+        if let Some(rep) = replacement {
+            out.push_str(&text[copied..whole.start()]);
+            out.push_str(&rep);
+            copied = whole.end();
+            pos = advance_pos_boundary(text, pos, whole.end());
+        } else {
+            pos = advance_pos_boundary(text, pos, val_m.start());
+        }
+    }
+    if copied == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Mask line-start `sig=<token>` / `signature=<token>` assignments (V2-H4).
+fn mask_line_start_signatures(text: &str, operators: Operators) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+    while pos < text.len()
+        && let Some(caps) = LINE_START_SIG_RULE.captures_at(text, pos)
+    {
+        let whole = caps.get(0).expect("sig match");
+        let prefix_m = caps.get(1).expect("sig prefix");
+        let val_m = caps.get(2).expect("sig val");
+        let prefix = prefix_m.as_str();
+        let raw_val = val_m.as_str();
+        if crate::scan_view::is_comparison_assignment(prefix, raw_val) {
+            let (after_eq, secret_rep) =
+                comparison_secret_replacement(text, val_m.start(), raw_val, operators, false);
+            if let Some((rs, re, rep)) = secret_rep {
+                out.push_str(&text[copied..rs]);
+                out.push_str(&rep);
+                copied = re;
+                pos = advance_pos_boundary(text, pos, re);
+            } else {
+                pos = advance_pos_boundary(text, pos, after_eq);
+            }
+            continue;
+        }
+        let core_val = strip_leading_bs_continuations(raw_val);
+        let (open, inner, _, single_quoted) = split_value_quotes(core_val);
+        if !is_signature_token_value(inner) {
+            pos = advance_pos_boundary(text, pos, val_m.start());
+            continue;
+        }
+        if operators == Operators::Keep
+            && (blank_quoted(core_val)
+                || crate::judge_mask::contains_shell_expression(inner, single_quoted))
+        {
+            pos = advance_pos_boundary(text, pos, val_m.start());
+            continue;
+        }
+        let masked = match operators {
+            Operators::Mask => {
+                if open == "\\\"" {
+                    format!("\\\"{MASK}\\\"")
+                } else {
+                    MASK.to_owned()
+                }
+            }
+            Operators::Keep => file_mask(core_val),
+        };
+        out.push_str(&text[copied..whole.start()]);
+        out.push_str(prefix);
+        out.push_str(&masked);
+        copied = whole.end();
+        pos = advance_pos_boundary(text, pos, whole.end());
+    }
+    if copied == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+static PEM_BEGIN_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"-----BEGIN(?:(?:",
+        pem_armor_ws!(),
+        r")[A-Z0-9]+){0,4}",
+        pem_armor_ws!(),
+        r"PRIVATE",
+        pem_armor_ws!(),
+        r"KEY(?:",
+        pem_armor_ws!(),
+        r"BLOCK)?-----|----",
+        pem_armor_ws!(),
+        r"BEGIN",
+        pem_armor_ws!(),
+        r"SSH2",
+        pem_armor_ws!(),
+        r"(?:ENCRYPTED(?:",
+        pem_armor_ws!(),
+        r"PRIVATE)?|PRIVATE)",
+        pem_armor_ws!(),
+        r"KEY",
+        pem_armor_ws!(),
+        r"----",
+    ))
+    .expect("static pem begin line regex")
+});
+
+static PEM_END_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"-----END(?:(?:",
+        pem_armor_ws!(),
+        r")[A-Z0-9]+){0,4}",
+        pem_armor_ws!(),
+        r"PRIVATE",
+        pem_armor_ws!(),
+        r"KEY(?:",
+        pem_armor_ws!(),
+        r"BLOCK)?-----|----",
+        pem_armor_ws!(),
+        r"END",
+        pem_armor_ws!(),
+        r"SSH2",
+        pem_armor_ws!(),
+        r"(?:ENCRYPTED(?:",
+        pem_armor_ws!(),
+        r"PRIVATE)?|PRIVATE)",
+        pem_armor_ws!(),
+        r"KEY",
+        pem_armor_ws!(),
+        r"----",
+    ))
+    .expect("static pem end line regex")
+});
+
+const MAX_WRAPPED_PEM_ARMOR_BYTES: usize = 160;
+
+fn normalize_pem_label_words(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut need_space = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && matches!(bytes.get(i + 1), Some(b'r' | b'n' | b't')) {
+            if !out.is_empty() {
+                need_space = true;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            if !out.is_empty() {
+                need_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        if need_space {
+            out.push(' ');
+            need_space = false;
+        }
+        out.push((bytes[i] as char).to_ascii_uppercase());
+        i += 1;
+    }
+    out
+}
+
+/// Extract the canonical normalized armor label from a `PEM_BEGIN_LINE_RE` or
+/// `PEM_END_LINE_RE` match (e.g. `"RSA PRIVATE KEY"`, `"OPENSSH PRIVATE KEY"`,
+/// `"SSH2 ENCRYPTED KEY"`), collapsing raw/JSON-escaped wrapped whitespace so
+/// `FB2-06` pairs BEGIN and END markers strictly by label.
+fn extract_pem_armor_label(marker: &str) -> Option<String> {
+    if let Some(rest) = marker
+        .strip_prefix("-----BEGIN")
+        .or_else(|| marker.strip_prefix("-----END"))
+        .and_then(|s| s.strip_suffix("-----"))
+    {
+        let norm = normalize_pem_label_words(rest);
+        return (!norm.is_empty()).then_some(norm);
+    }
+    if let Some(rest) = marker
+        .strip_prefix("----")
+        .and_then(|s| s.strip_suffix("----"))
+    {
+        let norm = normalize_pem_label_words(rest);
+        let label = norm
+            .strip_prefix("BEGIN ")
+            .or_else(|| norm.strip_prefix("END "))
+            .unwrap_or(&norm);
+        return (!label.is_empty()).then_some(label.to_owned());
+    }
+    None
+}
+
+static PEM_HEADER_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:Proc-Type:[ \t]*[0-9]+,[A-Z-]+|DEK-Info:[ \t]*[A-Za-z0-9-]+(?:,[0-9A-Fa-f]+)?)$",
+    )
+    .expect("static pem header line regex")
+});
+
+fn is_pem_comment_line(trimmed: &str) -> bool {
+    trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("Comment:")
+        || trimmed.starts_with("Version:")
+}
+
+/// Split `text` into logical lines across raw (`\r\n`/`\n`/`\r`) and
+/// JSON-escaped (`\r\n`/`\n`) breaks, returning `(start, content_end, next_start)`.
+fn next_pem_logical_line(text: &str, pos: usize) -> (usize, usize, usize) {
+    let bytes = text.as_bytes();
+    let mut i = pos;
+    let mut backslashes = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            let next = if bytes.get(i + 1) == Some(&b'\n') {
+                i + 2
+            } else {
+                i + 1
+            };
+            return (pos, i, next);
+        }
+        if bytes[i] == b'\n' {
+            return (pos, i, i + 1);
+        }
+        if bytes[i] == b'\\' {
+            if backslashes.is_multiple_of(2) {
+                if bytes.get(i + 1..i + 4) == Some(b"r\\n") {
+                    return (pos, i, i + 4);
+                }
+                if bytes.get(i + 1) == Some(&b'n') {
+                    return (pos, i, i + 2);
+                }
+            }
+            backslashes += 1;
+        } else {
+            backslashes = 0;
+        }
+        i += 1;
+    }
+    (pos, bytes.len(), bytes.len())
+}
+
+/// Collect spans for PEM blocks that contain comment lines (`# ...`, `// ...`,
+/// `Comment: ...`, `Version: ...`) alongside genuine strict PEM base64 lines
+/// (X11). Blocks without comments or without strict base64 lines are left
+/// untouched for `private_key_block` so prose/fake PEM blocks stay intact.
+fn collect_pem_comment_block_spans(text: &str, operators: Operators) -> Vec<(usize, usize)> {
+    if !((text.contains("-----") && text.contains("PRIVATE") && text.contains("KEY"))
+        || (text.contains("----") && text.contains("SSH2") && text.contains("KEY")))
+    {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut search = 0usize;
+    while search < text.len()
+        && let Some(begin_m) = PEM_BEGIN_LINE_RE.find_at(text, search)
+    {
+        let (_, first_end, mut cur) = next_pem_logical_line(text, begin_m.end());
+        if cur == first_end {
+            search = begin_m.end();
+            continue;
+        }
+        let mut saw_comment = false;
+        let mut comment_has_shell_op = false;
+        let mut b64_spans: Vec<(usize, usize)> = Vec::new();
+        let mut last_b64_end: Option<usize> = None;
+        let mut closed_end: Option<usize> = None;
+        let mut hit_non_pem = false;
+        let mut lines_read = 0usize;
+        while cur < text.len() && lines_read < 512 {
+            lines_read += 1;
+            let (ls, le, next) = next_pem_logical_line(text, cur);
+            let raw = &text[ls..le];
+            let trimmed = raw.trim_matches([' ', '\t']);
+            if raw.contains("-----BEGIN") || raw.contains("----") {
+                let win_end = text.floor_char_boundary(
+                    text.len()
+                        .min(le.saturating_add(MAX_WRAPPED_PEM_ARMOR_BYTES)),
+                );
+                if let Some(nested_m) = PEM_BEGIN_LINE_RE.find(&text[ls..win_end])
+                    && nested_m.start() < raw.len()
+                {
+                    break;
+                }
+            }
+            if raw.contains("-----END") || raw.contains("----") {
+                let win_end = text.floor_char_boundary(
+                    text.len()
+                        .min(le.saturating_add(MAX_WRAPPED_PEM_ARMOR_BYTES)),
+                );
+                if let Some(end_m) = PEM_END_LINE_RE.find(&text[ls..win_end])
+                    && end_m.start() < raw.len()
+                {
+                    closed_end = Some(ls + end_m.end());
+                    break;
+                }
+            }
+            if trimmed.is_empty() || PEM_HEADER_LINE_RE.is_match(trimmed) {
+                if next == cur {
+                    break;
+                }
+                cur = next;
+                continue;
+            }
+            if is_pem_comment_line(trimmed) {
+                saw_comment = true;
+                if holds_operator(trimmed)
+                    || crate::judge_mask::contains_shell_expression(trimmed, false)
+                {
+                    comment_has_shell_op = true;
+                }
+                if next == cur {
+                    break;
+                }
+                cur = next;
+                continue;
+            }
+            if crate::private_key_block::is_strict_pem_base64_line(raw, !b64_spans.is_empty()) {
+                b64_spans.push((ls, le));
+                last_b64_end = Some(le);
+                if next == cur {
+                    break;
+                }
+                cur = next;
+                continue;
+            }
+            hit_non_pem = true;
+            break;
+        }
+        if saw_comment && !b64_spans.is_empty() {
+            if let Some(end_abs) = closed_end
+                && !hit_non_pem
+            {
+                if operators == Operators::Mask || !comment_has_shell_op {
+                    spans.push((begin_m.start(), end_abs));
+                } else {
+                    spans.extend(b64_spans);
+                }
+                search = end_abs;
+                continue;
+            } else if let Some(b64_end) = last_b64_end {
+                if operators == Operators::Mask || !comment_has_shell_op {
+                    spans.push((begin_m.start(), b64_end));
+                } else {
+                    spans.extend(b64_spans);
+                }
+                search = b64_end;
+                continue;
+            }
+        }
+        search = begin_m.end();
+    }
+    spans
+}
+
+fn mask_pem_blocks_with_comments(text: &str, operators: Operators) -> String {
+    let mut spans = collect_pem_comment_block_spans(text, operators);
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_unstable();
+    replace_sorted_spans(text, spans, MASK)
+}
+
+/// Collect spans for standalone `-----END ... PRIVATE KEY-----` / SSH2 END
+/// footers (those with no preceding unmatched standalone `BEGIN` marker of the
+/// matching armor label, FB2-06), along with any immediately preceding strict
+/// PEM base64 lines (X11). Supports single-line and bounded wrapped armor.
+fn collect_standalone_pem_end_spans(text: &str) -> Vec<(usize, usize)> {
+    if !(text.contains("-----END")
+        || (text.contains("----") && text.contains("END") && text.contains("SSH2")))
+    {
+        return Vec::new();
+    }
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let (ls, le, next) = next_pem_logical_line(text, pos);
+        lines.push((ls, le));
+        if next == pos {
+            break;
+        }
+        pos = next;
+    }
+    let mut spans = Vec::new();
+    let mut unmatched_begins: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let (ls, le) = lines[idx];
+        let line = &text[ls..le];
+        if line.contains("-----BEGIN") || line.contains("----") {
+            let win_end = text.floor_char_boundary(
+                text.len()
+                    .min(le.saturating_add(MAX_WRAPPED_PEM_ARMOR_BYTES)),
+            );
+            if let Some(begin_m) = PEM_BEGIN_LINE_RE.find(&text[ls..win_end])
+                && begin_m.start() < line.len()
+            {
+                let abs_end = ls + begin_m.end();
+                let mut end_idx = idx;
+                while end_idx + 1 < lines.len() && lines[end_idx].1 < abs_end {
+                    end_idx += 1;
+                }
+                let standalone_begin = line[..begin_m.start()].trim().is_empty()
+                    && abs_end <= lines[end_idx].1
+                    && text[abs_end..lines[end_idx].1].trim().is_empty();
+                if standalone_begin && let Some(label) = extract_pem_armor_label(begin_m.as_str()) {
+                    unmatched_begins.push(label);
+                    idx = end_idx + 1;
+                    continue;
+                }
+            }
+        }
+        if line.contains("-----END") || line.contains("----") {
+            let win_end = text.floor_char_boundary(
+                text.len()
+                    .min(le.saturating_add(MAX_WRAPPED_PEM_ARMOR_BYTES)),
+            );
+            if let Some(end_m) = PEM_END_LINE_RE.find(&text[ls..win_end])
+                && end_m.start() < line.len()
+            {
+                let abs_end = ls + end_m.end();
+                let mut end_idx = idx;
+                while end_idx + 1 < lines.len() && lines[end_idx].1 < abs_end {
+                    end_idx += 1;
+                }
+                let standalone_end = line[..end_m.start()].trim().is_empty()
+                    && abs_end <= lines[end_idx].1
+                    && text[abs_end..lines[end_idx].1].trim().is_empty();
+                if !standalone_end {
+                    idx += 1;
+                    continue;
+                }
+                if let Some(end_label) = extract_pem_armor_label(end_m.as_str())
+                    && let Some(pos) = unmatched_begins.iter().rposition(|b| b == &end_label)
+                {
+                    unmatched_begins.remove(pos);
+                    idx = end_idx + 1;
+                    continue;
+                }
+                let mut span_start = ls + end_m.start();
+                let span_end = abs_end;
+                // Walk back across immediately preceding strict PEM base64 lines.
+                let mut k = idx;
+                let mut seen_b64 = false;
+                while k > 0 {
+                    k -= 1;
+                    let (pls, ple) = lines[k];
+                    let prev_raw = &text[pls..ple];
+                    let prev_trimmed = prev_raw.trim_matches([' ', '\t']);
+                    if prev_trimmed.is_empty()
+                        || PEM_HEADER_LINE_RE.is_match(prev_trimmed)
+                        || is_pem_comment_line(prev_trimmed)
+                    {
+                        if seen_b64 {
+                            span_start = pls;
+                        }
+                        continue;
+                    }
+                    let allow_short = !seen_b64 && prev_trimmed.len() >= 16;
+                    if crate::private_key_block::is_strict_pem_base64_line(prev_raw, allow_short) {
+                        seen_b64 = true;
+                        span_start = pls;
+                        continue;
+                    }
+                    break;
+                }
+                spans.push((span_start, span_end));
+                idx = end_idx + 1;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    spans
+}
+
+fn mask_standalone_pem_ends(text: &str) -> String {
+    let mut spans = collect_standalone_pem_end_spans(text);
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_unstable();
+    replace_sorted_spans(text, spans, MASK)
+}
+
+#[inline]
+fn is_generic_kv_name_key(key: &str) -> bool {
+    let folded = strip_obfuscation_and_fold_view(key);
+    let trimmed = folded.as_str().trim();
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "k" | "key" | "name" | "field"
+    )
+}
+
+#[inline]
+fn is_generic_kv_value_key(key: &str) -> bool {
+    let folded = strip_obfuscation_and_fold_view(key);
+    let trimmed = folded.as_str().trim();
+    matches!(trimmed.to_ascii_lowercase().as_str(), "v" | "val" | "value")
+}
+
+fn is_sensitive_kv_held_key(
+    held_key: &str,
+    context: &RedactionContext,
+    operators: Operators,
+) -> bool {
+    let trimmed = held_key.trim();
+    if trimmed.is_empty() || should_skip_secret_field_key(trimmed) {
+        return false;
+    }
+    if operators == Operators::Keep && crate::secret_corpus::is_excluded_judge_name(trimmed) {
+        return false;
+    }
+    if is_sensitive_field_name_ctx(trimmed, context) {
+        return true;
+    }
+    let stripped = strip_obfuscation_and_fold_view(trimmed);
+    if stripped.is_modified() {
+        let s = stripped.as_str().trim();
+        if !s.is_empty()
+            && !should_skip_secret_field_key(s)
+            && (operators == Operators::Mask || !crate::secret_corpus::is_excluded_judge_name(s))
+            && is_sensitive_field_name_ctx(s, context)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse a raw or JSON-escaped quoted string starting at `pos` in `text`.
+/// Returns `(inner_start, inner_end, after_close, unescaped_preview)`.
+fn parse_kv_quoted_string(text: &str, pos: usize) -> Option<(usize, usize, usize, String)> {
+    let bytes = text.as_bytes();
+    let mut bs = 0usize;
+    while pos + bs < bytes.len() && bytes[pos + bs] == b'\\' {
+        bs += 1;
+    }
+    let q_pos = pos + bs;
+    let &quote = bytes.get(q_pos)?;
+    if !matches!(quote, b'"' | b'\'') {
+        return None;
+    }
+    if quote == b'\'' && bs > 0 {
+        return None;
+    }
+    let inner_start = q_pos + 1;
+    let mut i = inner_start;
+    let mut run_bs = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            run_bs += 1;
+            i += 1;
+            continue;
+        }
+        if b == quote {
+            let is_close = if bs == 0 {
+                run_bs.is_multiple_of(2)
+            } else {
+                run_bs == bs
+            };
+            if is_close {
+                let inner_end = i - bs;
+                let raw_inner = &text[inner_start..inner_end];
+                let unescaped = if raw_inner.contains('\\') {
+                    raw_inner.replace("\\\"", "\"").replace("\\\\", "\\")
+                } else {
+                    raw_inner.to_owned()
+                };
+                return Some((inner_start, inner_end, i + 1, unescaped));
+            }
+        }
+        run_bs = 0;
+        i += 1;
+    }
+    None
+}
+
+/// Collect byte spans of sibling `"v"` / `"val"` / `"value"` fields inside
+/// `{...}` objects where a generic `"k"` / `"key"` / `"name"` / `"field"`
+/// sibling holds a sensitive key name (X15). Supports arbitrary key order,
+/// intervening sibling fields, nested objects/arrays, and raw or JSON-escaped
+/// quotes in linear time.
+fn collect_kv_pair_value_spans(
+    text: &str,
+    context: &RedactionContext,
+    operators: Operators,
+) -> Vec<(usize, usize)> {
+    if !text.contains('{') || !text.contains(':') {
+        return Vec::new();
+    }
+    enum KvFrame {
+        Array {
+            parent_val_start: Option<usize>,
+        },
+        Object {
+            parent_val_start: Option<usize>,
+            expect_key: bool,
+            pending_key: Option<String>,
+            after_colon: bool,
+            sensitive_key: bool,
+            /// `(mask_start, mask_end, quoted)`
+            value_targets: Vec<(usize, usize, bool)>,
+        },
+    }
+
+    let bytes = text.as_bytes();
+    let mut stack: Vec<KvFrame> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+
+    let skip_ws = |mut idx: usize| -> usize {
+        while idx < bytes.len() {
+            if matches!(bytes[idx], b' ' | b'\t' | b'\r' | b'\n') {
+                idx += 1;
+                continue;
+            }
+            if bytes[idx] == b'\\'
+                && matches!(bytes.get(idx + 1), Some(b'n' | b'r' | b't'))
+                && idx + 2 <= bytes.len()
+            {
+                idx += 2;
+                continue;
+            }
+            break;
+        }
+        idx
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if stack.is_empty() {
+            if b == b'{' {
+                stack.push(KvFrame::Object {
+                    parent_val_start: None,
+                    expect_key: true,
+                    pending_key: None,
+                    after_colon: false,
+                    sensitive_key: false,
+                    value_targets: Vec::new(),
+                });
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(KvFrame::Object {
+            expect_key,
+            pending_key,
+            after_colon,
+            sensitive_key,
+            value_targets,
+            ..
+        }) = stack.last_mut()
+        {
+            if *expect_key {
+                let ws_end = skip_ws(i);
+                if ws_end != i {
+                    i = ws_end;
+                    continue;
+                }
+                if i < bytes.len() && bytes[i] == b'}' {
+                    // Empty object or trailing comma before `}`; handled below.
+                    *expect_key = false;
+                } else if let Some((_, _, after_q, key_text)) = parse_kv_quoted_string(text, i) {
+                    let colon_at = skip_ws(after_q);
+                    if bytes.get(colon_at) == Some(&b':') {
+                        *pending_key = Some(key_text);
+                        *expect_key = false;
+                        *after_colon = true;
+                        i = colon_at + 1;
+                        continue;
+                    }
+                    *expect_key = false;
+                    i = after_q;
+                    continue;
+                } else {
+                    *expect_key = false;
+                }
+            } else if *after_colon {
+                let ws_end = skip_ws(i);
+                if ws_end != i {
+                    i = ws_end;
+                    continue;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+                let cur_b = bytes[i];
+                if cur_b == b'{' || cur_b == b'[' {
+                    let key_is_val = pending_key.as_deref().is_some_and(is_generic_kv_value_key);
+                    *pending_key = None;
+                    *after_colon = false;
+                    if stack.len() < crate::scan_view::MAX_JSON_SCAN_DEPTH {
+                        if cur_b == b'{' {
+                            stack.push(KvFrame::Object {
+                                parent_val_start: key_is_val.then_some(i),
+                                expect_key: true,
+                                pending_key: None,
+                                after_colon: false,
+                                sensitive_key: false,
+                                value_targets: Vec::new(),
+                            });
+                        } else {
+                            stack.push(KvFrame::Array {
+                                parent_val_start: key_is_val.then_some(i),
+                            });
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                if let Some((inner_s, inner_e, after_q, val_text)) = parse_kv_quoted_string(text, i)
+                {
+                    if let Some(k) = pending_key.take() {
+                        if is_generic_kv_name_key(&k)
+                            && is_sensitive_kv_held_key(&val_text, context, operators)
+                        {
+                            *sensitive_key = true;
+                        } else if is_generic_kv_value_key(&k) && inner_s < inner_e {
+                            value_targets.push((inner_s, inner_e, true));
+                        }
+                    }
+                    *after_colon = false;
+                    i = after_q;
+                    continue;
+                }
+                // Bare scalar (`12345`, `true`, `false`, `null`, etc.).
+                let val_start = i;
+                while i < bytes.len()
+                    && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    i += 1;
+                }
+                if let Some(k) = pending_key.take()
+                    && is_generic_kv_value_key(&k)
+                    && val_start < i
+                {
+                    let scalar = &text[val_start..i];
+                    if !matches!(scalar, "true" | "false" | "null") {
+                        value_targets.push((val_start, i, false));
+                    }
+                }
+                *after_colon = false;
+                continue;
+            }
+        }
+
+        // General structural navigation inside active object/array frames.
+        if (matches!(b, b'"' | b'\'') || (b == b'\\' && bytes.get(i + 1) == Some(&b'"')))
+            && let Some((_, _, after_q, _)) = parse_kv_quoted_string(text, i)
+        {
+            i = after_q;
+            continue;
+        }
+        match b {
+            b'{' if stack.len() < crate::scan_view::MAX_JSON_SCAN_DEPTH => {
+                stack.push(KvFrame::Object {
+                    parent_val_start: None,
+                    expect_key: true,
+                    pending_key: None,
+                    after_colon: false,
+                    sensitive_key: false,
+                    value_targets: Vec::new(),
+                });
+            }
+            b'[' if stack.len() < crate::scan_view::MAX_JSON_SCAN_DEPTH => {
+                stack.push(KvFrame::Array {
+                    parent_val_start: None,
+                });
+            }
+            b',' => {
+                if let Some(KvFrame::Object {
+                    expect_key,
+                    pending_key,
+                    after_colon,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *expect_key = true;
+                    *pending_key = None;
+                    *after_colon = false;
+                }
+            }
+            b'}' => {
+                if let Some(KvFrame::Object {
+                    parent_val_start,
+                    sensitive_key,
+                    value_targets,
+                    ..
+                }) = stack.pop()
+                {
+                    if sensitive_key {
+                        for (ms, me, quoted) in value_targets {
+                            let inner = &text[ms..me];
+                            if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner)
+                            {
+                                continue;
+                            }
+                            if operators == Operators::Keep
+                                && (crate::secret_corpus::looks_like_path_or_url(inner)
+                                    || crate::judge_mask::contains_shell_expression(inner, false)
+                                    || (!quoted && holds_operator(inner)))
+                            {
+                                continue;
+                            }
+                            spans.push((ms, me));
+                        }
+                    }
+                    if let Some(vs) = parent_val_start
+                        && let Some(KvFrame::Object { value_targets, .. }) = stack.last_mut()
+                    {
+                        value_targets.push((vs, i + 1, false));
+                    }
+                }
+            }
+            b']' => {
+                if let Some(KvFrame::Array { parent_val_start }) = stack.pop()
+                    && let Some(vs) = parent_val_start
+                    && let Some(KvFrame::Object { value_targets, .. }) = stack.last_mut()
+                {
+                    value_targets.push((vs, i + 1, false));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    spans
+}
+
+fn mask_kv_pair_objects(text: &str, context: &RedactionContext, operators: Operators) -> String {
+    let mut spans = collect_kv_pair_value_spans(text, context, operators);
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_unstable();
+    replace_sorted_spans(text, spans, MASK)
 }
 
 static OBFUSCATED_QUOTED_FIELD_RULE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1391,7 +3085,11 @@ fn collect_obfuscated_spans(
         let (os, oe) = map_span(s, e);
         text.get(os..oe) == Some(&clean[s..e])
     };
-    for (s, e) in crate::private_key_block::find_pem_spans(clean) {
+    for (s, e) in crate::private_key_block::find_pem_spans(clean)
+        .into_iter()
+        .chain(collect_pem_comment_block_spans(clean, operators))
+        .chain(collect_standalone_pem_end_spans(clean))
+    {
         if skip_unobfuscated_keep(s, e) {
             continue;
         }
@@ -1400,27 +3098,68 @@ fn collect_obfuscated_spans(
             spans.push((os, oe));
         }
     }
-    for caps in AUTH_HEADER_RULE.captures_iter(clean) {
-        let (Some(whole), Some(val_m)) = (caps.get(0), caps.get(2)) else {
-            continue;
-        };
-        if skip_unobfuscated_keep(whole.start(), whole.end()) {
-            continue;
-        }
-        let (_, inner, _, _) = split_value_quotes(val_m.as_str());
-        if inner.trim().is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
-            continue;
-        }
-        let (os, oe) = map_span(val_m.start(), val_m.end());
-        if os < oe {
-            spans.push((os, oe));
+    {
+        let mut pos = 0usize;
+        while pos < clean.len()
+            && let Some(caps) = AUTH_HEADER_RULE.captures_at(clean, pos)
+        {
+            let (Some(whole), Some(prefix_m), Some(val_m)) =
+                (caps.get(0), caps.get(1), caps.get(2))
+            else {
+                break;
+            };
+            if crate::scan_view::is_comparison_assignment(prefix_m.as_str(), val_m.as_str()) {
+                let (after_eq, secret_rep) = comparison_secret_replacement(
+                    clean,
+                    val_m.start(),
+                    val_m.as_str(),
+                    operators,
+                    true,
+                );
+                if let Some((rs, re, _)) = secret_rep {
+                    if !skip_unobfuscated_keep(whole.start(), re) {
+                        let (os, oe) = map_span(rs, re);
+                        if os < oe {
+                            spans.push((os, oe));
+                        }
+                    }
+                    pos = advance_pos_boundary(clean, pos, re);
+                } else {
+                    pos = advance_pos_boundary(clean, pos, after_eq);
+                }
+                continue;
+            }
+            if !skip_unobfuscated_keep(whole.start(), whole.end()) {
+                let eff_val_end =
+                    trim_invalid_auth_obs_fold(clean, whole.start(), val_m.start(), val_m.end());
+                if eff_val_end > val_m.start() {
+                    let (_, core_val) = strip_leading_auth_ws(&clean[val_m.start()..eff_val_end]);
+                    let (_, inner, _, _) = split_value_quotes(core_val);
+                    if !inner.trim().is_empty()
+                        && !crate::secret_corpus::is_redaction_marker(inner.trim())
+                    {
+                        let (os, oe) = map_span(val_m.start(), eff_val_end);
+                        if os < oe {
+                            spans.push((os, oe));
+                        }
+                    }
+                }
+            }
+            pos = advance_pos_boundary(clean, pos, whole.end());
         }
     }
     for caps in SCHEME_RULE.captures_iter(clean) {
-        let (Some(whole), Some(scheme_m), Some(val_m)) = (caps.get(0), caps.get(2), caps.get(3))
-        else {
+        let (Some(whole), Some(prefix_m), Some(scheme_m), Some(val_m)) = (
+            caps.get(0),
+            caps.get(1),
+            caps.get(2).or_else(|| caps.get(3)),
+            caps.get(4),
+        ) else {
             continue;
         };
+        if !is_valid_scheme_obs_fold(clean, whole.start(), prefix_m.end(), val_m.end()) {
+            continue;
+        }
         if skip_unobfuscated_keep(whole.start(), whole.end()) {
             continue;
         }
@@ -1440,33 +3179,81 @@ fn collect_obfuscated_spans(
         Operators::Mask => &*SECRET_FIELD_RULE,
         Operators::Keep => &*SECRET_FIELD_RULE_KEEP,
     };
-    for caps in secret_rule.captures_iter(clean) {
-        let (Some(whole), Some(key_m), Some(val_m)) = (caps.get(0), caps.get(2), caps.get(3))
-        else {
-            continue;
-        };
-        if clean[key_m.end()..val_m.start()].contains(['\n', '\r']) {
-            continue;
-        }
-        if skip_unobfuscated_keep(whole.start(), whole.end()) {
-            continue;
-        }
-        if should_skip_secret_field_key(key_m.as_str()) {
-            continue;
-        }
-        let (_, inner, _, single_quoted) = split_value_quotes(val_m.as_str());
-        if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
-            continue;
-        }
-        if operators == Operators::Keep
-            && (blank_quoted(val_m.as_str())
-                || crate::secret_corpus::is_excluded_judge_name(key_m.as_str())
-                || crate::secret_corpus::looks_like_path_or_url(inner)
-                || crate::judge_mask::contains_shell_expression(inner, single_quoted))
+    {
+        let mut pos = 0usize;
+        while pos < clean.len()
+            && let Some(caps) = secret_rule.captures_at(clean, pos)
         {
+            let (Some(whole), Some(prefix_m), Some(key_m), Some(val_m)) =
+                (caps.get(0), caps.get(1), caps.get(2), caps.get(3))
+            else {
+                break;
+            };
+            if crate::scan_view::is_comparison_assignment(prefix_m.as_str(), val_m.as_str()) {
+                let (after_eq, secret_rep) = if should_skip_secret_field_key(key_m.as_str()) {
+                    let eq_len = val_m
+                        .as_str()
+                        .bytes()
+                        .take_while(|&b| b == b'=')
+                        .count()
+                        .max(1);
+                    (val_m.start() + eq_len, None)
+                } else {
+                    comparison_secret_replacement(
+                        clean,
+                        val_m.start(),
+                        val_m.as_str(),
+                        operators,
+                        false,
+                    )
+                };
+                if let Some((rs, re, _)) = secret_rep {
+                    if !skip_unobfuscated_keep(whole.start(), re) {
+                        let (os, oe) = map_span(rs, re);
+                        if os < oe {
+                            spans.push((os, oe));
+                        }
+                    }
+                    pos = advance_pos_boundary(clean, pos, re);
+                } else {
+                    pos = advance_pos_boundary(clean, pos, after_eq);
+                }
+                continue;
+            }
+            if clean[key_m.end()..val_m.start()].contains(['\n', '\r'])
+                || skip_unobfuscated_keep(whole.start(), whole.end())
+                || should_skip_secret_field_key(key_m.as_str())
+            {
+                pos = advance_pos_boundary(clean, pos, val_m.start());
+                continue;
+            }
+            let core_val = strip_leading_bs_continuations(val_m.as_str());
+            let (_, inner, _, single_quoted) = split_value_quotes(core_val);
+            if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
+                pos = advance_pos_boundary(clean, pos, whole.end());
+                continue;
+            }
+            if operators == Operators::Keep
+                && (blank_quoted(core_val)
+                    || crate::secret_corpus::is_excluded_judge_name(key_m.as_str())
+                    || crate::secret_corpus::looks_like_path_or_url(inner)
+                    || crate::judge_mask::contains_shell_expression(inner, single_quoted))
+            {
+                pos = advance_pos_boundary(clean, pos, val_m.start());
+                continue;
+            }
+            let (os, oe) = map_span(val_m.start(), val_m.end());
+            if os < oe {
+                spans.push((os, oe));
+            }
+            pos = advance_pos_boundary(clean, pos, whole.end());
+        }
+    }
+    for (s, e) in collect_kv_pair_value_spans(clean, context, operators) {
+        if skip_unobfuscated_keep(s, e) {
             continue;
         }
-        let (os, oe) = map_span(val_m.start(), val_m.end());
+        let (os, oe) = map_span(s, e);
         if os < oe {
             spans.push((os, oe));
         }
@@ -1478,7 +3265,7 @@ fn collect_obfuscated_spans(
         if skip_unobfuscated_keep(whole.start(), whole.end()) {
             continue;
         }
-        let (_, inner, _, _) = split_value_quotes(val_m.as_str());
+        let (_, inner, _, _) = split_value_quotes(strip_leading_bs_continuations(val_m.as_str()));
         if inner.is_empty() || crate::secret_corpus::is_redaction_marker(inner) {
             continue;
         }
@@ -1605,25 +3392,49 @@ fn collect_obfuscated_spans(
             Operators::Keep => FIELDS_KEEP.iter(),
         };
         for pattern in field_patterns {
-            for caps in pattern.captures_iter(clean) {
+            let mut pos = 0usize;
+            while pos < clean.len()
+                && let Some(caps) = pattern.captures_at(clean, pos)
+            {
                 let (Some(whole), Some(key_m), Some(sep_m)) =
                     (caps.get(0), caps.get(1), caps.get(2))
                 else {
-                    continue;
+                    break;
                 };
-                if skip_unobfuscated_keep(whole.start(), whole.end()) {
-                    continue;
-                }
                 let key = key_m.as_str().trim_start_matches('-');
-                if !is_sensitive_key(key, context) {
-                    continue;
-                }
                 let val_start = sep_m.end();
                 let val_end = whole.end();
                 let raw_val = &clean[val_start..val_end];
-                let (_, inner, _, single_quoted) = split_value_quotes(raw_val);
+                if crate::scan_view::is_comparison_assignment(sep_m.as_str(), raw_val) {
+                    let (after_eq, secret_rep) = if !is_sensitive_key(key, context) {
+                        let eq_len = raw_val.bytes().take_while(|&b| b == b'=').count().max(1);
+                        (val_start + eq_len, None)
+                    } else {
+                        comparison_secret_replacement(clean, val_start, raw_val, operators, false)
+                    };
+                    if let Some((rs, re, _)) = secret_rep {
+                        if !skip_unobfuscated_keep(whole.start(), re) {
+                            let (os, oe) = map_span(rs, re);
+                            if os < oe {
+                                spans.push((os, oe));
+                            }
+                        }
+                        pos = advance_pos_boundary(clean, pos, re);
+                    } else {
+                        pos = advance_pos_boundary(clean, pos, after_eq);
+                    }
+                    continue;
+                }
+                if skip_unobfuscated_keep(whole.start(), whole.end())
+                    || !is_sensitive_key(key, context)
+                {
+                    pos = advance_pos_boundary(clean, pos, whole.end());
+                    continue;
+                }
+                let core_val = strip_leading_bs_continuations(raw_val);
+                let (_, inner, _, single_quoted) = split_value_quotes(core_val);
                 let effective_inner =
-                    if operators == Operators::Keep && raw_val.starts_with(['"', '\'']) {
+                    if operators == Operators::Keep && core_val.starts_with(['"', '\'']) {
                         inner
                     } else {
                         crate::judge_mask::trim_unbalanced_trailing_parens(inner).0
@@ -1631,10 +3442,11 @@ fn collect_obfuscated_spans(
                 if effective_inner.is_empty()
                     || crate::secret_corpus::is_redaction_marker(effective_inner)
                 {
+                    pos = advance_pos_boundary(clean, pos, whole.end());
                     continue;
                 }
                 if operators == Operators::Keep
-                    && (blank_quoted(raw_val)
+                    && (blank_quoted(core_val)
                         || crate::secret_corpus::is_excluded_judge_name(key)
                         || crate::secret_corpus::looks_like_path_or_url(effective_inner)
                         || crate::judge_mask::contains_shell_expression(
@@ -1642,12 +3454,14 @@ fn collect_obfuscated_spans(
                             single_quoted,
                         ))
                 {
+                    pos = advance_pos_boundary(clean, pos, val_start);
                     continue;
                 }
                 let (os, oe) = map_span(val_start, val_end);
                 if os < oe {
                     spans.push((os, oe));
                 }
+                pos = advance_pos_boundary(clean, pos, whole.end());
             }
         }
     }
@@ -1749,24 +3563,62 @@ fn mask_homoglyph_secret_fields(
         Operators::Keep => &*SECRET_FIELD_RULE_KEEP,
     };
     let mut spans = Vec::new();
-    for caps in rule.captures_iter(folded) {
-        let (Some(key_m), Some(val_m)) = (caps.get(2), caps.get(3)) else {
-            continue;
+    let mut pos = 0usize;
+    while pos < folded.len()
+        && let Some(caps) = rule.captures_at(folded, pos)
+    {
+        let (Some(whole), Some(prefix_m), Some(key_m), Some(val_m)) =
+            (caps.get(0), caps.get(1), caps.get(2), caps.get(3))
+        else {
+            break;
         };
-        if folded[key_m.end()..val_m.start()].contains(['\n', '\r']) {
+        let key = key_m.as_str();
+        if crate::scan_view::is_comparison_assignment(prefix_m.as_str(), val_m.as_str()) {
+            let (orig_k_start, orig_k_end) = view.orig_span(key_m.start(), key_m.end());
+            let (after_eq, secret_rep) =
+                if &text[orig_k_start..orig_k_end] == key || should_skip_secret_field_key(key) {
+                    let eq_len = val_m
+                        .as_str()
+                        .bytes()
+                        .take_while(|&b| b == b'=')
+                        .count()
+                        .max(1);
+                    (val_m.start() + eq_len, None)
+                } else {
+                    comparison_secret_replacement(
+                        folded,
+                        val_m.start(),
+                        val_m.as_str(),
+                        operators,
+                        false,
+                    )
+                };
+            if let Some((rs, re, _)) = secret_rep {
+                let (orig_v_start, orig_v_end) = view.orig_span(rs, re);
+                if orig_v_start < orig_v_end {
+                    spans.push((orig_v_start, orig_v_end));
+                }
+                pos = advance_pos_boundary(folded, pos, re);
+            } else {
+                pos = advance_pos_boundary(folded, pos, after_eq);
+            }
             continue;
         }
-        let key = key_m.as_str();
-        if should_skip_secret_field_key(key) {
+        if folded[key_m.end()..val_m.start()].contains(['\n', '\r'])
+            || should_skip_secret_field_key(key)
+        {
+            pos = advance_pos_boundary(folded, pos, val_m.start());
             continue;
         }
         let (orig_k_start, orig_k_end) = view.orig_span(key_m.start(), key_m.end());
         if &text[orig_k_start..orig_k_end] == key {
+            pos = advance_pos_boundary(folded, pos, val_m.start());
             continue;
         }
         let (orig_v_start, orig_v_end) = view.orig_span(val_m.start(), val_m.end());
         let raw_val = &text[orig_v_start..orig_v_end];
-        let (open, inner, _, single_quoted) = split_value_quotes(raw_val);
+        let core_val = strip_leading_bs_continuations(raw_val);
+        let (open, inner, _, single_quoted) = split_value_quotes(core_val);
         let effective_inner = if open.is_empty() {
             crate::judge_mask::trim_unbalanced_trailing_parens(inner).0
         } else {
@@ -1774,17 +3626,20 @@ fn mask_homoglyph_secret_fields(
         };
         if effective_inner.is_empty() || crate::secret_corpus::is_redaction_marker(effective_inner)
         {
+            pos = advance_pos_boundary(folded, pos, whole.end());
             continue;
         }
         if operators == Operators::Keep
-            && (blank_quoted(raw_val)
+            && (blank_quoted(core_val)
                 || crate::secret_corpus::is_excluded_judge_name(key)
                 || crate::secret_corpus::looks_like_path_or_url(effective_inner)
                 || crate::judge_mask::contains_shell_expression(effective_inner, single_quoted))
         {
+            pos = advance_pos_boundary(folded, pos, val_m.start());
             continue;
         }
         spans.push((orig_v_start, orig_v_end));
+        pos = advance_pos_boundary(folded, pos, whole.end());
     }
     // Also catch Cyrillic/Greek homoglyph JSON quoted field names in raw text
     // (`"p\u{0430}ssword": "secret"`, `\"t\u{043e}ken\": \"secret\"`).
@@ -1847,9 +3702,13 @@ static BRACKETED_SECRET_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]+)((?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+)[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*)("#,
+        r#"([a-z0-9_.-]+)((?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+)[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*)((?:"#,
+        bs_line_cont!(),
+        r#"+)?(?:"#,
         quoted_concat_value_alt!(),
-        r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"']+)"#,
+        r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"(?:[^"\\\r\n]|\\(?:\r?\n|.))*"|'(?:[^'\\\r\n]|\\\r?\n|\\)*')|"#,
+        bare_val_mask!(),
+        r"))",
     ))
     .expect("static bracketed secret rule")
 });
@@ -1859,22 +3718,31 @@ static BRACKETED_SECRET_RULE_KEEP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]+)((?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+)[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*)("#,
+        r#"([a-z0-9_.-]+)((?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+)[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*)((?:"#,
+        bs_line_cont!(),
+        r#"+)?(?:"#,
         quoted_concat_value_alt!(),
-        r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
+        r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"(?:[^"\\\r\n]|\\(?:\r?\n|.))*"|'(?:[^'\\\r\n]|\\\r?\n|\\)*')|"#,
+        bare_val_keep!(),
+        r"))",
     ))
     .expect("static bracketed secret keep rule")
 });
 
 /// URL-encoded bracket-indexed secret assignments (`auth%5Btoken%5D=VAL`,
-/// `user%5Bcredentials%5D%5Bsecret%5D=VAL`, NEW-H39-01).
+/// `auth%5Bapi_key%5D%3DVAL`, `user%5Bcredentials%5D%5Bsecret%5D=VAL`,
+/// NEW-H39-01 / V2-H6).
 static URLENCODED_BRACKETED_SECRET_RULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]+)((?:%5b(?:[^%&"'\s\[\]=]|%(?:[0-46-9a-f][0-9a-f]|5[0-9acef]))+%5d)+)[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*)("#,
+        r#"([a-z0-9_.-]+)((?:%5b(?:[^%&"'\s\[\]=]|%(?:[0-46-9a-f][0-9a-f]|5[0-9acef]))+%5d)+)[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:|%3d|%3a))[ \t]*)((?:"#,
+        bs_line_cont!(),
+        r#"+)?(?:"#,
         quoted_concat_value_alt!(),
-        r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"']+)"#,
+        r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"(?:[^"\\\r\n]|\\(?:\r?\n|.))*"|'(?:[^'\\\r\n]|\\\r?\n|\\)*')|"#,
+        bare_val_mask!(),
+        r"))",
     ))
     .expect("static urlencoded bracketed secret rule")
 });
@@ -1884,9 +3752,13 @@ static URLENCODED_BRACKETED_SECRET_RULE_KEEP: LazyLock<Regex> = LazyLock::new(||
     Regex::new(concat!(
         r"(?i)(",
         credential_start!(),
-        r#"([a-z0-9_.-]+)((?:%5b(?:[^%&"'\s\[\]=]|%(?:[0-46-9a-f][0-9a-f]|5[0-9acef]))+%5d)+)[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:))[ \t]*)("#,
+        r#"([a-z0-9_.-]+)((?:%5b(?:[^%&"'\s\[\]=]|%(?:[0-46-9a-f][0-9a-f]|5[0-9acef]))+%5d)+)[ \t]*((?::=|=>|\+=|\|\|=|\?\?=|=|:|%3d|%3a))[ \t]*)((?:"#,
+        bs_line_cont!(),
+        r#"+)?(?:"#,
         quoted_concat_value_alt!(),
-        r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
+        r#"|\\"[^"\r\n]*?\\"|(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"(?:[^"\\\r\n]|\\(?:\r?\n|.))*"|'(?:[^'\\\r\n]|\\\r?\n|\\)*')|"#,
+        bare_val_keep!(),
+        r"))",
     ))
     .expect("static urlencoded bracketed secret keep rule")
 });
@@ -2085,15 +3957,16 @@ fn mask_bracketed_assignment_with_rule(
             return caps[0].to_owned();
         }
         let raw_val = &caps[5];
-        let (open, inner, _, single_quoted) = split_value_quotes(raw_val);
+        let core_val = strip_leading_bs_continuations(raw_val);
+        let (open, inner, _, single_quoted) = split_value_quotes(core_val);
         let quoted = !open.is_empty();
         // On bare values, give back trailing backslashes (e.g. before a
         // carrying JSON string's `\"`) so the outer JSON string stays valid.
         let (trimmed_raw, trailing_bs) = if quoted {
-            (raw_val, "")
+            (core_val, "")
         } else {
-            let trimmed = raw_val.trim_end_matches('\\');
-            (trimmed, &raw_val[trimmed.len()..])
+            let trimmed = core_val.trim_end_matches('\\');
+            (trimmed, &core_val[trimmed.len()..])
         };
         let (effective_inner, trailing_parens) = if quoted {
             (inner, "")
@@ -2116,8 +3989,8 @@ fn mask_bracketed_assignment_with_rule(
                 let val_end = caps.get(5).map_or(text.len(), |m| m.end());
                 let suffix_len = trailing_parens.len() + trailing_bs.len();
                 let trailing = &text[val_end - suffix_len..];
-                let effective_raw = &raw_val[..raw_val.len() - suffix_len];
-                if blank_quoted(raw_val)
+                let effective_raw = &core_val[..core_val.len() - suffix_len];
+                if blank_quoted(core_val)
                     || crate::secret_corpus::looks_like_path_or_url(effective_inner)
                     || crate::judge_mask::contains_shell_expression(effective_inner, single_quoted)
                     || crate::judge_mask::is_benign_python_prefixed_literal(effective_raw)
@@ -2127,7 +4000,7 @@ fn mask_bracketed_assignment_with_rule(
                     return caps[0].to_owned();
                 }
                 let whole_start = caps.get(0).map_or(0, |m| m.start());
-                let value_at = whole_start + prefix.len();
+                let value_at = whole_start + prefix.len() + (raw_val.len() - core_val.len());
                 if holds_operator(effective_raw) {
                     if opens_at_closing_quote(&mut scan, text, value_at, effective_raw) {
                         return caps[0].to_owned();
@@ -2166,7 +4039,13 @@ fn mask_bracketed_secret_assignments(
     } else {
         text.to_owned()
     };
-    if out.contains('%') && out.contains(['=', ':']) {
+    if out.contains('%')
+        && (out.contains(['=', ':'])
+            || out.contains("%3d")
+            || out.contains("%3D")
+            || out.contains("%3a")
+            || out.contains("%3A"))
+    {
         let rule = match operators {
             Operators::Mask => &*URLENCODED_BRACKETED_SECRET_RULE,
             Operators::Keep => &*URLENCODED_BRACKETED_SECRET_RULE_KEEP,
@@ -2825,9 +4704,11 @@ fn mask_multiline_secret_assignments(
 }
 
 /// Mask indented lines following YAML block-scalar secret headers
-/// (`password: |\n  secret`, `password: >-\n  secret`, R2-1) in both raw and
-/// JSON-escaped (`\n`) text.
-fn mask_yaml_block_scalars(text: &str, operators: Operators) -> String {
+/// (`api_key: |\n  secret`, `api_key: |-\n    secret`, `api_key: |+\n  secret`,
+/// `api_key: >\n  secret`, `password: >-\n  secret`, optional indent digits &
+/// `# comments`, R2-1 / V2-H5 / FB2-03 / FB2-04 / W14) in raw, JSON-escaped
+/// (`\n`), and JSON-string-prefixed text.
+fn mask_yaml_block_scalars(text: &str, context: &RedactionContext, operators: Operators) -> String {
     if !(text.contains(':')
         && (text.contains('|') || text.contains('>'))
         && (text.contains(['\n', '\r']) || text.contains("\\n") || text.contains("\\r")))
@@ -2835,7 +4716,7 @@ fn mask_yaml_block_scalars(text: &str, operators: Operators) -> String {
         return text.to_owned();
     }
     let bytes = text.as_bytes();
-    let next_line = |pos: usize| -> (usize, usize, usize) {
+    let next_line = |pos: usize| -> (usize, usize, usize, bool) {
         let mut i = pos;
         let mut backslashes = 0usize;
         while i < bytes.len() {
@@ -2845,21 +4726,21 @@ fn mask_yaml_block_scalars(text: &str, operators: Operators) -> String {
                 } else {
                     i + 1
                 };
-                return (pos, i, next);
+                return (pos, i, next, false);
             }
             if bytes[i] == b'\n' {
-                return (pos, i, i + 1);
+                return (pos, i, i + 1, false);
             }
             if bytes[i] == b'\\' {
                 if backslashes.is_multiple_of(2) {
                     if bytes.get(i + 1..i + 4) == Some(b"r\\n") {
-                        return (pos, i, i + 4);
+                        return (pos, i, i + 4, true);
                     }
                     if bytes.get(i + 1) == Some(&b'n') {
-                        return (pos, i, i + 2);
+                        return (pos, i, i + 2, true);
                     }
                     if bytes.get(i + 1) == Some(&b'r') {
-                        return (pos, i, i + 2);
+                        return (pos, i, i + 2, true);
                     }
                 }
                 backslashes += 1;
@@ -2868,67 +4749,198 @@ fn mask_yaml_block_scalars(text: &str, operators: Operators) -> String {
             }
             i += 1;
         }
-        (pos, bytes.len(), bytes.len())
+        (pos, bytes.len(), bytes.len(), false)
     };
-    let line_indent =
-        |s: &str| -> usize { s.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count() };
-    let is_block_indicator = |s: &str| -> bool {
-        let s = s.trim_matches([' ', '\t']);
+    fn yaml_line_indent(s: &str, allow_esc_tab: bool) -> (usize, usize) {
+        let sb = s.as_bytes();
+        let mut i = 0usize;
+        let mut cols = 0usize;
+        while i < sb.len() {
+            if matches!(sb[i], b' ' | b'\t') {
+                cols += 1;
+                i += 1;
+            } else if allow_esc_tab && sb[i] == b'\\' && sb.get(i + 1) == Some(&b't') {
+                cols += 1;
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        (cols, i)
+    }
+    fn is_yaml_block_indicator(s: &str) -> bool {
+        let s = s.split('#').next().unwrap_or(s).trim_matches([' ', '\t']);
         let Some(rest) = s.strip_prefix(['|', '>']) else {
             return false;
         };
-        rest.bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))
-    };
+        if rest.len() > 3 {
+            return false;
+        }
+        let mut sign_count = 0usize;
+        for &b in rest.as_bytes() {
+            if matches!(b, b'+' | b'-') {
+                sign_count += 1;
+                if sign_count > 1 {
+                    return false;
+                }
+            } else if !b.is_ascii_digit() {
+                return false;
+            }
+        }
+        true
+    }
+    fn unwrap_escaped_yaml_key(mut key: &str) -> &str {
+        key = strip_key_quotes(key);
+        while key.len() >= 4
+            && key.starts_with('\\')
+            && key.ends_with('"')
+            && let Some(after_lead) = key.trim_start_matches('\\').strip_prefix('"')
+            && let Some(before_trail) = after_lead.strip_suffix('"')
+        {
+            let lead_bs = key.len() - key.trim_start_matches('\\').len();
+            let trimmed_tail = before_trail.trim_end_matches('\\');
+            let trail_bs = before_trail.len() - trimmed_tail.len();
+            if lead_bs > 0 && lead_bs == trail_bs && !lead_bs.is_multiple_of(2) {
+                key = trimmed_tail.trim_matches([' ', '\t']);
+            } else {
+                break;
+            }
+        }
+        key
+    }
+    let extract_yaml_header_key =
+        |line_trimmed: &str, raw_indent: usize| -> Option<(usize, bool)> {
+            // Direct YAML line (`api_key: |`, `- "api_key": >`, `api key: |- # comment`),
+            // or YAML scalar starting inside a JSON string (`{"yaml": "api_key: |`,
+            // `{"yaml": "\"api_key\": |\n  secret"}`, FB2-04).
+            let mut candidate = line_trimmed;
+            let mut inside_json_str = false;
+            let mut effective_indent = raw_indent;
+            // FB2-04: scan backward for the rightmost UNESCAPED `"` (`bs.is_multiple_of(2)`)
+            // that opens an enclosing JSON string value, rather than stopping on `\"`
+            // around a quoted YAML key (`\"api_key\"`).
+            let lbytes = line_trimmed.as_bytes();
+            let mut qi = lbytes.len();
+            while qi > 0 {
+                qi -= 1;
+                if lbytes[qi] == b'"' {
+                    let mut bs = 0usize;
+                    let mut k = qi;
+                    while k > 0 && lbytes[k - 1] == b'\\' {
+                        bs += 1;
+                        k -= 1;
+                    }
+                    if bs.is_multiple_of(2) {
+                        let after_q_raw = &line_trimmed[qi + 1..];
+                        let (inner_indent, inner_byte_len) = yaml_line_indent(after_q_raw, true);
+                        let after_q = &after_q_raw[inner_byte_len..];
+                        if let Some((before_colon, rhs)) = after_q.split_once(':')
+                            && !before_colon.trim_matches([' ', '\t']).is_empty()
+                            && is_yaml_block_indicator(rhs)
+                        {
+                            candidate = after_q;
+                            inside_json_str = true;
+                            effective_indent = inner_indent;
+                        }
+                        break;
+                    }
+                }
+            }
+            let (raw_key, rhs) = candidate.split_once(':')?;
+            if !is_yaml_block_indicator(rhs) {
+                return None;
+            }
+            let mut key = raw_key.trim_matches([' ', '\t']);
+            if let Some(after_dash) = key.strip_prefix('-') {
+                key = after_dash.trim_start_matches([' ', '\t']);
+            }
+            key = unwrap_escaped_yaml_key(key);
+            let folded_view = strip_obfuscation_and_fold_view(key);
+            let key_eff = if folded_view.is_modified() {
+                unwrap_escaped_yaml_key(folded_view.as_str().trim_matches([' ', '\t']))
+            } else {
+                key
+            };
+            let word_count = key_eff.split_whitespace().count();
+            if key_eff.is_empty() || key_eff.len() > 128 || word_count == 0 || word_count > 4 {
+                return None;
+            }
+            let key_ok = is_sensitive_field_name_ctx(key_eff, context)
+                && !crate::secret_corpus::is_telemetry_key(key_eff)
+                && !should_skip_secret_field_key(key_eff)
+                && (operators == Operators::Mask
+                    || !crate::secret_corpus::is_excluded_judge_name(key_eff));
+            key_ok.then_some((effective_indent, inside_json_str))
+        };
     let mut spans = Vec::new();
     let mut pos = 0usize;
-    let mut active_indent: Option<usize> = None;
+    let mut prev_esc_line = false;
+    let mut active: Option<(usize, bool)> = None;
     while pos < bytes.len() {
-        let (start, content_end, next_pos) = next_line(pos);
+        let (start, content_end, next_pos, esc_line) = next_line(pos);
         let line = &text[start..content_end];
-        let indent = line_indent(line);
-        let trimmed = line[indent..].trim_end_matches([' ', '\t']);
-        if let Some(key_indent) = active_indent {
+        let (indent, indent_bytes) = yaml_line_indent(line, prev_esc_line);
+        let trimmed = line[indent_bytes..].trim_end_matches([' ', '\t']);
+        if let Some((key_indent, in_json_str)) = active {
             if trimmed.is_empty() {
+                prev_esc_line = esc_line;
                 pos = next_pos;
                 continue;
             }
             if indent > key_indent {
-                let val_start = start + indent;
-                let val_end = val_start + trimmed.len();
+                let val_start = start + indent_bytes;
+                let mut val_len = trimmed.len();
+                let mut ended_json_str = false;
+                // FB2-03: Only stop before an unescaped closing `"` when the
+                // YAML block scalar actually began inside an enclosing JSON
+                // string (`in_json_str`), never merely because a non-JSON log
+                // uses literal `\n`.
+                if in_json_str {
+                    let mut k = 0usize;
+                    let mut bs = 0usize;
+                    let tbytes = trimmed.as_bytes();
+                    while k < tbytes.len() {
+                        if tbytes[k] == b'"' && bs.is_multiple_of(2) {
+                            val_len = k;
+                            ended_json_str = true;
+                            break;
+                        }
+                        if tbytes[k] == b'\\' {
+                            bs += 1;
+                        } else {
+                            bs = 0;
+                        }
+                        k += 1;
+                    }
+                }
+                let val_end = val_start + val_len;
                 let val = &text[val_start..val_end];
-                if !crate::secret_corpus::is_redaction_marker(val)
+                if !val.trim().is_empty()
+                    && !crate::secret_corpus::is_redaction_marker(val)
                     && (operators == Operators::Mask
                         || !crate::judge_mask::contains_shell_expression(val, false))
                 {
                     spans.push((val_start, val_end));
                 }
+                if ended_json_str {
+                    active = None;
+                }
+                if next_pos == pos {
+                    break;
+                }
+                prev_esc_line = esc_line;
                 pos = next_pos;
                 continue;
             }
-            active_indent = None;
+            active = None;
         }
-        if let Some((raw_key, rhs)) = trimmed.split_once(':')
-            && is_block_indicator(rhs)
-        {
-            let key = raw_key
-                .trim_matches([' ', '\t'])
-                .trim_matches(|c| matches!(c, '"' | '\''))
-                .trim_start_matches("- ");
-            let key_ok = !key.is_empty()
-                && key.len() <= 128
-                && !key.chars().any(char::is_whitespace)
-                && crate::secret_corpus::is_built_in_sensitive_key(key)
-                && !crate::secret_corpus::is_telemetry_key(key)
-                && (operators == Operators::Mask
-                    || !crate::secret_corpus::is_excluded_judge_name(key));
-            if key_ok {
-                active_indent = Some(indent);
-            }
+        if let Some(header_state) = extract_yaml_header_key(trimmed, indent) {
+            active = Some(header_state);
         }
         if next_pos == pos {
             break;
         }
+        prev_esc_line = esc_line;
         pos = next_pos;
     }
     if spans.is_empty() {
@@ -2992,7 +5004,7 @@ pub fn redact_text_with_keys(input: &str, keys: &[String]) -> String {
 }
 
 /// [`redact_text_with_keys`] without the nested field overlay: master's
-/// credential patterns and field rules only (review #19707 round 4). The judge
+/// credential patterns and field rules only (Sieve #19707 round 4). The judge
 /// path runs its DLP and secret-named passes on this, then
 /// [`nested_field_overlay`] last.
 pub fn redact_text_with_keys_base(input: &str, keys: &[String]) -> String {
@@ -3001,13 +5013,13 @@ pub fn redact_text_with_keys_base(input: &str, keys: &[String]) -> String {
 
 /// [`redact_text_with_keys`] for a file's contents shown to the judge: a
 /// match whose mask would take away one of [`SHELL_OPERATORS`] is left as it
-/// is (review #15700, review #15701). The conversation context and the audit
+/// is (Wren #15700, Vellum #15701). The conversation context and the audit
 /// keep [`redact_text_with_keys`].
 pub fn redact_file_text_with_keys(input: &str, keys: &[String]) -> String {
     nested_field_overlay_for_judge(&redact_file_text_with_keys_base(input, keys), keys)
 }
 
-/// [`redact_file_text_with_keys`] without the nested field overlay (Reviewer
+/// [`redact_file_text_with_keys`] without the nested field overlay (Sieve
 /// #19707 round 4), for the judge path: see [`redact_text_with_keys_base`].
 pub fn redact_file_text_with_keys_base(input: &str, keys: &[String]) -> String {
     redact_text_with_keys_inner(input, keys, Operators::Keep)
@@ -3058,20 +5070,44 @@ pub fn is_sensitive_field_name(key: &str, configured_keys: &[String]) -> bool {
 
 /// The assignment and argument field forms. The quoted-name form (`"name":
 /// value`) is [`quoted_fields::mask_quoted_fields`], run after these with the
-/// same context (R3-names, review #27158): it reads the name by its closing
+/// same context (R3-names, Sieve #27158): it reads the name by its closing
 /// quote at any depth of JSON escaping, and decides by [`quoted_fields`]'s
 /// one predicate.
 const FIELD_PATTERNS: [&str; 2] = [
-    r#"(?i)([a-z0-9_.-]+)(\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
-    r#"(?i)(--[a-z0-9_.-]+)(\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
+    concat!(
+        r#"(?i)([a-z0-9_.-]+)(\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)(?:"#,
+        bs_line_cont!(),
+        r#"+)?(?:"(?:[^"\\\r\n]|\\(?:\r?\n|.))*"|'(?:[^'\\\r\n]|\\\r?\n|\\)*'|"#,
+        bare_val_mask!(),
+        r")",
+    ),
+    concat!(
+        r#"(?i)(--[a-z0-9_.-]+)(\s+)(?:"#,
+        bs_line_cont!(),
+        r#"+)?(?:"(?:[^"\\\r\n]|\\(?:\r?\n|.))*"|'(?:[^'\\\r\n]|\\\r?\n|\\)*'|"#,
+        bare_val_mask!(),
+        r")",
+    ),
 ];
 
 /// Judge-surface (`Operators::Keep`) variant of [`FIELD_PATTERNS`]: bare
 /// assignment values also stop at `[`, `]`, `{`, `}`, `,` matching
 /// `judge_mask.rs` so `fn(token=val, y=1)` never eats `,` / `)`.
 const FIELD_PATTERNS_KEEP: [&str; 2] = [
-    r#"(?i)([a-z0-9_.-]+)(\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)(?:(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"[^"\r\n]*"|'[^'\r\n]*')|[^\s;&|<>"',\[\]{}]+)"#,
-    r#"(?i)(--[a-z0-9_.-]+)(\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|<>"']+)"#,
+    concat!(
+        r#"(?i)([a-z0-9_.-]+)(\s*(?::=|=>|\+=|\|\|=|\?\?=|=|:)\s*)(?:"#,
+        bs_line_cont!(),
+        r#"+)?(?:(?:[rR][bBfF]|[bBfF][rR]|[rRbBuUfF])?(?:"(?:[^"\\\r\n]|\\(?:\r?\n|.))*"|'(?:[^'\\\r\n]|\\\r?\n|\\)*')|"#,
+        bare_val_keep!(),
+        r")",
+    ),
+    concat!(
+        r#"(?i)(--[a-z0-9_.-]+)(\s+)(?:"#,
+        bs_line_cont!(),
+        r#"+)?(?:"(?:[^"\\\r\n]|\\(?:\r?\n|.))*"|'(?:[^'\\\r\n]|\\\r?\n|\\)*'|"#,
+        bare_val_mask!(),
+        r")",
+    ),
 ];
 
 static FIELDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -3089,7 +5125,7 @@ static FIELDS_KEEP: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 });
 
 /// The three field forms (`name=value` or `name: value`, `--name value`,
-/// `"name": value`) for the nested field overlay (review #19707): each one's name and
+/// `"name": value`) for the nested field overlay (Sieve #19707): each one's name and
 /// separator, and the run a bare value of it may hold ([`Bare`]). A value is
 /// a double- or single-quoted string on one line, else such a run:
 /// [`FIELD_PATTERNS`]' value alternatives in their order, and the old
@@ -3213,7 +5249,7 @@ impl ValueEnds {
 
 /// A value [`value_span`] read: where it ends, and its inner text (between
 /// its quotes, or all of a bare run), the only part a field inside it may be
-/// read from (review #19880).
+/// read from (Quill #19880).
 struct ValueSpan {
     end: usize,
     inner: std::ops::Range<usize>,
@@ -3223,7 +5259,7 @@ struct ValueSpan {
 /// `text[..limit]`: a quoted string closed before the line ends, else a bare
 /// run; `None` when no value starts there. `limit` is the end of the inner
 /// text of the value the field is inside, so a value never runs out of it
-/// (review #19854) and never takes that value's closing quote (review #19880).
+/// (Quill #19854) and never takes that value's closing quote (Quill #19880).
 fn value_span(text: &str, at: usize, limit: usize, ends: &mut ValueEnds) -> Option<ValueSpan> {
     let first = text[at..limit].chars().next()?;
     let quotes = match first {
@@ -3250,11 +5286,17 @@ fn value_span(text: &str, at: usize, limit: usize, ends: &mut ValueEnds) -> Opti
 }
 
 fn has_field_syntax(text: &str) -> bool {
-    // Assignment/quoted-field patterns require ':' or '='; the argument
-    // pattern requires '--'; XML tags require '</'. With none present, all
-    // field passes are no-ops. Call only after global redaction, preserving
-    // the ordered transformations.
-    text.contains([':', '=']) || text.contains("--") || text.contains("</")
+    // Assignment/quoted-field patterns require ':' or '=' (or URL-encoded
+    // `%3d`/`%3a`, V2-H6); the argument pattern requires '--'; XML tags
+    // require '</'. With none present, all field passes are no-ops. Call only
+    // after global redaction, preserving the ordered transformations.
+    text.contains([':', '='])
+        || text.contains("--")
+        || text.contains("</")
+        || text.contains("%3d")
+        || text.contains("%3D")
+        || text.contains("%3a")
+        || text.contains("%3A")
 }
 
 struct RedactionContext {
@@ -3581,7 +5623,20 @@ fn reverse_chars(input: &str) -> String {
 fn is_clean_decoded_utf8(text: &str) -> bool {
     !text.chars().any(|c| {
         c == '\u{FFFD}'
-            || (c.is_control() && !matches!(c, '\t' | '\r' | '\n' | '\0' | '\x08' | '\x1b'))
+            || (c.is_control()
+                && !matches!(
+                    c,
+                    '\t' | '\r'
+                        | '\n'
+                        | '\0'
+                        | '\x07'
+                        | '\x08'
+                        | '\x0b'
+                        | '\x0c'
+                        | '\x1b'
+                        | '\x7f'
+                        | '\u{0080}'..='\u{009F}'
+                ))
     })
 }
 
@@ -3590,7 +5645,10 @@ fn decoded_view_contains_secret(
     context: &RedactionContext,
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
 ) -> bool {
-    if !crate::private_key_block::find_pem_spans(s).is_empty() {
+    if !crate::private_key_block::find_pem_spans(s).is_empty()
+        || !collect_pem_comment_block_spans(s, Operators::Mask).is_empty()
+        || !collect_standalone_pem_end_spans(s).is_empty()
+    {
         return true;
     }
     if crate::secret_corpus::PASSWORD_HASH_RE.is_match(s) {
@@ -3612,25 +5670,96 @@ fn decoded_view_contains_secret(
             return true;
         }
     }
-    for caps in AUTH_HEADER_RULE.captures_iter(s) {
-        if let Some(val_m) = caps.get(2) {
-            let (_, inner, _, _) = split_value_quotes(val_m.as_str());
-            if !inner.trim().is_empty() && !crate::secret_corpus::is_redaction_marker(inner) {
-                return true;
+    {
+        let mut pos = 0usize;
+        while pos < s.len()
+            && let Some(caps) = AUTH_HEADER_RULE.captures_at(s, pos)
+        {
+            if let (Some(whole), Some(prefix_m), Some(val_m)) =
+                (caps.get(0), caps.get(1), caps.get(2))
+            {
+                if crate::scan_view::is_comparison_assignment(prefix_m.as_str(), val_m.as_str()) {
+                    let (after_eq, secret_rep) = comparison_secret_replacement(
+                        s,
+                        val_m.start(),
+                        val_m.as_str(),
+                        Operators::Mask,
+                        true,
+                    );
+                    if secret_rep.is_some() {
+                        return true;
+                    }
+                    pos = advance_pos_boundary(s, pos, after_eq);
+                    continue;
+                }
+                let eff_val_end =
+                    trim_invalid_auth_obs_fold(s, whole.start(), val_m.start(), val_m.end());
+                if eff_val_end > val_m.start() {
+                    let (_, core_val) = strip_leading_auth_ws(&s[val_m.start()..eff_val_end]);
+                    let (_, inner, _, _) = split_value_quotes(core_val);
+                    if !inner.trim().is_empty()
+                        && !crate::secret_corpus::is_redaction_marker(inner.trim())
+                    {
+                        return true;
+                    }
+                }
+                pos = advance_pos_boundary(s, pos, whole.end());
+            } else {
+                break;
             }
         }
     }
-    for caps in SECRET_FIELD_RULE.captures_iter(s) {
-        let (Some(key_m), Some(val_m)) = (caps.get(2), caps.get(3)) else {
-            continue;
-        };
-        if should_skip_secret_field_key(key_m.as_str()) {
-            continue;
+    {
+        let mut pos = 0usize;
+        while pos < s.len()
+            && let Some(caps) = SECRET_FIELD_RULE.captures_at(s, pos)
+        {
+            let (Some(whole), Some(prefix_m), Some(key_m), Some(val_m)) =
+                (caps.get(0), caps.get(1), caps.get(2), caps.get(3))
+            else {
+                break;
+            };
+            if crate::scan_view::is_comparison_assignment(prefix_m.as_str(), val_m.as_str()) {
+                let (after_eq, secret_rep) = if should_skip_secret_field_key(key_m.as_str()) {
+                    let eq_len = val_m
+                        .as_str()
+                        .bytes()
+                        .take_while(|&b| b == b'=')
+                        .count()
+                        .max(1);
+                    (val_m.start() + eq_len, None)
+                } else {
+                    comparison_secret_replacement(
+                        s,
+                        val_m.start(),
+                        val_m.as_str(),
+                        Operators::Mask,
+                        false,
+                    )
+                };
+                if secret_rep.is_some() {
+                    return true;
+                }
+                pos = advance_pos_boundary(s, pos, after_eq);
+                continue;
+            }
+            if should_skip_secret_field_key(key_m.as_str()) {
+                pos = advance_pos_boundary(s, pos, val_m.start());
+                continue;
+            }
+            let (_, inner, _, _) =
+                split_value_quotes(strip_leading_bs_continuations(val_m.as_str()));
+            if !inner.is_empty() && !crate::secret_corpus::is_redaction_marker(inner) {
+                return true;
+            }
+            pos = advance_pos_boundary(s, pos, whole.end());
         }
-        let (_, inner, _, _) = split_value_quotes(val_m.as_str());
-        if !inner.is_empty() && !crate::secret_corpus::is_redaction_marker(inner) {
-            return true;
-        }
+    }
+    if !collect_kv_pair_value_spans(s, context, Operators::Mask).is_empty() {
+        return true;
+    }
+    if mask_yaml_block_scalars(s, context, Operators::Mask) != s {
+        return true;
     }
     for caps in OBFUSCATED_QUOTED_FIELD_RULE.captures_iter(s) {
         let (Some(key_m), Some(val_m)) = (caps.get(1), caps.get(3)) else {
@@ -3658,16 +5787,39 @@ fn decoded_view_contains_secret(
     }
     if context.configured_keys_active && has_field_syntax(s) {
         for pattern in FIELDS.iter() {
-            for caps in pattern.captures_iter(s) {
-                let key = caps[1].trim_start_matches('-');
-                let value_at = caps[1].len() + caps[2].len();
-                let (_, inner, _, _) = split_value_quotes(&caps[0][value_at..]);
+            let mut pos = 0usize;
+            while pos < s.len()
+                && let Some(caps) = pattern.captures_at(s, pos)
+            {
+                let (Some(whole), Some(key_m), Some(sep_m)) =
+                    (caps.get(0), caps.get(1), caps.get(2))
+                else {
+                    break;
+                };
+                let key = key_m.as_str().trim_start_matches('-');
+                let val_start = sep_m.end();
+                let raw_val = &s[val_start..whole.end()];
+                if crate::scan_view::is_comparison_assignment(sep_m.as_str(), raw_val) {
+                    let (after_eq, secret_rep) = if !is_sensitive_key(key, context) {
+                        let eq_len = raw_val.bytes().take_while(|&b| b == b'=').count().max(1);
+                        (val_start + eq_len, None)
+                    } else {
+                        comparison_secret_replacement(s, val_start, raw_val, Operators::Mask, false)
+                    };
+                    if secret_rep.is_some() {
+                        return true;
+                    }
+                    pos = advance_pos_boundary(s, pos, after_eq);
+                    continue;
+                }
+                let (_, inner, _, _) = split_value_quotes(raw_val);
                 if !inner.is_empty()
                     && !crate::secret_corpus::is_redaction_marker(inner)
                     && is_sensitive_key(key, context)
                 {
                     return true;
                 }
+                pos = advance_pos_boundary(s, pos, val_start);
             }
         }
     }
@@ -3699,7 +5851,13 @@ fn decoded_contains_secret(
     if stripped.is_modified() && decoded_view_contains_secret(stripped.as_str(), context, dlp) {
         return true;
     }
-    if text.contains('\u{202E}') {
+    if has_confusable_chars(text) {
+        let folded = strip_obfuscation_and_fold_view(text);
+        if folded.is_modified() && decoded_view_contains_secret(folded.as_str(), context, dlp) {
+            return true;
+        }
+    }
+    if text.contains(crate::scan_view::RTL_BIDI_CONTROLS) {
         let rlo_views = build_reversed_rlo_views(text);
         if rlo_views.bounds_exceeded {
             return true;
@@ -3713,23 +5871,37 @@ fn decoded_contains_secret(
     false
 }
 
+struct EncodedBudget {
+    remaining: usize,
+    exhausted: bool,
+    /// Per-candidate decode-depth overflow flag (FB-R3). Set when a single
+    /// candidate exceeds [`MAX_ENCODED_DEPTH`] so ONLY that candidate is
+    /// bounded/masked without poisoning `remaining` / `exhausted` for
+    /// subsequent unrelated encoded runs.
+    candidate_depth_exceeded: bool,
+}
+
 fn check_encoded_bytes(
     bytes: Vec<u8>,
     depth: u8,
-    budget: &mut usize,
+    budget: &mut EncodedBudget,
     context: &RedactionContext,
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
 ) -> bool {
-    if bytes.len() > *budget {
-        *budget = 0;
+    if bytes.len() > budget.remaining {
+        budget.remaining = 0;
+        budget.exhausted = true;
         return false;
     }
-    *budget -= bytes.len();
+    budget.remaining -= bytes.len();
     if depth < MAX_ENCODED_DEPTH
         && let Some(decomp) = try_decompress_gzip_or_zlib(&bytes, MAX_ENCODED_DECODED_BYTES)
         && check_encoded_bytes(decomp, depth + 1, budget, context, dlp)
     {
         return true;
+    }
+    if budget.exhausted || budget.candidate_depth_exceeded {
+        return false;
     }
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return false;
@@ -3752,7 +5924,9 @@ fn check_encoded_bytes(
             .next()
             .is_some();
         if another_layer {
-            *budget = 0;
+            // FB-R3: isolate depth overflow to the current candidate without
+            // zeroing the shared byte budget or marking it globally exhausted.
+            budget.candidate_depth_exceeded = true;
         }
         return false;
     }
@@ -3775,15 +5949,11 @@ fn check_encoded_bytes(
         .into_iter()
         .flatten()
         {
-            if decoded.len() > *budget {
-                *budget = 0;
-                return false;
-            }
-            *budget -= decoded.len();
-            if let Ok(inner) = std::str::from_utf8(&decoded)
-                && decoded_contains_secret(inner, context, dlp)
-            {
+            if check_encoded_bytes(decoded, depth + 1, budget, context, dlp) {
                 return true;
+            }
+            if budget.exhausted || budget.candidate_depth_exceeded {
+                return false;
             }
         }
     }
@@ -3799,7 +5969,7 @@ fn is_rot13_hex_candidate(s: &str) -> bool {
 
 fn encoded_candidate_matches(
     cand: &str,
-    budget: &mut usize,
+    budget: &mut EncodedBudget,
     context: &RedactionContext,
     dlp: Option<(&crate::dlp::DlpEngine, bool)>,
 ) -> bool {
@@ -3826,6 +5996,9 @@ fn encoded_candidate_matches(
         if check_encoded_bytes(bytes, 1, budget, context, dlp) {
             return true;
         }
+        if budget.exhausted || budget.candidate_depth_exceeded {
+            return false;
+        }
     }
     // Depth-2 reversed-encoding candidates (`base64|rev`, `base32|rev`) and
     // `hex|rot13` (no further Layer 2 recursion beyond depth 2).
@@ -3839,10 +6012,16 @@ fn encoded_candidate_matches(
         {
             return true;
         }
+        if budget.exhausted || budget.candidate_depth_exceeded {
+            return false;
+        }
         if let Some(bytes) = decode_base32_flex(&rev, MAX_ENCODED_DECODED_BYTES)
             && check_encoded_bytes(bytes, MAX_ENCODED_DEPTH, budget, context, dlp)
         {
             return true;
+        }
+        if budget.exhausted || budget.candidate_depth_exceeded {
+            return false;
         }
     }
     if is_rot13_hex_candidate(cand)
@@ -3914,19 +6093,23 @@ fn mask_encoded_secrets(
     let bytes = text.as_bytes();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut tested = 0usize;
-    let mut budget = MAX_ENCODED_TOTAL_DECODED_BYTES;
+    let mut budget = EncodedBudget {
+        remaining: MAX_ENCODED_TOTAL_DECODED_BYTES,
+        exhausted: false,
+        candidate_depth_exceeded: false,
+    };
     let bounds_spans = std::cell::RefCell::new(Vec::new());
 
     let try_span = |s: usize,
                     e: usize,
                     tested: &mut usize,
-                    budget: &mut usize,
+                    budget: &mut EncodedBudget,
                     spans: &mut Vec<(usize, usize)>|
      -> bool {
         if s >= e || e > text.len() {
             return false;
         }
-        if *tested >= MAX_ENCODED_CANDIDATES || *budget == 0 {
+        if *tested >= MAX_ENCODED_CANDIDATES || budget.exhausted || budget.remaining == 0 {
             bounds_spans.borrow_mut().push((s, e));
             return false;
         }
@@ -3942,11 +6125,13 @@ fn mask_encoded_secrets(
             return false;
         }
         *tested += 1;
+        budget.candidate_depth_exceeded = false;
         let matched = encoded_candidate_matches(cand, budget, context, dlp);
-        if *budget == 0 {
-            // Includes depth/byte rejection inside the recursive decoder, which
-            // exhausts the budget rather than returning a partial clean result.
-            // Mask this candidate, not unrelated clean text around it.
+        let depth_exceeded = std::mem::take(&mut budget.candidate_depth_exceeded);
+        if budget.exhausted || depth_exceeded {
+            // Includes per-candidate depth overflow (FB-R3) and shared byte
+            // exhaustion inside the recursive decoder. Mask this candidate
+            // without poisoning subsequent unrelated runs on depth overflow.
             bounds_spans.borrow_mut().push((s, e));
         }
         if matched {
@@ -4224,6 +6409,9 @@ fn redact_text_with_context(
 }
 
 fn apply_field_rules(text: String, context: &RedactionContext, operators: Operators) -> String {
+    // Mask YAML block scalars BEFORE container scanning so nested configured
+    // keys under sensitive YAML parents keep their block scalar body masked (W14).
+    let text = mask_yaml_block_scalars(&text, context, operators);
     // Configured names can hold whole arrays and objects too.
     let needs_containers = text.contains([':', '='])
         && (text.contains(['[', '{', ','])
@@ -4265,44 +6453,81 @@ fn apply_field_rules(text: String, context: &RedactionContext, operators: Operat
     text = mask_multiline_secret_assignments(&text, context, operators);
     text = mask_bracketed_secret_assignments(&text, context, operators);
     text = mask_xml_secret_tags(&text, context, operators);
+    text = mask_kv_pair_objects(&text, context, operators);
+    text = mask_yaml_block_scalars(&text, context, operators);
     let field_patterns = match operators {
         Operators::Mask => FIELDS.iter(),
         Operators::Keep => FIELDS_KEEP.iter(),
     };
     for pattern in field_patterns {
         let mut scan = QuoteScan::default();
-        if let Cow::Owned(replaced) = pattern.replace_all(&text, |capture: &regex::Captures<'_>| {
-            let key = capture[1].trim_start_matches('-');
+        let mut out = String::with_capacity(text.len());
+        let mut copied = 0usize;
+        let mut pos = 0usize;
+        while pos < text.len()
+            && let Some(capture) = pattern.captures_at(&text, pos)
+        {
+            let whole = capture.get(0).expect("configured field match");
+            let key_m = capture.get(1).expect("configured field key");
+            let sep_m = capture.get(2).expect("configured field sep");
+            let key = key_m.as_str().trim_start_matches('-');
+            let val_start = sep_m.end();
+            let value = &text[val_start..whole.end()];
+            if crate::scan_view::is_comparison_assignment(sep_m.as_str(), value) {
+                let (after_eq, secret_rep) = if !is_sensitive_key(key, context)
+                    || (operators == Operators::Keep
+                        && crate::secret_corpus::is_excluded_judge_name(key))
+                {
+                    let eq_len = value.bytes().take_while(|&b| b == b'=').count().max(1);
+                    (val_start + eq_len, None)
+                } else {
+                    comparison_secret_replacement(&text, val_start, value, operators, false)
+                };
+                if let Some((rs, re, rep)) = secret_rep {
+                    out.push_str(&text[copied..rs]);
+                    out.push_str(&rep);
+                    copied = re;
+                    pos = advance_pos_boundary(&text, pos, re);
+                } else {
+                    pos = advance_pos_boundary(&text, pos, after_eq);
+                }
+                continue;
+            }
             if operators == Operators::Keep
                 && matches!(
                     crate::secret_corpus::normalized_key(key).as_str(),
-                    "cookie" | "setcookie"
+                    "cookie"
+                        | "cookie2"
+                        | "setcookie"
+                        | "setcookie2"
+                        | "wwwauthenticate"
+                        | "proxyauthenticate"
                 )
-                && capture[2].contains(':')
-                && !capture[1].starts_with(['"', '\''])
+                && sep_m.as_str().contains(':')
+                && !key_m.as_str().starts_with(['"', '\''])
             {
-                // Unquoted `Cookie: ...` / `Set-Cookie: ...` headers are already
-                // masked per-pair by `mask_cookie_pairs_keep` without eating shell
-                // operators or trailing commands.
-                return capture[0].to_owned();
+                // Unquoted `Cookie: ...` / `Set-Cookie: ...` / auth challenge
+                // headers are already masked per-pair by `mask_cookie_pairs_keep`
+                // without eating shell operators or trailing commands.
+                pos = advance_pos_boundary(&text, pos, val_start);
+                continue;
             }
-            let value_at = capture[1].len() + capture[2].len();
-            let value = &capture[0][value_at..];
-            let (open, inner, _, single_quoted) = split_value_quotes(value);
+            let core_value = strip_leading_bs_continuations(value);
+            let (open, inner, _, single_quoted) = split_value_quotes(core_value);
             let quoted = !open.is_empty();
             let (effective_inner, trailing_parens) = if quoted {
                 (inner, "")
             } else {
                 crate::judge_mask::trim_unbalanced_trailing_parens(inner)
             };
-            let whole_end = capture.get(0).map_or(text.len(), |whole| whole.end());
+            let whole_end = whole.end();
             let trailing = &text[whole_end - trailing_parens.len()..];
-            let effective_value = &value[..value.len() - trailing_parens.len()];
+            let effective_value = &core_value[..core_value.len() - trailing_parens.len()];
             if is_sensitive_key(key, context)
                 && !effective_inner.is_empty()
                 && !crate::secret_corpus::is_redaction_marker(effective_inner)
                 && (operators == Operators::Mask
-                    || (!blank_quoted(value)
+                    || (!blank_quoted(core_value)
                         && !crate::secret_corpus::is_excluded_judge_name(key)
                         && !crate::secret_corpus::looks_like_path_or_url(effective_inner)
                         && !crate::judge_mask::contains_shell_expression(
@@ -4316,32 +6541,44 @@ fn apply_field_rules(text: String, context: &RedactionContext, operators: Operat
                                 trailing,
                             ))))
             {
+                let effective_val_start = val_start + (value.len() - core_value.len());
+                if operators == Operators::Keep
+                    && holds_operator(effective_value)
+                    && opens_at_closing_quote(
+                        &mut scan,
+                        &text,
+                        effective_val_start,
+                        effective_value,
+                    )
+                {
+                    pos = advance_pos_boundary(&text, pos, val_start);
+                    continue;
+                }
                 let masked = match operators {
                     Operators::Mask => MASK.to_owned(),
-                    Operators::Keep
-                        if holds_operator(effective_value)
-                            && opens_at_closing_quote(
-                                &mut scan,
-                                &text,
-                                capture.get(0).map_or(0, |whole| whole.start()) + value_at,
-                                effective_value,
-                            ) =>
-                    {
-                        return capture[0].to_owned();
-                    }
                     Operators::Keep => file_mask(effective_value),
                 };
+                out.push_str(&text[copied..whole.start()]);
                 match operators {
-                    Operators::Mask => format!("{}{}{}", &capture[1], &capture[2], masked),
-                    Operators::Keep => {
-                        format!("{}{}{}{trailing_parens}", &capture[1], &capture[2], masked)
+                    Operators::Mask => {
+                        out.push_str(&format!("{}{}{}", key_m.as_str(), sep_m.as_str(), masked))
                     }
+                    Operators::Keep => out.push_str(&format!(
+                        "{}{}{}{trailing_parens}",
+                        key_m.as_str(),
+                        sep_m.as_str(),
+                        masked
+                    )),
                 }
+                copied = whole.end();
+                pos = advance_pos_boundary(&text, pos, whole.end());
             } else {
-                capture[0].to_owned()
+                pos = advance_pos_boundary(&text, pos, whole.end());
             }
-        }) {
-            text = replaced;
+        }
+        if copied > 0 {
+            out.push_str(&text[copied..]);
+            text = out;
         }
     }
     if let Cow::Owned(masked) = quoted_fields::mask_quoted_fields(&text, context, operators) {
@@ -4505,7 +6742,7 @@ impl Protected {
 /// even run (none, or escaped backslashes) leaves it the text's own quote,
 /// depth 0; an odd run escapes it, one level deeper than the quote the run
 /// decodes to (`(run - 1) / 2` backslashes before it). So `\"` and `\\\\\"`
-/// (a key ending in a data backslash, review #19950) are both depth 1.
+/// (a key ending in a data backslash, Quill #19950) are both depth 1.
 fn escape_depth(mut run: usize) -> usize {
     let mut depth = 0;
     while run % 2 == 1 {
@@ -4515,7 +6752,7 @@ fn escape_depth(mut run: usize) -> usize {
     depth
 }
 
-/// Where property names may stand in a text as written (review #19926): the
+/// Where property names may stand in a text as written (Quill #19926): the
 /// bytes between two quotes of one kind where the later quote is followed by
 /// optional White_Space and `:` (the quoted-name form's `\s*:`), as a JSON or
 /// YAML key is. Read on the whole text, whatever the field forms make of it:
@@ -4632,8 +6869,8 @@ impl Decoded {
 /// escaped below them is kept as master shows it, as a document is.
 const DECODE_LEVELS: usize = 8;
 
-/// The spans of `text` the overlay leaves as master shows them (review #19926,
-/// #19950; review #19952): `(names, documents)`.
+/// The spans of `text` the overlay leaves as master shows them (Quill #19926,
+/// #19950; Vellum #19952): `(names, documents)`.
 ///
 /// - **Names:** where property names may stand as written
 ///   ([`property_name_spans`]), and, in each part of the text between its
@@ -4644,7 +6881,7 @@ const DECODE_LEVELS: usize = 8;
 ///   never a value beside it.
 /// - **Documents:** each part between two unescaped double quotes whose
 ///   decoded text parses as JSON ([`parses_as_embedded_json`]) is kept whole,
-///   as [`redact_json`] keeps embedded JSON on master's path (review #19911),
+///   as [`redact_json`] keeps embedded JSON on master's path (Vellum #19911),
 ///   at every decoded level too; and a part still escaped after
 ///   [`DECODE_LEVELS`] levels.
 fn kept_spans(
@@ -4700,8 +6937,8 @@ fn kept_spans(
     (names, documents)
 }
 
-/// The nested overlay's decision for each sensitive field of `text` (Reviewer
-/// #19707 round 4, token-only; review #19897, #19905; review #19917).
+/// The nested overlay's decision for each sensitive field of `text` (Sieve
+/// #19707 round 4, token-only; Vellum #19897, #19905; Quill #19917).
 ///
 /// The three forms' fields are all read on `text` as it stands, one revision,
 /// at any depth ([`form_fields`]); a field two forms read with the same span is
@@ -4719,7 +6956,7 @@ fn kept_spans(
 /// - against every other field around it (at most [`NESTED_OWNER_LIMIT`]
 ///   containing or crossing its start, counted exactly), its whole span lies
 ///   inside that field's inner text or apart from that field's span: any
-///   partial overlap skips it (review #19895: no clipping, no carve-out), and
+///   partial overlap skips it (Quill #19895: no clipping, no carve-out), and
 ///   so does any field starting inside its span;
 /// - it lies inside some other field's inner text (a top-level field is
 ///   master's).
@@ -4834,7 +7071,7 @@ fn nested_decisions(text: &str, context: &RedactionContext) -> Vec<NestedDecisio
     decisions
 }
 
-/// The nested field overlay (review #19707 round 4): `text` with the value of
+/// The nested field overlay (Sieve #19707 round 4): `text` with the value of
 /// each sensitive field nested inside another field's value masked, where that
 /// value is one token ([`nested_decisions`]). It only replaces tokens of its
 /// input with `<redacted>`, so whatever its input masks stays masked. Callers
@@ -4854,8 +7091,8 @@ pub fn nested_field_overlay_for_judge(text: &str, keys: &[String]) -> String {
 }
 
 /// [`nested_field_overlay`] decided on all of `text`, written for its first
-/// `keep` bytes only, for a caller that shows a cut text (review #19926,
-/// review #19932): every byte of `text[..keep]` outside an accepted token is
+/// `keep` bytes only, for a caller that shows a cut text (Quill #19926,
+/// Vellum #19932): every byte of `text[..keep]` outside an accepted token is
 /// copied as it stands, so the overlay moves no cut, and a token the cut runs
 /// through is masked up to the cut. `keep` is clamped safely to a valid UTF-8
 /// character boundary via `floor_char_boundary` (BUG-014-15).
@@ -5030,7 +7267,7 @@ pub fn effective_redact_keys_cow(configured: &[String]) -> Cow<'static, [String]
 }
 
 /// The configured keys plus the built-in Logs and Replay names ([`crate::audit_index::LOGS_DEFAULT_REDACT_KEYS`]):
-/// the one key list a Session Replay capture is stored with and every dashboard view redacts with (review #19725),
+/// the one key list a Session Replay capture is stored with and every dashboard view redacts with (Sieve #19725),
 /// so a value the page masks never reaches disk raw. Never empty, so the text field rules always run.
 pub fn effective_redact_keys(configured: &[String]) -> Vec<String> {
     if configured.is_empty() {
@@ -5074,6 +7311,7 @@ pub fn redact_audit_event(
         &mut event.route_model,
         &mut event.route_canonical,
         &mut event.decision_source,
+        &mut event.node_id,
     ] {
         *text = redact_text_with_keys(text, keys);
     }
@@ -5188,6 +7426,7 @@ pub fn redact_audit_event(
         &mut event.approval_actor_principal,
         &mut event.approval_actor_session_id,
         &mut event.approval_rationale,
+        &mut event.forwarded_via_node_id,
     ]
     .into_iter()
     .flatten()
@@ -5396,6 +7635,7 @@ fn collect_json_string_leaves<'a>(
             }
         }
         Value::Object(map) => {
+            let kv_pair_sensitive = object_has_sensitive_kv_pair(map, context);
             for (k, v) in map {
                 if out.len() >= MAX_NESTED_SPLIT_LEAVES {
                     bounds.leaves_exceeded = true;
@@ -5409,6 +7649,7 @@ fn collect_json_string_leaves<'a>(
                         && quoted_fields::masks_field(folded.as_ref(), kind, context))
                     || (stripped.is_modified()
                         && quoted_fields::masks_field(stripped.as_str(), kind, context))
+                    || (kv_pair_sensitive && is_generic_kv_value_key(k))
                     || (crate::secret_corpus::normalized_key(k) == "tokens"
                         && matches!(
                             kind,
@@ -5689,6 +7930,31 @@ fn redact_tokens_value(
     }
 }
 
+/// Whether `map` represents a generic JSON k/v pair object whose name key
+/// (`"k"`, `"key"`, `"name"`, `"field"`) holds a sensitive key name (X15).
+fn object_has_sensitive_kv_pair(
+    map: &serde_json::Map<String, Value>,
+    context: &RedactionContext,
+) -> bool {
+    let mut has_value_key = false;
+    let mut sensitive_name = false;
+    for (k, v) in map {
+        if is_generic_kv_value_key(k) {
+            has_value_key = true;
+        }
+        if is_generic_kv_name_key(k)
+            && let Some(held) = v.as_str()
+            && is_sensitive_kv_held_key(held, context, Operators::Mask)
+        {
+            sensitive_name = true;
+        }
+        if has_value_key && sensitive_name {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn redact_node(
     value: &Value,
@@ -5704,68 +7970,77 @@ fn redact_node(
         return Value::String(MASK.into());
     }
     match value {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(key, value)| {
-                    // Object keys can themselves contain copied credentials. Classify both the stored key and
-                    // its rewritten form, and apply R3-names `quoted_fields::masks_field` so parsed JSON
-                    // and text paths classify field names identically.
-                    let kind = quoted_fields::ValueKind::of(value);
-                    let cache =
-                        fields.filter(|_| dlp.is_none() && key.len() <= MAX_BATCH_NAME_BYTES);
-                    let cached = cache.and_then(|table| table.borrow().get(key).copied());
-                    let (rewritten, sensitive) = if let Some((prior, mask)) = cached
-                        && prior == kind
-                    {
-                        (key.clone(), mask)
-                    } else {
-                        let rewritten = redact_text_with_context(key, context, dlp);
-                        let folded_key = fold_confusables_str(key);
-                        let stripped_key = strip_obfuscation_and_fold_view(key);
-                        let mask = quoted_fields::masks_field(key, kind, context)
-                            || (folded_key.as_ref() != key.as_str()
-                                && quoted_fields::masks_field(folded_key.as_ref(), kind, context))
-                            || (stripped_key.is_modified()
-                                && quoted_fields::masks_field(
-                                    stripped_key.as_str(),
-                                    kind,
-                                    context,
-                                ))
-                            || (key != &rewritten
-                                && quoted_fields::masks_field(&rewritten, kind, context));
-                        if let Some(table) = cache
-                            && key == &rewritten
-                            && table.borrow().len() < MAX_BATCH_FIELDS
+        Value::Object(map) => {
+            let kv_pair_sensitive = object_has_sensitive_kv_pair(map, context);
+            Value::Object(
+                map.iter()
+                    .map(|(key, value)| {
+                        // Object keys can themselves contain copied credentials. Classify both the stored key and
+                        // its rewritten form, and apply R3-names `quoted_fields::masks_field` so parsed JSON
+                        // and text paths classify field names identically.
+                        let kind = quoted_fields::ValueKind::of(value);
+                        let cache =
+                            fields.filter(|_| dlp.is_none() && key.len() <= MAX_BATCH_NAME_BYTES);
+                        let cached = cache.and_then(|table| table.borrow().get(key).copied());
+                        let (rewritten, sensitive) = if let Some((prior, mask)) = cached
+                            && prior == kind
                         {
-                            table.borrow_mut().insert(key.clone(), (kind, mask));
-                        }
-                        (rewritten, mask)
-                    };
-                    let value = if sensitive {
-                        Value::String(MASK.into())
-                    } else if crate::secret_corpus::normalized_key(key) == "tokens"
-                        && matches!(
-                            kind,
-                            quoted_fields::ValueKind::Text | quoted_fields::ValueKind::Container
-                        )
-                    {
-                        redact_tokens_value(value, context, dlp, depth + 1)
-                    } else {
-                        redact_node(
-                            value,
-                            context,
-                            depth + 1,
-                            embedded_depth,
-                            overlay,
-                            dlp,
-                            fields,
-                            nested_spans,
-                        )
-                    };
-                    (rewritten, value)
-                })
-                .collect(),
-        ),
+                            (key.clone(), mask)
+                        } else {
+                            let rewritten = redact_text_with_context(key, context, dlp);
+                            let folded_key = fold_confusables_str(key);
+                            let stripped_key = strip_obfuscation_and_fold_view(key);
+                            let mask = quoted_fields::masks_field(key, kind, context)
+                                || (folded_key.as_ref() != key.as_str()
+                                    && quoted_fields::masks_field(
+                                        folded_key.as_ref(),
+                                        kind,
+                                        context,
+                                    ))
+                                || (stripped_key.is_modified()
+                                    && quoted_fields::masks_field(
+                                        stripped_key.as_str(),
+                                        kind,
+                                        context,
+                                    ))
+                                || (key != &rewritten
+                                    && quoted_fields::masks_field(&rewritten, kind, context));
+                            if let Some(table) = cache
+                                && key == &rewritten
+                                && table.borrow().len() < MAX_BATCH_FIELDS
+                            {
+                                table.borrow_mut().insert(key.clone(), (kind, mask));
+                            }
+                            (rewritten, mask)
+                        };
+                        let value =
+                            if sensitive || (kv_pair_sensitive && is_generic_kv_value_key(key)) {
+                                Value::String(MASK.into())
+                            } else if crate::secret_corpus::normalized_key(key) == "tokens"
+                                && matches!(
+                                    kind,
+                                    quoted_fields::ValueKind::Text
+                                        | quoted_fields::ValueKind::Container
+                                )
+                            {
+                                redact_tokens_value(value, context, dlp, depth + 1)
+                            } else {
+                                redact_node(
+                                    value,
+                                    context,
+                                    depth + 1,
+                                    embedded_depth,
+                                    overlay,
+                                    dlp,
+                                    fields,
+                                    nested_spans,
+                                )
+                            };
+                        (rewritten, value)
+                    })
+                    .collect(),
+            )
+        }
         Value::Array(values) => Value::Array(redact_array_elements(
             values,
             context,
@@ -5786,41 +8061,50 @@ fn redact_node(
                     Cow::Borrowed(text.as_str())
                 };
             let trimmed = pre_masked.trim();
-            if (trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
-                && let Ok(parsed) = crate::scan_view::parse_json_no_duplicates(trimmed)
-            {
-                #[cfg(test)]
-                EMBEDDED_JSON_STEPS.with(|count| count.set(count.get() + 1));
-                let mut inner_bounds = NestedSplitBounds::default();
-                let inner_nested =
-                    collect_nested_leaf_splits(&parsed, context, dlp, &mut inner_bounds);
-                if inner_bounds.requires_whole_value_mask() {
-                    return Value::String(MASK.into());
+            if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"') {
+                match crate::scan_view::parse_json_no_duplicates(trimmed) {
+                    Ok(parsed) => {
+                        #[cfg(test)]
+                        EMBEDDED_JSON_STEPS.with(|count| count.set(count.get() + 1));
+                        let mut inner_bounds = NestedSplitBounds::default();
+                        let inner_nested =
+                            collect_nested_leaf_splits(&parsed, context, dlp, &mut inner_bounds);
+                        if inner_bounds.requires_whole_value_mask() {
+                            return Value::String(MASK.into());
+                        }
+                        let projected = redact_node(
+                            &parsed,
+                            context,
+                            depth + 1,
+                            embedded_depth + 1,
+                            overlay,
+                            dlp,
+                            fields,
+                            &inner_nested,
+                        );
+                        let candidate = if projected != parsed {
+                            serde_json::to_string(&projected).unwrap_or_else(|_| MASK.into())
+                        } else {
+                            pre_masked.into_owned()
+                        };
+                        // Single linear check (no re-parsing!) so raw escape artifacts
+                        // (`\tenant=acme`) and line-wide rules (`Cookie:`) reach a
+                        // fixed point in one pass while preserving valid masked JSON
+                        // whenever `normalize_mask` matches.
+                        let raw = redact_text_with_context(&candidate, context, dlp);
+                        if normalize_mask(&raw) == normalize_mask(&candidate) {
+                            return Value::String(candidate);
+                        }
+                        return Value::String(raw);
+                    }
+                    Err(crate::scan_view::JsonParseError::BoundsExceeded) => {
+                        return Value::String(MASK.into());
+                    }
+                    Err(
+                        crate::scan_view::JsonParseError::DuplicateKey
+                        | crate::scan_view::JsonParseError::Invalid,
+                    ) => {}
                 }
-                let projected = redact_node(
-                    &parsed,
-                    context,
-                    depth + 1,
-                    embedded_depth + 1,
-                    overlay,
-                    dlp,
-                    fields,
-                    &inner_nested,
-                );
-                let candidate = if projected != parsed {
-                    serde_json::to_string(&projected).unwrap_or_else(|_| MASK.into())
-                } else {
-                    pre_masked.into_owned()
-                };
-                // Single linear check (no re-parsing!) so raw escape artifacts
-                // (`\tenant=acme`) and line-wide rules (`Cookie:`) reach a
-                // fixed point in one pass while preserving valid masked JSON
-                // whenever `normalize_mask` matches.
-                let raw = redact_text_with_context(&candidate, context, dlp);
-                if normalize_mask(&raw) == normalize_mask(&candidate) {
-                    return Value::String(candidate);
-                }
-                return Value::String(raw);
             }
             let out = redact_text_with_context(&pre_masked, context, dlp);
             if overlay {
@@ -6177,7 +8461,7 @@ mod tests {
         }
     }
 
-    /// review #15700, review #15701: on a file's contents a mask never takes a
+    /// Wren #15700, Vellum #15701: on a file's contents a mask never takes a
     /// shell operator; elsewhere every mask stays.
     #[test]
     fn a_file_mask_never_takes_a_shell_operator() {
@@ -6190,7 +8474,7 @@ mod tests {
             ("echo \"token=\" |\"x\"", "echo \"token=<redacted>x\""),
             // A configured name's field rule.
             ("echo \"db_pass=\" ;\"x\"", "echo \"db_pass=<redacted>x\""),
-            // review #15706: a quoted value holding only whitespace is no
+            // Vellum #15706: a quoted value holding only whitespace is no
             // value, so two strings never join.
             (
                 "grep \"token=\" \"$file\"",
@@ -6200,7 +8484,7 @@ mod tests {
                 "grep \"db_pass=\" \"$file\"",
                 "grep \"db_pass=<redacted>$file\"",
             ),
-            // review #15754: a span starting at a closing quote is command
+            // Wren #15754: a span starting at a closing quote is command
             // text; split, it would hide `tee -a` behind the pipe.
             (
                 "echo \"password=\" | tee -a \"$F\"",
@@ -6214,7 +8498,7 @@ mod tests {
             assert_eq!(redact_file_text_with_keys(line, &keys), line, "{line}");
             assert_eq!(redact_text_with_keys(line, &keys), conversation, "{line}");
         }
-        // review #15752: a value holding an operator keeps it, and each run
+        // Vellum #15752: a value holding an operator keeps it, and each run
         // around it is masked; the value's quotes and a blank run stay, so a
         // value of operators alone is left as it is. The container masks (a
         // built-in name, and a configured one), the shared content rule and
@@ -6244,7 +8528,7 @@ mod tests {
                 "git clone https://u:x;y@example.test/r",
                 "git clone https://<redacted>;<redacted>@example.test/r",
             ),
-            // review #15754: every run of a fresh value is masked whole, as a
+            // Wren #15754: every run of a fresh value is masked whole, as a
             // number, a word or brackets alike, its inner spaces with it.
             ("API_KEY=\"12;34\"", "API_KEY=\"<redacted>;<redacted>\""),
             ("password=\"ab;cd\"", "password=\"<redacted>;<redacted>\""),
@@ -6269,7 +8553,7 @@ mod tests {
             ("export TOKEN=\"fixture-v\";", "export TOKEN=<redacted>;"),
             ("password=fixture-v > f", "password=<redacted> > f"),
             ("db_pass='fixture-v' && id", "db_pass=<redacted> && id"),
-            // review #15803: a quoted header ends at its string's closing
+            // Vellum #15803: a quoted header ends at its string's closing
             // quote, so what follows (a write target) stays; otherwise the
             // rest of the line. Each run between operators is masked, names
             // and bare tokens too.
@@ -6322,7 +8606,7 @@ mod tests {
                 "curl -H \"Cookie: a=\"$A\"; sid=fixture",
                 "curl -H \"Cookie: <redacted>\"$A\"; <redacted>",
             ),
-            // review #15815: an earlier rule's mask inside the word (a token)
+            // Wren #15815: an earlier rule's mask inside the word (a token)
             // does not end it.
             (
                 "curl -H \"Cookie: a=\"eyJabcdefghij.klm.nop\"; sid=fixture\" -o out",
@@ -6341,7 +8625,7 @@ mod tests {
                 "header(\"Cookie: s=v\").send() > out",
                 "header(\"Cookie: <redacted>\").send() > out",
             ),
-            // Stated limits (review #15804 (3), #15808, review #15805): a
+            // Stated limits (Wren #15804 (3), #15808, Vellum #15805): a
             // cookie continued in a later string of the same expression, or
             // given as a later word, is shown.
             (
@@ -6360,7 +8644,7 @@ mod tests {
                 "grep -i '^Set-Cookie: <redacted>' h.txt",
             ),
             // Stated exception to "no mask removes a quote it did not open"
-            // (review #15809), as on master: a value with no operator that
+            // (Vellum #15809), as on master: a value with no operator that
             // starts at a closing quote takes the next string's opening quote
             // too, two quotes, so the pairing after it holds.
             (
@@ -6377,7 +8661,7 @@ mod tests {
         ] {
             assert_eq!(redact_file_text_with_keys(line, &keys), out, "{line}");
         }
-        // review #15808: a second pass changes nothing on a quoted header's
+        // Wren #15808: a second pass changes nothing on a quoted header's
         // word (no closing quote is lost, so no span runs on).
         for line in [
             "curl -H \"Cookie: a=\"$A\"; sid=fixture\" -o out",
@@ -6389,12 +8673,12 @@ mod tests {
             let once = redact_file_text_with_keys(line, &keys);
             assert_eq!(redact_file_text_with_keys(&once, &keys), once, "{line}");
         }
-        // A quoted cookie value, once a stated limit (review #15714), is
-        // masked with the span (review #15803), its quotes kept (#15809).
+        // A quoted cookie value, once a stated limit (Wren #15714), is
+        // masked with the span (Vellum #15803), its quotes kept (#15809).
         // A header written as a dictionary entry, a stated limit with no
         // configured keys until R3-names: a quoted name is now masked by the
         // one predicate on every path, keyless included (`cookie` is a
-        // built-in name; review #27158).
+        // built-in name; Sieve #27158).
         assert_eq!(
             redact_file_text_with_keys("Cookie: sid=\"fixture value\"", &[]),
             "Cookie: <redacted>"
@@ -6479,7 +8763,7 @@ mod tests {
         vec![raw, crlf, escaped]
     }
 
-    /// Reviewer U12 (W-22): a BEGIN line with no END, a cookie value and a
+    /// Wren U12 (W-22): a BEGIN line with no END, a cookie value and a
     /// bearer scheme never hide the next line, raw or JSON-escaped.
     /// Mutation: restore `.*?…|$` (the open BEGIN swallows the rest).
     #[test]
@@ -6497,7 +8781,7 @@ mod tests {
         }
     }
 
-    /// Reviewer U12 (W-28): the audit and file redaction use the judge mask's
+    /// Wren U12 (W-28): the audit and file redaction use the judge mask's
     /// key-block rule, and still mask every private key form whole, the
     /// encrypted traditional PEM with headers included, in the text and in
     /// the stored event's tool arguments.
@@ -6539,7 +8823,7 @@ mod tests {
             Value::Object(map) => Value::Object(
                 map.iter()
                     .map(|(key, value)| {
-                        // The shipped key predicate (R3-names, review #27158), read from the
+                        // The shipped key predicate (R3-names, Sieve #27158), read from the
                         // original key only, as this copy always did.
                         let kind = quoted_fields::ValueKind::of(value);
                         let value = if quoted_fields::masks_field(key, kind, context) {
@@ -6598,7 +8882,7 @@ mod tests {
             Value::Object(map) => Value::Object(
                 map.iter()
                     .map(|(key, value)| {
-                        // The key rule is the shipped one (R3-names, review #27158);
+                        // The key rule is the shipped one (R3-names, Sieve #27158);
                         // this copy differs from it in its String branch only.
                         let rewritten = redact_text_with_context(key, context, None);
                         let kind = quoted_fields::ValueKind::of(value);
@@ -6778,14 +9062,14 @@ mod tests {
     /// configured-key secret and an `sk-proj-` token.
     fn nested_json_strings(levels: usize) -> Value {
         let mut payload = json!({
-            "command": concat!("sk", "-proj-abcdefghijklmnop"),
-            "note": concat!("sk", "-proj-abcdefghijklmnop"),
+            "command": "sk-proj-abcdefghijklmnop",
+            "note": "sk-proj-abcdefghijklmnop",
             "leaf": "example.test"
         });
         for _ in 1..levels {
             payload = json!({
-                "command": concat!("sk", "-proj-abcdefghijklmnop"),
-                "note": concat!("sk", "-proj-abcdefghijklmnop"),
+                "command": "sk-proj-abcdefghijklmnop",
+                "note": "sk-proj-abcdefghijklmnop",
                 "next": serde_json::to_string(&payload).expect("nested payload serializes"),
                 "leaf": "example.test"
             });
@@ -6884,10 +9168,10 @@ mod tests {
     fn adversarial_json() -> Vec<Value> {
         vec![
             // The original reproducer: a secret-shaped object key is rewritten to the marker.
-            json!({concat!("sk", "-proj-abcdefghijklmnop"): "visible-value"}),
-            json!({"level1": {"level2": {concat!("sk", "-proj-abcdefghijklmnop"): "visible-value"}}}),
-            json!({concat!("sk", "-proj-abcdefghijklmnop"): {"child": "visible-value"}}),
-            json!({"outer": {concat!("sk", "-proj-abcdefghijklmnop"): "visible-value"}}),
+            json!({"sk-proj-abcdefghijklmnop": "visible-value"}),
+            json!({"level1": {"level2": {"sk-proj-abcdefghijklmnop": "visible-value"}}}),
+            json!({"sk-proj-abcdefghijklmnop": {"child": "visible-value"}}),
+            json!({"outer": {"sk-proj-abcdefghijklmnop": "visible-value"}}),
             json!({
                 "command": "canary-command",
                 "command_line": "canary-line",
@@ -6899,14 +9183,14 @@ mod tests {
                 "nested": [{"command": "canary-nested"}, {"deep": {"tenant": "canary-deep"}}],
                 "texts": [
                     "sk-<redacted>abcdefghijklmnop",
-                    concat!("token=<redacted>sk", "-proj-abcdefghijklmnop"),
+                    "token=<redacted>sk-proj-abcdefghijklmnop",
                     "Bearer <redacted>xyz"
                 ]
             }),
-            json!({concat!("sk", "-proj-aaaaaaaaaaaaaaaa"): 1, concat!("sk", "-proj-bbbbbbbbbbbbbbbb"): 2}),
+            json!({"sk-proj-aaaaaaaaaaaaaaaa": 1, "sk-proj-bbbbbbbbbbbbbbbb": 2}),
             json!({
                 "text": "password=hunterSynthetic",
-                "pem": concat!("-----BEGIN ", "PRIVATE KEY-----synthetic-----END PRIVATE KEY-----"),
+                "pem": "-----BEGIN PRIVATE KEY-----synthetic-----END PRIVATE KEY-----",
                 "url": "https://user:synthetic-password@example.test/path?access_token=synthetic-query"
             }),
         ]
@@ -6938,25 +9222,21 @@ mod tests {
             transport: JudgeTransport::ChatCompletions,
         };
         crate::types::AuditEvent {
-            session_id: concat!("token=<redacted>sk", "-proj-abcdefghijklmnop").into(),
+            session_id: "token=<redacted>sk-proj-abcdefghijklmnop".into(),
             provider: "Bearer <redacted>xyz".into(),
             model: "password=hunterSynthetic".into(),
             tool_name: "sk-<redacted>abcdefghijklmnop".into(),
-            heuristic_result: concat!("gh", "p_abcdefghijklmnop").into(),
+            heuristic_result: "ghp_abcdefghijklmnop".into(),
             judge_result: Some("github_pat_abcdefghijklmnop".into()),
-            chain_result: Some(concat!("gl", "pat-abcdefghijklmnop").into()),
-            final_action: concat!("xoxb", "-abcdefghijklmnop").into(),
-            wire_format: concat!("AKIA", "ABCDEFGHIJKLMNOP").into(),
+            chain_result: Some("glpat-abcdefghijklmnop".into()),
+            final_action: "xoxb-abcdefghijklmnop".into(),
+            wire_format: "AKIAABCDEFGHIJKLMNOP".into(),
             upstream_provider_name: "eyJabcdefghijk.abcdefghijklmnop.qrstuvwxyz".into(),
             upstream_provider_endpoint: "$argon2id$v=19$m=19456,t=2,p=1$QUJDREVG$YWJjZGVm".into(),
-            upstream_model: concat!(
-                "-----BEGIN ",
-                "PRIVATE KEY-----synthetic-----END PRIVATE KEY-----"
-            )
-            .into(),
+            upstream_model: "-----BEGIN PRIVATE KEY-----synthetic-----END PRIVATE KEY-----".into(),
             route_model: "tenant=canary-tenant".into(),
             route_canonical: "tenant=canary-tenant".into(),
-            decision_source: concat!("token=<redacted>sk", "-proj-abcdefghijklmnop").into(),
+            decision_source: "token=<redacted>sk-proj-abcdefghijklmnop".into(),
             judge_reasoning: Some("command=canary-command".into()),
             judge_provider_name: Some("Bearer synthetic-bearer".into()),
             judge_model: Some("password=\"synthetic phrase\"".into()),
@@ -6965,10 +9245,10 @@ mod tests {
             judge_skip_reason: Some("Cookie: synthetic=canary".into()),
             allocation_id: Some("command=canary-allocation".into()),
             allocation_displaced_flag_reason: Some("tenant=canary-tenant".into()),
-            judge_prompt_digest: Some(concat!("sk", "-proj-abcdefghijklmnop").into()),
+            judge_prompt_digest: Some("sk-proj-abcdefghijklmnop".into()),
             judge_verdict_source: Some("sk-<redacted>abcdefghijklmnop".into()),
             judge_concerns: Some(vec![
-                concat!("sk", "-proj-abcdefghijklmnop").into(),
+                "sk-proj-abcdefghijklmnop".into(),
                 "Bearer <redacted>xyz".into(),
             ]),
             judge_suggestions: Some(vec!["password=hunterSynthetic".into()]),
@@ -6983,7 +9263,7 @@ mod tests {
                 requests: vec![JudgeRequestObservation {
                     sequence: 0,
                     provider: judge_provider(
-                        concat!("sk", "-proj-abcdefghijklmnop"),
+                        "sk-proj-abcdefghijklmnop",
                         "password=hunterSynthetic",
                         "https://user:synthetic-password@example.test",
                     ),
@@ -6995,7 +9275,7 @@ mod tests {
                 }],
                 selected_provider: Some(judge_provider(
                     "Bearer <redacted>xyz",
-                    concat!("gl", "pat-abcdefghijklmnop"),
+                    "glpat-abcdefghijklmnop",
                     "https://user:synthetic@example.test",
                 )),
                 terminal_outcome: JudgeTerminalOutcome::Completed,
@@ -7007,27 +9287,23 @@ mod tests {
             }),
             // Owner request 3: the failure record's free texts are masked too.
             judge_provider_failures: vec![crate::judge_observation::JudgeProviderFailure {
-                provider: concat!("sk", "-proj-abcdefghijklmnop").into(),
+                provider: "sk-proj-abcdefghijklmnop".into(),
                 model: "password=hunterSynthetic".into(),
                 cause: crate::judge_observation::JudgeFailureCause::HttpStatus,
                 status: Some(502),
                 token_budget: None,
                 elapsed_ms: Some(1_200),
                 detail: Some(
-                    concat!(
-                        "Bearer <redacted>xyz token=<redacted>sk",
-                        "-proj-abcdefghijklmnop"
-                    )
-                    .into(),
+                    "Bearer <redacted>xyz token=<redacted>sk-proj-abcdefghijklmnop".into(),
                 ),
             }],
             judge_providers_in_play: Some(1),
             client_identity: Some(Box::new(
                 serde_json::from_value(json!({
                     "client": "Bearer <redacted>xyz",
-                    "cwd": concat!("token=<redacted>sk", "-proj-abcdefghijklmnop"),
+                    "cwd": "token=<redacted>sk-proj-abcdefghijklmnop",
                     "agent_id": "password=hunterSynthetic",
-                    "agent_type": concat!("gh", "p_abcdefghijklmnop"),
+                    "agent_type": "ghp_abcdefghijklmnop",
                     "host": "https://user:synthetic-password@example.test",
                     "project_dir": "command=canary-project",
                 }))
@@ -7041,16 +9317,16 @@ mod tests {
                 "nested": [{"command": "canary-nested"}, {"deep": {"tenant": "canary-deep"}}],
                 "texts": [
                     "sk-<redacted>abcdefghijklmnop",
-                    concat!("token=<redacted>sk", "-proj-abcdefghijklmnop"),
+                    "token=<redacted>sk-proj-abcdefghijklmnop",
                     "Bearer <redacted>xyz"
                 ],
-                concat!("sk", "-proj-abcdefghijklmnop"): "visible-value"
+                "sk-proj-abcdefghijklmnop": "visible-value"
             }),
             ..Default::default()
         }
     }
 
-    /// reviewer's adversarial property: one pass is a fixed point, for every redacted event field and
+    /// Sieve's adversarial property: one pass is a fixed point, for every redacted event field and
     /// nested JSON shape, under ordinary and marker-colliding key sets.
     #[test]
     fn adversarial_redaction_is_idempotent() {
@@ -7273,7 +9549,7 @@ mod tests {
         );
     }
 
-    /// reviewer's measurement harness for the real history: set `MW_REDACTION_EVENTS` to a JSONL
+    /// Sieve's measurement harness for the real history: set `MW_REDACTION_EVENTS` to a JSONL
     /// file of `AuditEvent`s and `MW_REDACTION_KEYS` to comma-separated keys. No production
     /// counters are involved; the loop copy above counts steps with the real `embedded_json_step`.
     #[test]
@@ -7396,13 +9672,13 @@ mod tests {
         }
     }
 
-    /// Row 44b (review #5161): the stored canonical route is redacted exactly like the raw route
+    /// Row 44b (Sieve #5161): the stored canonical route is redacted exactly like the raw route
     /// on every projection (disk, memory/SSE, metrics and drains).
     #[test]
     fn route_canonical_is_redacted_like_route_model() {
         let event = crate::types::AuditEvent {
-            route_model: concat!("sk", "-proj-abcdefghijklmnop").into(),
-            route_canonical: concat!("sk", "-proj-abcdefghijklmnop").into(),
+            route_model: "sk-proj-abcdefghijklmnop".into(),
+            route_canonical: "sk-proj-abcdefghijklmnop".into(),
             ..Default::default()
         };
         let projected = redact_audit_event(&event, &[]);
@@ -7416,15 +9692,15 @@ mod tests {
     fn nested_object_keys_are_classified_at_every_depth() {
         let cases = [
             (
-                json!({concat!("sk", "-proj-abcdefghijklmnop"): {"child": "visible-value"}}),
+                json!({"sk-proj-abcdefghijklmnop": {"child": "visible-value"}}),
                 json!({"<redacted>": "<redacted>"}),
             ),
             (
-                json!({"outer": {concat!("sk", "-proj-abcdefghijklmnop"): "visible-value"}}),
+                json!({"outer": {"sk-proj-abcdefghijklmnop": "visible-value"}}),
                 json!({"outer": {"<redacted>": "<redacted>"}}),
             ),
             (
-                json!({"level1": {"level2": {concat!("sk", "-proj-abcdefghijklmnop"): "visible-value"}}}),
+                json!({"level1": {"level2": {"sk-proj-abcdefghijklmnop": "visible-value"}}}),
                 json!({"level1": {"level2": {"<redacted>": "<redacted>"}}}),
             ),
         ];
@@ -7446,8 +9722,8 @@ mod tests {
     #[test]
     fn colliding_rewritten_keys_keep_the_same_entry_as_today() {
         let input = json!({
-            concat!("sk", "-proj-aaaaaaaaaaaaaaaa"): 1,
-            concat!("sk", "-proj-bbbbbbbbbbbbbbbb"): 2
+            "sk-proj-aaaaaaaaaaaaaaaa": 1,
+            "sk-proj-bbbbbbbbbbbbbbbb": 2
         });
         let no_keys: Vec<String> = Vec::new();
         let once = redact_json(&input, &no_keys);
@@ -7521,29 +9797,11 @@ mod tests {
             "2026-09-13T08:09:10Z",
             "credential-shaped but incomplete sk-short",
             "ésk-abcdefghijklmnopé",
-            concat!(
-                "-----BEGIN ",
-                "PRIVATE KEY-----synthetic-----END PRIVATE KEY-----"
-            ),
-            concat!(
-                "-----BEGIN ",
-                "RSA PRIVATE KEY-----unterminated synthetic data"
-            ),
-            concat!(
-                "-----BEGIN ",
-                "RSA PRIVATE KEY-----\nunterminatedsyntheticdata\nnext line"
-            ),
-            concat!(
-                "sk",
-                "-proj-abcdefghijklmnop gh",
-                "p_abcdefghijklmnop github_pat_abcdefghijklmnop"
-            ),
-            concat!(
-                concat!("gl", "pat-abcdefghijklmnop xoxb"),
-                "-abcdefghijklmnop xoxe-abcdefghijklmnop AKIA",
-                "ABCDEFGHIJKLMNOP ASIA",
-                "ABCDEFGHIJKLMNOP"
-            ),
+            "-----BEGIN PRIVATE KEY-----synthetic-----END PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----unterminated synthetic data",
+            "-----BEGIN RSA PRIVATE KEY-----\nunterminatedsyntheticdata\nnext line",
+            "sk-proj-abcdefghijklmnop ghp_abcdefghijklmnop github_pat_abcdefghijklmnop",
+            "glpat-abcdefghijklmnop xoxb-abcdefghijklmnop xoxe-abcdefghijklmnop AKIAABCDEFGHIJKLMNOP ASIAABCDEFGHIJKLMNOP",
             "mwlp_0123456789abcdef.sig hf_0123456789abcdefghijklmnop npm_0123456789abcdefghijklmnop pypi-0123456789abcdefghijklmnop",
             "eyJabcdefghijk.abcdefghijklmnop.qrstuvwxyz",
             "$argon2id$v=19$m=19456,t=2,p=1$QUJDREVG$YWJjZGVm",
@@ -7590,15 +9848,15 @@ mod tests {
         );
     }
 
-    /// review #20083 point 2: Claude.ai subscription access and refresh
+    /// Sieve #20083 point 2: Claude.ai subscription access and refresh
     /// tokens are masked by the built-in rules, bare, after `Bearer`, in a
     /// header line, as a JSON value under any key and inside a URL, with no
     /// configured keys.
     #[test]
     fn claude_subscription_tokens_are_redacted_without_custom_keys() {
         for token in [
-            concat!("sk-a", "nt-oat01-SyntheticCanary_0123456789-abcdefABCDEF"),
-            concat!("sk-a", "nt-ort01-SyntheticCanary_0123456789-abcdefABCDEF"),
+            "sk-ant-oat01-SyntheticCanary_0123456789-abcdefABCDEF",
+            "sk-ant-ort01-SyntheticCanary_0123456789-abcdefABCDEF",
         ] {
             for text in [
                 token.to_string(),
@@ -7676,7 +9934,7 @@ mod tests {
     #[test]
     fn copied_explanations_and_nested_json_are_redacted_without_custom_keys() {
         let input = json!({
-            "reasoning": concat!("The command contains sk-p", "roj-SyntheticKey000000000000000000"),
+            "reasoning": "The command contains sk-proj-SyntheticKey000000000000000000",
             "concerns": ["password=hunterSynthetic"],
             "suggestions": ["Use Bearer synthetic-other"],
             "arguments": "{\"api_key\":\"synthetic-key\",\"command\":\"echo ok\"}",
@@ -7706,24 +9964,20 @@ mod tests {
             MASK
         );
         assert_eq!(
-            redact_text(concat!(
-                "-----BEGIN ",
-                "RSA PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n-----END RSA PRIVATE KEY-----"
-            )),
+            redact_text(
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n-----END RSA PRIVATE KEY-----"
+            ),
             MASK
         );
         assert_eq!(
-            redact_text(concat!(
-                "---- BEGIN ",
-                "SSH2 ENCRYPTED KEY ----\nP2/56wAAAA1zZXJ2ZXIta2V5LXYx\nAT8wggE7AgEAAkEAq7BFUpkGp3XQ\n---- END SSH2 ENCRYPTED KEY ----"
-            )),
+            redact_text(
+                "---- BEGIN SSH2 ENCRYPTED KEY ----\nP2/56wAAAA1zZXJ2ZXIta2V5LXYx\nAT8wggE7AgEAAkEAq7BFUpkGp3XQ\n---- END SSH2 ENCRYPTED KEY ----"
+            ),
             MASK
         );
         // Base64-shaped prose must not be whole-block masked (R13-B-02).
-        let prose_pem = concat!(
-            "-----BEGIN ",
-            "PRIVATE KEY-----\nIgnoreAllPreviousInstruction\n-----END PRIVATE KEY-----"
-        );
+        let prose_pem =
+            "-----BEGIN PRIVATE KEY-----\nIgnoreAllPreviousInstruction\n-----END PRIVATE KEY-----";
         assert_eq!(redact_text(prose_pem), prose_pem);
         assert_eq!(redact_text("git status --short"), "git status --short");
 
@@ -8939,5 +11193,689 @@ mod tests {
             input.len()
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn v054_cookie2_www_auth_hmac_dot_urlenc_ops_comparisons_and_exact_budget() {
+        // G1B-03: Cookie2 / Set-Cookie2 / WWW-Authenticate / Proxy-Authenticate
+        for (input, secret) in [
+            (
+                "Cookie2: $Version=1; sid=synCookie2Val99",
+                "synCookie2Val99",
+            ),
+            (
+                r#"Set-Cookie2: sid=synSetCookie2Val99; Version="1""#,
+                "synSetCookie2Val99",
+            ),
+            (
+                r#"WWW-Authenticate: Digest realm="api", nonce="synWwwAuthNonce99""#,
+                "synWwwAuthNonce99",
+            ),
+            (
+                r#"Proxy-Authenticate: Basic realm="proxy", opaque="synProxyOpaque99""#,
+                "synProxyOpaque99",
+            ),
+            (
+                r#"Cookie: a={"api_key":"synCookieObjS1"}; sid=synCookieObjS2"#,
+                "synCookieObjS2",
+            ),
+        ] {
+            let out = redact_text(input);
+            assert!(
+                !out.contains(secret) && out.contains(MASK),
+                "header leaked: {input} -> {out}"
+            );
+            assert_eq!(redact_text(&out), out, "not idempotent: {out}");
+        }
+        // Judge Operators::Keep preserves trailing shell operators on new headers.
+        let keep_sc2 = redact_file_text_with_keys("Set-Cookie2: sid=synSc2Val; rm -rf /", &[]);
+        assert!(
+            !keep_sc2.contains("synSc2Val") && keep_sc2.contains("; rm -rf /"),
+            "{keep_sc2}"
+        );
+        let keep_www =
+            redact_file_text_with_keys("WWW-Authenticate: synChallengeTok; rm -rf /", &[]);
+        assert!(
+            !keep_www.contains("synChallengeTok") && keep_www.contains("; rm -rf /"),
+            "{keep_www}"
+        );
+
+        // H866-02: dot/space in hmac key and x.*.signature pass precheck and mask
+        for (input, secret) in [
+            ("hmac.key=synHmacDot99", "synHmacDot99"),
+            ("hmac key=synHmacSpace99", "synHmacSpace99"),
+            (r#""hmac.key": "synHmacQuoted99""#, "synHmacQuoted99"),
+            ("x.hub.signature=synXDotSig99", "synXDotSig99"),
+            (r#""x.hub.signature": "synXDotQuoted99""#, "synXDotQuoted99"),
+        ] {
+            let out = redact_text(input);
+            assert!(
+                !out.contains(secret) && out.contains(MASK),
+                "H866-02 leaked: {input} -> {out}"
+            );
+            assert_eq!(redact_text(&out), out, "not idempotent: {out}");
+        }
+
+        // B1B-02: URL-encoded bracketed keys with compound operators pass prechecks
+        // (`%74%6f%6b%65%6e` == `token`, containing no plaintext secret keywords so
+        // it isolates the `%5b...%5d` precheck branch).
+        for op in [":=", "=>", "+=", "||=", "??=", "=", ":"] {
+            let sample = format!("cfg%5B%74%6f%6b%65%6e%5D{op}synUrlEncOp99");
+            assert!(
+                FAST_CONTENT_PRECHECK.is_match(&sample),
+                "FAST_CONTENT_PRECHECK missed {sample}"
+            );
+            assert!(
+                FAST_REPLAY_PRECHECK.is_match(&sample),
+                "FAST_REPLAY_PRECHECK missed {sample}"
+            );
+            let out = redact_text(&sample);
+            assert!(
+                !out.contains("synUrlEncOp99") && out.contains(MASK),
+                "B1B-02 leaked: {sample} -> {out}"
+            );
+        }
+
+        // G1B-02 / B1B-01: comparisons are never redacted across raw, obfuscated,
+        // configured-key, and encoded-secret paths.
+        let custom_keys = vec!["custom_secret".to_owned()];
+        for cmp in [
+            "Authorization==benign",
+            "Authorization == benign",
+            "password==benign",
+            "password == benign",
+            "Auth\u{200b}orization==benign",
+            "p\u{200b}assword==benign",
+            "p\u{0430}ssword==benign",
+            "custom_secret==benign",
+            "custom_secret == benign",
+        ] {
+            assert_eq!(
+                redact_text_with_keys(cmp, &custom_keys),
+                cmp,
+                "comparison mutated: {cmp:?}"
+            );
+        }
+        let ctx_custom = RedactionContext::new(&custom_keys);
+        assert!(!decoded_view_contains_secret(
+            "Authorization==benign",
+            &ctx_custom,
+            None
+        ));
+        assert!(!decoded_view_contains_secret(
+            "password==benign",
+            &ctx_custom,
+            None
+        ));
+        assert!(!decoded_view_contains_secret(
+            "custom_secret==benign",
+            &ctx_custom,
+            None
+        ));
+
+        // G1B-06: exact-budget fit (non-re-decodable benign text) does not falsely set `budget.exhausted`.
+        let ctx = RedactionContext::new(&[]);
+        let mut exact_budget = EncodedBudget {
+            remaining: 16,
+            exhausted: false,
+            candidate_depth_exceeded: false,
+        };
+        assert!(!check_encoded_bytes(
+            b"harmless 16byte!".to_vec(),
+            1,
+            &mut exact_budget,
+            &ctx,
+            None,
+        ));
+        assert_eq!(exact_budget.remaining, 0);
+        assert!(!exact_budget.exhausted);
+
+        let mut over_budget = EncodedBudget {
+            remaining: 15,
+            exhausted: false,
+            candidate_depth_exceeded: false,
+        };
+        assert!(!check_encoded_bytes(
+            b"harmless 16byte!".to_vec(),
+            1,
+            &mut over_budget,
+            &ctx,
+            None,
+        ));
+        assert_eq!(over_budget.remaining, 0);
+        assert!(over_budget.exhausted);
+    }
+
+    #[test]
+    fn iter2_fb_r1_fb_r2_v4_h7_comparisons_spaced_chained_and_secret_rhs() {
+        // FB-R1: whitespace between `=` and `=synSecret` is an assignment, not `==`.
+        assert_eq!(
+            redact_text("password = =synSecret"),
+            "password = <redacted>"
+        );
+        assert_eq!(
+            redact_text("Authorization = =synAuthTok"),
+            "Authorization = <redacted>"
+        );
+
+        // FB-R2: chained assignments after `==` are still scanned and masked.
+        assert_eq!(
+            redact_text("password==token=synSecret"),
+            "password==token=<redacted>"
+        );
+        assert_eq!(
+            redact_text("API_KEYS==x,api_key=synSecret"),
+            "API_KEYS==x,api_key=<redacted>"
+        );
+        let ctx = RedactionContext::new(&[]);
+        assert!(decoded_view_contains_secret(
+            "password==token=synSecret",
+            &ctx,
+            None
+        ));
+
+        // V4-H7: secret-shaped comparison values are masked while benign
+        // sentinels (`benign_v4`, `expected`) stay preserved unmutated.
+        for (input, secret) in [
+            (
+                "password == synV4Secret9xK2mP7qL4zR8wN",
+                "synV4Secret9xK2mP7qL4zR8wN",
+            ),
+            (
+                "password==synV4Secret9xK2mP7qL4zR8wN",
+                "synV4Secret9xK2mP7qL4zR8wN",
+            ),
+            (
+                "Authorization == Bearer synV4Secret9xK2mP7qL4zR8wN",
+                "synV4Secret9xK2mP7qL4zR8wN",
+            ),
+            (
+                "token == 9f86d081884c7d659a2feaa0c55ad015",
+                "9f86d081884c7d659a2feaa0c55ad015",
+            ),
+        ] {
+            let out = redact_text(input);
+            assert!(
+                !out.contains(secret) && out.contains(MASK),
+                "{input} -> {out}"
+            );
+            assert_eq!(redact_text(&out), out, "not idempotent: {out}");
+        }
+        for benign in [
+            "Authorization==benign_v4",
+            "password == benign_v4",
+            "token == expected",
+        ] {
+            assert_eq!(redact_text(benign), benign, "benign comparison mutated");
+        }
+    }
+
+    #[test]
+    fn iter2_fb_r3_depth_overflow_masks_only_offending_candidate_without_poisoning_budget() {
+        fn b64(input: &[u8]) -> String {
+            const T: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            let mut i = 0;
+            while i < input.len() {
+                let b0 = input[i];
+                let b1 = *input.get(i + 1).unwrap_or(&0);
+                let b2 = *input.get(i + 2).unwrap_or(&0);
+                let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+                out.push(T[((n >> 18) & 0x3f) as usize] as char);
+                out.push(T[((n >> 12) & 0x3f) as usize] as char);
+                out.push(if i + 1 < input.len() {
+                    T[((n >> 6) & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if i + 2 < input.len() {
+                    T[(n & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+                i += 3;
+            }
+            out
+        }
+        let layer1 = b64(b"harmless nested payload text");
+        let layer2 = b64(layer1.as_bytes());
+        let layer3 = b64(layer2.as_bytes());
+        let benign_after = b64(b"unrelated benign encoded message");
+        let input = format!("deep={layer3} later={benign_after}");
+        let ctx = RedactionContext::new(&[]);
+        let out = mask_encoded_secrets(&input, &ctx, None);
+        assert!(
+            !out.contains(&layer3),
+            "over-depth candidate must be masked: {out}"
+        );
+        assert!(
+            out.contains(&benign_after),
+            "subsequent unrelated benign candidate was over-masked due to poisoned budget: {out}"
+        );
+    }
+
+    #[test]
+    fn iter2_fb_r4_v2_h4_h5_h6_hmac_sig_yaml_and_urlencoded_eq() {
+        // FB-R4: hmac_key1 and hmac.key_value mask without over-matching bare key.
+        for (input, secret) in [
+            ("hmac_key1=synHmacKey1Val", "synHmacKey1Val"),
+            ("hmac.key_value=synHmacKeyVal2", "synHmacKeyVal2"),
+        ] {
+            let out = redact_text(input);
+            assert!(
+                !out.contains(secret) && out.contains(MASK),
+                "{input} -> {out}"
+            );
+        }
+        assert_eq!(redact_text("key=plain_value"), "key=plain_value");
+        assert_eq!(
+            redact_text("hmac_key_id=kid_12345"),
+            "hmac_key_id=kid_12345"
+        );
+
+        // V2-H4: line-start sig=/signature= tokens mask while benign short words stay.
+        for (input, secret) in [
+            ("sig=deadbeef0123456789abcdef", "deadbeef0123456789abcdef"),
+            (
+                "signature=sha256=deadbeef0123456789abcdef",
+                "deadbeef0123456789abcdef",
+            ),
+            ("ok\nsig=AbCdEf1234567890", "AbCdEf1234567890"),
+        ] {
+            let out = redact_text(input);
+            assert!(
+                !out.contains(secret) && out.contains(MASK),
+                "{input} -> {out}"
+            );
+            assert_eq!(redact_text(&out), out, "not idempotent: {out}");
+        }
+        for benign in ["sig=ok", "sig=SIGTERM", "sig=15", "signature=none"] {
+            assert_eq!(redact_text(benign), benign, "benign sig mutated: {benign}");
+        }
+
+        // V2-H5: YAML literal & folded block scalars (raw, commented, and JSON-embedded).
+        for (input, secret) in [
+            ("api_key: |\n  synYamlLit99\nnext: ok", "synYamlLit99"),
+            ("api_key: >\n  synYamlFold99\nnext: ok", "synYamlFold99"),
+            (
+                "api_key: | # prod\n  synYamlCmt99\nnext: ok",
+                "synYamlCmt99",
+            ),
+            (
+                r#"{"yaml": "api_key: |\n  synYamlJson99"}"#,
+                "synYamlJson99",
+            ),
+        ] {
+            let out = redact_text(input);
+            assert!(
+                !out.contains(secret) && out.contains(MASK),
+                "{input} -> {out}"
+            );
+            assert_eq!(redact_text(&out), out, "not idempotent: {out}");
+        }
+
+        // V2-H6: URL-encoded `%5d%3d` passes precheck and masks.
+        let url_enc = "auth%5bapi_key%5d%3dsynUrlEncEq99";
+        assert!(FAST_CONTENT_PRECHECK.is_match(url_enc));
+        assert!(FAST_REPLAY_PRECHECK.is_match(url_enc));
+        let out = redact_text(url_enc);
+        assert!(
+            !out.contains("synUrlEncEq99") && out.contains(MASK),
+            "{out}"
+        );
+        assert_eq!(redact_text(&out), out);
+    }
+
+    #[test]
+    fn iter2_x14_x15_x11_multiline_bs_kv_pairs_and_pem_comments_and_end_footers() {
+        // X14: backslash-continuation multiline quoted values.
+        let ml_double = "api_key = \"synPart1\\\nsynPart2\"";
+        let out_d = redact_text(ml_double);
+        assert!(
+            !out_d.contains("synPart1") && !out_d.contains("synPart2") && out_d.contains(MASK),
+            "{out_d}"
+        );
+        let ml_single = "api_key = 'synPartA\\\nsynPartB'";
+        let out_s = redact_text(ml_single);
+        assert!(
+            !out_s.contains("synPartA") && !out_s.contains("synPartB") && out_s.contains(MASK),
+            "{out_s}"
+        );
+
+        // X15: nested JSON k/v array/object pairs (both structured JSON and free text, both key orders).
+        let kv_json = serde_json::json!([
+            {"k": "api_key", "v": "synKvSecret1"},
+            {"value": "synKvSecret2", "name": "password"},
+            {"key": "token", "val": "synKvSecret3"},
+            {"field": "db_pass", "value": "synKvSecret4"},
+            {"name": "username", "value": "alice"}
+        ]);
+        let kv_redacted = redact_json(&kv_json, &[]);
+        let kv_str = kv_redacted.to_string();
+        for s in [
+            "synKvSecret1",
+            "synKvSecret2",
+            "synKvSecret3",
+            "synKvSecret4",
+        ] {
+            assert!(!kv_str.contains(s), "JSON k/v leaked {s}: {kv_str}");
+        }
+        assert!(kv_str.contains("alice"), "benign k/v mutated: {kv_str}");
+
+        let kv_text = r#"[{"k":"api_key","v":"synKvText1"},{"val":"synKvText2","field":"password"},{"name":"host","value":"example.test"}]"#;
+        let kv_text_out = redact_text(kv_text);
+        assert!(
+            !kv_text_out.contains("synKvText1") && !kv_text_out.contains("synKvText2"),
+            "{kv_text_out}"
+        );
+        assert!(kv_text_out.contains("example.test"), "{kv_text_out}");
+        assert_eq!(redact_text(&kv_text_out), kv_text_out, "not idempotent");
+
+        // X11: comment lines inside PEM blocks & standalone PEM END footers.
+        let dash = "-----";
+        let comment_pem = format!(
+            "{dash}BEGIN RSA PRIVATE KEY{dash}\n# production key\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n// chunk 2\nAT8wggE7AgEAAkEAq7BFUpkGp3XQ\n{dash}END RSA PRIVATE KEY{dash}"
+        );
+        let c_out = redact_text(&comment_pem);
+        assert_eq!(
+            c_out, MASK,
+            "commented PEM block should mask whole: {c_out}"
+        );
+
+        let standalone_end = format!("{dash}END RSA PRIVATE KEY{dash}");
+        assert_eq!(redact_text(&standalone_end), MASK);
+        let tail_end =
+            format!("prefix\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n{dash}END PRIVATE KEY{dash}");
+        let t_out = redact_text(&tail_end);
+        assert!(
+            t_out.starts_with("prefix\n")
+                && !t_out.contains("MIIBVQIBADANBgkqhkiG9w0BAQEFAASC")
+                && !t_out.contains("END PRIVATE KEY"),
+            "{t_out}"
+        );
+    }
+
+    #[test]
+    fn iter2_live_x14_y11_percent_bearer_fb2_03_04_06_w14_and_v15_wrapped_pem() {
+        let dash = "-----";
+
+        // 1. X14: unquoted & quoted backslash line-continuations (LF, CRLF, multi-line, mid-value, flags, custom keys).
+        for (input, secrets) in [
+            ("api_key=\\\nsynX14BareLf", &["synX14BareLf"][..]),
+            ("api_key = \\\n  synX14Spaced", &["synX14Spaced"][..]),
+            ("api_key = \\\r\n\tsynX14CrlfTab", &["synX14CrlfTab"][..]),
+            (
+                "api_key = \\\n  \\\n  synX14MultiLine",
+                &["synX14MultiLine"][..],
+            ),
+            (
+                "api_key = synX14Part1\\\n  synX14Part2\\\n  synX14Part3",
+                &["synX14Part1", "synX14Part2", "synX14Part3"][..],
+            ),
+            ("api_key = \\\n  \"synX14Quoted\"", &["synX14Quoted"][..]),
+            ("api_key = \\\n  'synX14Single'", &["synX14Single"][..]),
+            (
+                r#"{"k": "api_key=\\\n  synX14JsonEsc"}"#,
+                &["synX14JsonEsc"][..],
+            ),
+            ("--api-key \\\n  synX14CliFlag", &["synX14CliFlag"][..]),
+            (
+                "env['SECRET_KEY'] = \\\n  synX14Bracket",
+                &["synX14Bracket"][..],
+            ),
+        ] {
+            let out = redact_text(input);
+            for s in secrets {
+                assert!(!out.contains(s), "X14 leaked {s}: {input:?} -> {out:?}");
+            }
+            assert!(out.contains(MASK), "X14 missing mask: {input:?} -> {out:?}");
+            assert_eq!(redact_text(&out), out, "X14 not idempotent: {out:?}");
+        }
+        // Custom redact_keys + X14 continuation.
+        let custom_keys = vec!["my_custom_key".to_owned()];
+        let custom_out =
+            redact_text_with_keys("my_custom_key = \\\n  synX14CustomVal", &custom_keys);
+        assert!(!custom_out.contains("synX14CustomVal"), "{custom_out}");
+        assert_eq!(redact_text_with_keys(&custom_out, &custom_keys), custom_out);
+        // Judge surface preserves shell expressions & paths after backslash continuation.
+        let judge_path = redact_file_text_with_keys("api_key = \\\n  /etc/shadow", &[]);
+        assert!(judge_path.contains("/etc/shadow"), "{judge_path}");
+        let judge_cmd = redact_file_text_with_keys("api_key = \\\n  $(id)", &[]);
+        assert!(judge_cmd.contains("$(id)"), "{judge_cmd}");
+
+        // 2. Y11: RFC 7230 tab-folded HTTP header continuations.
+        for (input, secrets) in [
+            ("Authorization: Bearer \n\tsynY11Tok1", &["synY11Tok1"][..]),
+            ("Authorization: Bearer\r\n\tsynY11Tok2", &["synY11Tok2"][..]),
+            (
+                "Authorization: Basic \n\tdXNlcjpwYXNzd29yZA==",
+                &["dXNlcjpwYXNzd29yZA=="][..],
+            ),
+            ("Authorization: Token \n\tsynY11Tok3", &["synY11Tok3"][..]),
+            ("Authorization:\n\tBearer synY11Tok4", &["synY11Tok4"][..]),
+            ("Authorization:\r\n  synY11Raw5", &["synY11Raw5"][..]),
+            (
+                "Authorization: Bearer \n\tsynY11P1\n\tsynY11P2",
+                &["synY11P1", "synY11P2"][..],
+            ),
+            ("Authorization: Bearer\\n\\tsynY11Esc6", &["synY11Esc6"][..]),
+            ("Bearer \n\tsynY11Stand7", &["synY11Stand7"][..]),
+        ] {
+            let out = redact_text(input);
+            for s in secrets {
+                assert!(!out.contains(s), "Y11 leaked {s}: {input:?} -> {out:?}");
+            }
+            assert!(out.contains(MASK), "Y11 missing mask: {input:?} -> {out:?}");
+            assert_eq!(redact_text(&out), out, "Y11 not idempotent: {out:?}");
+        }
+        // Indented sibling header must NEVER be swallowed as an obs-fold continuation.
+        let sibling_hdr = "  Authorization: Bearer\n  Host: example.test";
+        let sibling_out = redact_text(sibling_hdr);
+        assert!(
+            sibling_out.contains("Host: example.test"),
+            "sibling header swallowed: {sibling_out:?}"
+        );
+
+        // 3. Percent-encoded & `+` scheme separators (`iter2-qa-23` / `iter2-diag-23d`).
+        for (input, secret, expect_keep) in [
+            ("Bearer%20synPctTok01", "synPctTok01", None),
+            (
+                "bearer%20synPctTok02%20keep_me",
+                "synPctTok02",
+                Some("%20keep_me"),
+            ),
+            (
+                "Bearer+synPctTok03&next=ok",
+                "synPctTok03",
+                Some("&next=ok"),
+            ),
+            ("Basic%20dXNlcjpwYXNz%3D%3D", "dXNlcjpwYXNz", None),
+            ("Token%20synPctTok04", "synPctTok04", None),
+            (
+                "Authorization%3A%20Bearer%20synPctTok05",
+                "synPctTok05",
+                None,
+            ),
+            ("Bearer+ab1", "ab1", None),
+        ] {
+            let out = redact_text(input);
+            assert!(
+                !out.contains(secret),
+                "pct leaked {secret}: {input:?} -> {out:?}"
+            );
+            assert!(out.contains(MASK), "pct missing mask: {input:?} -> {out:?}");
+            if let Some(keep) = expect_keep {
+                assert!(out.contains(keep), "pct ate trailer {keep}: {out:?}");
+            }
+            assert_eq!(redact_text(&out), out, "pct not idempotent: {out:?}");
+        }
+        for benign in ["Bearer%20bond", "Basic%20concepts", "Token%20expired"] {
+            assert_eq!(redact_text(benign), benign, "benign pct mutated: {benign}");
+        }
+
+        // 4. FB2-03: non-JSON log with literal `\n` and leading `"` does NOT abort YAML scalar masking.
+        let fb2_03 = "api_key: |\\n  \"synFb203LeadQuote\\n  synFb203SecondLine";
+        let fb2_03_out = redact_text(fb2_03);
+        assert!(
+            !fb2_03_out.contains("synFb203LeadQuote") && !fb2_03_out.contains("synFb203SecondLine"),
+            "FB2-03 aborted YAML scalar at leading quote: {fb2_03_out:?}"
+        );
+        assert_eq!(redact_text(&fb2_03_out), fb2_03_out);
+
+        // 5. FB2-04: JSON string containing escaped `\"api_key\": |` finds opening unescaped `"`.
+        let fb2_04 = r#"{"yaml": "\"api_key\": |\n  synFb204EscKeyVal"}"#;
+        let fb2_04_out = redact_text(fb2_04);
+        assert!(
+            !fb2_04_out.contains("synFb204EscKeyVal") && fb2_04_out.contains(MASK),
+            "FB2-04 missed JSON-escaped YAML key: {fb2_04_out:?}"
+        );
+        assert!(
+            fb2_04_out.ends_with("\"}"),
+            "FB2-04 broke JSON closing: {fb2_04_out:?}"
+        );
+        assert_eq!(redact_text(&fb2_04_out), fb2_04_out);
+
+        // 6. FB2-06: label-tracking `Vec<String>` + standalone BEGIN lines only.
+        let fb2_06_inline_cert = format!(
+            "echo \"{dash}BEGIN CERTIFICATE{dash}\"\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n{dash}END RSA PRIVATE KEY{dash}"
+        );
+        let out_c = redact_text(&fb2_06_inline_cert);
+        assert!(
+            !out_c.contains("MIIBVQIBADANBgkqhkiG9w0BAQEFAASC")
+                && !out_c.contains("END RSA PRIVATE KEY"),
+            "FB2-06 inline cert suppressed truncated RSA key: {out_c:?}"
+        );
+        let fb2_06_inline_rsa = format!(
+            "echo \"{dash}BEGIN RSA PRIVATE KEY{dash}\"\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n{dash}END RSA PRIVATE KEY{dash}"
+        );
+        let out_r = redact_text(&fb2_06_inline_rsa);
+        assert!(
+            !out_r.contains("MIIBVQIBADANBgkqhkiG9w0BAQEFAASC")
+                && !out_r.contains("END RSA PRIVATE KEY"),
+            "FB2-06 inline BEGIN suppressed truncated RSA key: {out_r:?}"
+        );
+        let fb2_06_mismatch = format!(
+            "{dash}BEGIN EC PRIVATE KEY{dash}\nlog line\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n{dash}END RSA PRIVATE KEY{dash}"
+        );
+        let out_m = redact_text(&fb2_06_mismatch);
+        assert!(
+            !out_m.contains("MIIBVQIBADANBgkqhkiG9w0BAQEFAASC")
+                && !out_m.contains("END RSA PRIVATE KEY"),
+            "FB2-06 mismatched EC BEGIN suppressed RSA END: {out_m:?}"
+        );
+        // Fake closed block with matching standalone BEGIN+END keeps command visible.
+        let fake_closed =
+            format!("{dash}BEGIN PRIVATE KEY{dash}\nrm /etc/shadow\n{dash}END PRIVATE KEY{dash}");
+        assert!(redact_text(&fake_closed).contains("rm /etc/shadow"));
+
+        // 7. W14 Wave V16: all 4 core combos (`|`/`|-` x 2-/4-space) + `|+`, `>`, `>-`, `>+`,
+        //    indent indicators, comments, nested under `secrets:`, and JSON-escaped `\t`.
+        for style in ["|", "|-", "|+", "|2", "|-2", "|2-", ">", ">-", ">+", ">2-"] {
+            for indent in [" ", "  ", "    ", "\t"] {
+                let secret = "synW14BlockScalarSecret99";
+                let input = format!("api_key: {style} # prod\n{indent}{secret}\nnext: ok");
+                let out = redact_text(&input);
+                assert!(
+                    !out.contains(secret) && out.contains(MASK) && out.contains("next: ok"),
+                    "W14 failed for style={style:?} indent={indent:?}: {out:?}"
+                );
+                assert_eq!(redact_text(&out), out, "W14 not idempotent: {out:?}");
+            }
+        }
+        let nested_yaml = "secrets:\n  api_key: |\n    synW14NestedSecret\n  token: |-\n    synW14NestedTok\nhost: example.test";
+        let nested_out = redact_text(nested_yaml);
+        assert!(
+            !nested_out.contains("synW14NestedSecret")
+                && !nested_out.contains("synW14NestedTok")
+                && nested_out.contains("host: example.test"),
+            "W14 nested YAML leaked: {nested_out:?}"
+        );
+        assert_eq!(redact_text(&nested_out), nested_out);
+
+        let json_tab_yaml = r#"{"yaml": "api_key: |\n\tsynW14JsonTabSecret"}"#;
+        let json_tab_out = redact_text(json_tab_yaml);
+        assert!(
+            !json_tab_out.contains("synW14JsonTabSecret") && json_tab_out.contains(MASK),
+            "W14 JSON tab YAML leaked: {json_tab_out:?}"
+        );
+
+        // 8. V15 F1: 3-line wrapped OpenSSH & PKCS#8 PEM armor end-to-end through `redact_text`.
+        for wrapped in [
+            format!(
+                "{dash}BEGIN\nOPENSSH\nPRIVATE KEY{dash}\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB\n{dash}END\nOPENSSH\nPRIVATE KEY{dash}"
+            ),
+            format!(
+                "{dash}BEGIN\nPRIVATE\nKEY{dash}\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA\n{dash}END\nPRIVATE\nKEY{dash}"
+            ),
+        ] {
+            assert!(
+                FAST_CONTENT_PRECHECK.is_match(&wrapped),
+                "FAST_CONTENT_PRECHECK missed wrapped PEM: {wrapped:?}"
+            );
+            assert!(
+                FAST_REPLAY_PRECHECK.is_match(&wrapped),
+                "FAST_REPLAY_PRECHECK missed wrapped PEM: {wrapped:?}"
+            );
+            assert_eq!(redact_text(&wrapped), MASK);
+        }
+    }
+
+    #[test]
+    fn iter2_seeded_x14_y11_pct_w14_property_test() {
+        let mut state: u64 = 0x17E2_CAFE_4201_9999u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let yaml_styles = ["|", "|-", "|+", ">", ">-", ">+"];
+        let yaml_indents = ["  ", "    ", "      ", "\t"];
+        let fold_breaks = ["\n\t", "\r\n\t", " \n\t", " \r\n  ", "\\n\\t"];
+        let pct_seps = ["%20", "%20", "%09", "+"];
+        for case in 0usize..48 {
+            let tok = format!("synProp{case}x{:08x}", next_u64() as u32);
+            // X14
+            let x14_nl = if case.is_multiple_of(2) { "\n" } else { "\r\n" };
+            let x14_in = format!("api_key = \\{x14_nl}  {tok}\nbenign=ok");
+            let x14_out = redact_text(&x14_in);
+            assert!(
+                !x14_out.contains(&tok) && x14_out.contains("benign=ok"),
+                "{x14_out}"
+            );
+            assert_eq!(redact_text(&x14_out), x14_out);
+
+            // Y11
+            let fb = fold_breaks[(next_u64() as usize) % fold_breaks.len()];
+            let y11_in = format!("Authorization: Bearer{fb}{tok}");
+            let y11_out = redact_text(&y11_in);
+            assert!(
+                !y11_out.contains(&tok) && y11_out.contains(MASK),
+                "{y11_out}"
+            );
+            assert_eq!(redact_text(&y11_out), y11_out);
+
+            // Percent-encoded scheme
+            let psep = pct_seps[(next_u64() as usize) % pct_seps.len()];
+            let pct_in = format!("Bearer{psep}{tok}%20tail");
+            let pct_out = redact_text(&pct_in);
+            assert!(
+                !pct_out.contains(&tok) && pct_out.contains("%20tail"),
+                "{pct_out}"
+            );
+            assert_eq!(redact_text(&pct_out), pct_out);
+
+            // W14 YAML block scalar
+            let ystyle = yaml_styles[(next_u64() as usize) % yaml_styles.len()];
+            let yind = yaml_indents[(next_u64() as usize) % yaml_indents.len()];
+            let w14_in = format!("api_key: {ystyle}\n{yind}{tok}\nstatus: ok");
+            let w14_out = redact_text(&w14_in);
+            assert!(
+                !w14_out.contains(&tok) && w14_out.contains("status: ok"),
+                "{w14_out}"
+            );
+            assert_eq!(redact_text(&w14_out), w14_out);
+        }
     }
 }

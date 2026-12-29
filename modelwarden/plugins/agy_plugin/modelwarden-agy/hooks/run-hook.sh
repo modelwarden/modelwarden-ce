@@ -1,6 +1,7 @@
 #!/bin/sh
 # ModelWarden Antigravity plugin: hook launcher.
 #
+# CANARY: Canonical source is crates/dashboard/assets/agy-plugin/.
 #
 # Turns a missing Node.js or a crashed PreToolUse script into an explicit
 # Antigravity deny (`{"decision":"deny","reason":"..."}`) unless

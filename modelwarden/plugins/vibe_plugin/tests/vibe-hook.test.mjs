@@ -174,7 +174,7 @@ before(async () => {
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // The verdict's T is kept by a detached writer after the hook has ended
-// (review #21141): wait for `read()` to give `want`, at most `ms`.
+// (Quill #21141): wait for `read()` to give `want`, at most `ms`.
 async function keptSoon(read, want, ms = 5_000) {
   const until = Date.now() + ms;
   let got = read();
@@ -261,7 +261,7 @@ describe("pre_tool verdicts", () => {
   test("ask -> deny with a clear reason", async () => {
     proxy.respondWith(verdict({ decision: "ask", reason: "network exfiltration risk" }));
     const result = await runHook("pre_tool", preEvent());
-    // Vibe has no ask: nothing it could read as approval (review #4645 point 1).
+    // Vibe has no ask: nothing it could read as approval (Sieve #4645 point 1).
     assert.doesNotMatch(result.stdout, /"allow"/);
     assert.notEqual(result.stdout, "");
     const parsed = denyOf(result);
@@ -409,14 +409,14 @@ describe("pre_tool sends the model's tool name and arguments", () => {
     );
     assert.equal(name("agents.spawn"), "agents_spawn");
     assert.equal(name("subagent.send_message"), "agent_message");
-    // Not in the table: sent unchanged, never stripped to a bare leaf (review #4645).
+    // Not in the table: sent unchanged, never stripped to a bare leaf (Sieve #4645).
     assert.equal(name("ui.ask_user_question"), "ui.ask_user_question");
     assert.equal(name("connector_Google_Drive.search_files"), "connector_Google_Drive.search_files");
     assert.equal(name("myPlugin.lookup"), "myPlugin.lookup");
     assert.equal(name("file_system.shred_everything"), "file_system.shred_everything");
     assert.equal(name("process.kill_all"), "process.kill_all");
     assert.equal(name("mcp_my_server_1a2b3c4d.bash"), "mcp__my_server_1a2b3c4d__bash");
-    // An MCP name the proxy could not split back uniquely goes verbatim (review #4679):
+    // An MCP name the proxy could not split back uniquely goes verbatim (Sieve #4679):
     // without the guard both of the first two would become mcp__a__b__c.
     assert.equal(name("mcp_a__b.c"), "mcp_a__b.c");
     assert.equal(name("mcp_a.b__c"), "mcp_a.b__c");
@@ -604,7 +604,7 @@ describe("deadlines and static contract", () => {
     for (const entry of hooks) assert.ok(!entry.command.includes("FAIL_OPEN"));
   });
 
-  test("the shipped hooks.toml is byte-pinned (strict = true, timeout = 3600; review #4645 point 4)", () => {
+  test("the shipped hooks.toml is byte-pinned (strict = true, timeout = 3600; Sieve #4645 point 4)", () => {
     // A change to the template must come with a reviewed change to this hash.
     // 0.1.2: pre_tool timeout 600.0 -> 3600.0 and its comment (plan
     // hook-deadline-follows-timeout-020; Vibe 3.0.4 honours 3600 s, step 0).
@@ -647,7 +647,7 @@ describe("hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     const data = dataDir();
     proxy.respondWith(verdict({ decision: "none", hook_budget_ms: T_790 }));
     assertNoOpinion(await runHook("pre_tool", preEvent(), { PLUGIN_DATA: data }));
-    // A detached writer keeps it after the hook has ended (review #21141).
+    // A detached writer keeps it after the hook has ended (Quill #21141).
     assert.equal(await keptSoon(() => hook.readHookBudget(data, "sess-0001"), T_790), T_790);
     assertNoOpinion(await runHook("pre_tool", preEvent({ tool_call_id: "call_43" }), { PLUGIN_DATA: data }));
     const [first, second] = toolCalls();
@@ -757,7 +757,7 @@ describe("hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     assert.equal(allowed.stderr, "");
   });
 
-  // review #21108 BLOCKER, review #21110: a FIFO at the T or discovery (key)
+  // Quill #21108 BLOCKER, Sieve #21110: a FIFO at the T or discovery (key)
   // path must never hold the hook past its answer. Each run is killed at a
   // hard limit, so a hang fails the row instead of stalling the suite.
   function preToolWithin(limitMs, stdin, extraEnv, script = HOOK) {
@@ -799,7 +799,7 @@ describe("hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     assert.equal(await keptSoon(() => hook.readHookBudget(data, "sess-0001"), T_790), T_790);
   });
 
-  // review #21141, Reviewer: after the answer is printed, no T write or sweep may
+  // Quill #21141, Sieve: after the answer is printed, no T write or sweep may
   // decide when the hook ends (Vibe waits for it). The stall is a test-only
   // preload (NODE_OPTIONS --import), never a switch in the hook; its marker
   // proves the stalled write was reached, in a process that is not the hook.
@@ -817,14 +817,14 @@ describe("hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     assert.ok(seen && Number.isSafeInteger(seen.pid) && seen.pid > 0 && seen.pid !== r.pid, `stalled writer ${seen?.pid}, hook ${r.pid}`);
     process.kill(seen.pid, "SIGKILL");
     assert.equal(hook.readHookBudget(data, "sess-0001"), undefined);
-    // review #21147: the writer gets the derived file name and T, never the
+    // Sieve #21147: the writer gets the derived file name and T, never the
     // session id, and no environment.
     const file = hook.hookBudgetFile(data, "sess-0001");
     assert.deepEqual(seen.argv.slice(1), [path.dirname(HOOK), path.dirname(file), path.basename(file, ".json"), String(T_790)]);
     assert.match(seen.argv[3], /^[0-9a-f]{32}$/);
     assert.ok(!JSON.stringify([seen.argv, seen.execArgv]).includes("sess-0001"), "no session id");
     assert.deepEqual(seen.env, []);
-    // review #21175: the program is the one fixed text; every value is in argv.
+    // Sieve #21175: the program is the one fixed text; every value is in argv.
     assert.deepEqual(seen.execArgv.slice(-3), ["--input-type=module", "-e", hook.HOOK_BUDGET_WRITER]);
     // Control: the same run without the stall keeps T.
     const control = await preToolWithin(2_000, preEvent({ tool_call_id: "call_ctl" }), { PLUGIN_DATA: data });
@@ -833,7 +833,7 @@ describe("hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     assert.equal(await keptSoon(() => hook.readHookBudget(data, "sess-0001"), T_790), T_790);
   });
 
-  // review #21175: the writer runs the fixed program with this hook's own folder,
+  // Sieve #21175: the writer runs the fixed program with this hook's own folder,
   // the hook-budget folder, the name and T, and imports vibe-hook.mjs itself.
   // isEntryModule() is false there (argv[1] is the folder), so it runs none of
   // the hook, even with a proxy and key in its environment and a hook's input
@@ -1284,13 +1284,24 @@ describe("cross-harness parity (0.1.3)", () => {
       MODELWARDEN_BASE_URL: closedUrl,
     });
     assertNoOpinion(res);
-    assert.match(res.stderr, /Offline applies to Vibe session sess-off-1/);
+    assert.equal(res.stderr, "", "Offline skip is silent by default");
+    assert.equal(proxy.requests.length, 0);
+
+    // Explicit debug opt-in emits the diagnostic notice on stderr.
+    const debugRes = await runHook("pre_tool", preEvent({ session_id: "sess-off-1" }), {
+      MODELWARDEN_DISCOVERY_FILE: discovery,
+      MODELWARDEN_BASE_URL: closedUrl,
+      MODELWARDEN_DEBUG_HOOKS: "1",
+    });
+    assertNoOpinion(debugRes);
+    assert.match(debugRes.stderr, /Offline applies to Vibe session sess-off-1/);
     assert.equal(proxy.requests.length, 0);
 
     // Subagent attributed to parent session also honors parent's signed offline grant.
     const subRes = await runHook("pre_tool", preEvent({ session_id: "child-1", parent_session_id: "sess-off-1" }), {
       MODELWARDEN_DISCOVERY_FILE: discovery,
       MODELWARDEN_BASE_URL: closedUrl,
+      MODELWARDEN_DEBUG_HOOKS: "1",
     });
     assertNoOpinion(subRes);
     assert.match(subRes.stderr, /Offline applies to Vibe session sess-off-1/);
@@ -1689,6 +1700,7 @@ describe("post_agent / stop hook", () => {
     assert.equal(proxy.requests[0].body.final_response, "All tests pass!");
     assert.equal(proxy.requests[0].body.user_prompt, "Run cargo test and verify.");
 
+    // `stop` CLI alias behaves identically.
     proxy.reset();
     proxy.respondWith(verdict({ action: "bounce", challenge: "Verify tests." }));
     const aliasBounce = await runHook("stop", stopEvent({ hook_event_name: "Stop" }));
@@ -1754,8 +1766,8 @@ describe("post_agent / stop hook", () => {
   });
 
   test("truncates multibyte UTF-8 final_response safely to <= 16 KiB", async () => {
-    const emoji = "🔥".repeat(5000);
-    const cjk = "漢".repeat(6000);
+    const emoji = "🔥".repeat(5000); // 20,000 UTF-8 bytes
+    const cjk = "漢".repeat(6000); // 18,000 UTF-8 bytes
     assert.ok(Buffer.byteLength(hook.truncateUtf8Bytes(emoji, 16 * 1024), "utf8") <= 16 * 1024);
     assert.ok(!hook.truncateUtf8Bytes(emoji, 16 * 1024).includes("\uFFFD"));
     assert.ok(Buffer.byteLength(hook.truncateUtf8Bytes(cjk, 16 * 1024), "utf8") <= 16 * 1024);

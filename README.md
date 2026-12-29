@@ -17,9 +17,23 @@ ModelWarden (`mw-proxy`) runs locally at `127.0.0.1:3758`, sharing one Rust rule
 
 ## Quick Start
 
-### Option A — Community Edition (headless binary or build from source)
+### Option A — Prebuilt Binary or Official Docker Image (fastest)
 
-Download the prebuilt Linux `x86_64` Community Edition binary from [GitHub Releases](https://github.com/modelwarden/modelwarden-ce/releases), or build from source (requires **Rust 1.95.0** and a standard C toolchain; pure-Rust TLS, zero OpenSSL headers needed):
+1. **1-line install / upgrade** (downloads the verified binary for Linux, macOS, or Windows with SHA-256 verification; no account required to download):
+   - **macOS / Linux:** `curl -fsSL https://modelwarden.ai/install.sh | sh` ([inspect script](https://modelwarden.ai/install.sh))
+   - **Windows PowerShell:** `irm https://modelwarden.ai/install.ps1 | iex` ([inspect script](https://modelwarden.ai/install.ps1))
+   - **Headless Community Edition Linux binary:** download from [GitHub Releases](https://github.com/modelwarden/modelwarden-ce/releases) (zero license key required).
+2. **Official multi-arch Docker image** (`linux/amd64` + `linux/arm64`, includes the local Web Dashboard; grab a free `mwf_` key at [modelwarden.ai](https://modelwarden.ai)):
+
+```sh
+docker pull docker.io/modelwarden/modelwarden:latest
+```
+
+Compose, Unraid, TrueNAS, Portainer, and Kubernetes templates live at [modelwarden/modelwarden-docker](https://github.com/modelwarden/modelwarden-docker) and [modelwarden.ai/docs/docker](https://modelwarden.ai/docs/docker).
+
+### Option B — Build Community Edition from Source
+
+Requires **Rust 1.95.0** and a standard C toolchain (pure-Rust TLS, zero OpenSSL headers needed):
 
 ```sh
 cd modelwarden
@@ -38,16 +52,6 @@ Initialize a starter config and test policy locally without running any command:
 ```
 
 *(Default config discovery uses `${XDG_CONFIG_HOME:-~/.config}/modelwarden/config.json` on Linux and `~/Library/Application Support/modelwarden/config.json` on macOS, or pass `--config <path>` explicitly. See [`examples/config.example.json`](examples/config.example.json) for an `api_key_ref`-based setup with no literal secrets on disk. Start with `"audit_only": true` if you want to observe what gets flagged before enforcing.)*
-
-### Option B — Official Free Docker & Native Binaries (includes Web Dashboard)
-
-If you want multi-arch Docker (`linux/amd64` + `linux/arm64`) or native Linux/macOS/Windows binaries with the embedded Web Dashboard, grab a free `mwf_` key at [modelwarden.ai](https://modelwarden.ai):
-
-```sh
-docker pull docker.io/modelwarden/modelwarden:latest
-```
-
-Compose, Unraid, TrueNAS, Portainer, and Kubernetes templates live at [modelwarden/modelwarden-docker](https://github.com/modelwarden/modelwarden-docker) and [modelwarden.ai/docs/docker](https://modelwarden.ai/docs/docker).
 
 ---
 
@@ -83,6 +87,8 @@ the MCP conversation while the server retains the OS user's access.
 - **Path-scoped JIT ADR governance (`heuristics.adr_governance`):** Discovers YAML-frontmatter Markdown rules across `docs/chochin/adr/`, `.agents/rules/`, and `.claude/rules/`, attaches concise one-line JIT ADR notices on reads, and pauses unread cold edits once with actionable remediation.
 - **Read-only script inspection & pre-`Allow` SHA-256 re-check (`mw-wrapper`):** Opens referenced local scripts read-only inside the workspace before execution for your BYO judge (Ollama or API, with customizable global `judge.system_prompt` and `judge.custom_instructions`, plus configurable local loopback auth via `judge.session_instructions_require_api_key` and `judge.session_instructions_require_api_key_by_client`), and re-hashes judged files right before releasing an `Allow` in case another agent edited them mid-review.
 - **MCP Gateway, strict 3-provider schema normalization & lazy discovery (`mw-proxy mcp`):** Blocks sensitive path traversal (`../.aws/credentials`), cloud metadata SSRF (`169.254.169.254`), tool-schema drift (`mw-proxy mcp pins`), and poisoned tool descriptions on `tools/list` and `tools/call`; normalizes tool schemas across OpenAI Strict, Gemini, and Claude, and caps large `tools/list` catalogs into a prefix-cache-safe lazy `[search_tools, call_tool]` surface while evaluating real unwrapped tool names through the full policy pipeline.
+- **Verified Tool Supply-Chain (`tool_supply_chain` & `mw-proxy tools`):** Verifies configured CLI wrappers (`tkr`, `rtk`, `ruff`, `ripgrep`) and private local tools by opened-fd SHA-256 against ModelWarden's offline-cached Ed25519-signed capability catalog—catching risky capability deltas across updates with zero hot-path network calls.
+- **Per-Route Judge Actions (`route_judge_policies`) & 4-Preset Onboarding (`init --preset battle-tested`):** Override Judge review mode (`flagged_only`, `all_tools`, `skip_judge`), fallback actions, and route-specific instructions per route, and initialize in one step with `recommended`, `battle-tested`, `relaxed`, or `paranoid`.
 - **Virtual Context (`virtual_context`), Computer-Use Observation Guards (`computer_use`) & Sentinel Auditor (`completion_guard.sentinel_auditor`):** Wraps silent empty tool results and pages cold bulky outputs to private `0600` session files using prompt-cache break-even math; guards GUI computer-use clicks against stale screenshots and blind uncertain-delivery replays; and audits end-of-turn responses for deceptive test claims or covert security weakening (`#[allow(unsafe_code)]`, disabled TLS verification, bypass tokens).
 - **Local approvals, loop protection & kill switch:** Resolve held `Ask` verdicts from a separate terminal (`mw-proxy approvals list`, `approve`, `deny`), break identical retry loops automatically, and halt every agent behind the proxy with one kill-switch file.
 - **Pure-Rust hybrid post-quantum TLS:** Runs on `rustls` (`ring` + `fips203`) with **FIPS 203 ML-KEM-768** (`X25519MLKEM768`) enabled by default, zero OpenSSL, and zero RSA key exchange.

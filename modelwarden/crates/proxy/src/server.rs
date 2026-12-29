@@ -46,6 +46,80 @@ use crate::judge_concurrency::JudgeConcurrencyLimiter;
 use crate::response::runtime_wrapper;
 use crate::wrapper_client::WrapperClient;
 
+/// Bounded in-memory mapping from session key -> most recently resolved
+/// canonical model route key (`session_id` / `client_session_id`), enabling
+/// per-route Judge policies (`route_judge_policies`) to apply identically
+/// across `/v1/*` model streams and `/v1/hooks/*` pre-tool hook evaluations.
+#[derive(Debug, Default)]
+pub struct SessionActiveRouteStore {
+    inner: std::sync::RwLock<HashMap<String, (String, u64)>>,
+}
+
+impl SessionActiveRouteStore {
+    const MAX_ENTRIES: usize = 4_096;
+    const TTL_SECS: u64 = 7_200;
+
+    pub fn record(
+        &self,
+        session_id: &str,
+        client_session_key: Option<&str>,
+        canonical_route: &str,
+        now_unix: u64,
+    ) {
+        let route = canonical_route.trim();
+        if route.is_empty() || route.starts_with('_') {
+            return;
+        }
+        let sid = session_id.trim();
+        let ck_trimmed = client_session_key.map(str::trim).filter(|s| !s.is_empty());
+        let needed =
+            usize::from(!sid.is_empty()) + usize::from(ck_trimmed.is_some_and(|ck| ck != sid));
+        if needed == 0 {
+            return;
+        }
+        let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if map.len() + needed > Self::MAX_ENTRIES {
+            map.retain(|_, (_, ts)| now_unix.saturating_sub(*ts) <= Self::TTL_SECS);
+            while map.len() + needed > Self::MAX_ENTRIES {
+                let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                map.remove(&oldest_key);
+            }
+        }
+        if !sid.is_empty() {
+            map.insert(sid.to_string(), (route.to_string(), now_unix));
+        }
+        if let Some(ck) = ck_trimmed {
+            map.insert(ck.to_string(), (route.to_string(), now_unix));
+        }
+    }
+
+    pub fn get(
+        &self,
+        client_session_key: Option<&str>,
+        session_id: &str,
+        now_unix: u64,
+    ) -> Option<String> {
+        let map = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let check = |key: &str| {
+            map.get(key)
+                .filter(|(_, ts)| now_unix.saturating_sub(*ts) <= Self::TTL_SECS)
+                .map(|(route, _)| route.clone())
+        };
+        let sid = session_id.trim();
+        client_session_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(check)
+            .or_else(|| (!sid.is_empty()).then(|| check(sid)).flatten())
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<RwLock<ModelWardenConfig>>,
@@ -90,6 +164,9 @@ pub struct AppState {
     pub session_goals: Arc<crate::session_goal::SessionGoalStore>,
     pub session_judge_instructions:
         Arc<crate::session_judge_instructions::SessionJudgeInstructionsStore>,
+    /// Most recent canonical model route seen per session, bridging `/v1/*`
+    /// route Judge policies into `/v1/hooks/tool-call` and `/v1/hooks/stop`.
+    pub session_active_route: Arc<SessionActiveRouteStore>,
     /// Proxy-verified per-session execution ledger (files read/edited, tests,
     /// completed-task retirement, ongoing owner stops, and context telemetry).
     pub session_ledger: Arc<mw_core::session_ledger::SessionLedgerStore>,
@@ -883,6 +960,7 @@ fn build_router_inner(
     )));
 
     if let Some(path) = config_file_path.as_deref() {
+        mw_core::tool_supply_chain::set_active_config_file_path(Some(path.to_path_buf()));
         match config.try_read() {
             Ok(loaded) => {
                 let (pinned, outcome) = crate::client_discovery::pin_at_startup(&loaded, path);
@@ -1108,6 +1186,7 @@ fn build_router_inner(
         session_files,
         session_goals,
         session_judge_instructions,
+        session_active_route: Arc::new(SessionActiveRouteStore::default()),
         session_ledger: session_ledger.clone(),
         file_leases: file_leases.clone(),
         adr_tracker: Arc::new(mw_core::adr_governance::AdrSessionTracker::new()),
@@ -1288,6 +1367,34 @@ fn build_router_inner(
             state.component_logger.clone(),
         );
         tokio::spawn(async move { models_dev_refresh.run().await });
+
+        {
+            let startup_loaded = if let Ok(cfg_guard) = config.try_read() {
+                crate::tool_catalog_refresh::load_startup_tool_catalog(
+                    &cfg_guard,
+                    state.config_file_path.as_deref(),
+                );
+                true
+            } else {
+                false
+            };
+            let tool_catalog_refresh = crate::tool_catalog_refresh::ToolCatalogRefresh::new(
+                config.clone(),
+                state.config_file_path.clone(),
+            );
+            let cfg_for_fallback = config.clone();
+            let cfg_path_for_fallback = state.config_file_path.clone();
+            tokio::spawn(async move {
+                if !startup_loaded {
+                    let cfg_now = cfg_for_fallback.read().await.clone();
+                    crate::tool_catalog_refresh::load_startup_tool_catalog(
+                        &cfg_now,
+                        cfg_path_for_fallback.as_deref(),
+                    );
+                }
+                tool_catalog_refresh.run().await
+            });
+        }
 
         state
             .provider_health_monitor
@@ -1820,6 +1927,7 @@ pub(crate) fn config_write_state(
         session_files,
         session_goals,
         session_judge_instructions,
+        session_active_route: Arc::new(SessionActiveRouteStore::default()),
         session_ledger,
         file_leases,
         adr_tracker: Arc::new(mw_core::adr_governance::AdrSessionTracker::new()),

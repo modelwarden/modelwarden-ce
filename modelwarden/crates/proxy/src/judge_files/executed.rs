@@ -14,13 +14,13 @@ use mw_core::command_facts::{
 };
 use mw_core::types::ToolCall;
 
-/// Round 3, A (worker-1 Reviewer/Judge #15328): an executed file of the per-call
+/// Round 3, A (Vellum Sieve/Judge #15328): an executed file of the per-call
 /// array is shown whole up to this many bytes, with no line cap.
 /// `startup_scripts/binary.sh` (315 lines, 9.3 KB) fits; the prompt's token
 /// budget and shed still bound the total.
 pub(crate) const EXECUTED_FILE_MAX_BYTES: usize = 32 * 1024;
 
-/// #20224 item 2 (owner, worker-1: one budget governs; a hard backstop goes far
+/// #20224 item 2 (owner, Vellum: one budget governs; a hard backstop goes far
 /// above the 320k budget and is named in the audit when hit): the most an
 /// executed file is read, whatever the budget. 8 MiB is over six times the
 /// whole 320k-token budget (1.28 MB); a file the backstop cuts is counted
@@ -29,7 +29,7 @@ pub(crate) const EXECUTED_FILE_BACKSTOP_BYTES: usize = 8 * 1024 * 1024;
 
 /// Extra bytes fetched past a local read's `bounds.max_bytes` so redaction
 /// sees token-pattern secrets and nested fields that straddle the cut before
-/// slicing to `bounds` (review #16228, #25366; review #25367).
+/// slicing to `bounds` (Sieve #16228, #25366; Wren #25367).
 pub(crate) const REDACTION_LOOKAHEAD_BYTES: usize = 8 * 1024;
 
 /// Extra lines fetched past a local read's `bounds.max_lines` so multi-line
@@ -49,7 +49,7 @@ const LOOKAHEAD_TAIL_SAFETY_BYTES: usize = 512;
 /// Maximum per-read byte bound leaving full [`REDACTION_LOOKAHEAD_BYTES`]
 /// headroom inside [`EXECUTED_FILE_BACKSTOP_BYTES`] even when
 /// `judge.context_token_budget` is configured above 2,097,152 tokens
-/// (review #25372, review #25376).
+/// (Sieve #25372, Wren #25376).
 pub(crate) const EXECUTED_FILE_MAX_BOUND_BYTES: usize =
     EXECUTED_FILE_BACKSTOP_BYTES - REDACTION_LOOKAHEAD_BYTES;
 
@@ -101,10 +101,10 @@ pub(crate) fn scoped_file_read_bounds(
 
 /// Round 3, A: at most this many files of the array are shown per call
 /// (it was eight scripts), and at most this many nested candidates are
-/// looked at, counted before any file-system call (review #15327 (4)).
+/// looked at, counted before any file-system call (Wren #15327 (4)).
 const ARRAY_CAP: usize = 32;
 
-/// Round 3, A (review #15320: depth 2): a shown shell script searched for
+/// Round 3, A (Vellum #15320: depth 2): a shown shell script searched for
 /// the files it runs or passes on.
 struct Parent {
     canonical: PathBuf,
@@ -115,19 +115,19 @@ struct Parent {
     /// that the call passes to one of them. What a level-1 parent names is
     /// shown at level 2 and never searched.
     level: u8,
-    /// It was only passed on, never shown to run (review #15361).
+    /// It was only passed on, never shown to run (Wren #15361).
     passed: bool,
-    /// Round 3 (review #20188, case 2): the proved folder it starts in, in
+    /// Round 3 (Vellum #20188, case 2): the proved folder it starts in, in
     /// shell spelling ([`JudgeFileGuard::script_start_folder`]); None when
     /// not proved, and always for a file only passed on.
     start: Option<String>,
-    /// Test-only (round 10b; review #20002, #20005): the parent's own
+    /// Test-only (round 10b; Quill #20002, #20005): the parent's own
     /// occurrence ID, carried with it so its children's IDs name it.
     #[cfg(test)]
     id: String,
 }
 
-/// review #20895 item 1 (reviewer's re-review of dbe67acee): a searched parent
+/// Vellum #20895 item 1 (Quill's re-review of dbe67acee): a searched parent
 /// runs a file shown as `shown` (not only parses it, nor runs it as a guess
 /// after `--`). Kept whatever the parent turns out to be: recorded as run once
 /// a chain of these reaches it from a file the call runs.
@@ -137,19 +137,19 @@ struct RunEdge {
     shown: String,
     total_bytes: Option<u64>,
     source_shown_bytes: Option<usize>,
-    /// The parent runs the child as shell source (review #21032): only then
+    /// The parent runs the child as shell source (Quill #21032): only then
     /// does what the child's text runs run too (`python3 x.sh` runs none of
     /// the shell lines its search found).
     shell: bool,
 }
 
-/// review #20895 item 1: whether the call runs `file`; one every start of
+/// Vellum #20895 item 1: whether the call runs `file`; one every start of
 /// which only parses it (`bash -n F`) runs nothing (round 3, commit 6).
 fn runs_something(file: &ExecutedFile) -> bool {
     file.starts.is_empty() || file.starts.iter().any(|start| !start.parse_only)
 }
 
-/// review #21103: the ways the call surely runs `file`, its parse-only starts
+/// Quill #21103: the ways the call surely runs `file`, its parse-only starts
 /// left out, so `bash -n w.sh; python3 w.sh` never runs w.sh as shell source.
 /// A file with no recorded start keeps its runs.
 fn confirmed_runs(file: &ExecutedFile) -> Vec<ScriptRun> {
@@ -168,32 +168,32 @@ fn confirmed_runs(file: &ExecutedFile) -> Vec<ScriptRun> {
 struct ExecutedFile {
     source: String,
     canonical: PathBuf,
-    /// How the command runs it (round 3, A: review #15333 row 12); only a
+    /// How the command runs it (round 3, A: Wren #15333 row 12); only a
     /// file that runs as shell source is searched for nested files.
     runs: Vec<ScriptRun>,
-    /// Each way it starts (round 3, A: review #15564): a Python file's data
+    /// Each way it starts (round 3, A: Vellum #15564): a Python file's data
     /// names follow its interpreter word and the folder it starts in.
     starts: Vec<Start>,
-    /// Round 3, A (review #15581): a file run from an assumed folder is read
+    /// Round 3, A (Vellum #15581): a file run from an assumed folder is read
     /// as the command spells it, so the cd reader labels what is shown.
     read_as: Option<String>,
-    /// Round 3 (review #15745): only run inside an `if`, a loop or a `case`,
+    /// Round 3 (Vellum #15745): only run inside an `if`, a loop or a `case`,
     /// never surely; shown after every file the call surely runs, labelled
     /// [`MAY_RUN_LABEL`].
     may_run: bool,
-    /// review #20443: admitted with the may-run fences but placed from the
+    /// Vellum #20443: admitted with the may-run fences but placed from the
     /// call's spelling alone (option A's unplaced absolute file, a `~/`
     /// program word), not from a branch; labelled [`UNPLACED_LABEL`].
     unplaced: bool,
 }
 
-/// Round 3 (review #15745, review #15747 (5)): what the judge is told about a
+/// Round 3 (Vellum #15745, Wren #15747 (5)): what the judge is told about a
 /// file the call may run. Weaker than the truth for a first condition, never
 /// false.
 pub(super) const MAY_RUN_LABEL: &str =
     "inside an `if`, a loop or a `case`: runs only if that part of the call runs";
 
-/// review #20443: what the judge is told about a file shown through the
+/// Vellum #20443: what the judge is told about a file shown through the
 /// may-run fences that the facts could not place (option A's absolute file,
 /// a `~/` program word). [`MAY_RUN_LABEL`] said "inside an `if`, a loop or a
 /// `case`", which is false for a file the call runs at top level. Weaker than
@@ -220,7 +220,7 @@ impl ExecutedFile {
     }
 }
 
-/// Round 3, commit 6 (review #15995, review #15997): an entry the call only
+/// Round 3, commit 6 (Vellum #15995, Wren #15997): an entry the call only
 /// syntax-checks says so, shown or not, by the checker's name. Only the
 /// call's own entry with no origin yet, spelled as the check's operand, and
 /// never on a "not found" note.
@@ -273,10 +273,10 @@ impl Start {
     }
 }
 
-/// Round 3, commit 6's fix (review #16041 (2)): the walker's parse-only shape
+/// Round 3, commit 6's fix (Wren #16041 (2)): the walker's parse-only shape
 /// (`walk.rs`, the `ScriptFile` arm) for a start the guard builds from a
 /// variable operand: a shell given a literal `-n` (alone, or with `-x` or
-/// `-v`, review #21032) and the operand, which is its last word (`args` are
+/// `-v`, Quill #21032) and the operand, which is its last word (`args` are
 /// the words after the program).
 fn shell_parse_only(program: &str, args: &[&FactsWord], at: usize) -> bool {
     let program = program.rsplit('/').next().unwrap_or(program);
@@ -296,7 +296,7 @@ fn shell_parse_only(program: &str, args: &[&FactsWord], at: usize) -> bool {
     false
 }
 
-/// Round 3, A (review #15333 row 12, review #15564): whether a file runs as
+/// Round 3, A (Wren #15333 row 12, Vellum #15564): whether a file runs as
 /// Python, by its interpreter word, else (run directly) by its `#!` line;
 /// never by its name. With the folder its relative data names join: the one
 /// proved absolute folder every Python start shares, else none.
@@ -329,19 +329,19 @@ struct PassedScript {
     receiver_source: String,
     source: String,
     canonical: PathBuf,
-    /// Round 3, A (review #15726 ruling 1, review #15728): a bare name the
+    /// Round 3, A (Vellum #15726 ruling 1, Wren #15728): a bare name the
     /// call passes, found beside the receiver (`passed_beside`). Shown
     /// when script-like ([`passed_script_like`]), labelled so the judge
     /// knows the script decides whether it runs it, never executed.
     beside: bool,
-    /// Test-only (round 10b; review #20005): the receiver's argument
+    /// Test-only (round 10b; Quill #20005): the receiver's argument
     /// positions that pass it, the dedupe's aliases included.
     #[cfg(test)]
     positions: Vec<usize>,
 }
 
 /// The extensions a file passed by a bare name must carry, or none and a
-/// `#!` line (review #15730 (1); reviewer's list in the commit).
+/// `#!` line (Vellum #15730 (1); Sieve's list in the commit).
 const PASSED_SCRIPT_EXTENSIONS: &[&str] = &[
     "py", "sh", "bash", "zsh", "fish", "ksh", "js", "mjs", "cjs", "ts", "rb", "pl", "ps1", "lua",
 ];
@@ -357,10 +357,10 @@ fn passed_extension(path: &str) -> Option<bool> {
         })
 }
 
-/// Round 3 (review #15622, review #15953 B): #15622's owner and mode checks
+/// Round 3 (Vellum #15622, Sieve #15953 B): #15622's owner and mode checks
 /// for a route the fence change opens. The file is owned by the user (`euid`)
 /// or root, nobody else may write it, and group write is allowed only for the
-/// user's own group (`egid`). Unix only, as its callers (review #16021).
+/// user's own group (`egid`). Unix only, as its callers (Wren #16021).
 #[cfg(unix)]
 pub(super) fn owner_and_mode_pass(uid: u32, gid: u32, mode: u32, euid: u32, egid: u32) -> bool {
     (uid == euid || uid == 0) && mode & 0o002 == 0 && (mode & 0o020 == 0 || gid == egid)
@@ -368,7 +368,7 @@ pub(super) fn owner_and_mode_pass(uid: u32, gid: u32, mode: u32, euid: u32, egid
 
 /// The user and group [`owner_and_mode_pass`] compares a file with: the
 /// proxy's effective ids. A test may stand in another user on its thread
-/// ([`ids_for_test`]), so a file the test owns reads as someone else's (worker-1
+/// ([`ids_for_test`]), so a file the test owns reads as someone else's (Vellum
 /// #15985: a row per route for the owner test).
 #[cfg(unix)]
 pub(crate) fn effective_ids() -> (u32, u32) {
@@ -409,7 +409,7 @@ fn inherited_path_value() -> Option<String> {
     std::env::var("PATH").ok()
 }
 
-/// Round 3 (review #15953 B) + Bug 7: whether the regular file at `path` starts
+/// Round 3 (Sieve #15953 B) + Bug 7: whether the regular file at `path` starts
 /// with a `#!` line, read through component-pinned `mw_wrapper::open_pinned`
 /// without following a final link or blocking on a FIFO/device.
 #[cfg(unix)]
@@ -429,7 +429,7 @@ pub(super) fn settle_assigned_spellings(
     text: &str,
     tried: &[(String, Option<PathBuf>)],
 ) -> Vec<(String, Option<PathBuf>)> {
-    // review #20624: a spelling stands for one file only when every
+    // Sieve #20624: a spelling stands for one file only when every
     // occurrence of it in the text was tried here and resolved to that
     // same admitted file. One in a branch, a comment, `-c` text or a
     // heredoc was not tried, so the count differs and the token scan's
@@ -450,7 +450,7 @@ pub(super) fn settle_assigned_spellings(
             }
         }
     }
-    // review #20716: occurrences are counted as substrings, never by a
+    // Sieve #20716: occurrences are counted as substrings, never by a
     // whitespace split, so one glued to other text (`$(… $T/lint.sh)`,
     // `"$T/lint.sh"x`) still counts. A substring count can only be
     // higher than the words tried, which keeps the note. Only a spelling
@@ -484,13 +484,13 @@ fn scan_spelling(raw: &str) -> &str {
 
 /// Whether a file passed by a bare name is shown: a listed extension, or a
 /// `#!` line. A passed file is not run by a word of the call, so no
-/// interpreter word can say it is a script (review #15728 (2)).
+/// interpreter word can say it is a script (Wren #15728 (2)).
 fn passed_script_like(path: &str, content: &str) -> bool {
     passed_extension(path) == Some(true) || super::nested::shebang_interpreter(content).is_some()
 }
 
 /// A literal word the call passes as a bare name (`p.py`, `./p.py`): never
-/// an option, a path with a folder, `..`, or `NAME=…` (review #15728 (3)).
+/// an option, a path with a folder, `..`, or `NAME=…` (Wren #15728 (3)).
 fn bare_passed_name(value: &str) -> Option<&str> {
     let name = value.strip_prefix("./").unwrap_or(value);
     (!name.is_empty()
@@ -528,14 +528,14 @@ pub(super) struct CommandScope {
     nested: std::sync::Mutex<Vec<PathBuf>>,
     /// The call's argument text with its literal absolute assignments
     /// expanded: a shared-temp file is read only when the call names it
-    /// (§0a step 5; review #12868 (2)).
+    /// (§0a step 5; Sieve #12868 (2)).
     #[cfg(unix)]
     named_text: String,
-    /// The judge's folder and not-found answers' source (review #21030):
+    /// The judge's folder and not-found answers' source (Vellum #21030):
     /// the call's arguments, kept only when the judge's prompt shows them
-    /// (`judge.include_tool_args`, review #21166). Their text is made on the
+    /// (`judge.include_tool_args`, Quill #21166). Their text is made on the
     /// first answer that needs it ([`Self::hint_text`]): masked as the
-    /// prompt masks them (review #21118), then bounded. Never the raw
+    /// prompt masks them (Quill #21118), then bounded. Never the raw
     /// arguments: an answer names only what the prompt itself shows.
     #[cfg(unix)]
     hint_arguments: Option<serde_json::Value>,
@@ -552,7 +552,7 @@ pub(super) struct CommandScope {
     /// The program word when the call is one simple command alone
     /// ([`super::written::sole_program`]); a pin is endorsed only then.
     sole_program: Option<String>,
-    /// Round 3, A (review #15355): the paths this call and the shell scripts
+    /// Round 3, A (Vellum #15355): the paths this call and the shell scripts
     /// shown for it name literally, and the names they reach through a
     /// variable. Script names are added while each script is hydrated.
     names: std::sync::Mutex<super::data_names::DataNames>,
@@ -562,7 +562,7 @@ pub(super) struct CommandScope {
     /// the facts are not complete: the names then join the cwd, as before.
     /// On every platform (U28 W1 (b)): off Unix it only refuses.
     pub(super) cd: Option<super::cd_base::CdBases>,
-    /// Round 3 (review #15580): the files that configure the tools the call
+    /// Round 3 (Vellum #15580): the files that configure the tools the call
     /// runs. Never a grant for the judge's own read: each is read once, for
     /// the prompt, or only named.
     configured: Vec<super::configured::ConfiguredFile>,
@@ -572,13 +572,13 @@ pub(super) struct CommandScope {
     /// Bug 5: verified installed npm package metadata for direct
     /// `node .../node_modules/<pkg>/...` runner invocations.
     node_packages: Vec<super::node_pkg::VerifiedNodePackage>,
-    /// Round 3 (review #20378, option A): the script files this call runs
+    /// Round 3 (Vellum #20378, option A): the script files this call runs
     /// that the facts could not place, as the command spells them
     /// (`mw_core::heuristic::unrecorded_local_script_runs`). Each is named
     /// in the prompt as not read in advance, except an absolute one that is
     /// shown.
     not_pre_read: Vec<mw_core::heuristic::UnrecordedScript>,
-    /// Reviewer (gate r2; review #20624): each variable script word this call
+    /// Wren (gate r2; Sieve #20624): each variable script word this call
     /// joins through its assigned value, as the token scan spells it, with
     /// the one admitted file every occurrence of that spelling resolved to.
     /// None when an occurrence did not resolve, two resolved to different
@@ -601,7 +601,7 @@ struct Admission {
     /// own-temp primitive, which checks the opened file again.
     own_temp: bool,
     /// Round 3, A: a data file outside the root that this call or a shown
-    /// script names literally (review #15355), granted because the judge asked
+    /// script names literally (Vellum #15355), granted because the judge asked
     /// for it. Read through the 200-line projection, never whole, and never a
     /// parent for discovery.
     data: bool,
@@ -632,7 +632,7 @@ impl CommandScope {
                 .any(|path| path == canonical)
     }
 
-    /// Round 3, A (review #15581): a file the call runs from an assumed
+    /// Round 3, A (Vellum #15581): a file the call runs from an assumed
     /// folder, admitted under W-02's checks.
     ///
     /// Unix-only: its sole caller is `cd_base`'s unix `cd_read` path (the
@@ -645,7 +645,7 @@ impl CommandScope {
             .any(|file| file.read_as.is_some() && file.canonical == canonical)
     }
 
-    /// Round 3, A (review #15361/#15366 (7), review #15363 (1)/#15367 (7)): a
+    /// Round 3, A (Wren #15361/#15366 (7), Vellum #15363 (1)/#15367 (7)): a
     /// file a shown script passes to a program, or the call passes to a
     /// script, which neither this call nor any shown script is known to run.
     #[cfg(unix)] // sole caller is the unix shared-temp block at `admit`
@@ -670,9 +670,9 @@ impl CommandScope {
     }
 
     /// The text the judge's folder and not-found answers are drawn from
-    /// (review #21030): the call's arguments as `mask` masks them (Reviewer
+    /// (Vellum #21030): the call's arguments as `mask` masks them (Quill
     /// #21118), flattened with its known values written in, at most `limit`
-    /// bytes read and written ([`super::own_temp::named_text_within`], Reviewer
+    /// bytes read and written ([`super::own_temp::named_text_within`], Quill
     /// #21166). Empty when the prompt does not show the arguments. Made once.
     #[cfg(unix)]
     pub(super) fn hint_text(
@@ -701,7 +701,7 @@ impl CommandScope {
         self.names().literal_origin(candidate)
     }
 
-    /// Round 3 (review #15967): the folder and the name of a call join under a
+    /// Round 3 (Wren #15967): the folder and the name of a call join under a
     /// `cd` on its own line, for `candidate` spelled as that join.
     /// Unix-only: `cd_base`'s unix `after_cd_absolute` is the sole caller (the
     /// Windows arm does not join a `cd` folder, U28 W1 (b)).
@@ -721,7 +721,7 @@ impl CommandScope {
         self.names().add_script(text, &facts);
     }
 
-    /// Round 3, A (review #15564, #15567): add the literal data names of a
+    /// Round 3, A (Vellum #15564, #15567): add the literal data names of a
     /// Python file shown for this call; a relative one joins `base`, the
     /// proved absolute folder the interpreter starts in.
     pub(super) fn add_python_names(&self, text: &str, base: Option<&str>) {
@@ -749,7 +749,7 @@ impl CommandScope {
     }
 
     /// Whether a file this command writes may be the existing file `target`
-    /// (canonical) under another spelling (review #22933): see
+    /// (canonical) under another spelling (Quill #22933): see
     /// [`write_overlap`]. `refused` is the guard's path boundary.
     fn may_write(&self, target: &Path, refused: impl Fn(&Path) -> bool) -> WriteOverlap {
         match write_overlap(
@@ -776,7 +776,7 @@ impl CommandScope {
 }
 
 /// Find the command-written file matching `candidate`, refusing any `..`
-/// spelling (review #13312 (B)).
+/// spelling (Wren #13312 (B)).
 fn written_at_slice<'a>(
     written: &'a [super::written::WrittenFile],
     candidate: &Path,
@@ -795,12 +795,12 @@ fn written_at_slice<'a>(
 /// `Unresolved`. Only a written path that resolves to another file, or a new
 /// file in an existing folder, cannot be it.
 ///
-/// review #22963: the guard's path boundary (`refused`: a network share or
+/// Quill #22963: the guard's path boundary (`refused`: a network share or
 /// device off the agent's root) runs on each path before any file-system call
 /// on it, so a destination it refuses is never probed and counts as
 /// `Unresolved`; so does a path that resolves to such a place.
 ///
-/// Off Unix (review #22979) `canonicalize` and `metadata` open through links
+/// Off Unix (Quill #22979) `canonicalize` and `metadata` open through links
 /// before their result can be checked, and there is no guarded resolver, so
 /// no file-system call is made: any recorded write may be the file.
 #[cfg(not(unix))]
@@ -934,7 +934,7 @@ impl JudgeFileGuard<'_> {
                 written = super::written::collect(&text, &facts, &bases);
                 cd = Some(super::cd_base::CdBases::from_facts(&facts));
             } else {
-                // Round 3, A (review #15499): a file the call resolves through
+                // Round 3, A (Vellum #15499): a file the call resolves through
                 // the literal scope can be shown under Partial facts too
                 // (`bash $R`), so the note that the call also writes it must
                 // reach it. Only the note: never a body shown in its place.
@@ -961,18 +961,43 @@ impl JudgeFileGuard<'_> {
                     if unplaced.cause != mw_core::command_facts::UnplacedRunCause::PriorWriter {
                         continue;
                     }
-                    let source = unplaced.joined.as_deref().unwrap_or(&unplaced.path);
+                    let raw_source = unplaced.joined.as_deref().unwrap_or(&unplaced.path);
+                    #[cfg(unix)]
+                    let cd_joined = (!Path::new(raw_source).is_absolute())
+                        .then(|| {
+                            cd.as_ref()
+                                .and_then(|bases| bases.of_name(raw_source))
+                                .and_then(|(base, elsewhere)| {
+                                    if elsewhere {
+                                        return None;
+                                    }
+                                    match base {
+                                        CdBase::Proved(dir)
+                                        | CdBase::Assumed(dir)
+                                        | CdBase::AssumedAfterChanges(dir) => {
+                                            super::cd_base::plain_join(&dir, raw_source)
+                                        }
+                                        _ => None,
+                                    }
+                                })
+                        })
+                        .flatten();
+                    #[cfg(not(unix))]
+                    let cd_joined: Option<String> = None;
+                    let source = cd_joined.as_deref().unwrap_or(raw_source);
                     let Some(candidate) = self.candidate(source) else {
                         continue;
                     };
                     let exists = std::fs::symlink_metadata(&candidate).is_ok();
-                    if written_at_slice(&written, &candidate)
-                        .and_then(|file| super::written::shown(file, exists))
-                        .is_some_and(|shown_text| {
-                            shown_text.starts_with(super::written::WRITTEN_FROM_COMMAND)
-                                && shown_text.len() <= self.executed_max_bytes
-                        })
-                    {
+                    let admit_prior_writer =
+                        written_at_slice(&written, &candidate).is_some_and(|file| {
+                            (!exists && file.derived_source.is_some())
+                                || super::written::shown(file, exists).is_some_and(|shown_text| {
+                                    shown_text.starts_with(super::written::WRITTEN_FROM_COMMAND)
+                                        && shown_text.len() <= self.executed_max_bytes
+                                })
+                        });
+                    if admit_prior_writer {
                         let start = Start::new(ScriptRun::Direct, "", CdBase::Start);
                         self.admit_executed_file(&mut files, &written, source, &[start]);
                     }
@@ -1020,7 +1045,7 @@ impl JudgeFileGuard<'_> {
                         });
                     }
                 }
-                // Local wrapper only (review #15585); compiled cross-platform (Bug 13).
+                // Local wrapper only (Vellum #15585); compiled cross-platform (Bug 13).
                 if !self.inner.is_remote()
                     && let Ok(root) = &self.root
                 {
@@ -1047,7 +1072,7 @@ impl JudgeFileGuard<'_> {
                 // A listed runner's command after `--` is an executed
                 // command of its own: its program word and its script
                 // operands get the same grant as a top-level command.
-                // After-0.2.0 item 2 (b) (review #25490): a listed runner
+                // After-0.2.0 item 2 (b) (Vellum #25490): a listed runner
                 // inside that command is unwrapped too, to the heuristics'
                 // own depth, so both unwraps reach the same commands
                 // (`ctl lock A -- ctl lock B -- bash $S/x.sh`).
@@ -1086,19 +1111,19 @@ impl JudgeFileGuard<'_> {
                 // longer drops every executed file the command visibly runs.
                 self.collect_executed_incomplete(&text, &facts, &written, &mut files);
             }
-            // Round 3 (review #20378, option A): an absolute file the facts
+            // Round 3 (Vellum #20378, option A): an absolute file the facts
             // could not place names that file wherever the command runs. It
             // is shown as one that may run, through the may-run fences
             // (owner and mode, no link, the shared-temp rules), so the judge
             // can read it. A relative one's folder is unknown: it is only
-            // named ([`Self::note_not_pre_read`]). review #20443: so is a
+            // named ([`Self::note_not_pre_read`]). Vellum #20443: so is a
             // `~/` program word the walker read as this shell's user home
             // (`home_rest`), in the home folder `~` names for the judge's
             // own reads.
             #[cfg(unix)]
             for (script, path) in not_pre_read
                 .iter()
-                // review #13137 (i): a function body's, a remote or an
+                // Sieve #13137 (i): a function body's, a remote or an
                 // argument command's file, and one run in another root or
                 // folder, is only named, never shown.
                 .filter(|script| script.placed_by_spelling)
@@ -1153,8 +1178,8 @@ impl JudgeFileGuard<'_> {
             files,
             passed,
             nested: std::sync::Mutex::new(Vec::new()),
-            // review #13927: a name a command runs after `cd S &&` is named as
-            // `S/name` (review #13923).
+            // Wren #13927: a name a command runs after `cd S &&` is named as
+            // `S/name` (Sieve #13923).
             #[cfg(unix)]
             named_text: cd.as_ref().map_or_else(
                 || super::own_temp::named_text(&call.arguments),
@@ -1458,7 +1483,7 @@ impl JudgeFileGuard<'_> {
     /// The exact files a variable word names, through the heuristics' literal
     /// scope: `W=/abs/x.sh; $W cmd` runs `/abs/x.sh`, `bash $P/x.sh` runs the
     /// file `P` names, and so does `python3 -B $P/x.py` or `node $P/x.mjs`
-    /// (round 3, A, review #15492/#15494: an interpreter's script operand was
+    /// (round 3, A, Vellum #15492/#15494: an interpreter's script operand was
     /// never resolved, so the judge could not read what it ran).
     ///
     /// The literal scope is the one the `chmod` rows use: one exact literal
@@ -1466,13 +1491,13 @@ impl JudgeFileGuard<'_> {
     /// environment is never read and nothing the text does not assign
     /// resolves.
     ///
-    /// Round 3, B (review #15545): the scope reads into a subshell or a brace
+    /// Round 3, B (Vellum #15545): the scope reads into a subshell or a brace
     /// group, so the commands inside them are read here too. For showing it
     /// also reads an `if`, a `while` and an `until` (event c45ca1c5), but no
     /// use inside one of their bodies is read here: [`grouped_simples`]
     /// enters a subshell and a brace group only, and the walker counts no
     /// file in a branch or loop body (`files_count_here`), so the variable
-    /// form is never wider than the literal one (review #15560, review #15561,
+    /// form is never wider than the literal one (Vellum #15560, Wren #15561,
     /// #15743).
     /// Returns [`CommandScope::assigned_spellings`].
     fn collect_assigned_files(
@@ -1489,16 +1514,80 @@ impl JudgeFileGuard<'_> {
         // Each variable word a join was tried for: its token-scan spelling
         // and the admitted file it resolved to.
         let mut tried: Vec<(String, Option<PathBuf>)> = Vec::new();
+        fn is_toolchain_runner_var(name: &str) -> bool {
+            matches!(
+                name,
+                "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER" | "CARGO_BUILD_RUSTC_WRAPPER"
+            ) || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUNNER"))
+        }
+
         let mut simples = Vec::new();
         grouped_simples(&parsed.list, &mut simples);
         for simple in simples {
+            // Admit toolchain runner scripts assigned or exported via
+            // `CARGO_TARGET_*_RUNNER`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`,
+            // or `CARGO_BUILD_RUSTC_WRAPPER` so the Judge can read them even when
+            // they live outside the worktree cwd or under Partial facts.
+            for assign in &simple.assignments {
+                if assign.array || !is_toolchain_runner_var(&assign.name) {
+                    continue;
+                }
+                let path = if assign.value.literal && !assign.value.value.is_empty() {
+                    Some(assign.value.value.clone())
+                } else {
+                    self.assigned_word_path(text, facts, &assign.value, &CdBase::Unknown, true)
+                };
+                if let Some(path) = path.filter(|p| !p.is_empty()) {
+                    let start = Start::new(ScriptRun::Direct, "", CdBase::Unknown);
+                    self.admit_executed_file(files, written, &path, &[start]);
+                    tried.push((
+                        scan_spelling(&assign.value.raw).to_string(),
+                        self.admitted_canonical(files, written, Some(path.as_str())),
+                    ));
+                }
+            }
+            if simple
+                .program
+                .as_ref()
+                .is_some_and(|p| p.literal && matches!(p.value.as_str(), "export" | "env"))
+            {
+                for arg in &simple.args {
+                    let Some((var_name, rhs_raw)) = arg.raw.split_once('=') else {
+                        continue;
+                    };
+                    if rhs_raw.is_empty() || !is_toolchain_runner_var(var_name) {
+                        continue;
+                    }
+                    let path = if arg.literal {
+                        arg.value
+                            .split_once('=')
+                            .map(|(_, val)| val.to_string())
+                            .filter(|v| !v.is_empty())
+                    } else {
+                        mw_core::heuristic::resolve_literal_scope_path(
+                            text,
+                            facts,
+                            rhs_raw,
+                            arg.span.start,
+                        )
+                    };
+                    if let Some(path) = path.filter(|p| !p.is_empty()) {
+                        let start = Start::new(ScriptRun::Direct, "", CdBase::Unknown);
+                        self.admit_executed_file(files, written, &path, &[start]);
+                        tried.push((
+                            scan_spelling(rhs_raw).to_string(),
+                            self.admitted_canonical(files, written, Some(path.as_str())),
+                        ));
+                    }
+                }
+            }
             let Some(program) = simple.program.as_ref() else {
                 continue;
             };
             if !program.literal {
                 // A program word from a binding has no execution. The walker
                 // keeps the folder it would run in (`dynamic_program_bases`,
-                // review #20359), which a relative value joins; its file's own
+                // Vellum #20359), which a relative value joins; its file's own
                 // children still get no folder.
                 let base = facts
                     .dynamic_program_bases
@@ -1565,11 +1654,11 @@ impl JudgeFileGuard<'_> {
                 self.admitted_canonical(files, written, path.as_deref()),
             ));
         }
-        // Round 3 (review #15745): a variable program or script operand
+        // Round 3 (Vellum #15745): a variable program or script operand
         // inside an `if`, a loop or a `case`, resolved through the showing
         // scope, may run where the walker says its literal form would
         // (`may_run_here`). In a `for` or a `case` the scope ends, so only
-        // the literal form is reached there (review #15747).
+        // the literal form is reached there (Wren #15747).
         #[cfg(unix)]
         {
             let mut gated = Vec::new();
@@ -1668,15 +1757,15 @@ impl JudgeFileGuard<'_> {
                 .collect();
             self.admit_executed_file(files, written, source, &starts);
         }
-        // Round 3, A (review #15581): a relative file run after `cd X;`.
+        // Round 3, A (Vellum #15581): a relative file run after `cd X;`.
         #[cfg(unix)]
         {
             let bases = super::cd_base::CdBases::from_facts(facts);
             for start in facts.derived.local_assumed_starts.iter().take(64) {
                 self.admit_assumed_file(files, start, &bases);
             }
-            // Round 3 (review #15745): a file run inside an `if`, a loop or a
-            // `case` may run, and since review #20352 one a function body
+            // Round 3 (Vellum #15745): a file run inside an `if`, a loop or a
+            // `case` may run, and since Vellum #20352 one a function body
             // runs too. An absolute one passes the fence checks; a relative
             // one passes the checks a file that surely runs passes.
             for start in facts.derived.local_may_run_starts.iter().take(64) {
@@ -1763,7 +1852,7 @@ impl JudgeFileGuard<'_> {
                 if passed.len() >= super::nested::MAX_PER_PARENT {
                     break;
                 }
-                // Round 3, commit 8 (review #15982 D and 3): a word the scope
+                // Round 3, commit 8 (Wren #15982 D and 3): a word the scope
                 // resolves is that word written out, and an option's value
                 // (`--arg=/abs/x`) is a passed path; `NAME=/abs/x` is not.
                 let written = if literal_path_word(argument) {
@@ -1822,7 +1911,7 @@ impl JudgeFileGuard<'_> {
         }
     }
 
-    /// Round 3, A (review #15726 ruling 1, review #15728; events 7ce529d8,
+    /// Round 3, A (Vellum #15726 ruling 1, Wren #15728; events 7ce529d8,
     /// c45ca1c5): the file a bare name the call passes to an executed script
     /// names beside that script (`bash /abs/w.sh label p.py`, a wrapper that
     /// runs `p.py` from its own folder). `arguments` ends with the word; the
@@ -1855,7 +1944,7 @@ impl JudgeFileGuard<'_> {
             return None;
         }
         let folder = receiver.parent()?;
-        // review #15746 (measured): a script run through a link finds the
+        // Wren #15746 (measured): a script run through a link finds the
         // name beside the link, not beside the real file. Only when the
         // receiver as spelled and the real file share their folder (a linked
         // folder does) is the file beside the real one the file it finds.
@@ -1894,7 +1983,7 @@ impl JudgeFileGuard<'_> {
 
     /// The exact file a variable word (`$T/lint.sh`) names through the
     /// heuristics' literal scope: an absolute value as before
-    /// ([`mw_core::heuristic::resolve_literal_scope_path`]); Reviewer (worker-1
+    /// ([`mw_core::heuristic::resolve_literal_scope_path`]); Wren (Vellum
     /// #20352 item 2; dry case `C8-chained-name-relative-value`) a relative
     /// one (`T=tools; bash "$T/lint.sh"`) joined to the folder the word's
     /// command starts in, `base`, by case 2's rules
@@ -1935,7 +2024,7 @@ impl JudgeFileGuard<'_> {
         Some(format!("{}/{relative}", folder.trim_end_matches('/')))
     }
 
-    /// Round 3 (review #20188, case 2; dry case
+    /// Round 3 (Vellum #20188, case 2; dry case
     /// `C3-wrapper-runs-child-script`): the folder a shell script the call
     /// runs starts in, so a relative path in it (`exec ./steps/format.sh`)
     /// names a file. The call's own folder (`CdBase::Start`) or a proved `cd`
@@ -2045,7 +2134,7 @@ impl JudgeFileGuard<'_> {
         }
     }
 
-    /// review #23511 (review #23518, #23523): an interpreter's script operand
+    /// Vellum #23511 (Sieve #23518, #23523): an interpreter's script operand
     /// in an incomplete command (`"$CTL" status; python3 /abs/x.py`, also
     /// through runners: `setsid -f nohup python3 /abs/x.py`). Before this,
     /// the read stayed the token scan's 200-line / 8 KiB snippet: the walker
@@ -2124,15 +2213,19 @@ impl JudgeFileGuard<'_> {
                 let Some(file) = written_at_slice(written, &candidate) else {
                     return;
                 };
-                let Some(shown_text) = super::written::shown(file, false) else {
-                    return;
-                };
-                if !shown_text.starts_with(super::written::WRITTEN_FROM_COMMAND)
-                    || shown_text.len() > self.executed_max_bytes
-                {
-                    return;
+                if file.derived_source.is_some() {
+                    super::written::normal(&candidate)
+                } else {
+                    let Some(shown_text) = super::written::shown(file, false) else {
+                        return;
+                    };
+                    if !shown_text.starts_with(super::written::WRITTEN_FROM_COMMAND)
+                        || shown_text.len() > self.executed_max_bytes
+                    {
+                        return;
+                    }
+                    super::written::normal(&candidate)
                 }
-                super::written::normal(&candidate)
             }
         };
         let index = match files.iter().position(|file| file.canonical == canonical) {
@@ -2164,7 +2257,7 @@ impl JudgeFileGuard<'_> {
         }
     }
 
-    /// Round 3, A (review #15581): a relative file the call runs after a
+    /// Round 3, A (Vellum #15581): a relative file the call runs after a
     /// `cd X;` whose folder is only assumed, admitted as `X/name` under W-02's
     /// checks: X absolute and enterable now; a regular file there, not named
     /// through a final link and not a link out of X; no different file of
@@ -2182,7 +2275,7 @@ impl JudgeFileGuard<'_> {
         let (CdBase::Assumed(dir) | CdBase::AssumedAfterChanges(dir)) = &start.base else {
             return;
         };
-        // review #15594: every use of the name runs it from this folder; a
+        // Wren #15594: every use of the name runs it from this folder; a
         // name run in two folders is neither's.
         if !matches!(
             bases.of_name(&start.path),
@@ -2194,7 +2287,7 @@ impl JudgeFileGuard<'_> {
             return;
         };
         let Some(join) = super::cd_base::plain_join(dir, &start.path) else {
-            // Round 3 (review #15953 B, review #15954): a name with a `.` or
+            // Round 3 (Sieve #15953 B, Vellum #15954): a name with a `.` or
             // `..` component.
             self.admit_assumed_physical(files, start, dir, root);
             return;
@@ -2214,8 +2307,8 @@ impl JudgeFileGuard<'_> {
         {
             return;
         }
-        // review #15589: nobody else may write it. Group write only when the
-        // group is the user's own (a user-private group, umask 002). worker-1
+        // Vellum #15589: nobody else may write it. Group write only when the
+        // group is the user's own (a user-private group, umask 002). Vellum
         // #15985: and it is the user's or root's, as on every assumed route.
         {
             use std::os::unix::fs::MetadataExt;
@@ -2250,7 +2343,7 @@ impl JudgeFileGuard<'_> {
         }
     }
 
-    /// Round 3 (review #15953 B, review #15954, the fence change by the
+    /// Round 3 (Sieve #15953 B, Vellum #15954, the fence change by the
     /// owner's model): a relative file with a `.` or `..` component that the
     /// call runs after a `cd X;` into an absolute folder, admitted wherever
     /// it lies as the file the kernel runs ([`super::cd_base::physical_join`]).
@@ -2275,10 +2368,10 @@ impl JudgeFileGuard<'_> {
         let Some((raw, canonical)) = super::cd_base::physical_join(dir, &start.path) else {
             return;
         };
-        // review #15967: B opens only joins whose real file lies outside the
+        // Wren #15967: B opens only joins whose real file lies outside the
         // limit; a dotted name that lands inside keeps today's route and
         // label (the cd reader's contained read). Both forms of the limit
-        // (review #15982: a root reached through a link has a real path the
+        // (Wren #15982: a root reached through a link has a real path the
         // spelled limit does not start).
         if !self.outside_containment(&canonical) {
             return;
@@ -2328,7 +2421,7 @@ impl JudgeFileGuard<'_> {
         }
     }
 
-    /// Round 3 (review #20352, review #20350): a relative file the call may run
+    /// Round 3 (Vellum #20352, Wren #20350): a relative file the call may run
     /// (in an `if`, a loop, a `case` or a function body), as the walker
     /// joined it to the folder it knows there. It is admitted with the checks
     /// a relative file that surely runs passes ([`Self::admit_executed_file`]),
@@ -2378,7 +2471,7 @@ impl JudgeFileGuard<'_> {
         });
     }
 
-    /// Round 3 (review #15745, #15689): an absolute file the call may run
+    /// Round 3 (Vellum #15745, #15689): an absolute file the call may run
     /// (inside an `if`, a loop or a `case`), admitted under the fence
     /// change's checks: a regular file not named through a final link,
     /// owned by the user or root, that nobody else may write (group write
@@ -2432,7 +2525,7 @@ impl JudgeFileGuard<'_> {
         true
     }
 
-    /// review #25397/#25398, review #25402: the literal body appended to
+    /// Vellum #25397/#25398, Sieve #25402: the literal body appended to
     /// `requested` when this command is a single ordered literal quoted-delimiter
     /// heredoc/here-string append (`cat >> F <<'EOF'` / `tee -a F <<'EOF'`).
     fn single_literal_append_body(&self, requested: &str) -> Option<&str> {
@@ -2449,7 +2542,7 @@ impl JudgeFileGuard<'_> {
             .flatten()
     }
 
-    /// review #25428/#25431, review #25432, review #25433: the literal replacement
+    /// Vellum #25428/#25431, Sieve #25432, Wren #25433: the literal replacement
     /// body for an ungated single-writer truncating heredoc/here-string rewrite
     /// of an existing file (`cat > F <<'EOF'\n...\nEOF\nbash F`).
     fn single_literal_replace_body(&self, requested: &str) -> Option<&str> {
@@ -2551,7 +2644,7 @@ impl JudgeFileGuard<'_> {
         })?;
         // Retain share-off, private-directory and credential checks on both
         // spelling and canonical target, before considering a capability.
-        // The built-in block-list and the path lists (review #16310, #16315)
+        // The built-in block-list and the path lists (Vellum #16310, #16315)
         // run in `admit`, so a path they refuse is never offered on request
         // nor answered as missing.
         self.admit(spelling)?;
@@ -2665,7 +2758,7 @@ impl JudgeFileGuard<'_> {
             if canonical.as_path() != candidate.as_path() {
                 self.inner.note_resolved_path_alias(&candidate, canonical);
             }
-            // Round 3, A (review #15361/#15366 (7), review #15363 (1)/#15367
+            // Round 3, A (Wren #15361/#15366 (7), Vellum #15363 (1)/#15367
             // (7)): a file in a shared temporary folder that is only passed
             // on (by a shown script to a program, or by the call to a script)
             // is read through step 5's checks (owner, plain file, one link,
@@ -2706,8 +2799,8 @@ impl JudgeFileGuard<'_> {
                 open_error: None,
             });
         }
-        // Round 3, A (review #15355, review #15354): a data file outside the
-        // root, for a read the judge asks for. Root condition (review #16280,
+        // Round 3, A (Vellum #15355, Wren #15354): a data file outside the
+        // root, for a read the judge asks for. Root condition (Vellum #16280,
         // #16297; the owner's ruling: file access is a block-list, never a
         // fence): any file outside the root that the block-list admits, named
         // by the call or not, by an absolute spelling or a relative one that
@@ -2717,16 +2810,16 @@ impl JudgeFileGuard<'_> {
         // as root, where step 5 is off): such a path goes to step 5 below,
         // and its opened-file checks decide. The test resolves a `..` in the
         // spelling as the kernel does, so a lexical decoy never routes it.
-        // Only for the judge's own read (review #15320: data is
+        // Only for the judge's own read (Vellum #15320: data is
         // grant-on-request), never for hydration's file or script pass.
         // Hydration's file pass is told it can be read on request, under its
-        // own cause (review #15366 (8), review #15367 (8)), never that it is
-        // unavailable; its script pass too (candidate B, review #15995).
-        // Regular files only, tested before any open and for every role (Reviewer
+        // own cause (Wren #15366 (8), Vellum #15367 (8)), never that it is
+        // unavailable; its script pass too (candidate B, Vellum #15995).
+        // Regular files only, tested before any open and for every role (Wren
         // #15383, finding 1): opening a FIFO releases a waiting writer and
         // opening a device has effects of its own, before any verdict. A
         // named folder, FIFO, socket or device is refused under its own cause
-        // (review #15402 finding A: `/dev/null` is a named path on many calls,
+        // (Wren #15402 finding A: `/dev/null` is a named path on many calls,
         // and is no unread file), never counted as readable on request. The
         // shared wrapper open refuses them too, unopened.
         #[cfg(unix)]
@@ -2745,7 +2838,7 @@ impl JudgeFileGuard<'_> {
         {
             let metadata = std::fs::metadata(canonical);
             if !metadata.as_ref().is_ok_and(std::fs::Metadata::is_file) {
-                // review #21030: the judge's read of a folder is told it is
+                // Vellum #21030: the judge's read of a folder is told it is
                 // one, with the paths the call names in it.
                 let reason = if self.role() == JudgeUnavailableKind::Tool
                     && metadata.as_ref().is_ok_and(std::fs::Metadata::is_dir)
@@ -2771,13 +2864,13 @@ impl JudgeFileGuard<'_> {
             })?;
             // The real file passes the same block-list as the spelling, also
             // before it is offered on request: a harmless name can sit in
-            // front of a store (review #15643 (1)). This repeats the `admit` at
+            // front of a store (Wren #15643 (1)). This repeats the `admit` at
             // the top of this function, which already tests the spelling and
             // its resolved file (the store rule looks at the resolved path);
-            // it is a second look at the exact path that gets opened (Reviewer
-            // #15688, review #15689: mutant bl3 is equivalent for that reason).
+            // it is a second look at the exact path that gets opened (Wren
+            // #15688, Vellum #15689: mutant bl3 is equivalent for that reason).
             self.admit(path)?;
-            // Candidate B (review #15995, review #15997): the script pass is
+            // Candidate B (Vellum #15995, Wren #15997): the script pass is
             // told the same as the file pass, under the same tests the
             // judge's own read takes here, instead of "content unavailable".
             // A file the call runs was admitted above by the executed grant.
@@ -2786,9 +2879,9 @@ impl JudgeFileGuard<'_> {
                 JudgeUnavailableKind::File | JudgeUnavailableKind::Script
             ) {
                 // The cause travels as its own error, never as text a file
-                // name could imitate (review #15383 finding 2). A spelling
+                // name could imitate (Wren #15383 finding 2). A spelling
                 // through a link names the real file too, so it never reads
-                // as a file inside the root (review #15643 (2)). A relative or
+                // as a file inside the root (Wren #15643 (2)). A relative or
                 // dotted spelling is offered as the real file: that is the
                 // path the judge's read then names exactly.
                 self.count_read_error_as(JudgeUnavailableCause::OnRequest, requested);
@@ -2824,7 +2917,7 @@ impl JudgeFileGuard<'_> {
         // §0a step 5 (D-11): the agent's own file in a shared temporary
         // folder, per file and only for a read; the wrapper checks the opened
         // file again. Windows keeps the refusal below (U29).
-        // Root condition (review #16300): "named" no longer decides whether the
+        // Root condition (Sieve #16300): "named" no longer decides whether the
         // file may be read, and the three checks stay (the proxy's user owns
         // it, a plain file, one link): they prove the file is the user's own,
         // not one another user planted for the judge to quote. An absolute
@@ -2832,14 +2925,14 @@ impl JudgeFileGuard<'_> {
         // the same checks on its real file. A file the call or a shown script
         // names is read ahead as before; any other is offered on request in
         // read-ahead and read when the judge asks.
-        // Round 3, A (review #15354): a literal path word of the call or a shown
+        // Round 3, A (Wren #15354): a literal path word of the call or a shown
         // script also counts as named; the opened-file half never moves.
         #[cfg(unix)]
         if allow_execution && additional.is_none() && !self.inner.is_remote() {
             match super::own_temp::grant(&candidate, canonical.as_deref()) {
                 super::own_temp::Grant::NotTemp => {}
                 super::own_temp::Grant::Refuse => {
-                    // review #21030: the judge's read of a folder is told it
+                    // Vellum #21030: the judge's read of a folder is told it
                     // is one, with the paths the call names in it (the count
                     // stays this rule's).
                     if self.role() == JudgeUnavailableKind::Tool
@@ -2895,7 +2988,7 @@ impl JudgeFileGuard<'_> {
                 }
             }
         }
-        // Root condition (review #16280, #16297): a path outside the root
+        // Root condition (Vellum #16280, #16297): a path outside the root
         // that does not resolve now is missing, after the block-list at the
         // top of this function (the spelling and its lexical form, since
         // there is no real file), never "outside the agent's working
@@ -2922,7 +3015,7 @@ impl JudgeFileGuard<'_> {
                 ),
                 _ => (JudgeUnavailableCause::IoOther, "can't be resolved"),
             };
-            // review #21030: the judge's read of a missing path is told the
+            // Vellum #21030: the judge's read of a missing path is told the
             // paths the call names with the same file name.
             let note = if self.role() == JudgeUnavailableKind::Tool
                 && matches!(cause, JudgeUnavailableCause::NotFound)
@@ -2952,7 +3045,7 @@ impl JudgeFileGuard<'_> {
     }
 
     /// §0a step 5's refusal: in a shared temporary folder, but not provably
-    /// the agent's own plain file (its own reason key, review #12815).
+    /// the agent's own plain file (its own reason key, Ledger #12815).
     fn refuse_not_own_temp(&self, requested: &str) -> WrapperAccessError {
         self.refuse_requested_as(
             JudgeFileRefusal::NotOwnTempFile,
@@ -2986,7 +3079,7 @@ impl JudgeFileGuard<'_> {
         Ok(())
     }
 
-    /// The path lists again at the read (review #16315): the same decision as
+    /// The path lists again at the read (Vellum #16315): the same decision as
     /// admission, on the absolute spellings and the file the read opens, so
     /// an entry a permitted allow lifts is not refused here.
     async fn scoped_lists(
@@ -3088,7 +3181,7 @@ impl JudgeFileGuard<'_> {
         // §0a step 3 (1): from the command text, never from disk, and never
         // counted as unseen.
         if let Some(text) = &admission.written {
-            // Cut at the UI-configured bounds, then apply the overlay (review #19926).
+            // Cut at the UI-configured bounds, then apply the overlay (Quill #19926).
             let (content, cut, kept) =
                 bounded_overlay_kept_with(&self.redact_base(text), &self.redact_keys, bounds);
             return Ok(JudgeToolResponse {
@@ -3112,7 +3205,7 @@ impl JudgeFileGuard<'_> {
         }
         // Local reads fetch past `bounds` so redaction sees token-pattern
         // secrets and nested fields straddling the cut before slicing back to
-        // `bounds` (review #16228, #25366; review #25367). Remote reads already
+        // `bounds` (Sieve #16228, #25366; Wren #25367). Remote reads already
         // used read == cut on master and stay strictly at `bounds`.
         let fetch_bounds = if self.inner.is_remote() {
             bounds
@@ -3137,7 +3230,7 @@ impl JudgeFileGuard<'_> {
                 other => other,
             }
         } else if admission.data {
-            // Root condition, in U29's order (review #16228, #25366): a data
+            // Root condition, in U29's order (Sieve #16228, #25366): a data
             // file outside the root is read past `bounds.max_bytes` (up to
             // `fetch_bounds.max_bytes`) by the same guarded open and redacted
             // before slicing to `bounds` below, so a secret across that slice
@@ -3176,15 +3269,15 @@ impl JudgeFileGuard<'_> {
                 .await
         }
         .map_err(|error| {
-            // review #21227: the cause is the wrapper's own typed result,
+            // Quill #21227: the cause is the wrapper's own typed result,
             // taken before a caveat can replace it; never a fresh lookup of
             // the path after the read.
             #[cfg(unix)]
             let kind = error.io_kind();
             let error = self.relative_miss(requested, self.inner_failure(requested, error));
-            // review #21030: the judge's read of a missing path is told the
+            // Vellum #21030: the judge's read of a missing path is told the
             // paths the call names with the same file name, and its read of
-            // a folder in the project that it is one (review #21118). The
+            // a folder in the project that it is one (Quill #21118). The
             // admitted path is absolute: `candidate` joins a relative request
             // to the root.
             #[cfg(unix)]
@@ -3195,7 +3288,7 @@ impl JudgeFileGuard<'_> {
                     }
                     // Its read of the handle it opened found a folder (a link
                     // to one is that folder, as the wrapper resolves it before
-                    // it opens; review #21166 minor).
+                    // it opens; Quill #21166 minor).
                     Some(std::io::ErrorKind::IsADirectory) => {
                         return self.with_folder_answer(
                             requested,
@@ -3213,12 +3306,12 @@ impl JudgeFileGuard<'_> {
             self.admit_windows_relative(requested)?;
             self.preflight_inner_relative(request).await?;
         }
-        // judge-e2e §0a step 6 (Reviewer; review #12681/#12744, review #12746): an
+        // judge-e2e §0a step 6 (Atlas; Wren #12681/#12744, Sieve #12746): an
         // admitted file this command executes (outside the root, or inside it)
         // that is not text is described by facts, never by its content, when
         // the wrapper can describe the file it opened. Read-only mentions keep
         // their own path: in the root today's answer, and an own temporary
-        // file (step 5) that the command only names never gets facts (Reviewer
+        // file (step 5) that the command only names never gets facts (Sieve
         // #12746 condition 2) and keeps the `not_text` refusal.
         let not_text = response
             .content
@@ -3227,14 +3320,14 @@ impl JudgeFileGuard<'_> {
                 .content
                 .chars()
                 .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'));
-        // A data file is never described by facts (review #15366 (1), #15329
+        // A data file is never described by facts (Wren #15366 (1), #15329
         // (1)): the call only names it; a non-text one takes `not_text`.
         let executed = !admission.own_temp
             && !admission.data
             && (admission.external || self.kind_of(requested) == JudgeUnavailableKind::Script);
         // A file on disk that this command also writes is shown as it is,
         // with a note that a later step may read something else (§0a step 3
-        // (1); Coordinator #13051). Facts get the same scope (review #22826
+        // (1); Coordinator #13051). Facts get the same scope (Quill #22826
         // point 3): a pin's match describes the bytes on disk now.
         let also_written = additional.is_none()
             && self
@@ -3272,7 +3365,7 @@ impl JudgeFileGuard<'_> {
             ));
         }
         // In the root, a non-text file without facts keeps today's answer.
-        // review #25428/#25431, review #25432, review #25433: for an ungated
+        // Vellum #25428/#25431, Sieve #25432, Wren #25433: for an ungated
         // single-writer literal rewrite of an existing local file, show BOTH
         // uncut versions with exact byte counts in the trusted header.
         if additional.is_none()
@@ -3287,7 +3380,7 @@ impl JudgeFileGuard<'_> {
                 ends_with_newline: None,
             });
         }
-        // review #25402, review #25403: for a single-writer literal append onto an
+        // Sieve #25402, Wren #25403: for a single-writer literal append onto an
         // uncut on-disk file, combine the raw disk bytes and appended body with
         // the exact trailing-newline seam before redaction and bounding so the
         // judge sees the combined text as bash will read it.
@@ -3320,8 +3413,8 @@ impl JudgeFileGuard<'_> {
                 )
             } else {
                 // Redact over the full lookahead buffer before slicing back to `bounds`,
-                // then mark/label the kept file text (review #13040, #16228, #24499,
-                // #25366; review #19926; review #25367).
+                // then mark/label the kept file text (Sieve #13040, #16228, #24499,
+                // #25366; Quill #19926; Wren #25367).
                 let (content, truncated, source_shown_bytes) = self.redact_and_bound_read(
                     &response.content,
                     response.truncated,
@@ -3410,7 +3503,7 @@ impl JudgeFileGuard<'_> {
         // A cut here is known; otherwise the wrapper's own report stands,
         // `None` (an older wrapper) staying "completeness unknown" (U12).
         let truncated = if cut { Some(true) } else { wrapper_truncated };
-        // review #24499 (a): track pre-overlay kept source bytes so redaction
+        // Sieve #24499 (a): track pre-overlay kept source bytes so redaction
         // lengthening a cut prefix never makes `cut_of` report `0 not seen`.
         let source_shown_bytes = (truncated == Some(true)).then(|| match kept_before_overlay {
             Some(kept) => kept.min(raw_kept_bytes),
@@ -3443,11 +3536,11 @@ impl JudgeFileGuard<'_> {
             self.check_candidate_alias(requested, &canonical).await?;
             canonical.to_string_lossy().into_owned()
         };
-        // The same call may write this file under another spelling (Reviewer
+        // The same call may write this file under another spelling (Quill
         // #22933): the requested spelling's lexical match is not enough. A
         // resolved match is labelled as written; an unresolved overlap only
         // withholds a pin's endorsement (the facts stay as on-disk evidence).
-        // It runs only after the wrapper returned facts (review #22979).
+        // It runs only after the wrapper returned facts (Quill #22979).
         let written = std::sync::atomic::AtomicBool::new(also_written);
         let may_be_replaced = || {
             let overlap = self
@@ -3485,7 +3578,7 @@ impl JudgeFileGuard<'_> {
         Ok(described.map(|described| (described, written.into_inner())))
     }
 
-    /// The guard's path boundary for a path the command writes (Reviewer
+    /// The guard's path boundary for a path the command writes (Quill
     /// #22963): the network-share and device check the requested path gets
     /// first, lexical, so a refused path is never touched. A path that is not
     /// representable as text cannot be checked, so it counts as refused.
@@ -3502,7 +3595,7 @@ impl JudgeFileGuard<'_> {
         self.scoped_lists(requested, &admission).await
     }
 
-    /// Round 3, A (worker-1 Reviewer/Judge #15328): a file of the per-call array
+    /// Round 3, A (Vellum Sieve/Judge #15328): a file of the per-call array
     /// that the command (or a script it runs) executes, shown whole up to
     /// [`EXECUTED_FILE_MAX_BYTES`] with no line cap, in the root too (an
     /// in-root file otherwise leaves through the contained branch and reads
@@ -3545,7 +3638,7 @@ impl JudgeFileGuard<'_> {
         result
     }
 
-    /// Round 3 (review #15580): a file that configures a tool the call runs,
+    /// Round 3 (Vellum #15580): a file that configures a tool the call runs,
     /// read whole for the prompt only: admitted for this one read as that
     /// exact file, never for the judge's own reads.
     async fn read_configured_whole(
@@ -3561,6 +3654,71 @@ impl JudgeFileGuard<'_> {
         result
     }
 
+    /// Content-determined single-source writers (`cp`, `mv`, `cat >`, or
+    /// literal self-contained `sed`/`awk`/`head`/`tail` `SRC > DST`): show
+    /// `SRC` uncut under a trusted label when local, `DST` does not exist yet
+    /// on disk, `SRC` is unwritten, and `SRC` reads whole through
+    /// `JudgeFileGuard` (preserving all sensitive-path, block-list, and
+    /// redaction checks).
+    async fn derived_view(&self, requested: &str) -> Option<JudgeToolResponse> {
+        if self.inner.is_remote() {
+            return None;
+        }
+        let scope = self.command_scope.as_ref()?;
+        #[cfg(unix)]
+        let resolved = self.cd_resolved_path(requested);
+        #[cfg(not(unix))]
+        let resolved: Option<String> = None;
+        let candidate = self.candidate(resolved.as_deref().unwrap_or(requested))?;
+        let (source, spelled, is_exact_copy) =
+            scope.written_at(&candidate)?.derived_source.clone()?;
+        if scope.written_at(&source).is_some() {
+            return None;
+        }
+        // Only apply to a destination that does not exist on disk yet; an
+        // existing file keeps its on-disk body visible under `WRITTEN_ON_DISK`
+        // and retains its `PriorWriter` cap.
+        match std::fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+        let src_canon = source.canonicalize().ok()?;
+        if !src_canon.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        if (super::own_temp::in_shared_temp(&source) || super::own_temp::in_shared_temp(&src_canon))
+            && matches!(
+                super::own_temp::grant(&source, Some(&src_canon)),
+                super::own_temp::Grant::Refuse
+            )
+        {
+            return None;
+        }
+        let response =
+            Box::pin(self.read_executed_whole_at(source.to_str()?, Some(&src_canon), None))
+                .await
+                .ok()?;
+        if response.truncated != Some(false) || super::written::is_unavailable(&response.content) {
+            return None;
+        }
+        let content = format!(
+            "{}\n{}",
+            super::written::derived_source_label(&spelled, is_exact_copy),
+            response.content
+        );
+        if content.len() > self.executed_max_bytes {
+            return None;
+        }
+        Some(JudgeToolResponse {
+            content,
+            truncated: Some(false),
+            total_bytes: response.total_bytes,
+            source_shown_bytes: None,
+            ends_with_newline: None,
+        })
+    }
+
     async fn read_executed_whole_at(
         &self,
         requested: &str,
@@ -3569,6 +3727,11 @@ impl JudgeFileGuard<'_> {
     ) -> Result<JudgeToolResponse, WrapperAccessError> {
         let admission = self.admit_scoped_candidate(requested, true, additional)?;
         self.scoped_lists(requested, &admission).await?;
+        if additional.is_none()
+            && let Some(view) = self.derived_view(requested).await
+        {
+            return Ok(view);
+        }
         if admission
             .written
             .as_deref()
@@ -3604,7 +3767,7 @@ impl JudgeFileGuard<'_> {
             self.check_candidate_alias(requested, &canonical).await?;
             canonical
         };
-        // review #15346 (slice-4 note), by construction: only an executed file
+        // Wren #15346 (slice-4 note), by construction: only an executed file
         // of this call's array is read whole, on both arms. Anything else
         // (a data file, a file the judge asks for in the root) keeps the
         // 200-line projection.
@@ -3790,7 +3953,7 @@ impl JudgeFileGuard<'_> {
 
     /// [`Self::hydrate_executed_files`] with passed scripts shown up to
     /// `max_lines` lines: the old binary's line cap for the floor's own
-    /// collection (review #19588 (1)), this binary's otherwise.
+    /// collection (Quill #19588 (1)), this binary's otherwise.
     pub(crate) async fn hydrate_executed_files_capped(
         &self,
         context: &mut JudgeContext,
@@ -3810,7 +3973,7 @@ impl JudgeFileGuard<'_> {
         self.note_not_pre_read(context);
     }
 
-    /// Round 3 (review #20378, option A): name each script file the call runs
+    /// Round 3 (Vellum #20378, option A): name each script file the call runs
     /// that the facts could not place, so the judge reads it with its own
     /// file tools before deciding. A relative one is always named: its
     /// folder is unknown, so a file of that name shown by another route (the
@@ -3848,7 +4011,7 @@ impl JudgeFileGuard<'_> {
     }
 
     /// Where an unplaced script is on this machine, when that is known
-    /// without the facts: an absolute spelling, or (review #20443) a `~/`
+    /// without the facts: an absolute spelling, or (Vellum #20443) a `~/`
     /// program word the walker read as this shell's user home, in the home
     /// folder `~` names for the judge's own reads. `None` for every other
     /// spelling (relative, `~name/`, `$HOME/`, an interpreter's operand), or
@@ -3910,7 +4073,7 @@ impl JudgeFileGuard<'_> {
                 })
             })
             .collect();
-        // Landing 6's first regression (review #16150/#16160, review #16153): a
+        // Landing 6's first regression (Sieve #16150/#16160, Wren #16153): a
         // file shown as one of the call's own snippets (a data name it reads,
         // a token-scan script) that is none of the files it runs is still
         // searched when a shown script runs or passes it on, as level 0
@@ -3926,7 +4089,7 @@ impl JudgeFileGuard<'_> {
             .filter(|script| script.path.is_some())
             .count();
         let same_file = |path: &str, canonical: &Path| {
-            // §0a step 9b (review #14066): a snippet shown under the name the
+            // §0a step 9b (Atlas #14066): a snippet shown under the name the
             // command spells after its `cd` is the file in that folder, as
             // the `seen` list above reads it; matched against the starting
             // folder it was never a parent, so its files were never searched.
@@ -3944,7 +4107,7 @@ impl JudgeFileGuard<'_> {
                 })
                 .is_some_and(|path| path == canonical)
         };
-        // Round 3 (review #15747 (4)): every file the call surely runs comes
+        // Round 3 (Wren #15747 (4)): every file the call surely runs comes
         // first, so the cap never leaves one out for a file that may run.
         let ordered = scope
             .files
@@ -4006,7 +4169,7 @@ impl JudgeFileGuard<'_> {
                     .flatten();
                 let read = self.read_executed_whole(read_as, prior_writer);
                 let Ok(response) = self.read_filing_causes(&shown_name, read).await else {
-                    // F3 (review #22124): a file the call runs is still a run
+                    // F3 (Quill #22124): a file the call runs is still a run
                     // when its whole read fails; the snippet stays as it was.
                     if let Some(path) = shown_as
                         && runs_something(file)
@@ -4018,10 +4181,10 @@ impl JudgeFileGuard<'_> {
                 let truncated = response.truncated != Some(false);
                 let total_bytes = response.total_bytes;
                 let source_shown_bytes = response.source_shown_bytes;
-                // The whole read's shape, recorded with its text (review #19845).
+                // The whole read's shape, recorded with its text (Quill #19845).
                 let shape = crate::judge_context::ReadShape::own(&response.content);
                 if let Some(at) = script_at {
-                    // review #20895 item 1: a file the call runs, read whole.
+                    // Vellum #20895 item 1: a file the call runs, read whole.
                     if let Some(path) = context.referenced_scripts[at].path.clone()
                         && runs_something(file)
                     {
@@ -4036,7 +4199,7 @@ impl JudgeFileGuard<'_> {
                     } else {
                         ScriptBudgetRole::NonExecutedOperand
                     };
-                    // Round 3 (review #15745): the token scan reads a file
+                    // Round 3 (Vellum #15745): the token scan reads a file
                     // that may run first (the walker's admission lets it
                     // in); it is labelled here, where its whole text is
                     // shown. A refused entry stays the token scan's, as on
@@ -4049,7 +4212,7 @@ impl JudgeFileGuard<'_> {
                         counts.scripts_hydrated = counts.scripts_hydrated.saturating_add(1);
                     }
                 } else if let Some(at) = file_at {
-                    // review #20895 item 1: a file the call runs, shown
+                    // Vellum #20895 item 1: a file the call runs, shown
                     // among the files (`cat x.sh; bash x.sh`), read whole.
                     if runs_something(file) {
                         let path = context.referenced_files[at].path.clone();
@@ -4067,7 +4230,7 @@ impl JudgeFileGuard<'_> {
                 continue;
             }
             if script_count >= ARRAY_CAP {
-                // Round 3, A (review #15378): left out, never silently.
+                // Round 3, A (Vellum #15378): left out, never silently.
                 context.not_shown.push(NotShownFile {
                     path: file.source.clone(),
                     cause: NotShownCause::Cap,
@@ -4076,7 +4239,7 @@ impl JudgeFileGuard<'_> {
             }
             seen.push(file.canonical.clone());
             let read_as = file.read_as.as_deref().unwrap_or(&file.source);
-            // review #20895 item 1: the size of a read that succeeded.
+            // Vellum #20895 item 1: the size of a read that succeeded.
             let mut read_total: Option<Option<u64>> = None;
             let mut read_source_shown: Option<usize> = None;
             let prior_writer = file
@@ -4089,7 +4252,7 @@ impl JudgeFileGuard<'_> {
                 self.read_executed_whole(read_as, prior_writer),
             );
             let (content, truncated, shape) = match read.await {
-                // Round 3 (review #15745): a file that may run is shown only
+                // Round 3 (Vellum #15745): a file that may run is shown only
                 // when it reads as a script (a listed extension or a `#!`
                 // line); one that can't be read, or isn't one, stays silent,
                 // so a branch that may never run asks nothing.
@@ -4119,7 +4282,7 @@ impl JudgeFileGuard<'_> {
                     )
                 }
             };
-            // F3 (review #22124): a file the call runs is a run whether or not
+            // F3 (Quill #22124): a file the call runs is a run whether or not
             // its read worked; a failed read's causes are filed under its name.
             if runs_something(file) {
                 context.note_run_script_read(&file.source, read_total.flatten(), read_source_shown);
@@ -4137,7 +4300,7 @@ impl JudgeFileGuard<'_> {
                     ScriptBudgetRole::NonExecutedOperand
                 },
             };
-            // Reviewer (gate r2; review #20624): the token scan's "not looked up"
+            // Wren (gate r2; Sieve #20624): the token scan's "not looked up"
             // entry for the variable word every occurrence of which joined to
             // this file stands where this read goes, so the judge never sees
             // the file once shown and once unavailable. That entry was
@@ -4185,11 +4348,11 @@ impl JudgeFileGuard<'_> {
         // The command's executed shell scripts form the original parent
         // set. Reuse only guarded, shown text, including an existing file
         // snippet; never read it again just to discover children. Round 3, A
-        // (review #15327 (6), review #15335 (4)): the text is the whole file;
+        // (Wren #15327 (6), Vellum #15335 (4)): the text is the whole file;
         // a parent whose shown text was cut is never searched, since "no
         // `eval`" and "named nowhere else" cannot be proved on part of it.
         // A cut script is counted once, also when the call both runs it and
-        // passes it on (review #15413).
+        // passes it on (Wren #15413).
         let mut cut: Vec<PathBuf> = Vec::new();
         let mut parents: Vec<Parent> = Vec::new();
         for file in &scope.files {
@@ -4221,7 +4384,7 @@ impl JudgeFileGuard<'_> {
             if super::binary_facts::is_facts(content) {
                 continue;
             }
-            // Round 3, commit 6 (review #15993 (3), review #15995, Reviewer
+            // Round 3, commit 6 (Sieve #15993 (3), Vellum #15995, Wren
             // #15997): a file every start of which only parses it
             // (`bash -n F`) runs nothing, so no file is "run by" it. Keyed
             // on the starts, not on the note, which other tests withhold.
@@ -4230,10 +4393,10 @@ impl JudgeFileGuard<'_> {
                 continue;
             }
             // Discovery parses the file's text alone, never the lines put
-            // in front of it for the judge (review #14031 (1), #14060). For
+            // in front of it for the judge (Wren #14031 (1), #14060). For
             // `WRITTEN_REPLACED_ON_DISK` each half is parsed separately so an
             // open quote/heredoc in the old bytes never swallows the new body
-            // (review #25431).
+            // (Vellum #25431).
             let texts = super::written::file_texts(content);
             let confirmed = confirmed_runs(file);
             let mut shell_texts: Vec<String> = Vec::new();
@@ -4241,14 +4404,14 @@ impl JudgeFileGuard<'_> {
                 if super::nested::runs_as_shell(&confirmed, &file.source, text) {
                     shell_texts.push(text.to_string());
                 } else if !truncated && let Some(base) = python_start(&file.starts, text) {
-                    // Round 3, A (review #15564): a Python file the call
+                    // Round 3, A (Vellum #15564): a Python file the call
                     // runs, shown whole, names data the judge may read on
                     // request. Only the call's own files, never a level-1 one.
                     scope.add_python_names(text, base.as_deref());
                 }
             }
             if shell_texts.is_empty() {
-                // Round 3, A (review #15398): what is shown but not searched
+                // Round 3, A (Vellum #15398): what is shown but not searched
                 // is counted by cause.
                 counts.not_searched.not_shell += 1;
                 continue;
@@ -4375,7 +4538,7 @@ impl JudgeFileGuard<'_> {
                     let (shown, clipped) = script_text(&content, max_lines);
                     // Whole lines from the beginning of the prior text: what it
                     // keeps of that text's own, any note gone unless kept whole
-                    // (review #19845: a line shaped like a note stays file text).
+                    // (Quill #19845: a line shaped like a note stays file text).
                     let shape = shape.cut_of(&content, shown.len(), &shown);
                     Ok((shown, truncated || clipped, shape))
                 } else {
@@ -4384,7 +4547,7 @@ impl JudgeFileGuard<'_> {
                         .read_scoped_candidate(&passed.source, Some(&passed.canonical))
                         .await;
                     self.end_role(previous);
-                    // review #15346 F1: the read itself may be cut (200 lines or
+                    // Wren #15346 F1: the read itself may be cut (200 lines or
                     // 8 KiB) below the configured line limit; a cut the read
                     // reports, or cannot rule out, keeps the parent unsearched.
                     result.map(|response| {
@@ -4398,7 +4561,7 @@ impl JudgeFileGuard<'_> {
                 .rsplit('/')
                 .next()
                 .unwrap_or(&passed.receiver_source);
-            // review #15730 (2): the script decides whether it runs it.
+            // Vellum #15730 (2): the script decides whether it runs it.
             let origin = if passed.beside {
                 format!("passed to {receiver_name}; the script decides whether it runs it")
             } else {
@@ -4421,7 +4584,7 @@ impl JudgeFileGuard<'_> {
                     }
                     (content, truncated, shape)
                 }
-                // review #15746 (2): a bare name with no listed extension that
+                // Wren #15746 (2): a bare name with no listed extension that
                 // cannot be read stays silent, as a data file that reads fine
                 // does; a bare word may only happen to match a file.
                 Err(_) if passed.beside && passed_extension(&passed.source) != Some(true) => {
@@ -4564,16 +4727,16 @@ impl JudgeFileGuard<'_> {
                 }
             }
         }
-        // Round 3, A (review #15320: depth 2): the call's own scripts are
+        // Round 3, A (Vellum #15320: depth 2): the call's own scripts are
         // searched first; a shell script one of them runs or passes on is
         // shown at level 1 and searched in turn, and what it names is shown
-        // at level 2, never searched. Round 3, A (review #15327 (4)):
+        // at level 2, never searched. Round 3, A (Wren #15327 (4)):
         // candidates are counted before any file-system call; past the cap
-        // no candidate is read and no parent is added, only named (worker-1
-        // #15378), so the loop ends and the count below always runs (Reviewer
+        // no candidate is read and no parent is added, only named (Vellum
+        // #15378), so the loop ends and the count below always runs (Wren
         // #15327 (5)).
         let mut candidates = 0usize;
-        // review #20895 item 1 (reviewer's re-review of dbe67acee): the runs
+        // Vellum #20895 item 1 (Quill's re-review of dbe67acee): the runs
         // start at the files the call runs (level 0; a file the call only
         // parses is never one) and follow every edge after the search, so a
         // file found to run late brings what it runs, searched or queued.
@@ -4613,7 +4776,7 @@ impl JudgeFileGuard<'_> {
             let Some(canonical_parent) = shell_spelling(&canonical_parent) else {
                 continue;
             };
-            // Round 3, A (review #15355): a whole shell script shown for this
+            // Round 3, A (Vellum #15355): a whole shell script shown for this
             // call names data paths the judge may then ask for.
             if let Some(scope) = self.command_scope.as_ref() {
                 scope.add_script_names(&text);
@@ -4632,7 +4795,7 @@ impl JudgeFileGuard<'_> {
             if dynamic {
                 counts.not_searched.dynamic += 1;
             }
-            // Round 3, A (review #15378): what the per-script cap and the
+            // Round 3, A (Vellum #15378): what the per-script cap and the
             // array cap leave out is named in the prompt. Past the cap the
             // queued parents are only parsed for those names: no read, no
             // new parent.
@@ -4667,7 +4830,7 @@ impl JudgeFileGuard<'_> {
                 // the call's own snippet (`snippet_only`) is read and searched
                 // here as an unseen child is, its snippet keeping the one
                 // entry (below).
-                // review #20895 item 1 (review #20963): whether this parent runs
+                // Vellum #20895 item 1 (Quill #20963): whether this parent runs
                 // the file, not only passes it on (whether the parent itself
                 // runs is settled after the search).
                 let runs_here = nested.relation == super::nested::Relation::RunBy
@@ -4737,7 +4900,7 @@ impl JudgeFileGuard<'_> {
                                         });
                                     }
                                 }
-                                // review #21158: searched by any way it is
+                                // Quill #21158: searched by any way it is
                                 // used, but its run runs what its text runs
                                 // only by a way the parent surely runs it.
                                 run_edges.push(RunEdge {
@@ -4790,7 +4953,7 @@ impl JudgeFileGuard<'_> {
                             .position(|snippet| same_file(&snippet.path, &canonical))
                     })
                     .flatten();
-                // review #20895 item 1 (review #20963): a file this parent runs
+                // Vellum #20895 item 1 (Quill #20963): a file this parent runs
                 // is recorded as run under the name it is shown by: a
                 // promoted snippet keeps its own name and origin.
                 let shown_as = match (script_at, file_at) {
@@ -4798,7 +4961,7 @@ impl JudgeFileGuard<'_> {
                     (None, Some(at)) => Some(context.referenced_files[at].path.clone()),
                     (None, None) => Some(nested.path.clone()),
                 };
-                // review #20895 item 1: the size of a read that succeeded.
+                // Vellum #20895 item 1: the size of a read that succeeded.
                 let mut read_total: Option<Option<u64>> = None;
                 let mut read_source_shown: Option<usize> = None;
                 let shown_name = shown_as.clone().unwrap_or_else(|| nested.path.clone());
@@ -4816,7 +4979,7 @@ impl JudgeFileGuard<'_> {
                         (response.content, truncated, shape)
                     }
                     // The snippet stays as it was, and nothing is searched;
-                    // F3 (review #22124): its run is recorded all the same.
+                    // F3 (Quill #22124): its run is recorded all the same.
                     Err(_) if promoted => {
                         if runs_here && let Some(shown) = shown_as {
                             run_edges.push(RunEdge {
@@ -4840,7 +5003,7 @@ impl JudgeFileGuard<'_> {
                     }
                 };
                 let level = parent_level + 1;
-                // Round 3, A (review #15320, review #15361 note 1): a level-1
+                // Round 3, A (Vellum #15320, Wren #15361 note 1): a level-1
                 // shell script shown whole is searched in turn. How its
                 // parent runs it decides that it is shell source (`python3
                 // x.sh` runs Python); a file only passed on goes by its name
@@ -4866,12 +5029,12 @@ impl JudgeFileGuard<'_> {
                     Vec::new()
                 };
                 let shell = !shell_texts.is_empty();
-                // review #21158: searched by any way it is used, but a run of
+                // Quill #21158: searched by any way it is used, but a run of
                 // it runs what its text runs only by a way the parent surely
                 // runs it (its run edge, below).
                 let surely_shell =
                     shown && texts.iter().any(|text| nested.surely_runs_as_shell(text));
-                // Round 3, A (review #15398): a shown script left unsearched
+                // Round 3, A (Vellum #15398): a shown script left unsearched
                 // is counted by cause; the depth limit only for shell.
                 if shown && !shell {
                     counts.not_searched.not_shell += 1;
@@ -4899,7 +5062,7 @@ impl JudgeFileGuard<'_> {
                     ),
                     (None, None) => {}
                 }
-                // F3 (review #22124): a run whether or not its read worked.
+                // F3 (Quill #22124): a run whether or not its read worked.
                 if runs_here && let Some(shown) = shown_as {
                     run_edges.push(RunEdge {
                         parent: parent_key.clone(),
@@ -4988,9 +5151,9 @@ impl JudgeFileGuard<'_> {
                 }
             }
         }
-        // review #20895 item 1 (reviewer's re-review of dbe67acee): every file a
+        // Vellum #20895 item 1 (Quill's re-review of dbe67acee): every file a
         // chain of runs reaches from the call is recorded as run. Only a file
-        // something runs as shell runs what its text runs (review #21032): the
+        // something runs as shell runs what its text runs (Quill #21032): the
         // call's own files are searched as shell, and a run through Python
         // stops the chain there.
         let mut at = 0;
@@ -5039,7 +5202,7 @@ impl JudgeFileGuard<'_> {
         counts.binaries_described = super::binary_facts::described_count(context);
     }
 
-    /// Round 3 (review #15580, review #15582): the files that configure the
+    /// Round 3 (Vellum #15580, Wren #15582): the files that configure the
     /// tools the call runs, after the call's own files and the files they
     /// run, so the 32-file cap leaves these out first; at level 1 with their
     /// own origin, so the shed drops them before the call's own scripts. A
@@ -5139,7 +5302,7 @@ impl JudgeFileGuard<'_> {
             };
             // Its own snippet, before the file: the budget sheds whole
             // configured files before their leads (Tier 3, #27470), so it
-            // keeps this short one when it sheds the file (review #27238).
+            // keeps this short one when it sheds the file (Wren #27238).
             // Only with room for both under the cap.
             if let Some(lead) = lead
                 && script_count + 2 <= ARRAY_CAP
@@ -5194,7 +5357,7 @@ impl JudgeFileGuard<'_> {
 
 /// A context in which an execution may not run here and now: a function body
 /// (maybe never called), another host, or a wrapper's argument (`xargs`,
-/// `find -exec`, `trap`). review #13137 (i), the same rule as `CdBase`'s
+/// `find -exec`, `trap`). Sieve #13137 (i), the same rule as `CdBase`'s
 /// `Unknown`.
 pub(super) fn runs_elsewhere(context: &mw_core::command_facts::ExecContext) -> bool {
     use mw_core::command_facts::ExecContext;
@@ -5204,7 +5367,7 @@ pub(super) fn runs_elsewhere(context: &mw_core::command_facts::ExecContext) -> b
     )
 }
 
-/// Round 3, commit 8 (review #15982 D, review #15983): a word that is not
+/// Round 3, commit 8 (Wren #15982 D, Vellum #15983): a word that is not
 /// literal, read as that word written out when the literal scope resolves it
 /// at the word's own position (`$S/x` as `/abs/x`; an option's value,
 /// `--arg=$S/x`, as `--arg=/abs/x`, by the data names' split: an option word
@@ -5255,14 +5418,14 @@ pub(super) fn literal_path_word(word: &FactsWord) -> bool {
 /// Recover literal provenance from the original syntax, including wrapper
 /// payload words. Decoded command-string executions have no root span and
 /// never reach this search.
-/// Round 3, A (review #15550; row 5 of #15493, `36c8dca1`): the script
+/// Round 3, A (Vellum #15550; row 5 of #15493, `36c8dca1`): the script
 /// operand of a shell or an interpreter behind a local wrapper
 /// (`env -i HOME=… python3 -I $S/x.py`, `timeout N`, `nice`, `setsid`,
 /// `nohup`), resolved through the literal scope. The walker names the
 /// payload as an execution with its hops; its words must map back to the
 /// parse, as for a literal receiver. The operand resolves only where the
 /// walker would count a literal file in the same place
-/// (`files_count_here`, review #15555, review #15556): a known local wrapper
+/// (`files_count_here`, Wren #15555, Vellum #15556): a known local wrapper
 /// that keeps the root and folder, so not `chroot`, `nsenter`, `unshare -R`,
 /// `sudo -R`, `env -C`/`-S`, nor a wrapper that runs elsewhere. A child
 /// shell's code has no `root_span`. The caller resolves each operand word
@@ -5287,7 +5450,14 @@ fn wrapped_script_operands<'l>(
         let Some(words) = command_words(list, span.start) else {
             continue;
         };
-        if !words
+        let Some(prog_span) = execution.program.span else {
+            continue;
+        };
+        let Some(prog_idx) = words.iter().position(|word| word.span == prog_span) else {
+            continue;
+        };
+        let inner_words = &words[prog_idx..];
+        if !inner_words
             .iter()
             .skip(1)
             .map(|word| &word.value)
@@ -5297,16 +5467,19 @@ fn wrapped_script_operands<'l>(
         }
         // A literal operand is the walker's own executed file; the scope
         // resolves only a `$NAME` word.
-        let Some(operand) = words.get(at + 1) else {
+        let Some(operand) = inner_words.get(at + 1) else {
             continue;
         };
+        if operand.literal {
+            continue;
+        }
         let run = if super::nested::shell_operand(program, &execution.argv).is_some() {
             ScriptRun::Shell
         } else {
             ScriptRun::Interpreter
         };
         let start = Start::new(run, program, execution.cd_base.clone())
-            .parse_only(shell_parse_only(program, &words[1..], at));
+            .parse_only(shell_parse_only(program, &inner_words[1..], at));
         found.push((*operand, start));
     }
     found
@@ -5336,7 +5509,7 @@ fn grouped_simples<'l>(list: &'l FactsList, out: &mut Vec<&'l FactsSimple>) {
     }
 }
 
-/// Round 3 (review #15745): the simple commands inside an `if`, a `while`,
+/// Round 3 (Vellum #15745): the simple commands inside an `if`, a `while`,
 /// an `until`, a `for` or a `case` of `list`, through the subshells and brace
 /// groups around and in them, in source order; never in another compound.
 #[cfg(unix)]
@@ -5419,7 +5592,7 @@ pub(super) fn command_words(list: &FactsList, start: usize) -> Option<Vec<&Facts
     None
 }
 
-/// Test-only (round 10b; review #20002, #20005): an executed file's ID, its
+/// Test-only (round 10b; Quill #20002, #20005): an executed file's ID, its
 /// index in the command facts and its source as written.
 #[cfg(test)]
 fn exec_id(files: &[ExecutedFile], file: &ExecutedFile) -> String {
@@ -5470,7 +5643,7 @@ fn bounded_text_with(text: &str, bounds: crate::wrapper_client::FileReadBounds) 
     (bounded, cut)
 }
 
-/// [`bounded_text_with`] with the nested field overlay (review #19926, worker-1
+/// [`bounded_text_with`] with the nested field overlay (Quill #19926, Vellum
 /// #19932). The overlay decides on all of `text`'s lines, joined as
 /// [`bounded_text_with`] joins them, so a field the cut runs through is still
 /// read whole; it then masks its tokens inside the kept prefix, a token the

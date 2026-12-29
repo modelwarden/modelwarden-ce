@@ -23,16 +23,23 @@ pub const FILE_READ_CREDENTIAL_PATTERN: &str = "file_read_credential";
 pub enum PresetId {
     #[default]
     Recommended,
+    BattleTested,
     Relaxed,
     Paranoid,
 }
 
 impl PresetId {
-    pub const ALL: [PresetId; 3] = [PresetId::Recommended, PresetId::Relaxed, PresetId::Paranoid];
+    pub const ALL: [PresetId; 4] = [
+        PresetId::Recommended,
+        PresetId::BattleTested,
+        PresetId::Relaxed,
+        PresetId::Paranoid,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Recommended => "recommended",
+            Self::BattleTested => "battle_tested",
             Self::Relaxed => "relaxed",
             Self::Paranoid => "paranoid",
         }
@@ -45,6 +52,7 @@ impl PresetId {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Recommended => "Recommended",
+            Self::BattleTested => "Battle-Tested",
             Self::Relaxed => "Relaxed",
             Self::Paranoid => "Paranoid",
         }
@@ -55,6 +63,9 @@ impl PresetId {
             Self::Recommended => {
                 "Balanced default: redacted file contents shared with Judge, prompt digests off, post-tool secret redaction on (fail-open), Codex secret-leak block on, unjudged flags ask, file leases warn, 24h TTL."
             }
+            Self::BattleTested => {
+                "Low-friction daily driver: redacted file contents shared with Judge, silent fail-open secret redaction without Codex hard-blocks, session judge instructions unlocked without API key (7d TTL), unjudged flags ask, file leases warn, and Judge learning/self-consistency pre-tuned (clamped gracefully on Free/Pro)."
+            }
             Self::Relaxed => {
                 "Low-friction workflow: redacted file contents shared with Judge, post-tool secret redaction off, credential reads judged, unjudged flags allow, file leases off, 7d TTL."
             }
@@ -64,10 +75,11 @@ impl PresetId {
         }
     }
 
-    /// Parse a preset identifier (`recommended`, `relaxed`, or `paranoid`).
+    /// Parse a preset identifier (`recommended`, `battle-tested`, `relaxed`, or `paranoid`).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "recommended" => Some(Self::Recommended),
+            "battle_tested" => Some(Self::BattleTested),
             "relaxed" => Some(Self::Relaxed),
             "paranoid" => Some(Self::Paranoid),
             _ => None,
@@ -90,6 +102,7 @@ pub struct PresetValues {
     pub completion_guard_enabled: bool,
     pub file_leases_mode: FileLeaseMode,
     pub session_instructions_idle_ttl_secs: u64,
+    pub session_instructions_require_api_key: bool,
     pub insecure_allow_remote_http: bool,
 }
 
@@ -109,6 +122,22 @@ impl PresetValues {
                 completion_guard_enabled: false,
                 file_leases_mode: FileLeaseMode::Warn,
                 session_instructions_idle_ttl_secs: 86_400,
+                session_instructions_require_api_key: true,
+                insecure_allow_remote_http: false,
+            },
+            PresetId::BattleTested => Self {
+                share_file_contents: true,
+                log_prompts: false,
+                always_ask_credential_egress: false,
+                output_redaction: HookOutputRedactionMode::Redact,
+                output_redaction_fail_policy: HookOutputRedactionFailPolicy::FailOpen,
+                codex_block_on_secret_leak: false,
+                file_read_credential: PatternTier::Judge,
+                unjudged_flag_action: UnjudgedFlagAction::Ask,
+                completion_guard_enabled: false,
+                file_leases_mode: FileLeaseMode::Warn,
+                session_instructions_idle_ttl_secs: 604_800,
+                session_instructions_require_api_key: false,
                 insecure_allow_remote_http: false,
             },
             PresetId::Relaxed => Self {
@@ -123,6 +152,7 @@ impl PresetValues {
                 completion_guard_enabled: false,
                 file_leases_mode: FileLeaseMode::Off,
                 session_instructions_idle_ttl_secs: 604_800,
+                session_instructions_require_api_key: true,
                 insecure_allow_remote_http: false,
             },
             PresetId::Paranoid => Self {
@@ -137,6 +167,7 @@ impl PresetValues {
                 completion_guard_enabled: true,
                 file_leases_mode: FileLeaseMode::Deny,
                 session_instructions_idle_ttl_secs: 28_800,
+                session_instructions_require_api_key: true,
                 insecure_allow_remote_http: false,
             },
         }
@@ -303,6 +334,16 @@ pub fn preset_groups() -> Vec<PresetGroupSpec> {
                     min: Some(MIN_SESSION_INSTRUCTIONS_IDLE_TTL_SECS),
                     max: Some(MAX_SESSION_INSTRUCTIONS_IDLE_TTL_SECS),
                 },
+                PresetFieldSpec {
+                    key: "session_instructions_require_api_key",
+                    config_path: "judge.session_instructions_require_api_key",
+                    label: "Require API key for session judge instructions",
+                    description: "Requires a configured proxy API key before harness plugins can append or clear per-session judge instructions.",
+                    kind: "boolean",
+                    choices: Vec::new(),
+                    min: None,
+                    max: None,
+                },
             ],
         },
         PresetGroupSpec {
@@ -323,7 +364,7 @@ pub fn preset_groups() -> Vec<PresetGroupSpec> {
     ]
 }
 
-/// Returns all 3 built-in preset definitions in display order.
+/// Returns all 4 built-in preset definitions in display order.
 pub fn all_presets() -> Vec<PresetDefinition> {
     PresetId::ALL
         .into_iter()
@@ -337,9 +378,43 @@ pub fn all_presets() -> Vec<PresetDefinition> {
         .collect()
 }
 
-/// Apply a named preset to `config`.
+/// Apply a named preset to `config` using tier-universal fields only.
+///
+/// Use [`apply_preset_with_entitlements`] when license entitlements are known
+/// so Pro/Enterprise-gated `Battle-Tested` judge options (`smart_mode`,
+/// `self_consistency`) are enabled automatically without causing HTTP 402
+/// rejections on Free installs.
 pub fn apply_preset(config: &mut ModelWardenConfig, preset: PresetId) {
     apply_group_patch(config, &PresetValues::for_preset(preset));
+    if preset == PresetId::BattleTested {
+        config.judge.changed_file_action = super::judge::ChangedFileAction::Rejudge;
+        config.judge.changed_file_rejudges = 2;
+        config.judge.context_messages = 8;
+        config.judge.tool_part_truncation = 3000;
+        config.allocations.enabled = true;
+        config.allocations.learn_from_judge = true;
+        config.approvals.desktop_notifications = true;
+    }
+}
+
+/// Apply a named preset to `config`, also enabling Pro/Enterprise-gated
+/// `Battle-Tested` judge options when the active license entitles them.
+pub fn apply_preset_with_entitlements(
+    config: &mut ModelWardenConfig,
+    preset: PresetId,
+    allows_smart_judge: bool,
+    allows_self_consistency: bool,
+) {
+    apply_preset(config, preset);
+    if preset == PresetId::BattleTested {
+        if allows_smart_judge {
+            config.judge.smart_mode = true;
+        }
+        if allows_self_consistency {
+            config.judge.self_consistency = true;
+            config.judge.self_consistency_retries = 2;
+        }
+    }
 }
 
 /// Apply an explicit `PresetValues` patch to `config`.
@@ -358,6 +433,7 @@ pub fn apply_group_patch(config: &mut ModelWardenConfig, values: &PresetValues) 
     config.completion_guard.enabled = values.completion_guard_enabled;
     config.file_leases.mode = values.file_leases_mode;
     config.judge.session_instructions_idle_ttl_secs = values.session_instructions_idle_ttl_secs;
+    config.judge.session_instructions_require_api_key = values.session_instructions_require_api_key;
     config.proxy.insecure_allow_remote_http = values.insecure_allow_remote_http;
 }
 
@@ -380,6 +456,7 @@ pub fn snapshot_preset_values(config: &ModelWardenConfig) -> PresetValues {
         completion_guard_enabled: config.completion_guard.enabled,
         file_leases_mode: config.file_leases.mode,
         session_instructions_idle_ttl_secs: config.judge.session_instructions_idle_ttl_secs,
+        session_instructions_require_api_key: config.judge.session_instructions_require_api_key,
         insecure_allow_remote_http: config.proxy.insecure_allow_remote_http,
     }
 }
@@ -400,9 +477,17 @@ mod tests {
     #[test]
     fn all_presets_validate_round_trip_and_disable_insecure_remote_http() {
         let presets = all_presets();
-        assert_eq!(presets.len(), 3);
+        assert_eq!(presets.len(), 4);
         assert_eq!(preset_groups().len(), 3);
         assert_eq!(PresetId::default(), PresetId::Recommended);
+        assert_eq!(
+            PresetId::parse("battle-tested"),
+            Some(PresetId::BattleTested)
+        );
+        assert_eq!(
+            PresetId::parse("battle_tested"),
+            Some(PresetId::BattleTested)
+        );
         assert_eq!(PresetId::parse("nothing-sent"), None);
         assert_eq!(PresetId::parse("nothing_sent"), None);
 
@@ -422,6 +507,31 @@ mod tests {
             assert_eq!(PresetId::parse(preset.slug), Some(preset.id));
             assert_eq!(PresetId::parse(preset.id.as_str()), Some(preset.id));
         }
+
+        let bt = PresetValues::for_preset(PresetId::BattleTested);
+        assert!(bt.share_file_contents);
+        assert_eq!(bt.output_redaction, HookOutputRedactionMode::Redact);
+        assert!(!bt.codex_block_on_secret_leak);
+        assert!(!bt.session_instructions_require_api_key);
+        assert_eq!(bt.unjudged_flag_action, UnjudgedFlagAction::Ask);
+        assert_eq!(bt.file_leases_mode, FileLeaseMode::Warn);
+        assert_eq!(bt.session_instructions_idle_ttl_secs, 604_800);
+
+        let mut bt_cfg = ModelWardenConfig::default_valid();
+        apply_preset(&mut bt_cfg, PresetId::BattleTested);
+        assert!(!bt_cfg.judge.smart_mode);
+        assert!(!bt_cfg.judge.self_consistency);
+        assert!(bt_cfg.allocations.enabled);
+        assert!(bt_cfg.allocations.learn_from_judge);
+        assert!(!bt_cfg.judge.session_instructions_require_api_key);
+
+        let mut bt_pro_cfg = ModelWardenConfig::default_valid();
+        apply_preset_with_entitlements(&mut bt_pro_cfg, PresetId::BattleTested, true, true);
+        assert!(bt_pro_cfg.judge.smart_mode);
+        assert!(bt_pro_cfg.judge.self_consistency);
+        assert_eq!(bt_pro_cfg.judge.self_consistency_retries, 2);
+        assert!(bt_pro_cfg.allocations.enabled);
+        assert!(bt_pro_cfg.allocations.learn_from_judge);
 
         let rec = PresetValues::for_preset(PresetId::Recommended);
         assert!(rec.share_file_contents);

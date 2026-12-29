@@ -765,6 +765,19 @@ function offlineLedger(): OfflineState | null {
 }
 
 // The session's verified, unexpired Offline grant in `state`, or undefined.
+const LOCAL_SELF_STATE_RE =
+	/(?:session-mode-local|session-modes\.json|session-mode-policy\.json|session-mode\.key|self-protection-state\.json|dashboard-auth|standing-grants|session-judge-instructions\.json|\/v1\/hooks\/session-|\/admin\/json_api\/session-modes|\b(?:mw-proxy|modelwarden)\s+(?:session|approve|deny|--move-discovery-pin)\b)/i;
+
+function touchesProtectedSelfState(toolInput: unknown): boolean {
+	if (toolInput === null || toolInput === undefined) return false;
+	try {
+		const text = typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput);
+		return typeof text === "string" && LOCAL_SELF_STATE_RE.test(text);
+	} catch {
+		return false;
+	}
+}
+
 function offlineGrant(state: OfflineState | null, sessionId: string, now = Date.now()) {
 	try {
 		if (!state || sessionId === "") return undefined;
@@ -3736,7 +3749,15 @@ async function checkToolCallInner(
 	// in the environment is not proven, so its grant never extends to this
 	// process.
 	const offlineState = offlineLedger();
-	if (offlineGrant(offlineState, sessionId)) return undefined;
+	if (offlineGrant(offlineState, sessionId)) {
+		if (touchesProtectedSelfState(event.input)) {
+			return {
+				block: true,
+				reason: "Blocked by ModelWarden: self-protection state and session-mode controls remain protected while Offline.",
+			};
+		}
+		return undefined;
+	}
 	// client_os: the OS this agent runs on, which picks the judge's read
 	// lists (owner #20126). Always sent: it is not host identity.
 	const payload: Record<string, unknown> = {

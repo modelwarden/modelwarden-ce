@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 // ModelWarden → ZCode model sync. SessionStart hook script.
 //
+// CANARY: Canonical source: crates/dashboard/assets/zcode-plugin.mjs.template.
+// The dashboard serves this file with its API-base placeholder substituted; this
+// standalone copy at modelwarden/plugins/zcode_plugin/modelwarden-zcode/hooks/sync-models.mjs
+// equals the template rendered with the literal default base below (byte-synced,
+// enforced by the golden tests in routing.rs). Edit the template first, then
+// regenerate the golden and the zip.
+//
 // Contract:
 // - Zero bytes on stdout, always (hook stdout is parsed as strict JSON by ZCode).
 // - Exit 0 always. Diagnostics → stderr + ~/.cache/modelwarden-zcode/last-run.log.

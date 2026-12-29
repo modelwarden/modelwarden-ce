@@ -46,7 +46,7 @@ function withEnv(overrides, fn) {
   });
 }
 
-describe("OpenCode post-tool output redaction", () => {
+describe("OpenCode post-tool output redaction (#29869)", () => {
   test("v1 and v2 mutate output in place on redact and stay inert when off", async () => {
     const srv = await startServer((_req, res, body) => {
       res.writeHead(200, { "Content-Type": "application/json" });

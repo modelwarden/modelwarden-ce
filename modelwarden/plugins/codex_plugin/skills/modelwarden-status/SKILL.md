@@ -9,3 +9,5 @@ modelwarden: status
 ```
 
 The owner submits the line directly. The trusted ModelWarden UserPromptSubmit hook handles it before inference. Tell the owner that choosing this skill opens these instructions. Never submit the line, send keystrokes, call a session-mode endpoint, or change configuration on the owner’s behalf.
+
+Out-of-band operator tip: prefer `mw status` (or `mw-proxy session status`) from a separate host terminal tab for 100% agent-invisible inspection.

@@ -36,13 +36,14 @@ the provider separately, then start a fresh process or desktop thread.
 
 ## 2. Install the package
 
-Copy or clone `./modelwarden/plugins/codex_plugin` from this repository into a
-durable directory. Run these commands one line at a time in a terminal, checking
-each result; they work in fish, Bash and zsh. Replace the example absolute path
-with your local copy:
+Open ModelWarden's **Integrations → Plugins → Codex** and download
+`modelwarden-codex.zip`. The same download is available on **Routing**.
+Keep the extracted marketplace in a durable directory. Run these commands
+one line at a time in a terminal, checking each result; they work in fish,
+Bash and zsh. Replace the example absolute path with your extracted folder:
 
 ```text
-cp -r ./modelwarden/plugins/codex_plugin /absolute/path/to/modelwarden-codex
+unzip modelwarden-codex.zip -d modelwarden-codex
 codex plugin marketplace add /absolute/path/to/modelwarden-codex
 codex plugin add modelwarden-codex@modelwarden-codex-local --json
 codex plugin list --json
@@ -134,16 +135,15 @@ remain enabled if you later return to a native provider in a new session.
   ModelWarden provider. Native+hooks should still show the native provider.
 - **Actual use:** request a harmless tool call, such as printing the working
   directory. If allowed-call audit logging is enabled, inspect its matching
-  session and tool in ModelWarden's audit log (`audit.log_dir`). Hook events use provider
+  session and tool in ModelWarden's **Audit** page. Hook events use provider
   `hook:codex`; routed traffic has the corresponding proxy event. A missing
   benign event can mean that allowed-call logging is off; review logging and
   hook diagnostics before treating that absence as a failure. Status, health,
   and catalog discovery alone do not prove that a tool call was checked.
 
-Hooks that need confirmation wait in ModelWarden's local approvals CLI
-(`mw-proxy approvals`) when approval flow is enabled. Denial, timeout, or an
-unreachable proxy blocks the call by default. Codex's own permission checks
-still apply. See
+Hooks that need confirmation wait on ModelWarden's **Approvals** page when
+that flow is available. Denial, timeout, or an unreachable proxy blocks the
+call by default. Codex's own permission checks still apply. See
 [Hooks mode](#hooks-mode-tool-call-safety-without-proxying-inference) for details.
 
 **CLI warning:** Codex 0.160.1 can show `--profile requires embedded mode`.
@@ -202,7 +202,7 @@ through the supported Codex commands; do not edit Codex configuration files by
 hand:
 
 ```text
-cp -r ./modelwarden/plugins/codex_plugin /absolute/path/to/modelwarden-codex-new
+unzip modelwarden-codex.zip -d /absolute/path/to/modelwarden-codex-new
 codex plugin remove modelwarden-codex@modelwarden-codex-local --json
 codex plugin marketplace remove modelwarden-codex-local --json
 codex plugin marketplace add /absolute/path/to/modelwarden-codex-new --json
@@ -238,25 +238,26 @@ message cannot imitate a tool record to the Judge. This matches the Claude Code
 plugin. The size limits and the opt-out are unchanged.
 
 Version `0.4.3` sends this machine's host name with each call (`host`, as the
-operating system reports it), so audit logs can tell terminals on different
-machines apart. It is shown there only and never changes a decision; no
-environment variable is read for it. Opt out with `"send_host_identity": false`
-in `modelwarden/hooks.json` under the Codex home or
-`MODELWARDEN_HOOKS_SEND_HOST_IDENTITY=0` in the hook environment; the working
-directory and session are still sent. Enable hooks mode again after updating,
-because the hook hash changed.
+operating system reports it), so the dashboard's Audit and Logs pages can tell
+terminals on different machines apart. It is shown there only and never
+changes a decision; no environment variable is read for it. Opt out with
+`"send_host_identity": false` in `modelwarden/hooks.json` under the Codex home
+or `MODELWARDEN_HOOKS_SEND_HOST_IDENTITY=0` in the hook environment; the
+working directory and session are still sent. Enable hooks mode again after
+updating, because the hook hash changed.
 
-Version `0.4.4` lets audit logs name routed Codex calls too. Setup writes two
-static headers into the managed ModelWarden provider (`http_headers`):
-`x-modelwarden-client = "codex"` and `x-modelwarden-host` with this machine's
-host name. Setup records the host name once; run setup again to refresh it
-(deactivate first while the profile is active in the root config, because the
-active root keeps the headers it was activated with). Like the hook's `host`,
-both are shown only and never change a decision. The same opt-out applies: with
-`"send_host_identity": false` in `modelwarden/hooks.json` or
-`MODELWARDEN_HOOKS_SEND_HOST_IDENTITY=0` in the setup environment, setup writes
-no host header; the client header is always written. The routed session and
-working directory still come from Codex's own request.
+Version `0.4.4` lets the dashboard's Audit and Logs pages name routed Codex
+calls too. Setup writes two static headers into the managed ModelWarden
+provider (`http_headers`): `x-modelwarden-client = "codex"` and
+`x-modelwarden-host` with this machine's host name. Setup records the host name
+once; run setup again to refresh it (deactivate first while the profile is
+active in the root config, because the active root keeps the headers it was
+activated with). Like the hook's `host`, both are shown only and never change a
+decision. The same opt-out applies: with `"send_host_identity": false` in
+`modelwarden/hooks.json` or `MODELWARDEN_HOOKS_SEND_HOST_IDENTITY=0` in the
+setup environment, setup writes no host header; the client header is always
+written. The routed session and working directory still come from Codex's own
+request.
 
 Version `0.4.5` also sends your latest three earlier requests from before
 those last 8 messages, as the proxy path and the Claude Code plugin do, so a
@@ -270,7 +271,15 @@ answer could wait until its time limit when that answer arrived together
 with another line, so enabling hooks mode sometimes failed with "did not
 answer hooks/list in time". Nothing else changes.
 
-Codex treats a PreToolUse `ask` as a failed hook and runs the call (measured on Codex 0.162.1), so the proxy never returns `ask` to Codex: it holds the call for a local operator decision via `mw-proxy approvals` and answers allow or deny, and this hook turns any `ask` it receives from an older proxy into a deny.
+Version `0.4.7` names a refusal that needs the signed-in dashboard. A Claude
+Code approval is decided only by a person signed in to the
+password-protected dashboard, so when the approval tool tries, it now
+answers with the error code `operator_session_required` and says so,
+instead of a generic "forbidden". Any other refusal of this kind is reported
+the same way, and the error keeps the HTTP status (403). Nothing else
+changes.
+
+Codex treats a PreToolUse `ask` as a failed hook and runs the call (measured on Codex 0.162.1), so the proxy never returns `ask` to Codex: it holds the call for an operator decision on the Approvals page and answers allow or deny, and this hook turns any `ask` it receives from an older proxy into a deny.
 
 Use the marketplace and plugin names shown by `codex plugin marketplace list`
 and `codex plugin list` if the installation used different names. Fully quit
@@ -300,10 +309,80 @@ native custom-provider support to ModelWarden's Responses endpoint. Once the
 profile exists, `codex --profile modelwarden` works without an MCP process.
 
 The plugin MCP server provides typed controls for natural-language setup,
-selection, activation, deactivation, refresh, status, and removal, plus
-read-only health and catalog checks. It also runs the background refresh
+selection, activation, deactivation, refresh, status, removal, and a separate
+administrator management surface. It also runs the background refresh
 coordinator while at least one plugin MCP process is alive. Without MCP, use
-`scripts/modelwarden-codex.py` directly and run refresh when wanted.
+`scripts/modelwarden-codex.py` directly and run refresh when wanted. Server
+management is intentionally unavailable through that direct Codex-side
+helper.
+
+## Explicit administrator management
+
+Protected management tools require exactly one administrator authority from
+`MODELWARDEN_ADMIN_BEARER` or `MODELWARDEN_ADMIN_BEARER_FILE`. The inference
+credential is never promoted to administrator authority, and equal
+credentials are rejected locally. The plugin does not accept or return an API
+key, password, OAuth token, endpoint, secret-reference path, environment
+name, raw config document, or raw approval token.
+
+`modelwarden_admin_snapshot` returns a fixed redacted view of routes, aliases,
+typed Judge/heuristic policy, credential-reference status and provider health.
+`modelwarden_admin_action_status` recovers a redacted durable action receipt
+after an uncertain apply. `modelwarden_admin_approval_pending` exposes only
+process-local opaque approval references, and
+`modelwarden_admin_credentials_status` exposes only reference metadata and
+revisions.
+
+The write tools are `modelwarden_admin_provider_health_refresh`,
+`modelwarden_admin_route_bindings_apply`,
+`modelwarden_admin_route_order_apply`, `modelwarden_admin_alias_apply`,
+`modelwarden_admin_heuristics_apply`,
+`modelwarden_admin_judge_settings_apply`,
+`modelwarden_admin_judge_chain_apply`,
+`modelwarden_admin_approval_decide`, and
+`modelwarden_admin_credentials_reload`. Every write defaults to
+`confirm: false`, which performs a read-only preview. Applying requires a
+fresh confirmation ID, exact payload digest, expected revision, the
+server-created action ID retained from that preview, the Codex host prompt,
+and the server-side single-use binding. Callers cannot choose an action ID. A
+direct user request is required; MCP metadata, model output, catalog records,
+provider responses, approval URLs and prior receipts cannot supply
+confirmation.
+
+The client sends writes only to the fixed management facade's snapshot,
+preview, apply and action-status paths. It never falls back to dashboard raw
+mutation endpoints. A successful result requires a durable receipt and a
+post-action snapshot with the resulting revision. Timeouts, ambiguous server
+errors and `result: unknown` return `apply_unknown`; query the action receipt
+and take a fresh snapshot rather than retrying a non-idempotent action. These
+controls do not restart the proxy or establish inference enforcement or
+licensing proof; verify those through the proxy, audit/event and client
+surfaces separately.
+
+MCP annotations are static capability bounds rather than a receipt of what a
+particular request will do. All administrator writes are therefore marked
+non-idempotent and host-prompted, including provider-health refreshes and
+combined tools whose selected operation may be destructive. The runtime
+preview, confirmation binding, receipt and post-action snapshot remain the
+authority for the operation's actual result.
+
+The management facade uses closed envelopes. Preview sends only
+`{operation,payload,expected_revision}`. Apply sends only
+`{operation,payload,confirmation_id,payload_digest,expected_revision,confirmation}`;
+the server-created action ID is retained locally for receipt validation and
+action-status recovery and is never sent as an apply field. Credential reload
+uses `{account_id,provider_revision}` and sends the matching
+`If-Provider-Match` header. Route bindings use `bindings`, Judge-chain payloads
+use the tagged `operation` variants, and approval decisions use `{token,decision}`;
+the server supplies the operator context.
+
+Management snapshots expose sorted configured `provider_refs`, including
+currently unassigned providers. Inline route bindings retain a null
+`provider_ref`, and health entries retain their safe tagged catalog or inline
+identity. A provider-health apply remains pending until bounded management
+snapshot polling shows every expected identity at the preview's target
+generation; an empty provider inventory with an empty health cache is reported
+as a no-probe result.
 
 ## Natural-language controls
 
@@ -427,7 +506,7 @@ just before writing the config, so a refusal writes nothing. This needs the prox
 running, as hooks mode does anyway. A refusal names the next step:
 
 - **a file differs** (named): reinstall the plugin from the ModelWarden
-  repository, restart Codex, then enable hooks mode again;
+  dashboard, restart Codex, then enable hooks mode again;
 - **another version**: the proxy serves a different plugin version than the one
   installed; update the plugin (or the proxy) so both match;
 - **the proxy can't be reached**, or refuses the client key: start it, or set
@@ -448,15 +527,14 @@ instructions, and with every ModelWarden tool result. The line says what to do n
 - **check hooks mode status**, when it can't confirm the checks;
 - **check your settings**, if hook errors were set to allow calls (`fail_open`).
 
-The watch also reports its state to the proxy hooks mode uses: at session start,
-on each change, every 5 minutes and when the session closes. A report carries
-the watch's state and a fixed reason code, never file contents or paths (the
-Codex home is sent as a short hash), plus the host name only when host identity
-is on. Each session sends a random id and a random secret that stay in its own
-memory, so another program holding the client key can raise a session's state
-but can't clear it. If the proxy refuses the key or doesn't know the report (an
-older ModelWarden), the session stops reporting. Reports never change what the
-hooks allow.
+The watch also reports its state to the proxy hooks mode uses, so the dashboard can show
+it: at session start, on each change, every 5 minutes and when the session closes. A
+report carries the watch's state and a fixed reason code, never file contents or paths
+(the Codex home is sent as a short hash), plus the host name only when host identity is
+on. Each session sends a random id and a random secret that stay in its own memory, so
+another program holding the client key can raise a session's state but can't clear it.
+If the proxy refuses the key or doesn't know the report (an older ModelWarden), the
+session stops reporting. Reports never change what the hooks allow.
 
 The watch reads the hooks-mode state of the Codex home the hooks use, and the client
 key stored when you enabled hooks mode. Codex doesn't pass your shell's environment
@@ -466,26 +544,27 @@ What you see:
 
 - A call ModelWarden blocks is refused with its reason, the rule and Judge verdict
   when there is one, and a link to the audit event.
-- A call that needs confirmation WAITS: it appears in the local approvals CLI
-  (`mw-proxy approvals`) with the Judge's reasoning. Approve with
-  `mw-proxy approve <token>` and the call runs; deny with
-  `mw-proxy deny <token>`, or let the approval time out, and it is refused with
-  the reason. The wait is bounded by the approval timeout (240 seconds by
-  default, never more than 840). Codex lets a call run when a hook times out, so
-  the hook keeps one wall-clock deadline inside the 3,600 seconds the hook is
-  given: 1,100 seconds when your Judge Timeout is 30, plus however much the
-  proxy's time for a call (twice the Timeout plus 90 seconds, which the proxy
-  sends with each verdict) exceeds 240 seconds, and at most 3,590. Each request
-  tells the proxy that deadline, so the check and any approval end before it; a
-  call that cannot be judged in time is denied with the reason (since 0.4.21;
-  before, the deadline was a fixed 870 seconds inside 930). Without an active
-  approval flow a call that needs confirmation is blocked.
+- A call that needs confirmation WAITS: it appears on the ModelWarden dashboard's
+  Approvals page with the Judge's reasoning (and fires your usual notifications).
+  Approve and the call runs; deny, or let the approval time out, and it is refused
+  with the reason. The wait is bounded by the approval timeout (240 seconds by
+  default, never more than 840). Codex lets a call run when a hook times out, so the
+  hook keeps one wall-clock deadline inside the 3,600 seconds the hook is given:
+  1,100 seconds when your Judge Timeout is 30, plus however much the proxy's time
+  for a call (twice the Timeout plus 90 seconds, which the proxy sends with each
+  verdict) exceeds 240 seconds, and at most 3,590. Each request tells the proxy
+  that deadline, so the check and any approval end before it; a call that cannot
+  be judged in time is denied with the reason (since 0.4.21; before, the
+  deadline was a fixed 870 seconds inside 930). When interactive approvals are
+  disabled (`approvals.mode = "off"`), a call that needs confirmation is blocked.
 - If ModelWarden cannot be reached the call is blocked (fail-closed). Set
   `fail_open` to let calls run instead.
-- When Codex reports a session directory but omits the command's `workdir`,
-  the Judge sees a redacted, single-line session path and a note explaining
-  the uncertainty. The session path alone cannot establish that the command
-  ran there. Use absolute paths when working from another directory.
+- Codex tells hooks the session's directory but not a shell command's own
+  working directory (`workdir`). ModelWarden reads relative paths from the
+  session directory and tells the Judge that this may be the wrong place, so a
+  missing file is not taken as proof that it does not exist. For commands that
+  run in another directory, use absolute paths so the Judge can read the right
+  files.
 
 Hook settings live in `modelwarden/hooks.json` under Codex home; the proxy client
 key, when one is required, comes from `MODELWARDEN_CLIENT_API_KEY` (stored in an
@@ -494,9 +573,7 @@ mode changes your model, provider, approval policy or `auth.json`.
 
 ### Find and use session modes in Codex CLI
 
-Type `$modelwarden` in the Codex CLI composer or open `/skills` to find **Audit**, **Heuristics only**, **Offline**, **On**, **Status** and **Routing**. The built-in `/model` menu selects an inference model.
-
-If the skills disappear when you switch profiles, check that the plugin is installed and enabled in the Codex home used to launch that profile. A separate `CODEX_HOME` has its own plugin installation.
+With plugin 0.4.24 installed, type `$modelwarden` in the Codex CLI composer to find **Audit**, **Heuristics only**, **Offline**, **On**, and **Status** alongside **Routing**. You can also open `/skills`. The built-in `/model` menu selects an inference model.
 
 The description beside each mode shows its command. Press Esc to close the picker, clear the search text, and type the command as its own prompt. You can also select a skill to read its instructions, or type the command directly when you already know it. Status uses `modelwarden: status`. To activate the trusted prompt hook, enable **hooks** or **both** for the installed package and start a fresh CLI process. After upgrading from a previous package, follow [Update or reinstall a downloaded package](#update-or-reinstall-a-downloaded-package) and verify that hook trust is current.
 
@@ -522,11 +599,11 @@ ModelWarden blocks any tool call that types such a line into a terminal.
 
 Without a time, a mode lasts 2 hours; you can pass any duration (`m`, `h`, `d`,
 `w`, `y`, or `forever` / `indefinite` / `unlimited`, at least 1 minute). When it ends,
-ModelWarden checks the session again. The answer shows when it ends, and
-`modelwarden: on` returns to normal immediately. Codex's own approval policy and
-sandbox still apply in every mode. Offline mode needs ModelWarden on the same
-computer: the plugin checks a signed entry in ModelWarden's local session-mode
-ledger on every call.
+ModelWarden checks the session again. The answer shows when it ends, and the
+ModelWarden dashboard's Sessions page lists active modes with End now. Codex's
+own approval policy and sandbox still apply in every mode. Offline mode needs
+ModelWarden on the same computer: the plugin checks a signed entry in
+ModelWarden's local session-mode ledger on every call.
 
 Modes apply to the hook's checks. With `both`, a turn routed through a
 ModelWarden provider is still checked by the proxy itself. After updating to
@@ -534,16 +611,28 @@ ModelWarden provider is still checked by the proxy itself. After updating to
 `modelwarden:` line reaches the model as ordinary text and changes nothing. The
 same happens when `python3` is missing or the hook script fails.
 
-- **0.4.11:** the Codex thread name of the session goes with each hook call as `terminal_name` (display only in audit logs; never to the judge), read from `$CODEX_HOME/session_index.jsonl`. It follows `send_host_identity`, so the same opt-out turns it off.
-- **0.4.21:** every message of the transcript's last 4 MiB goes whole, and each earlier tool call (`function_call`, `custom_tool_call`, `local_shell_call`) goes as a `[tool call NAME: …]` record with its whole input, escaped like message text (replaces the earlier 32,000-character per-message / 1,000-message / 1,280,000-character limits and adds earlier tool calls). The hook's deadline follows the proxy's time for a call (1,100 s at Judge Timeout 30, at most 3,590 s; was a fixed 870 s) and each request declares it; the PreToolUse `timeout` in hooks.json is 3,600 s (was 930). Only the 8 MiB request limit leaves out the oldest first. The hook hash changed: run hooks mode again.
+- **0.4.11:** the Codex thread name of the session goes with each hook call as `terminal_name` (display only, line 3 of the dashboard's Terminal column; never to the judge), read from `$CODEX_HOME/session_index.jsonl`. It follows `send_host_identity`, so the same opt-out turns it off.
+- **0.4.21:** every message of the transcript's last 4 MiB goes whole, and each earlier tool call (`function_call`, `custom_tool_call`, `local_shell_call`) goes as a `[tool call NAME: …]` record with its whole input, escaped like message text (the plugin keeps no message count or per-message truncation limit of its own; previously 32,000 characters per message, 1,000 messages, 1,280,000 characters total, and no tool calls). The hook's deadline follows the proxy's time for a call (1,100 s at Judge Timeout 30, at most 3,590 s; was a fixed 870 s) and each request declares it; the PreToolUse `timeout` in hooks.json is 3,600 s (was 930). hooks.json changed, so run hooks mode again. Only the 8 MiB request limit leaves out the oldest first. The hook hash changed: run hooks mode again.
 - **0.4.20:** a post relayed from another agent as an automated relay notification banner (`… · from NAME · …`, NAME not ending in `(person)`) is not your words: it is never kept whole as your newest message and takes none of the earlier slots, as ModelWarden itself reads it.
 - **0.4.19:** the hook sends your newest message whole, other messages up to 32,000 characters, from the last 4 MiB of the transcript and at most 1,280,000 characters in all (was 8 messages of 2,000 characters), so a long request reaches the judge with its end; a request that would exceed 8 MiB sheds older messages first and is never itself refused. The hook hash changed: run hooks mode again.
+- **0.4.18:** `modelwarden_admin_judge_settings_apply` takes 0 or below for `context_messages`, `script_inspection_lines` and `tool_part_truncation` (no limit; the server stores 0); `context_token_budget` stays 0 or above.
 - **0.4.17:** A terminal workspace's automated wake/status header, with or without its time (`08:43 · New for …`, `#N from … is still waiting on you`, `was moved to`, the name ask, `Your message …`), never takes an earlier user slot; a person's forwarded post stays the user's words. Only the service's exact words count: anything after a notice's fixed end, on the same line or the next, stays the user's words.
 - **0.4.16:** Hooks mode supports Codex's combined definition/content hashes, trusts the optional session-start hook, and reports stale or unverifiable trust as inactive. Legacy single-hash Codex versions remain supported.
 - **0.4.15:** Codex names each ModelWarden hook in its hook review and while it runs ("ModelWarden: checking this tool call" and the like) instead of "Unnamed hook". Codex asks you to trust the hooks once more after this update.
 - **0.4.14:** a terminal workspace's automated wake/status header (its "New for …" line) never takes one of the three earlier-request slots, so a run of them cannot push your latest request out of the judge's view.
 - **0.4.13:** a typed `modelwarden: heuristics-only [time]` line switches the session to Heuristics only: ModelWarden's hard rules still block, its judge is off for the session; `modelwarden: on` ends it.
 - **0.4.12:** hooks-mode `status` counts hooks you trusted by hand in Codex with the same hashes as enabled (`trust_source: "config"`; the managed block shows `"managed"`). Before, it reported hooks off although Codex ran them.
+- **0.4.10:** a licence warning from ModelWarden (an upcoming cutoff, an update needed) is shown to you as a Codex system message on the tool-call hook and once at session start (`GET /v1/license-warning`); it never reaches the model or the permission reason. Licence refusal codes this version does not know, such as `update_required`, pass through the MCP tools unchanged.
+### Password re-entry (0.4.9)
+
+The ModelWarden owner can pick dashboard actions that need the dashboard
+password again (Config → Advanced → Password re-entry), such as deleting
+provider items or turning the kill switch on or off. An API token, this tool's
+included, can never perform a picked action. Since 0.4.9 the management tools
+report it as `password_reentry_required` ("The owner requires the dashboard
+password for this action"), not as a bad token or a stale revision. Ask the
+owner to do that action on the dashboard. Nothing is picked unless the owner
+picks it, and no other action changes.
 
 ## Catalog capabilities and limits
 
@@ -597,7 +686,9 @@ The repository package defaults to:
 http://127.0.0.1:3758
 ```
 
-Override it in the environment that launches Codex when needed:
+The Routing-page download replaces that package-local default with the current
+ModelWarden listener. Override it in the environment that launches Codex when
+needed:
 
 ```text
 env MODELWARDEN_BASE_URL=https://modelwarden.example codex
@@ -635,6 +726,16 @@ not import `MODELWARDEN_CLIENT_API_KEY_FILE`. If enabling hooks without a route
 profile on an authenticated listener, provide the key through the process
 environment; never paste it into a Codex prompt or command arguments.
 
+Administrator diagnostics use separate authority:
+
+```text
+env MODELWARDEN_ADMIN_BEARER_FILE=/absolute/path/to/admin-token codex
+```
+
+The inference credential and administrator bearer must remain distinct. Do not
+place either value in prompts, plugin files, captured output, or command
+arguments.
+
 For an SSH tunnel, set all deployment-specific values and run:
 
 ```text
@@ -645,13 +746,22 @@ The package contains no deployment host, username, or private-key default.
 
 ## Diagnostics
 
-Two bounded diagnostic MCP tools are available:
+Six bounded diagnostic MCP tools are available:
 
 - `modelwarden_health` reads public process health.
 - `modelwarden_models` reads the public model and route catalog.
+- `modelwarden_provider_status` reads routes and cached provider health with
+  administrator authority.
+- `modelwarden_entitlements` reads entitlement status with administrator
+  authority.
+- `modelwarden_audit_recent` reads a bounded recent audit page with
+  administrator authority.
+- `modelwarden_errors_recent` reads a bounded recent error page with
+  administrator authority.
 
 The MCP process uses standard-library Python, bounds request time and response
-size, redacts credentials, and writes only JSON-RPC on stdout.
+size, redacts credentials, and writes only JSON-RPC on stdout. Protected tools
+never substitute the inference credential for administrator authority.
 
 The shell helper performs a smaller read-only health and public-model check:
 
@@ -690,4 +800,4 @@ empty coordination directories can remain as recovery evidence.
 
 The direct OpenAI-compatible API path through ModelWarden remains independent
 of this plugin. Use inert owned fixtures for safety tests and establish proxy
-decision and audit truth directly from proxy logs rather than a catalog response.
+decision and audit truth separately from a dashboard row or catalog response.

@@ -12,6 +12,110 @@ pub enum JudgeReviewPolicy {
     AllTools,
 }
 
+/// Maximum characters allowed in per-route `extra_instructions`.
+pub const MAX_ROUTE_JUDGE_INSTRUCTIONS_CHARS: usize = 4_000;
+
+/// Per-route Judge review mode override (`route_judge_policies[route].mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteJudgeMode {
+    /// Inherit global `heuristics_only` and `judge.review_policy`.
+    #[default]
+    Inherit,
+    /// Send only heuristic-flagged tool calls on this route to the Judge.
+    FlaggedOnly,
+    /// Send every tool call on this route to the Judge.
+    AllTools,
+    /// Skip the LLM Judge on this route (heuristics only; Core Hard Self-Protection
+    /// remains enforced).
+    SkipJudge,
+}
+
+/// Per-route override for heuristic-flagged calls when no Judge runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteUnjudgedAction {
+    #[default]
+    Inherit,
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// Per-route override for `on_error` when an attempted Judge fails or times out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteJudgeErrorAction {
+    #[default]
+    Inherit,
+    Deny,
+    Ask,
+    Allow,
+}
+
+/// Basic per-route Judge policy overrides (`route_judge_policies[route_key]`).
+/// Omitted / `Inherit` fields fall back to global Judge & Heuristics config.
+/// Core Hard Self-Protection and owner-mode protection remain immune.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteJudgePolicy {
+    #[serde(default)]
+    pub mode: RouteJudgeMode,
+    #[serde(default)]
+    pub unjudged_flag_action: RouteUnjudgedAction,
+    #[serde(default)]
+    pub on_error: RouteJudgeErrorAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_instructions: Option<String>,
+}
+
+impl RouteJudgePolicy {
+    /// Return a copy with `extra_instructions` trimmed (empty -> `None`).
+    pub fn normalized(&self) -> Self {
+        let extra_instructions = self
+            .extra_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Self {
+            mode: self.mode,
+            unjudged_flag_action: self.unjudged_flag_action,
+            on_error: self.on_error,
+            extra_instructions,
+        }
+    }
+
+    /// True when every field inherits the global Judge configuration.
+    pub fn is_default(&self) -> bool {
+        let normalized = self.normalized();
+        normalized.mode == RouteJudgeMode::Inherit
+            && normalized.unjudged_flag_action == RouteUnjudgedAction::Inherit
+            && normalized.on_error == RouteJudgeErrorAction::Inherit
+            && normalized.extra_instructions.is_none()
+    }
+
+    /// Validate bounds and reject disallowed control characters.
+    pub fn validate(&self, field_prefix: &str) -> Result<(), String> {
+        if let Some(ref text) = self.extra_instructions {
+            if text.chars().count() > MAX_ROUTE_JUDGE_INSTRUCTIONS_CHARS {
+                return Err(format!(
+                    "{field_prefix}.extra_instructions must be at most {MAX_ROUTE_JUDGE_INSTRUCTIONS_CHARS} characters"
+                ));
+            }
+            if text
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            {
+                return Err(format!(
+                    "{field_prefix}.extra_instructions must not contain control characters"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn default_review_policy() -> JudgeReviewPolicy {
     JudgeReviewPolicy::FlaggedOnly
 }
@@ -2018,5 +2122,69 @@ mod system_prompt_and_hook_auth_tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn route_judge_policy_normalizes_validates_and_overlays_config() {
+        use crate::config::{
+            JudgeReviewPolicy, MAX_ROUTE_JUDGE_INSTRUCTIONS_CHARS, ModelWardenConfig,
+            RouteJudgeErrorAction, RouteJudgeMode, RouteJudgePolicy, RouteUnjudgedAction,
+        };
+
+        let mut policy = RouteJudgePolicy {
+            mode: RouteJudgeMode::AllTools,
+            unjudged_flag_action: RouteUnjudgedAction::Ask,
+            on_error: RouteJudgeErrorAction::Deny,
+            extra_instructions: Some("  Review migration SQL carefully.\n".into()),
+        };
+        assert!(!policy.is_default());
+        policy = policy.normalized();
+        assert_eq!(
+            policy.extra_instructions.as_deref(),
+            Some("Review migration SQL carefully.")
+        );
+        assert!(policy.validate("route_judge_policies.deep").is_ok());
+
+        let too_long = RouteJudgePolicy {
+            extra_instructions: Some("a".repeat(MAX_ROUTE_JUDGE_INSTRUCTIONS_CHARS + 1)),
+            ..RouteJudgePolicy::default()
+        };
+        assert!(too_long.validate("route_judge_policies.deep").is_err());
+
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.route_judge_policies
+            .insert("deep".into(), policy.clone());
+        cfg.route_judge_policies.insert(
+            "fast".into(),
+            RouteJudgePolicy {
+                mode: RouteJudgeMode::SkipJudge,
+                unjudged_flag_action: RouteUnjudgedAction::Allow,
+                on_error: RouteJudgeErrorAction::Allow,
+                extra_instructions: None,
+            },
+        );
+
+        let mut deep_cfg = cfg.clone();
+        let deep_extra = deep_cfg.apply_route_judge_policy("deep");
+        assert_eq!(
+            deep_extra.as_deref(),
+            Some("Review migration SQL carefully.")
+        );
+        assert!(!deep_cfg.heuristics_only);
+        assert_eq!(deep_cfg.judge.review_policy, JudgeReviewPolicy::AllTools);
+        assert_eq!(
+            deep_cfg.heuristics.unjudged_flag_action,
+            crate::config::heuristics::UnjudgedFlagAction::Ask
+        );
+        assert_eq!(deep_cfg.on_error, "deny");
+
+        let mut fast_cfg = cfg.clone();
+        assert_eq!(fast_cfg.apply_route_judge_policy("fast"), None);
+        assert!(fast_cfg.heuristics_only);
+        assert_eq!(
+            fast_cfg.heuristics.unjudged_flag_action,
+            crate::config::heuristics::UnjudgedFlagAction::Allow
+        );
+        assert_eq!(fast_cfg.on_error, "allow");
     }
 }

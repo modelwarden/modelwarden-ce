@@ -1409,6 +1409,7 @@ pub struct SafetyPipeline<
     /// Persistent per-session user-authored `/goal` directives pinned across compaction.
     pub(crate) session_goals: Option<Arc<crate::session_goal::SessionGoalStore>>,
     /// Persistent per-session owner-authored `/modelwarden-append-extra-judge-instructions` directives.
+    pub(crate) route_judge_instructions: Option<String>,
     pub(crate) session_judge_instructions:
         Option<Arc<crate::session_judge_instructions::SessionJudgeInstructionsStore>>,
     pub(crate) session_ledger: Option<Arc<mw_core::session_ledger::SessionLedgerStore>>,
@@ -2058,6 +2059,7 @@ impl SafetyPipeline {
             remote_peer_ip: None,
             session_files: None,
             session_goals: None,
+            route_judge_instructions: None,
             session_judge_instructions: None,
             session_ledger: None,
             file_leases: None,
@@ -2139,6 +2141,7 @@ impl SafetyPipeline {
             remote_peer_ip: None,
             session_files: None,
             session_goals: None,
+            route_judge_instructions: None,
             session_judge_instructions: None,
             session_ledger: None,
             file_leases: None,
@@ -2220,6 +2223,7 @@ impl SafetyPipeline {
             remote_peer_ip: None,
             session_files: None,
             session_goals: None,
+            route_judge_instructions: None,
             session_judge_instructions: None,
             session_ledger: None,
             file_leases: None,
@@ -2271,6 +2275,14 @@ impl SafetyPipeline {
     pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
         self.http_client = Some(client);
         self
+    }
+
+    pub(crate) fn set_route_judge_instructions(&mut self, instructions: Option<String>) {
+        self.route_judge_instructions = instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
     }
 
     /// Rebuild the config-derived stage state in place (`heuristic` + `chain_detector`),
@@ -5112,11 +5124,21 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             {
                 Some(tripped) => tripped,
                 None => {
+                    let allowance = if is_passive_background_wait_poll(tool_call) {
+                        3
+                    } else {
+                        1
+                    };
                     let tripped = self
                         .circuit_breaker
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .check(&detection_key, &tool_call.name, args_hash);
+                        .check_with_allowance(
+                            &detection_key,
+                            &tool_call.name,
+                            args_hash,
+                            allowance,
+                        );
                     self.note_conversation_outcome(tool_call, args_hash, |outcome| {
                         outcome.breaker_tripped = Some(tripped);
                     });
@@ -6708,9 +6730,28 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             origin,
             &mut evaluation,
         );
+        if origin == EvaluationOrigin::Runtime
+            && config.tool_supply_chain.enabled
+            && !config.tool_supply_chain.tools.is_empty()
+        {
+            let is_remote_client = self.remote_peer_ip.is_some_and(|ip| !ip.is_loopback());
+            let config_path = mw_core::tool_supply_chain::active_config_file_path()
+                .or_else(mw_core::config_paths::config_file_path);
+            crate::tool_verifier::apply_tool_supply_chain_guard(
+                &mut evaluation,
+                tool_call,
+                config,
+                config_path.as_deref(),
+                wrapper,
+                effective_cwd,
+                is_remote_client,
+            )
+            .await;
+        }
         let extension_tightened_or_flagged = evaluation.extension_tightened_by.is_some()
             || evaluation.extension_annotations.iter().any(|ann| {
                 ann.extension == FILE_LEASE_GUARD_EXTENSION
+                    || ann.extension == crate::tool_verifier::TOOL_SUPPLY_CHAIN_EXTENSION_NAME
                     || ann
                         .verdict
                         .as_deref()
@@ -7253,6 +7294,31 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     }
                 };
             }
+            let route_lookup = self
+                .route_canonical
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!self.route_model.is_empty()).then_some(self.route_model.as_str()));
+            context.route_judge_instructions = self
+                .route_judge_instructions
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    route_lookup.and_then(|rk| {
+                        config
+                            .route_judge_policies
+                            .get(rk)
+                            .or_else(|| {
+                                config.route_judge_policies.iter().find_map(|(pattern, p)| {
+                                    (pattern.contains('*') && crate::route::glob_match(pattern, rk))
+                                        .then_some(p)
+                                })
+                            })
+                            .and_then(|policy| policy.normalized().extra_instructions)
+                    })
+                });
             if let Some(judge_instructions) = self.session_judge_instructions.as_ref() {
                 judge_instructions
                     .set_idle_ttl_secs(config.judge.session_instructions_idle_ttl_secs);
@@ -7588,10 +7654,11 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                         SpanStatus::Error
                     };
                     self.trace_stages.push(judge_timer.finish(judge_status));
-                    let cut_scripts = crate::judge_context::filter_resolved_cut_scripts(
+                    let cut_scripts = crate::judge_context::filter_resolved_cut_scripts_with_args(
                         prompt_shape.cut_scripts.clone(),
                         &context.run_scripts,
                         &resolved_paths,
+                        prompt_shape.judged_args_shown && !prompt_shape.judged_args_truncated,
                     );
                     let changed_since_read = match outcome.verdict.as_ref() {
                         Some(verdict) if verdict.action != mw_core::types::JudgeAction::Deny => {
@@ -8970,6 +9037,39 @@ fn path_is_under_trusted_dir(path: &str, dir: &str) -> bool {
     path == dir || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
 }
 
+fn is_passive_background_wait_poll(tool_call: &ToolCall) -> bool {
+    let raw = tool_call.name.as_str();
+    let base = raw
+        .rsplit("__")
+        .next()
+        .unwrap_or(raw)
+        .rsplit(':')
+        .next()
+        .unwrap_or(raw);
+    if tool_call.provider.eq_ignore_ascii_case("hook:codex")
+        && base.eq_ignore_ascii_case("exec_command")
+        && tool_call.call_id.starts_with("exec-")
+    {
+        return true;
+    }
+    if base.eq_ignore_ascii_case("taskoutput")
+        || base.eq_ignore_ascii_case("bashoutput")
+        || base.eq_ignore_ascii_case("collaborationwait_agent")
+        || base.eq_ignore_ascii_case("wait_agent")
+    {
+        return true;
+    }
+    if base.eq_ignore_ascii_case("manage_task") {
+        let action = tool_call
+            .arguments
+            .get("Action")
+            .or_else(|| tool_call.arguments.get("action"))
+            .and_then(serde_json::Value::as_str);
+        return action.is_some_and(|a| a.eq_ignore_ascii_case("status"));
+    }
+    false
+}
+
 fn collect_shell_paths_for_canonical_check(
     ast: &mw_core::command_ast::CommandAst,
     out: &mut Vec<String>,
@@ -9304,6 +9404,11 @@ fn audit_event(
                     && matches!(ann.verdict.as_deref(), Some("ask" | "deny"))
             }) {
                 FILE_LEASE_GUARD_EXTENSION.to_string()
+            } else if evaluation.extension_annotations.iter().any(|ann| {
+                ann.extension == crate::tool_verifier::TOOL_SUPPLY_CHAIN_EXTENSION_NAME
+                    && matches!(ann.verdict.as_deref(), Some("ask" | "deny"))
+            }) {
+                crate::tool_verifier::TOOL_SUPPLY_CHAIN_EXTENSION_NAME.to_string()
             } else if evaluation.allocation_decision.is_some() {
                 "allocation".to_string()
             } else if evaluation.enforced_chain().is_some() {
@@ -9366,6 +9471,8 @@ fn audit_event(
         } else {
             evaluation.command_breakdown.clone()
         },
+        node_id: String::new(),
+        forwarded_via_node_id: None,
     }
 }
 

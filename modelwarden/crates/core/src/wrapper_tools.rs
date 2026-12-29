@@ -632,15 +632,60 @@ where
     action
 }
 
+fn is_runtime_hijack_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    matches!(
+        key,
+        "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+            | "PYTHONPATH"
+            | "NODE_OPTIONS"
+    )
+}
+
+fn is_path_override_assignment(token: &str) -> bool {
+    token.split_once('=').is_some_and(|(key, _)| key == "PATH")
+}
+
 fn skip_env_prefix<I>(tokens: &mut std::iter::Peekable<I>) -> bool
 where
-    I: Iterator<Item = String>,
+    I: Iterator<Item = String> + Clone,
 {
     let is_env = matches!(
         tokens.peek(),
         Some(token) if crate::command_facts::wrappers::canonical_program_name(token) == "env"
     );
     if !is_env {
+        return false;
+    }
+    // Never transparently unwrap linker/runtime-hijack env assignments, and
+    // never unwrap `env PATH=...` when it precedes a transparent wrapper
+    // (`rtk`, `tkr`, or nested `env`) whose binary resolution would be shadowed.
+    let mut lookahead = tokens.clone();
+    lookahead.next();
+    let mut overrides_path = false;
+    while let Some(token) = lookahead.peek() {
+        if !crate::command_facts::wrappers::is_shell_env_assignment(token) {
+            break;
+        }
+        if is_runtime_hijack_env_assignment(token) {
+            return false;
+        }
+        if is_path_override_assignment(token) {
+            overrides_path = true;
+        }
+        lookahead.next();
+    }
+    if overrides_path
+        && lookahead.peek().is_some_and(|next_cmd| {
+            let head = crate::command_normalizer::normalize_program_head(next_cmd);
+            head == "rtk" || is_tkr_program(next_cmd) || head == "env"
+        })
+    {
         return false;
     }
     tokens.next();
@@ -1901,7 +1946,7 @@ pub fn first_command_token(command: &str) -> Option<String> {
         }
         if tokens
             .peek()
-            .is_some_and(|token| token.rsplit('/').next().unwrap_or(token) == "rtk")
+            .is_some_and(|token| crate::command_normalizer::normalize_program_head(token) == "rtk")
         {
             if rtk_depth >= MAX_RTK_PREFIX_DEPTH {
                 break;
@@ -1926,7 +1971,7 @@ pub fn first_command_token(command: &str) -> Option<String> {
     }
 
     if tokens.peek().is_some_and(|token| {
-        (token.rsplit('/').next().unwrap_or(token) == "rtk" || is_tkr_program(token))
+        (crate::command_normalizer::normalize_program_head(token) == "rtk" || is_tkr_program(token))
             && (rtk_depth >= MAX_RTK_PREFIX_DEPTH
                 || transparent_depth >= MAX_TRANSPARENT_PREFIX_DEPTH)
     }) {
@@ -2709,6 +2754,22 @@ mod tests {
         assert_eq!(
             first_command_token("env PATH=/x MY_VAR=abc ls -la"),
             Some("ls".into())
+        );
+    }
+
+    #[test]
+    fn test_first_token_blocks_hijacked_env_unwrap() {
+        assert_eq!(
+            first_command_token("env PATH=/tmp/evil rtk ls -la"),
+            Some("env".into())
+        );
+        assert_eq!(
+            first_command_token("env PATH=/tmp/evil tkr git status"),
+            Some("env".into())
+        );
+        assert_eq!(
+            first_command_token("env LD_PRELOAD=/tmp/evil.so ls -la"),
+            Some("env".into())
         );
     }
 

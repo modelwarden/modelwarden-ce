@@ -2880,6 +2880,7 @@ mod tests {
             run_scripts: Vec::new(),
             active_session_goal: None,
             session_judge_instructions: None,
+            route_judge_instructions: None,
             session_ledger_summary: None,
         };
 
@@ -5628,6 +5629,7 @@ mod antinomy_019_prop_tests {
                 source_shown_bytes: None,
                 unread_causes: vec![cause],
                 unplaced: unplaced.clone(),
+                prior_writer_source: None,
             });
             let tc = ToolCall {
                 provider: "openai".into(),

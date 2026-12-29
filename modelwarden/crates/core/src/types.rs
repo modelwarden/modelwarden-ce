@@ -894,6 +894,15 @@ pub struct AuditEvent {
     /// omitted on clean Allow so JSONL audit logs have zero bloat).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_breakdown: Option<crate::command_ast::CommandBreakdown>,
+    /// Proxy profile (`proxy.peer_cluster.node_id` or effective node name, e.g.
+    /// `"Proxy1"`, `"NAS"`, `"william-kubuntu"`) that evaluated this event.
+    /// Omitted when empty so historical audit-chain hashes remain byte-identical.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node_id: String,
+    /// Entry proxy profile when a client request arrived on a peer proxy and
+    /// was forwarded to this proxy for routing and Judge execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_via_node_id: Option<String>,
 }
 
 fn is_zero(value: &u32) -> bool {

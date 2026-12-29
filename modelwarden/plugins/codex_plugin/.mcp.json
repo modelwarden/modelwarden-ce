@@ -10,6 +10,23 @@
       "enabled_tools": [
         "modelwarden_health",
         "modelwarden_models",
+        "modelwarden_provider_status",
+        "modelwarden_entitlements",
+        "modelwarden_audit_recent",
+        "modelwarden_errors_recent",
+        "modelwarden_admin_snapshot",
+        "modelwarden_admin_action_status",
+        "modelwarden_admin_provider_health_refresh",
+        "modelwarden_admin_route_bindings_apply",
+        "modelwarden_admin_route_order_apply",
+        "modelwarden_admin_alias_apply",
+        "modelwarden_admin_heuristics_apply",
+        "modelwarden_admin_judge_settings_apply",
+        "modelwarden_admin_judge_chain_apply",
+        "modelwarden_admin_approval_pending",
+        "modelwarden_admin_approval_decide",
+        "modelwarden_admin_credentials_status",
+        "modelwarden_admin_credentials_reload",
         "modelwarden_codex_status",
         "modelwarden_codex_setup",
         "modelwarden_codex_select",
@@ -39,6 +56,33 @@
         "modelwarden_codex_uninstall": {
           "approval_mode": "prompt"
         },
+        "modelwarden_admin_provider_health_refresh": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_admin_route_bindings_apply": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_admin_route_order_apply": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_admin_alias_apply": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_admin_heuristics_apply": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_admin_judge_settings_apply": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_admin_judge_chain_apply": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_admin_approval_decide": {
+          "approval_mode": "prompt"
+        },
+        "modelwarden_admin_credentials_reload": {
+          "approval_mode": "prompt"
+        },
         "modelwarden_codex_hooks_mode": {
           "approval_mode": "prompt"
         }
@@ -49,11 +93,14 @@
         "MODELWARDEN_BASE_URL",
         "MODELWARDEN_CLIENT_API_KEY",
         "MODELWARDEN_CLIENT_API_KEY_FILE",
+        "MODELWARDEN_ADMIN_BEARER",
+        "MODELWARDEN_ADMIN_BEARER_FILE",
         "MODELWARDEN_CODEX_HOME",
         "CODEX_HOME",
         "MODELWARDEN_MCP_CONNECT_TIMEOUT_SECONDS",
         "MODELWARDEN_MCP_REQUEST_TIMEOUT_SECONDS",
-        "MODELWARDEN_MCP_TOOL_DEADLINE_SECONDS"
+        "MODELWARDEN_MCP_TOOL_DEADLINE_SECONDS",
+        "MODELWARDEN_MCP_HARNESS"
       ]
     }
   }

@@ -2,6 +2,7 @@
 // This unsigned store is protected from evaluated tool calls, not from every
 // same-user process. Never describe it as a signed proxy grant or an OS sandbox.
 //
+// CANARY: Canonical source is crates/dashboard/assets/agy-plugin/.
 
 import { createHash, randomBytes } from "node:crypto";
 import {

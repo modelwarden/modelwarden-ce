@@ -66,7 +66,7 @@ function baseEnv(url, dataDir) {
   };
 }
 
-describe("claude-code PostToolUse output redaction", () => {
+describe("claude-code PostToolUse output redaction (#29869)", () => {
   test("off/absent mode stays silent and sends no tool_result", async () => {
     const srv = await startServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "application/json" });

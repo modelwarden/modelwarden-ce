@@ -98,7 +98,7 @@ async function reportStatus(input) {
       `if unreachable: ${settings.failOpen ? "allow (MODELWARDEN_FAIL_OPEN is set)" : "block (fail-closed)"}`,
       `session mode: ${sessionMode}`,
       "commands: /modelwarden-zcode:on | /modelwarden-zcode:audit [2h] | /modelwarden-zcode:heuristics-only [2h] | /modelwarden-zcode:offline [2h] | /modelwarden-zcode:append-extra-judge-instructions [text|+ text|show|clear] | /modelwarden-zcode:status",
-      "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
+      `dashboard: ${safeBase}/admin/judge (judge settings) · ${safeBase}/admin/approvals (approvals)`,
     ].join("\n"),
   );
 }

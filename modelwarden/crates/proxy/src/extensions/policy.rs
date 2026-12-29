@@ -112,7 +112,13 @@ fn rule_matches(reason: &str, base: &str) -> bool {
 /// `modelwarden_config_writer_launch` (including decorated forms such as
 /// `[obfuscated: ...]`, `[inside ...]`, or `: Blocked by ModelWarden...`).
 pub fn hard_self_protection_rule(reason: &str) -> Option<HardProtectionReason> {
-    if rule_matches(reason, "owner_mode_state_tamper") {
+    if rule_matches(reason, "owner_mode_state_tamper")
+        || rule_matches(reason, "session_mode_command")
+        || rule_matches(reason, "session_mode_harness_launch")
+        || rule_matches(reason, "session_mode_pi_launch")
+        || rule_matches(reason, "session_mode_endpoint")
+        || rule_matches(reason, "hook_endpoint_call")
+    {
         return Some(HardProtectionReason::OwnerModeStateTamper);
     }
     if rule_matches(reason, "agent_plugin_switch_off") {

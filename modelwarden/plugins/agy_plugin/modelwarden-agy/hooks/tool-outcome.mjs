@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // ModelWarden Antigravity plugin: PostToolUse tool-outcome report.
 //
+// CANARY: Canonical source is crates/dashboard/assets/agy-plugin/.
 //
 // Reports identifiers only (`POST /v1/hooks/tool-outcome`) after a tool
 // executes (`ran` or `failed` when `error` is non-empty). Never blocks or

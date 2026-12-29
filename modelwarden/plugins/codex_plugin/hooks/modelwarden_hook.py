@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """ModelWarden Codex plugin: PreToolUse and PostToolUse hooks (hooks mode).
 
+CANARY: Canonical source is crates/dashboard/assets/codex-plugin/.
+
 Usage: modelwarden_hook.py pre-tool-use | tool-outcome   (hook JSON on stdin)
 
 ``pre-tool-use`` sends the tool call Codex is about to run to the local ModelWarden
@@ -12,7 +14,7 @@ Invariants (tests: tests/test_hooks_mode.py):
 1. stdout is empty or exactly one JSON object; diagnostics go to stderr only.
 2. Never emits ``allow``: an allowed call produces no output, so Codex's own approval
    policy still applies. A ModelWarden ask is decided on the proxy side (the proxy waits
-   for the local approvals CLI (`mw-proxy approvals`)); this hook only ever sees ``none`` or ``deny``.
+   for the dashboard Approvals page); this hook only ever sees ``none`` or ``deny``.
    Codex ignores a hook ``ask`` (it would let the call run), so an ``ask`` from an
    unexpected proxy is turned into a deny.
 3. Every failure (unreachable proxy, timeout, non-200, invalid verdict, bad stdin,
@@ -42,7 +44,7 @@ Invariants (tests: tests/test_hooks_mode.py):
    Opt out with ``"send_context": false`` in ``modelwarden/hooks.json`` or
    MODELWARDEN_HOOKS_SEND_CONTEXT=0.
 9. With send_host_identity on (the default), the call carries this machine's host name as
-   the OS reports it (``socket.gethostname()``), so audit logs can tell terminals on
+   the OS reports it (``socket.gethostname()``), so the dashboard can tell terminals on
    different machines apart. It is display-only, never a verdict input; no environment
    value is read for it. A failing or empty name sends no ``host``. Opt out with
    ``"send_host_identity": false`` in ``modelwarden/hooks.json`` or
@@ -50,9 +52,9 @@ Invariants (tests: tests/test_hooks_mode.py):
 10. Under the same setting, the call carries the Codex thread name of this session as
    ``terminal_name`` (source ``codex_thread_name``), read from the last 256 KiB of
    ``$CODEX_HOME/session_index.jsonl`` (the newest line naming this session wins), with
-   hidden characters removed and at most 120 characters. It is display only (shown in
-   audit logs) and never reaches the judge. A missing or unreadable index, an unnamed
-   thread or any error sends no name, and logs fall back to the session ID.
+   hidden characters removed and at most 120 characters. It is display only (line 3 of the
+   dashboard's Terminal column) and never reaches the judge. A missing or unreadable index,
+   an unnamed thread or any error sends no name, and the dashboard shows the session ID.
 """
 
 from __future__ import annotations
@@ -2232,6 +2234,25 @@ def ed25519_verify(public: bytes, message: bytes, signature: bytes) -> bool:
         return False
 
 
+_LOCAL_SELF_STATE_RE = re.compile(
+    r"(?:session-mode-local|session-modes\.json|session-mode-policy\.json|session-mode\.key|"
+    r"self-protection-state\.json|dashboard-auth|standing-grants|session-judge-instructions\.json|"
+    r"/v1/hooks/session-|/admin/json_api/session-modes|"
+    r"\b(?:mw-proxy|modelwarden)\s+(?:session|approve|deny|--move-discovery-pin)\b)",
+    re.IGNORECASE,
+)
+
+
+def _touches_protected_self_state(tool_input: Any) -> bool:
+    if tool_input is None:
+        return False
+    try:
+        text = tool_input if isinstance(tool_input, str) else json.dumps(tool_input)
+        return isinstance(text, str) and bool(_LOCAL_SELF_STATE_RE.search(text))
+    except Exception:
+        return False
+
+
 def offline_mode(harness: str, session_id: Any, env: Mapping[str, str], now: float | None = None) -> dict[str, Any] | None:
     """This session's Offline mode, when the owner set one: a signed, unexpired `offline`
     entry of the proxy's ledger. An unsigned entry is never trusted, whatever the policy
@@ -2319,6 +2340,72 @@ def parse_judge_directive(text: str | None) -> tuple[dict[str, str] | None, str 
     return {"action": "set", "instructions": trimmed}, None
 
 
+LIVE_PROMPT_HTTP_TIMEOUT_SECONDS = 1.5
+LIVE_PROMPT_MAX_BYTES = 16 * 1024
+
+
+def _should_send_live_prompt(env: Mapping[str, str]) -> bool:
+    no_ctx = (env.get("MODELWARDEN_NO_CONTEXT") or "").strip().lower()
+    if no_ctx in {"1", "true", "yes", "on"}:
+        return False
+    flag = (env.get("MODELWARDEN_LIVE_PROMPT") or "").strip().lower()
+    if flag in {"0", "false", "no", "off"}:
+        return False
+    if flag in {"1", "true", "yes", "on"}:
+        return True
+    path = discovery_file_path(env)
+    if path is None:
+        return False
+    try:
+        doc = json.loads(_owned_private_text(path, MAX_STATE_BYTES, private=False))
+        return isinstance(doc, dict) and doc.get("version") == 1 and doc.get("live_prompt_ping") is True
+    except (HookFailure, ValueError, OSError):
+        return False
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int = LIVE_PROMPT_MAX_BYTES) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _send_live_prompt_best_effort(data: Mapping[str, Any], prompt_text: str, env: Mapping[str, str]) -> None:
+    try:
+        if data.get("agent_id") or data.get("agent_type"):
+            return
+        session_id = data.get("session_id")
+        if not isinstance(session_id, str) or not session_id.strip() or not prompt_text.strip():
+            return
+        if not _should_send_live_prompt(env):
+            return
+        if offline_mode("codex", session_id, env):
+            return
+        state = load_state(env)
+        if state is None:
+            return
+        body: dict[str, Any] = {
+            "client": "codex",
+            "session_id": session_id.strip(),
+            "prompt": _truncate_utf8_bytes(prompt_text),
+        }
+        cwd = data.get("cwd")
+        if isinstance(cwd, str) and cwd.strip():
+            body["cwd"] = cwd.strip()
+        request_with_failover(
+            state,
+            env,
+            "POST",
+            "/v1/hooks/live-prompt",
+            body=body,
+            session_id=session_id.strip(),
+            timeout=LIVE_PROMPT_HTTP_TIMEOUT_SECONDS,
+            extra_headers=correlation_headers(env, state=state),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
     """UserPromptSubmit: a `modelwarden: audit|heuristics-only|offline|on [time]` or
     `modelwarden: append-extra-judge-instructions [text|+ text|show|clear]` line handles this session.
@@ -2334,6 +2421,7 @@ def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | Non
     judge_match = SESSION_JUDGE_LINE.match(prompt_text)
     match = None if judge_match else SESSION_MODE_LINE.match(prompt_text)
     if not judge_match and not match:
+        _send_live_prompt_best_effort(data, prompt_text, env)
         return None
 
     def blocked(reason: str) -> dict[str, Any]:
@@ -2438,7 +2526,7 @@ def user_prompt_submit(raw: str, env: Mapping[str, str]) -> dict[str, Any] | Non
                     f"if unreachable: {fail_policy}",
                     f"session mode: {session_mode}",
                     "commands: modelwarden: on | audit [2h] | heuristics-only [2h] | offline [2h] | append-extra-judge-instructions [text|+ text|show|clear] | status (or $modelwarden-codex:modelwarden-*)",
-                    "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
+                    f"dashboard: {base}/admin/judge (judge settings) · {base}/admin/approvals (approvals)",
                 ]
             )
         )
@@ -2507,11 +2595,38 @@ def _optional(value: Any) -> str | None:
     return value if isinstance(value, str) and value != "" else None
 
 
+def license_warning_text(warning: Any) -> str | None:
+    """The person-facing line for the proxy's optional ``license_warning``:
+    its message, with the cutoff when one is set. Every field is re-checked here;
+    anything malformed shows nothing rather than guessing."""
+    if not isinstance(warning, dict):
+        return None
+    message = warning.get("message")
+    if not isinstance(message, str) or not message.strip():
+        return None
+    text = f"ModelWarden licence: {bounded(message, 400)}"
+    cutoff = warning.get("cutoff")
+    if isinstance(cutoff, str) and cutoff.strip() and cutoff not in message:
+        text += f" (cutoff {bounded(cutoff, 40)})"
+    return text
+
+
+def with_license_warning(output: dict[str, Any] | None, verdict: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Adds the licence warning as top-level ``systemMessage``; the decision is unchanged."""
+    text = license_warning_text(verdict.get("license_warning"))
+    if text is None:
+        return output
+    combined = dict(output) if output is not None else {}
+    combined["systemMessage"] = text
+    return combined
+
+
 def verdict_output(verdict: Any, state: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The Codex hook output for a proxy verdict, or None for no objection."""
+    """The Codex hook output for a proxy verdict, or None for no objection. A licence
+    warning rides along as ``systemMessage`` without changing the decision."""
     if not isinstance(verdict, dict):
         raise HookFailure("ModelWarden returned an unreadable verdict")
-    return decision_output(verdict, state)
+    return with_license_warning(decision_output(verdict, state), verdict)
 
 
 STRUCTURED_LABEL = re.compile(r"^[A-Za-z0-9_.:/-]{1,120}\Z")
@@ -2575,7 +2690,7 @@ def decision_output(verdict: Mapping[str, Any], state: Mapping[str, Any]) -> dic
         return deny(f"Blocked by ModelWarden: {deny_text}{suffix}")
     if decision == "ask":
         # Codex ignores a hook ask (the call would run). The proxy holds Codex asks
-        # for local operator approval itself, so an ask here means an older proxy: block it.
+        # for the dashboard itself, so an ask here means an older proxy: block it.
         return deny(
             "ModelWarden asks for confirmation, which Codex hooks cannot show, so the call is blocked: "
             f"{ask_text}{suffix}"
@@ -2946,8 +3061,17 @@ def pre_tool_use(
         or not data["session_id"]
     ):
         raise HookFailure("the hook input had no tool name or session ID")
-    # The owner's Offline mode for this session: act as if ModelWarden were not installed.
+    # The owner's Offline mode for this session: act as if ModelWarden were not installed,
+    # except ModelWarden's own self-protection state and session-mode controls stay guarded.
     if offline_mode("codex", data["session_id"], env):
+        if _touches_protected_self_state(data.get("tool_input")):
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": "Blocked by ModelWarden: self-protection state and session-mode controls remain protected while Offline.",
+                }
+            }
         return None
     payload = {
         "client": "codex",
@@ -3081,9 +3205,34 @@ def get_json(
 
 
 def session_start(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:
-    """SessionStart hook entry point (silent no-op in ModelWarden Community Edition)."""
-    _ = (raw, env)
-    return None
+    """SessionStart: show a pending licence warning once at the start (``GET
+    /v1/license-warning``, read-only). Informational: every failure shows nothing."""
+    try:
+        state = load_state(env)
+        if state is None:
+            return None
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            data = {}
+        session_id = data.get("session_id") if isinstance(data, dict) else None
+        if isinstance(session_id, str) and session_id and offline_mode("codex", session_id, env):
+            return None
+        status, body, _ep = request_with_failover(
+            state,
+            env,
+            "GET",
+            "/v1/license-warning",
+            session_id=session_id if isinstance(session_id, str) else None,
+            timeout=SESSION_START_TIMEOUT_SECONDS,
+        )
+        if status != 200:
+            return None
+        answer = json.loads(body.decode("utf-8"))
+        text = license_warning_text(answer.get("warning")) if isinstance(answer, dict) else None
+        return {"systemMessage": text} if text else None
+    except Exception:  # noqa: BLE001 - informational, never alters or delays the session
+        return None
 
 
 def tool_outcome(raw: str, env: Mapping[str, str]) -> dict[str, Any] | None:

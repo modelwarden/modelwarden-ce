@@ -198,6 +198,16 @@ fn tokenize_for_cli_guard(text: &str) -> Vec<CliGuardToken> {
     tokens
 }
 
+fn is_mw_session_alias_word(word: &str) -> bool {
+    let tail = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let cleaned: String = tail
+        .chars()
+        .filter(|ch| *ch != '\\')
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(cleaned.as_str(), "mw" | "mw.exe")
+}
+
 fn is_mw_proxy_binary_word(word: &str) -> bool {
     let tail = word.rsplit(['/', '\\']).next().unwrap_or(word);
     let cleaned: String = tail
@@ -252,7 +262,9 @@ fn approval_cli_occurrences(text: &str) -> usize {
             index += 1;
             continue;
         };
-        if !is_mw_proxy_binary_word(word) {
+        let is_proxy_bin = is_mw_proxy_binary_word(word);
+        let is_mw_alias = !is_proxy_bin && is_mw_session_alias_word(word);
+        if !is_proxy_bin && !is_mw_alias {
             index += 1;
             continue;
         }
@@ -283,15 +295,39 @@ fn approval_cli_occurrences(text: &str) -> usize {
                 }
                 continue;
             }
+            if !after_unknown_flag && matches!(normalized.as_str(), "-h" | "--help") {
+                break;
+            }
             if normalized.starts_with('-') {
                 in_known_flag_value = false;
                 after_unknown_flag = true;
                 cursor += 1;
                 continue;
             }
+            if is_mw_alias {
+                if matches!(
+                    normalized.as_str(),
+                    "session"
+                        | "status"
+                        | "audit"
+                        | "heuristics-only"
+                        | "heuristics"
+                        | "offline"
+                        | "on"
+                        | "normal"
+                        | "enforce"
+                        | "clear"
+                        | "instructions"
+                        | "judge"
+                ) {
+                    count += 1;
+                    break;
+                }
+                break;
+            }
             match state {
                 ApprovalCliState::Root => {
-                    if matches!(normalized.as_str(), "approve" | "deny") {
+                    if matches!(normalized.as_str(), "approve" | "deny" | "session") {
                         count += 1;
                         break;
                     }

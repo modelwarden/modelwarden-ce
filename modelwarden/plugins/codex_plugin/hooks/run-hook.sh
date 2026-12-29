@@ -1,6 +1,7 @@
 #!/bin/sh
 # ModelWarden Codex plugin: hook launcher.
 #
+# CANARY: Canonical source is crates/dashboard/assets/codex-plugin/.
 #
 # Codex lets a tool call run when a hook exits 1, crashes or cannot start. This
 # launcher therefore turns a missing Python, tampered/missing hooks.json while

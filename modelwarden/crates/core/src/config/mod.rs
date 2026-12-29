@@ -39,6 +39,7 @@ mod serialization;
 pub mod session_replay;
 pub mod streaming;
 mod tool_access;
+pub mod tool_supply_chain;
 pub mod upstream;
 pub mod uptime;
 pub mod virtual_context;
@@ -75,10 +76,11 @@ pub use self::judge::{
     DEFAULT_SESSION_INSTRUCTIONS_IDLE_TTL_SECS, JudgeConfig, JudgeInstructionMode,
     JudgeLicenseProviderRef, JudgeProvider, JudgeReviewPolicy, MAX_CHANGED_FILE_REJUDGES,
     MAX_JUDGE_CUSTOM_INSTRUCTIONS_CHARS, MAX_JUDGE_SYSTEM_PROMPT_CHARS,
-    MAX_SESSION_INSTRUCTIONS_IDLE_TTL_SECS, MAX_TRUSTED_PROGRAM_NOTE_CHARS, MAX_TRUSTED_PROGRAMS,
-    MIN_SESSION_INSTRUCTIONS_IDLE_TTL_SECS, ManagedJudgeConfig, RemoteWrapperPeer, SavedLimits,
-    TrustedProgram, WrapperMode, WrapperRuntimeConfig, normalize_hook_client_label,
-    validate_judge_custom_instructions, validate_judge_system_prompt,
+    MAX_ROUTE_JUDGE_INSTRUCTIONS_CHARS, MAX_SESSION_INSTRUCTIONS_IDLE_TTL_SECS,
+    MAX_TRUSTED_PROGRAM_NOTE_CHARS, MAX_TRUSTED_PROGRAMS, MIN_SESSION_INSTRUCTIONS_IDLE_TTL_SECS,
+    ManagedJudgeConfig, RemoteWrapperPeer, RouteJudgeErrorAction, RouteJudgeMode, RouteJudgePolicy,
+    RouteUnjudgedAction, SavedLimits, TrustedProgram, WrapperMode, WrapperRuntimeConfig,
+    normalize_hook_client_label, validate_judge_custom_instructions, validate_judge_system_prompt,
 };
 pub use self::mcp_gateway::{
     LazyToolsMode, McpDriftAction, McpGatewayConfig, McpPinMode, McpPoisonAction,
@@ -91,15 +93,15 @@ pub use self::peer_cluster::{
     InboundPeerRecord, InboundSyncOutcome, MAX_TRACKED_INBOUND_PEERS, PEER_CLUSTER_SECRET_FILE,
     PEER_CLUSTER_STATE_FILE, PEER_PAIRING_CODE_MAX_LEN, PEER_PAIRING_CODE_PREFIX,
     PEER_SYNC_OWNER_ONLY_ROWS, PeerClusterConfig, PeerConflictResolution, PeerNodeConfig,
-    PeerPairingTokenPayload, PeerSyncScopes, PeerSyncState, PeerSyncTopology, PortableConfigBundle,
-    PortableRoutesProviders, PortableSafetyJudge, bundle_digest, evaluate_inbound_sync,
-    extract_portable_bundle, generate_peer_hex_secret, is_valid_peer_node_id, is_valid_sha256_hex,
-    merge_portable_bundle, portable_digest,
+    PeerPairingTokenPayload, PeerRouteSummary, PeerSyncScopes, PeerSyncState, PeerSyncTopology,
+    PortableConfigBundle, PortableRoutesProviders, PortableSafetyJudge, bundle_digest,
+    evaluate_inbound_sync, extract_portable_bundle, generate_peer_hex_secret,
+    is_valid_peer_node_id, is_valid_sha256_hex, merge_portable_bundle, portable_digest,
 };
 pub use self::presets::{
     FILE_READ_CREDENTIAL_PATTERN, PresetDefinition, PresetFieldSpec, PresetGroupSpec, PresetId,
-    PresetValues, all_presets, apply_group_patch, apply_preset, detect_matching_preset,
-    preset_groups, snapshot_preset_values,
+    PresetValues, all_presets, apply_group_patch, apply_preset, apply_preset_with_entitlements,
+    detect_matching_preset, preset_groups, snapshot_preset_values,
 };
 pub use self::pricing::{MAX_PRICE_PER_1K_TOKENS, PricingConfig};
 pub use self::prompt_caching::{AnthropicCacheTtl, PromptCachingConfig};
@@ -145,6 +147,12 @@ pub use self::security::{
 pub use self::session_replay::SessionReplayConfig;
 pub use self::streaming::StreamingConfig;
 pub use self::tool_access::{ToolAccessConfig, ToolAccessRule};
+pub use self::tool_supply_chain::{
+    CatalogKeyState, ConfiguredToolRule, DEFAULT_BLOCKED_CAPABILITIES_MASK,
+    DEFAULT_TOOL_CATALOG_REFRESH_HOURS, DEFAULT_TOOL_CATALOG_URL, PolicyViolationAction,
+    PrivateHashChangeAction, ToolChannel, ToolSupplyChainConfig, TrustedCatalogKeyConfig,
+    UnattestedToolAction,
+};
 pub use self::upstream::UpstreamTimeoutConfig;
 pub use self::uptime::{UptimeEndpoint, UptimeMonitoringConfig};
 pub use self::virtual_context::{VirtualContextConfig, VirtualContextPolicy};
@@ -210,6 +218,15 @@ pub struct ModelWardenConfig {
 
     #[serde(default, serialize_with = "serialization::serialize_hashmap_sorted")]
     pub model_limits: HashMap<String, ModelLimitConfig>,
+
+    /// Per-route Judge action overrides (`route_judge_policies[route_key]`).
+    /// Omitted when empty so legacy configs round-trip cleanly.
+    #[serde(
+        default,
+        serialize_with = "serialization::serialize_hashmap_sorted",
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    pub route_judge_policies: HashMap<String, RouteJudgePolicy>,
 
     #[serde(default)]
     pub provider_security: ProviderSecurityConfig,
@@ -402,6 +419,10 @@ pub struct ModelWardenConfig {
 
     #[serde(default)]
     pub locale: Option<String>,
+
+    /// Verified tool supply-chain & capability-pinning policy (available on all tiers).
+    #[serde(default)]
+    pub tool_supply_chain: ToolSupplyChainConfig,
 }
 
 impl ModelWardenConfig {
@@ -423,6 +444,7 @@ impl ModelWardenConfig {
             provider_accounts: BTreeMap::new(),
             provider_models: BTreeMap::new(),
             model_limits: HashMap::new(),
+            route_judge_policies: HashMap::new(),
             provider_security: ProviderSecurityConfig::default(),
             judge: JudgeConfig::default(),
             thresholds: default_thresholds(),
@@ -491,7 +513,68 @@ impl ModelWardenConfig {
             egress: crate::egress_policy::EgressPolicyConfig::default(),
             extensions: ExtensionsConfig::default(),
             locale: None,
+            tool_supply_chain: ToolSupplyChainConfig::default(),
         }
+    }
+
+    /// Resolve effective Virtual Context settings, preferring `proxy.virtual_context`
+    /// (portable with `modelwarden-binary` and portal docs) when explicitly configured
+    /// and falling back to top-level `virtual_context` for legacy CE configs.
+    pub fn effective_virtual_context(&self) -> &VirtualContextConfig {
+        self.proxy
+            .virtual_context
+            .as_ref()
+            .unwrap_or(&self.virtual_context)
+    }
+
+    /// Overlay any configured per-route Judge policy (`route_judge_policies[route_key]`)
+    /// onto this per-request config clone, returning optional normalized route-scoped
+    /// extra Judge instructions to append to the Judge prompt.
+    ///
+    /// Core Hard Self-Protection and owner-mode protection remain unaffected because
+    /// they are enforced inside the evaluation pipeline independently of `heuristics_only`,
+    /// `judge.review_policy`, `unjudged_flag_action`, and `on_error`.
+    pub fn apply_route_judge_policy(&mut self, route_key: &str) -> Option<String> {
+        let policy = self.route_judge_policies.get(route_key)?.normalized();
+        match policy.mode {
+            RouteJudgeMode::Inherit => {}
+            RouteJudgeMode::FlaggedOnly => {
+                self.heuristics_only = false;
+                self.judge.review_policy = JudgeReviewPolicy::FlaggedOnly;
+            }
+            RouteJudgeMode::AllTools => {
+                self.heuristics_only = false;
+                self.judge.review_policy = JudgeReviewPolicy::AllTools;
+            }
+            RouteJudgeMode::SkipJudge => {
+                self.heuristics_only = true;
+            }
+        }
+        match policy.unjudged_flag_action {
+            RouteUnjudgedAction::Inherit => {}
+            RouteUnjudgedAction::Allow => {
+                self.heuristics.unjudged_flag_action = heuristics::UnjudgedFlagAction::Allow;
+            }
+            RouteUnjudgedAction::Ask => {
+                self.heuristics.unjudged_flag_action = heuristics::UnjudgedFlagAction::Ask;
+            }
+            RouteUnjudgedAction::Deny => {
+                self.heuristics.unjudged_flag_action = heuristics::UnjudgedFlagAction::Deny;
+            }
+        }
+        match policy.on_error {
+            RouteJudgeErrorAction::Inherit => {}
+            RouteJudgeErrorAction::Deny => {
+                self.on_error = "deny".to_string();
+            }
+            RouteJudgeErrorAction::Ask => {
+                self.on_error = "ask".to_string();
+            }
+            RouteJudgeErrorAction::Allow => {
+                self.on_error = "allow".to_string();
+            }
+        }
+        policy.extra_instructions
     }
 }
 
@@ -1407,8 +1490,11 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
     // invalid value rejects the candidate (last-known-good stays in force).
     errors.extend(config.computer_use.validate());
 
-    // Virtual context (`pi-vctx`) numeric bounds.
+    // Virtual context (`pi-vctx`) numeric bounds (both top-level and `proxy.virtual_context`).
     errors.extend(config.virtual_context.validate());
+    if let Some(ref vc) = config.proxy.virtual_context {
+        errors.extend(vc.validate());
+    }
 
     // Opt-in completion guard: defused validation while disabled; bounds always
     // checked when enabled (or when Sentinel auditor is enabled independently).
@@ -1468,6 +1554,17 @@ pub fn validate_config(config: &ModelWardenConfig) -> Result<(), ConfigError> {
 
     errors.extend(config.upstream_timeouts.validate());
     errors.extend(config.upstream_retry.validate());
+    for (route_key, policy) in &config.route_judge_policies {
+        if route_key.trim().is_empty() || route_key.starts_with('_') {
+            errors.push(format!(
+                "route_judge_policies.{route_key}: route key must not be empty or start with '_'"
+            ));
+            continue;
+        }
+        if let Err(error) = policy.validate(&format!("route_judge_policies.{route_key}")) {
+            errors.push(error);
+        }
+    }
 
     if errors.is_empty() {
         Ok(())

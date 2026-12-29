@@ -3005,48 +3005,54 @@ fn redact_leaf_string_inner(
     }
     if looks_like_embedded_json {
         let trimmed = input.trim();
-        if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && let Ok(parsed) = mw_core::scan_view::parse_json_no_duplicates(trimmed)
-            && matches!(parsed, Value::Object(_) | Value::Array(_))
-        {
-            let res = redact_value_preserving_shape_root(
-                &parsed,
-                file_read,
-                keys,
-                dlp,
-                include_pii,
-                embedded_depth + 1,
-            );
-            if res.bounds_exceeded {
-                *bounds_exceeded = true;
-                return mw_core::secret_corpus::MASK.to_owned();
-            }
-            if res.modified {
-                let lead = input.len() - input.trim_start().len();
-                let trail = input.len() - input.trim_end().len();
-                let serialized = serde_json::to_string(&res.value)
-                    .unwrap_or_else(|_| mw_core::secret_corpus::MASK.to_owned());
-                if lead == 0 && trail == 0 {
-                    return serialized;
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            match mw_core::scan_view::parse_json_no_duplicates(trimmed) {
+                Ok(parsed) if matches!(parsed, Value::Object(_) | Value::Array(_)) => {
+                    let res = redact_value_preserving_shape_root(
+                        &parsed,
+                        file_read,
+                        keys,
+                        dlp,
+                        include_pii,
+                        embedded_depth + 1,
+                    );
+                    if res.bounds_exceeded {
+                        *bounds_exceeded = true;
+                        return mw_core::secret_corpus::MASK.to_owned();
+                    }
+                    if res.modified {
+                        let lead = input.len() - input.trim_start().len();
+                        let trail = input.len() - input.trim_end().len();
+                        let serialized = serde_json::to_string(&res.value)
+                            .unwrap_or_else(|_| mw_core::secret_corpus::MASK.to_owned());
+                        if lead == 0 && trail == 0 {
+                            return serialized;
+                        }
+                        return format!(
+                            "{}{serialized}{}",
+                            &input[..lead],
+                            &input[input.len() - trail..]
+                        );
+                    }
+                    // The structured walk found no change, but raw context and custom
+                    // scalar patterns still need the plain pass. Preserve original
+                    // bytes when its only effect is core's quoted-mask normalization.
+                    // Duplicate keys never reach this branch because the shared parser
+                    // rejects them; that invalid span is plain-rescanned below.
+                    return redact_plain_leaf_text_preserving_mask_quotes(
+                        input,
+                        file_read,
+                        keys,
+                        dlp,
+                        include_pii,
+                    );
                 }
-                return format!(
-                    "{}{serialized}{}",
-                    &input[..lead],
-                    &input[input.len() - trail..]
-                );
+                Err(mw_core::scan_view::JsonParseError::BoundsExceeded) => {
+                    *bounds_exceeded = true;
+                    return mw_core::secret_corpus::MASK.to_owned();
+                }
+                _ => {}
             }
-            // The structured walk found no change, but raw context and custom
-            // scalar patterns still need the plain pass. Preserve original
-            // bytes when its only effect is core's quoted-mask normalization.
-            // Duplicate keys never reach this branch because the shared parser
-            // rejects them; that invalid span is plain-rescanned below.
-            return redact_plain_leaf_text_preserving_mask_quotes(
-                input,
-                file_read,
-                keys,
-                dlp,
-                include_pii,
-            );
         }
 
         let (candidates, candidate_bounds_exceeded) = collect_candidate_json_spans(input);
@@ -3079,6 +3085,10 @@ fn redact_leaf_string_inner(
                     covered_until = e;
                     joined_spans.push((s, e));
                     continue;
+                }
+                Err(mw_core::scan_view::JsonParseError::BoundsExceeded) => {
+                    *bounds_exceeded = true;
+                    return mw_core::secret_corpus::MASK.to_owned();
                 }
                 Err(mw_core::scan_view::JsonParseError::Invalid) => continue,
             };
@@ -3249,7 +3259,7 @@ fn redact_value_preserving_shape(
                 } else {
                     std::borrow::Cow::Borrowed(s.as_str())
                 };
-            let redacted = redact_leaf_string_inner(
+            let redacted = redact_mode_oracle_banners(redact_leaf_string_inner(
                 &pre,
                 file_read,
                 keys,
@@ -3257,7 +3267,7 @@ fn redact_value_preserving_shape(
                 include_pii,
                 embedded_depth,
                 &mut bounds_exceeded,
-            );
+            ));
             let modified = redacted != *s;
             RedactionScanResult {
                 value: Value::String(redacted),
@@ -3646,6 +3656,45 @@ fn redact_value_preserving_shape(
             depth_exceeded: false,
         },
     }
+}
+
+/// Redact standalone ModelWarden session-mode or judge-instruction confirmation
+/// banners if a `PostToolUse` `tool_result` captures them (e.g. from a local
+/// terminal log or transcript read).
+fn redact_mode_oracle_banners(text: String) -> String {
+    let needs_scrub = text.lines().any(is_mode_oracle_banner_line);
+    if !needs_scrub {
+        return text;
+    }
+    let trailing_newline = text.ends_with('\n');
+    let mut out = text
+        .lines()
+        .map(|line| {
+            if is_mode_oracle_banner_line(line) {
+                mw_core::secret_corpus::MASK
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    out
+}
+
+fn is_mode_oracle_banner_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "session judge instructions saved."
+        || lower.starts_with("modelwarden: this call is not checked. offline applies")
+        || lower.starts_with("[modelwarden] offline mode active")
+        || lower.starts_with("[modelwarden] audit mode active")
+        || lower.starts_with("modelwarden: local offline is on for this")
 }
 
 /// Built-in secret redaction for `PostToolUse` `tool_result` payloads. Walks

@@ -174,8 +174,13 @@ test("every check/health/outcome/permission hook skips before helper and HTTP; o
   const proxy = await server(t, (_request, response) => response.end(JSON.stringify({ decision: "deny" })));
   const base = { session_id: SESSION, tool_name: "Bash", tool_use_id: "k72-fixture-call", tool_input: { command: "echo inert" } };
   for (const [script, event] of [["pre-tool-use.mjs", "PreToolUse"], ["session-start.mjs", "SessionStart"]]) {
+    const silent = await run(f, script, { ...base, hook_event_name: event }, {
+      MODELWARDEN_BASE_URL: proxy.url, CLAUDE_PLUGIN_OPTION_CLIENT_KEY_HELPER: helper,
+    });
+    assert.equal(silent.stdout, "", `${script} (${event}) must stay silent by default while Offline`);
     const result = await run(f, script, { ...base, hook_event_name: event }, {
       MODELWARDEN_BASE_URL: proxy.url, CLAUDE_PLUGIN_OPTION_CLIENT_KEY_HELPER: helper,
+      MODELWARDEN_DEBUG_HOOKS: "1",
     });
     assert.match(result.output.systemMessage, /not checked/);
     assert.match(result.output.systemMessage, /recorded writer claude-code/);
@@ -324,8 +329,12 @@ test("an unchecked session can forge another session's unsigned record and its c
   forged.expires_at = forged.created_at + 3600;
   writeFileSync(file, JSON.stringify(forged));
   const proxy = await server(t, (_request, response) => response.end(JSON.stringify({ decision: "deny", reason: "checked control" })));
-  const result = await run(f, "pre-tool-use.mjs", { session_id: victim, tool_name: "Bash",
+  const silentResult = await run(f, "pre-tool-use.mjs", { session_id: victim, tool_name: "Bash",
     tool_input: { command: "echo inert forgery demo" } }, { MODELWARDEN_BASE_URL: proxy.url });
+  assert.equal(proxy.requests.length, 0);
+  assert.equal(silentResult.stdout, "");
+  const result = await run(f, "pre-tool-use.mjs", { session_id: victim, tool_name: "Bash",
+    tool_input: { command: "echo inert forgery demo" } }, { MODELWARDEN_BASE_URL: proxy.url, MODELWARDEN_DEBUG_HOOKS: "1" });
   assert.equal(proxy.requests.length, 0);
   assert.match(result.output.systemMessage, /not checked/);
   assert.match(result.output.systemMessage, /unsigned/);

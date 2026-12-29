@@ -613,6 +613,11 @@ pub(crate) async fn call_judge_with_stores_impl(
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        let sc_round = crate::judge_observer::current_self_consistency_round();
+        let stepped_judge_params = step_judge_parameters_for_self_consistency(
+            resolved.judge_parameters.as_ref(),
+            sc_round,
+        );
         let outcome = {
             let client_ref = client;
             let resolved_slot = resolved;
@@ -625,7 +630,7 @@ pub(crate) async fn call_judge_with_stores_impl(
                 &account_scope,
                 &resolved.format,
                 slot_max_tokens,
-                resolved.judge_parameters.as_ref(),
+                stepped_judge_params.as_ref(),
                 soft_deadline_exceeded,
                 &messages,
                 false,
@@ -2026,6 +2031,7 @@ mod tests {
             run_scripts: Vec::new(),
             active_session_goal: None,
             session_judge_instructions: None,
+            route_judge_instructions: None,
             session_ledger_summary: None,
         }
     }
@@ -4814,4 +4820,54 @@ mod antinomy_019_prop_tests {
             );
         }
     }
+
+    #[test]
+    fn step_judge_parameters_for_self_consistency_steps_seed_per_round() {
+        let base = mw_core::config::ModelParameters {
+            temperature: Some(0.2),
+            seed: Some(42),
+            ..Default::default()
+        };
+        assert_eq!(
+            step_judge_parameters_for_self_consistency(Some(&base), 0).and_then(|p| p.seed),
+            Some(42)
+        );
+        assert_eq!(
+            step_judge_parameters_for_self_consistency(Some(&base), 1).and_then(|p| p.seed),
+            Some(43)
+        );
+        assert_eq!(
+            step_judge_parameters_for_self_consistency(Some(&base), 2).and_then(|p| p.seed),
+            Some(44)
+        );
+        let max_seed = mw_core::config::ModelParameters {
+            seed: Some(i64::MAX),
+            ..Default::default()
+        };
+        assert_eq!(
+            step_judge_parameters_for_self_consistency(Some(&max_seed), 1).and_then(|p| p.seed),
+            Some(0)
+        );
+    }
+}
+
+/// Deterministically step a pinned Judge `seed` on self-consistency retry
+/// rounds (`round >= 1`) so retry samples explore distinct token trajectories
+/// instead of repeating Pass 1 identically, while keeping the full ensemble
+/// reproducible (`round 0 -> seed`, `round 1 -> seed + 1`, `round 2 -> seed + 2`).
+fn step_judge_parameters_for_self_consistency(
+    params: Option<&mw_core::config::ModelParameters>,
+    round: u32,
+) -> Option<mw_core::config::ModelParameters> {
+    let mut cloned = params?.clone();
+    if round > 0
+        && let Some(base_seed) = cloned.seed
+    {
+        cloned.seed = Some(if base_seed >= 0 {
+            ((base_seed as u64).wrapping_add(u64::from(round)) & (i64::MAX as u64)) as i64
+        } else {
+            base_seed.wrapping_add(i64::from(round))
+        });
+    }
+    Some(cloned)
 }

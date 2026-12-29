@@ -309,9 +309,7 @@ class PromptLineTests(unittest.TestCase):
         self.assertEqual(status_out["decision"], "block")
         self.assertIn("ModelWarden status", status_out["reason"])
         self.assertIn("proxy: answers", status_out["reason"])
-        self.assertIn("config: local config.json", status_out["reason"])
-        self.assertIn("mw-proxy approvals", status_out["reason"])
-        self.assertNotIn("/admin/", status_out["reason"])
+        self.assertIn("/admin/judge", status_out["reason"])
         self.assertNotIn(KEY, status_out["reason"])
         bad_status = hook.user_prompt_submit(json.dumps({"session_id": SESSION, "prompt": "modelwarden: status extra"}), fixture.env())
         self.assertIn("takes no arguments", bad_status["reason"])
@@ -430,6 +428,34 @@ class JudgeInstructionsTests(unittest.TestCase):
         down = hook.user_prompt_submit(json.dumps({"session_id": SESSION, "prompt": "/modelwarden-append-extra-judge-instructions show"}), down_fixture.env())
         self.assertEqual(down["decision"], "block")
         self.assertIn("could not be reached", down["reason"])
+
+    def test_live_prompt_ping_gates_and_fails_open(self):
+        proxy = Proxy({"ok": True})
+        self.addCleanup(proxy.close)
+        fixture = Fixture(self, proxy.url)
+        prompt = {"session_id": SESSION, "hook_event_name": "UserPromptSubmit", "prompt": "run pytest please", "cwd": "/work/app"}
+
+        # Disabled by default without env opt-in or discovery live_prompt_ping.
+        self.assertIsNone(hook.user_prompt_submit(json.dumps(prompt), fixture.env()))
+        self.assertEqual(proxy.requests, [])
+
+        # Opted in via MODELWARDEN_LIVE_PROMPT=1.
+        env_on = dict(fixture.env(), MODELWARDEN_LIVE_PROMPT="1")
+        self.assertIsNone(hook.user_prompt_submit(json.dumps(prompt), env_on))
+        self.assertEqual(len(proxy.requests), 1)
+        self.assertEqual(proxy.requests[0]["path"], "/v1/hooks/live-prompt")
+        self.assertEqual(proxy.requests[0]["body"]["client"], "codex")
+        self.assertEqual(proxy.requests[0]["body"]["session_id"], SESSION)
+        self.assertEqual(proxy.requests[0]["body"]["prompt"], "run pytest please")
+
+        # MODELWARDEN_NO_CONTEXT=1 and subagent prompts skip silently.
+        self.assertIsNone(hook.user_prompt_submit(json.dumps(prompt), dict(env_on, MODELWARDEN_NO_CONTEXT="1")))
+        self.assertIsNone(hook.user_prompt_submit(json.dumps(dict(prompt, agent_id="child-1")), env_on))
+        self.assertEqual(len(proxy.requests), 1)
+
+        # Unreachable proxy fails open silently.
+        down_fixture = Fixture(self, "http://127.0.0.1:9")
+        self.assertIsNone(hook.user_prompt_submit(json.dumps(prompt), dict(down_fixture.env(), MODELWARDEN_LIVE_PROMPT="1")))
 
     def test_dollar_codex_skill_prefixes_intercept_before_inference(self):
         proxy = Proxy({"ok": True, "mode": "heuristics_only", "message": "ModelWarden Heuristics-only mode is on (modes fixture)."})

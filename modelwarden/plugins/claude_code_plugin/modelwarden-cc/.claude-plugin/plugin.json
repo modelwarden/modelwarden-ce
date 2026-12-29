@@ -44,7 +44,7 @@
     "send_host_identity": {
       "type": "boolean",
       "title": "Send this computer's name and the project folder",
-      "description": "On (default): each tool call also carries this computer's host name and Claude Code's project folder, so ModelWarden's audit log (audit.log_dir) can tell your terminals and machines apart. They are recorded there only and never change a decision. Off: neither is sent; the working directory and session are still sent.",
+      "description": "On (default): each tool call also carries this computer's host name and Claude Code's project folder, so ModelWarden's Audit and Logs pages can tell your terminals and machines apart. They are shown there only and never change a decision. Off: neither is sent; the working directory and session are still sent.",
       "default": true
     },
     "fail_open": {

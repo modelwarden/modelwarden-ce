@@ -1,6 +1,7 @@
 // ModelWarden Claude Code plugin: UserPromptExpansion hook for the owner's
 // session modes (plan session-modes.md rev 4).
 //
+// CANARY: Canonical source is crates/dashboard/assets/claude-code-plugin/.
 //
 // The plugin's `audit`, `heuristics-only`, `offline` and `on` commands switch
 // this session: Audit (ModelWarden records but blocks nothing, its global
@@ -20,11 +21,13 @@ import {
   PLUGIN_VERSION,
   correlationHeaders,
   cutText,
+  discoveryFilePath,
   displayProxyAddress,
   effectiveOfflineMode,
   isCodexHook,
   isDestinationError,
   readBoundedStdin,
+  readOwnedFile,
   recordOwnerGrant,
   requestWithFailover,
   resolveSettings,
@@ -37,7 +40,65 @@ const JUDGE_USAGE =
   "ModelWarden: usage: /modelwarden-cc:append-extra-judge-instructions [instructions | + more instructions | add more instructions | show | clear]. Nothing changed.";
 const PLUGIN_NAMESPACE = "modelwarden-cc";
 const SESSION_MODE_HTTP_TIMEOUT_MS = 5_000;
+const LIVE_PROMPT_HTTP_TIMEOUT_MS = 1_500;
+const LIVE_PROMPT_MAX_BYTES = 16 * 1024;
 const STATUS_HEALTH_TIMEOUT_MS = 2_000;
+
+function isTruthyFlag(value) {
+  return /^(1|true|yes|on)$/i.test(String(value ?? "").trim());
+}
+
+function isFalsyFlag(value) {
+  return /^(0|false|no|off)$/i.test(String(value ?? "").trim());
+}
+
+function truncateUtf8Bytes(text, maxBytes = LIVE_PROMPT_MAX_BYTES) {
+  const raw = String(text ?? "");
+  if (Buffer.byteLength(raw, "utf8") <= maxBytes) return raw;
+  const buf = Buffer.from(raw, "utf8").subarray(0, maxBytes);
+  return buf.toString("utf8").replace(/\uFFFD+$/, "");
+}
+
+function shouldSendLivePrompt(env = process.env) {
+  if (isTruthyFlag(env?.MODELWARDEN_NO_CONTEXT)) return false;
+  if (isFalsyFlag(env?.MODELWARDEN_LIVE_PROMPT)) return false;
+  if (isTruthyFlag(env?.MODELWARDEN_LIVE_PROMPT)) return true;
+  try {
+    const file = discoveryFilePath(env);
+    if (!file) return false;
+    const doc = JSON.parse(readOwnedFile(file));
+    return doc?.version === 1 && doc?.live_prompt_ping === true;
+  } catch {
+    return false;
+  }
+}
+
+async function reportLivePromptBestEffort(input, env = process.env) {
+  try {
+    if (input?.agent_id || input?.agent_type) return;
+    const sessionId = typeof input?.session_id === "string" ? input.session_id.trim() : "";
+    const prompt = typeof input?.prompt === "string" ? input.prompt : "";
+    if (!sessionId || !prompt.trim()) return;
+    if (!shouldSendLivePrompt(env)) return;
+    if (effectiveOfflineMode("claude-code", sessionId, env)) return;
+    const settings = resolveSettings(env);
+    const body = {
+      client: "claude-code",
+      session_id: sessionId,
+      prompt: truncateUtf8Bytes(prompt),
+    };
+    if (typeof input?.cwd === "string" && input.cwd.trim()) body.cwd = input.cwd.trim();
+    await requestWithFailover(settings, "POST", "/v1/hooks/live-prompt", {
+      body,
+      sessionId,
+      timeoutMs: LIVE_PROMPT_HTTP_TIMEOUT_MS,
+      cacheOnly: true,
+      headers: correlationHeaders(env),
+    });
+  } catch {
+    // Strictly non-blocking and fail-open.
+  }
+}
 export const DEFAULT_DURATION_SECS = 7_200;
 const MIN_DURATION_SECS = 60;
 export const MAX_DURATION_SECS = 31_536_000_000;
@@ -98,7 +159,7 @@ export async function buildStatusMessage(sessionId, env = process.env) {
     `if unreachable: ${settings.failOpen ? "allow (MODELWARDEN_FAIL_OPEN is set)" : "block (fail-closed)"}`,
     `session mode: ${sessionMode}`,
     "commands: /modelwarden-cc:on | /modelwarden-cc:audit [2h] | /modelwarden-cc:heuristics-only [2h] | /modelwarden-cc:offline [2h] | /modelwarden-cc:append-extra-judge-instructions [text|+ text|show|clear] | /modelwarden-cc:status",
-    "config: local config.json · approvals: mw-proxy approvals (ModelWarden Community Edition has no web dashboard)",
+    `dashboard: ${proxyAddr}/admin/judge (judge settings) · ${proxyAddr}/admin/approvals (approvals)`,
   ].join("\n");
 }
 
@@ -261,6 +322,10 @@ async function main() {
   try {
     input = JSON.parse(readBoundedStdin());
   } catch {
+    return;
+  }
+  if (input?.hook_event_name === "UserPromptSubmit") {
+    await reportLivePromptBestEffort(input, process.env);
     return;
   }
   const invocation = parseSessionModeInvocation(input);

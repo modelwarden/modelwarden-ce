@@ -17,8 +17,8 @@ session and call IDs, working directory, and agent identity/type and permission
 mode when available. With `send_host_identity` on by default (0.3.9), it also
 sends this computer's host name as the operating system reports it (`host`)
 and Claude Code's project folder (`project_dir`, from `CLAUDE_PROJECT_DIR`,
-only when Claude Code sets it), so ModelWarden's audit log (`audit.log_dir`)
-can tell your terminals and machines apart. Both are recorded there only and never change a
+only when Claude Code sets it), so the Audit and Logs pages can tell your
+terminals and machines apart. Both are shown there only and never change a
 decision, and no other environment variable is read for them. Turn
 `send_host_identity` off to omit both; the working directory, agent
 identity/type and session are still sent. Restart running Claude Code
@@ -89,11 +89,10 @@ tool call and its identifying fields are still needed for the check.
   still apply; the plugin never auto-approves anything.
 - **Blocked call:** Claude Code refuses the call, showing ModelWarden's reason.
   Claude sees the reason and continues without running it.
-- **Call that needs confirmation:** when approval flow is enabled in
-  ModelWarden, Claude Code shows its own permission dialog with ModelWarden's
-  reason and lists the call in `mw-proxy approvals` (`mw-proxy approve <token>`
-  / `mw-proxy deny <token>`). Otherwise the call is blocked, as it is for
-  proxied traffic.
+- **Call that needs confirmation:** when the approval flow is active for your
+  ModelWarden license, Claude Code shows its own permission dialog with
+  ModelWarden's reason. Otherwise the call is blocked, as it is for proxied
+  traffic.
 - **ModelWarden unreachable:** the call is blocked by default (fail-closed).
   If you turn on the `fail_open` option, the call runs unchecked instead. A
   verdict counts as unreachable after 280 seconds, or after 250 with
@@ -112,6 +111,10 @@ tool call and its identifying fields are still needed for the check.
   On Debian and Ubuntu, where `/bin/sh` is dash, a missing hook script was
   already blocked; with Claude Code 2.1.295 and later, macOS, Fedora, Arch and
   Windows (Git Bash) block it too (0.3.27).
+- **Licence warning:** when your ModelWarden licence is expiring or no longer
+  valid, Claude Code shows ModelWarden's warning. One unchanged warning is
+  shown at most once an hour on your computer; a changed condition shows at
+  once. It never changes whether a call is allowed.
 
 When auditing is enabled, calls selected by your audit logging settings are
 recorded with provider `hook:claude-code` and your Claude Code session ID.
@@ -225,7 +228,8 @@ Only an available key or cached helper key is used. HTTP/auth errors, timeouts,
 invalid replies, missing discovery and an older proxy's 24-hour limit do not
 shorten or revoke valid local intent. Unconfirmed recording does not prove the
 server changed; a previous server-side Audit mode can persist until its own
-expiry. Use the typed On command to clear active session modes and local intent.
+expiry. The dashboard lists server modes, and its End now action changes those
+server entries. Use the typed On command to clear local intent.
 
 Claude Code's own permission prompts still apply. Offline never supplies a
 native permission Allow. Windows remains signed-only: it does not create or
@@ -270,23 +274,29 @@ of silently implying that this filesystem guard is available.
 Requires Claude Code with plugin support, `sh`, and Node.js 18 or newer on
 `PATH`. Your ModelWarden proxy must be running.
 
-1. Clone or copy `./modelwarden/plugins/claude_code_plugin` from this repository
-   to a folder you will keep, for example `~/.local/share/modelwarden-cc`.
-2. Add the folder as a plugin marketplace and install the plugin:
+1. Download `modelwarden-cc.zip` from the ModelWarden
+   dashboard: **Integrations → Plugins**.
+2. Unzip it to a folder you will keep, for example
+   `~/.local/share/modelwarden-cc`.
+3. Add the folder as a plugin marketplace and install the plugin:
 
    ```sh
    claude plugin marketplace add ~/.local/share/modelwarden-cc
    claude plugin install modelwarden-cc@modelwarden-cc-local
    ```
 
-3. Start a new Claude Code session.
+4. Start a new Claude Code session.
+
+Claude Code only downloads plugin archives over HTTPS from non-local
+addresses, so it cannot install this plugin directly from the proxy. Use the
+downloaded folder as shown above.
 
 ## Check that it is working
 
 Open `/plugin` in Claude Code and confirm that
 `modelwarden-cc@modelwarden-cc-local` is enabled. Keep your usual Claude model.
 Ask for one harmless tool call, such as printing the working directory, then
-find the matching event in ModelWarden's audit log (`audit.log_dir`). This benign-call check
+find the matching event on ModelWarden's **Audit** page. This benign-call check
 requires both `audit.enabled` and `audit.log_allowed` set to `true` to record
 allowed calls. Look under provider
 `hook:claude-code`. Match the session ID, tool and time to the call you just
@@ -302,9 +312,8 @@ calls to proceed; the default is fail-closed.
 
 ## Update
 
-Update your repository checkout (or copy the updated `plugins/claude_code_plugin/`
-folder over your local marketplace folder), then refresh that marketplace and
-update the installed plugin:
+Download the newer zip and extract it over the same retained marketplace
+folder. Refresh that marketplace and update the installed plugin:
 
 ```sh
 claude plugin marketplace update modelwarden-cc-local
@@ -331,7 +340,7 @@ claude plugin uninstall modelwarden-cc@modelwarden-cc-local
 claude plugin marketplace remove modelwarden-cc-local
 ```
 
-Start a new session. You can then delete the local marketplace folder if you copied it.
+Start a new session. You can then delete the unzipped marketplace folder.
 Removing this plugin does not remove Claude Code's own account or change
 ModelWarden's provider credentials.
 
@@ -383,7 +392,7 @@ them:
 | `client_key_helper` | empty | A command that prints a short-lived client key on its first output line |
 | `client_key_helper_ttl_seconds` | 300 | How long a helper key is reused; 0 runs the helper for every call |
 | `send_context` | on | Send the last few conversation messages (no tool output) so the judge knows what you asked for |
-| `send_host_identity` | on | Send this computer's host name and Claude Code's project folder, so ModelWarden's audit log (`audit.log_dir`) can tell your terminals and machines apart |
+| `send_host_identity` | on | Send this computer's host name and Claude Code's project folder, so Audit and Logs can tell your terminals and machines apart |
 | `fail_open` | off | Let tool calls run unchecked while ModelWarden is unreachable; a broken plugin install still blocks calls |
 
 **Address**, first match wins: `MODELWARDEN_BASE_URL`, then `proxy_url`,
@@ -430,6 +439,9 @@ sessions idle for 7 days are removed).
 
 To make the plugin mandatory on every developer machine, run one ModelWarden
 proxy per device and deliver the plugin through Claude Code managed settings.
+See `docs/claude-code-enterprise.md` in the ModelWarden distribution for a
+tested managed-settings template, key-helper recipes and what developers can
+and cannot turn off.
 
 ## Limits
 

@@ -26,7 +26,7 @@ const ISOLATED_HOME = mkdtempSync(path.join(tmpdir(), "mw-outcome-home-"));
 const EVENT_ID = "0b1f6a52-7c1e-4a39-9d3b-5a3e2f4c8d10";
 // The ask text ends with the hold notice (judge-ask plan A2; 240 s default).
 const HOLD_NOTICE =
-  ". While this confirmation dialog is open, the same call is also listed in the ModelWarden approvals CLI (mw-proxy approvals); an unanswered dialog is denied after 4 minutes." +
+  ". While this confirmation dialog is open, the same call is also listed on the ModelWarden Approvals page; an unanswered dialog is denied after 4 minutes." +
   " Without a dialog (claude -p) the call is refused and nothing waits for approval.";
 const AUDIT_URL = `/admin/audit?event_id=${EVENT_ID}`;
 const outputs = [];

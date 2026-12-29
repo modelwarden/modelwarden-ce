@@ -1,4 +1,4 @@
-// The user's newest words reach ModelWarden whole (owner #20231, worker-1
+// The user's newest words reach ModelWarden whole (owner #20231, Vellum
 // #20250/#20267, plugin 0.3.28). Before 0.3.28 every message was clipped to
 // 2,000 characters before the proxy saw it, so a long last prompt lost its
 // end whatever the judge budget. Since 0.3.30 (owner 2026-11-24, plan

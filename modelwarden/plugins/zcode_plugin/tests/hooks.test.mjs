@@ -38,7 +38,7 @@ const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // The verdict's T is kept by a detached writer after the hook has ended
-// (review #21141): wait for `read()` to give `want`, at most `ms`.
+// (Quill #21141): wait for `read()` to give `want`, at most `ms`.
 async function keptSoon(read, want, ms = 5_000) {
   const until = Date.now() + ms;
   let got = read();
@@ -305,8 +305,7 @@ describe("PreToolUse", () => {
     const output = out.hookSpecificOutput;
     assert.equal(output.permissionDecision, "ask");
     assert.match(output.permissionDecisionReason, /^ModelWarden asks for confirmation: mw_rule; Judge ask \(medium\): Writes outside the project/);
-    assert.match(output.permissionDecisionReason, /mw-proxy approvals/);
-    assert.doesNotMatch(output.permissionDecisionReason, /approvals CLI (mw-proxy approvals)/);
+    assert.match(output.permissionDecisionReason, /Approvals page/);
     assert.match(output.additionalContext, /^ModelWarden asked the user to confirm this tool call: mw_rule/);
   });
 
@@ -314,11 +313,11 @@ describe("PreToolUse", () => {
     handler = () => ({ status: 200, body: { decision: "ask", reason: "Confirm this", hold_listed: false } });
     const { out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(home()));
     assert.equal(out.hookSpecificOutput.permissionDecision, "ask");
-    assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, /mw-proxy approvals|approvals CLI (mw-proxy approvals)/);
+    assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, /Approvals page/);
   });
 
   test("none: prints nothing, so ZCode's own rules decide (never allow)", async () => {
-    handler = () => ({ status: 200, body: { decision: "none", notice: "ModelWarden: this call was approved via mw-proxy" } });
+    handler = () => ({ status: 200, body: { decision: "none", notice: "ModelWarden: this call was approved in the dashboard" } });
     const { code, stdout } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(home()));
     assert.equal(code, 0);
     assert.equal(stdout, "");
@@ -394,6 +393,94 @@ describe("PreToolUse", () => {
     await hook("pre-tool-use", zcodeInput("PreToolUse", { toolCallId: "functions.Bash:0" }), env(home()));
     assert.equal(lastRequest().body.tool_use_id, common.sanitizeLabel("functions.Bash:0"));
     assert.match(lastRequest().body.tool_use_id, /^mw_[0-9a-f]{64}$/);
+  });
+});
+
+// Licence warnings (owner #2505): the proxy's `license_warning` reaches the
+// person on the text ZCode shows (a deny or ask reason), at most once an hour
+// per condition on this machine, and never changes a decision.
+describe("Licence warnings", () => {
+  const WARNING = {
+    code: "license_expiring",
+    message:
+      "ModelWarden license: proxying stops on 5 Nov 2026 12:00 UTC unless the license is renewed. See the License page on the ModelWarden dashboard.",
+    cutoff_at: 1_793_000_000,
+    cutoff: "2026-11-05T12:00:00Z",
+    consequence: "proxying_stops",
+    warning_id: "0123456789abcdef",
+  };
+  const stateFile = (h) => path.join(h, "plugin-data", "license-warning.json");
+
+  test("with no decision it goes to the agent once, then is suppressed within the hour", async () => {
+    handler = () => ({ status: 200, body: { decision: "none", license_warning: WARNING } });
+    const h = home();
+    const first = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
+    assert.equal(first.code, 0);
+    const output = first.out.hookSpecificOutput;
+    assert.equal(output.hookEventName, "PreToolUse");
+    assert.ok(!("permissionDecision" in output), "a notice alone is not a permission decision");
+    assert.ok(output.additionalContext.includes(WARNING.message));
+    assert.match(output.additionalContext, /please pass it on to them unchanged/);
+    const second = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
+    assert.equal(second.stdout, "", "the same warning is suppressed within the hour");
+    const state = JSON.parse(readFileSync(stateFile(h), "utf8"));
+    assert.equal(state.warning_id, WARNING.warning_id);
+    if (!POSIX_ONLY) assert.equal(statSync(stateFile(h)).mode & 0o777, 0o600, "the state file is owner-only");
+  });
+
+  test("a deny or an ask keeps its decision and its reason, and shows the warning to the person", async () => {
+    for (const kind of ["deny", "ask"]) {
+      handler = () => ({ status: 200, body: { decision: kind, reason: "placeholder reason", hold_listed: false, license_warning: WARNING } });
+      const { out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(home()));
+      const output = out.hookSpecificOutput;
+      assert.equal(output.permissionDecision, kind);
+      assert.match(output.permissionDecisionReason, /placeholder reason/);
+      assert.ok(output.permissionDecisionReason.endsWith(WARNING.message), kind);
+      assert.ok(output.additionalContext.includes(WARNING.message), `${kind}: the agent is told too`);
+    }
+  });
+
+  test("a changed condition shows at once; the same one again after an hour", async () => {
+    const h = home();
+    let warning = WARNING;
+    handler = () => ({ status: 200, body: { decision: "deny", reason: "placeholder reason", license_warning: warning } });
+    await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
+    warning = { ...WARNING, warning_id: "fedcba9876543210", consequence: "blocked", message: "ModelWarden license: tool calls are now blocked." };
+    let { out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
+    assert.ok(out.hookSpecificOutput.permissionDecisionReason.endsWith(warning.message));
+    ({ out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h)));
+    assert.equal(out.hookSpecificOutput.permissionDecisionReason, "Blocked by ModelWarden: placeholder reason", "suppressed within the hour");
+    writeFileSync(stateFile(h), JSON.stringify({ warning_id: warning.warning_id, shown_at: Date.now() - common.LICENSE_WARNING_REPEAT_MS - 1 }), { mode: 0o600 });
+    ({ out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h)));
+    assert.ok(out.hookSpecificOutput.permissionDecisionReason.endsWith(warning.message), "shown again after an hour");
+  });
+
+  test("the licence refusals reach the person as the deny reason", async () => {
+    for (const [code, message] of [
+      [
+        "license_required",
+        "ModelWarden needs a valid licence; get a free licence at https://modelwarden.ai and paste it on the dashboard's License page.",
+      ],
+      [
+        "update_required",
+        "ModelWarden must be updated to keep running. Update it from your modelwarden.ai account, then restart it and retry the licence check; the dashboard's License page names the version needed.",
+      ],
+    ]) {
+      handler = () => ({ status: 200, body: { decision: "deny", reason: message, code } });
+      const { out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(home()));
+      assert.equal(out.hookSpecificOutput.permissionDecision, "deny", code);
+      assert.equal(out.hookSpecificOutput.permissionDecisionReason, `Blocked by ModelWarden: ${message}`);
+    }
+  });
+
+  test("a malformed warning is ignored and an unusable answer takes no display slot", async () => {
+    const h = home();
+    handler = () => ({ status: 200, body: { decision: "none", license_warning: { message: "no id" } } });
+    assert.equal((await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h))).stdout, "");
+    handler = () => ({ status: 200, body: { decision: "allow", license_warning: WARNING } });
+    const { out } = await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
+    assert.match(out.hookSpecificOutput.permissionDecisionReason, /unknown decision/);
+    assert.ok(!existsSync(stateFile(h)), "not recorded as shown");
   });
 });
 
@@ -863,7 +950,7 @@ describe("UserPromptSubmit and the judge context", () => {
     assert.ok(read[0].text.endsWith(common.CUT_TO_FIT_NOTE));
   });
 
-  // A post another agent relayed through a shared relay is
+  // Quill #20477 finding 7: a post another agent relayed through Kontinuum is
   // not the user's words (the proxy's D-8 agent_relay_header), so it never
   // takes the whole-kept place of the user's prompt; a person's post does.
   test("a configured relayed agent post never takes the whole place of the user's prompt", async () => {
@@ -906,11 +993,13 @@ describe("UserPromptSubmit and the judge context", () => {
     }
   });
 
-  // The store keeps every prompt, so twelve relayed agent posts after a long
-  // prompt never push it out of the store.
+  // Quill #20760: the store cut to the 8 newest prompts before choosing the
+  // user's words, so eight relayed agent posts after a long prompt pushed it
+  // out of the store, and a relay took its whole-kept place. Since 0.2.4 the
+  // store keeps every prompt, so nothing is pushed out at all.
   test("twelve relays after a long prompt never push it out of the store", async () => {
     handler = () => ({ status: 200, body: { decision: "none" } });
-    const relay = (n) => `[Relay · from worker-1 · workspace/restart #${20_700 + n}] END ${n}. ${"r".repeat(2_000)}`;
+    const relay = (n) => `[Common Area · from Vellum · kontinuum/restart #${20_700 + n}] END ${n}. ${"r".repeat(2_000)}`;
     const h = home();
     const long = "h".repeat(33_000);
     await hook("user-prompt-submit", zcodeInput("UserPromptSubmit", { prompt: "an older request", turnId: "turn_0" }), env(h));
@@ -926,7 +1015,7 @@ describe("UserPromptSubmit and the judge context", () => {
     assert.deepEqual(lastRequest().body.context.messages.map((m) => m.content), ["an older request", long, ...relays]);
   });
 
-  // review #20760: the store's byte limit dropped the oldest prompt first, the
+  // Quill #20760: the store's byte limit dropped the oldest prompt first, the
   // user's words included; it now drops the oldest other prompt.
   test("the store's byte limit drops other prompts before the user's words", () => {
     const prevRelay = process.env.MODELWARDEN_AGENT_RELAY_REGEX;
@@ -1075,7 +1164,7 @@ describe("Hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     const h = home();
     const since = requests.length;
     await hook("pre-tool-use", zcodeInput("PreToolUse"), env(h));
-    // A detached writer keeps it after the hook has ended (review #21141).
+    // A detached writer keeps it after the hook has ended (Quill #21141).
     assert.equal(await keptSoon(() => common.readHookBudget(env(h).ZCODE_PLUGIN_DATA, SESSION), T_790), T_790);
     await hook("pre-tool-use", zcodeInput("PreToolUse", { toolCallId: "call_zc_2" }), env(h));
     const [first, second] = toolCalls(since);
@@ -1171,7 +1260,7 @@ describe("Hook deadline (plan hook-deadline-follows-timeout-020)", () => {
       if (expectDeny) assert.equal(r.out?.hookSpecificOutput?.permissionDecision, "deny");
       else assert.equal(r.out?.hookSpecificOutput?.permissionDecision, undefined, r.stdout);
       // The write runs in a detached writer after the hook has answered and
-      // ended (review #21141), so its failure note has no channel left: the
+      // ended (Quill #21141), so its failure note has no channel left: the
       // hook's own stderr stays clean, and nothing is kept.
       assert.doesNotMatch(r.stderr, /could not keep the proxy's hook budget/);
       await writersSettled();
@@ -1179,7 +1268,7 @@ describe("Hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     }
   });
 
-  // review #21108 BLOCKER, review #21110: a FIFO at the T or config path must
+  // Quill #21108 BLOCKER, Sieve #21110: a FIFO at the T or config path must
   // never hold the hook past its answer (ZCode runs the call on a timeout).
   // Each run is killed at a hard limit, so a hang fails the row, not the suite.
   function hookWithin(limitMs, name, stdin, childEnv, hooks = HOOKS) {
@@ -1221,7 +1310,7 @@ describe("Hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     assert.equal(await keptSoon(() => common.readHookBudget(data, SESSION), T_790), T_790);
   });
 
-  // review #21141, Reviewer: after the answer is printed, no T write or sweep may
+  // Quill #21141, Sieve: after the answer is printed, no T write or sweep may
   // decide when the hook ends (ZCode waits for it). The stall is a test-only
   // preload (NODE_OPTIONS --import), never a switch in the hook; its marker
   // proves the stalled write was reached, in a process that is not the hook.
@@ -1239,14 +1328,14 @@ describe("Hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     assert.ok(seen && Number.isSafeInteger(seen.pid) && seen.pid > 0 && seen.pid !== r.pid, `stalled writer ${seen?.pid}, hook ${r.pid}`);
     process.kill(seen.pid, "SIGKILL");
     assert.equal(common.readHookBudget(data, SESSION), undefined);
-    // review #21147: the writer gets the derived file name and T, never the
+    // Sieve #21147: the writer gets the derived file name and T, never the
     // session id, and no environment.
     const file = common.hookBudgetFile(data, SESSION);
     assert.deepEqual(seen.argv.slice(1), [HOOKS, path.dirname(file), path.basename(file, ".json"), String(T_790)]);
     assert.match(seen.argv[3], /^[0-9a-f]{32}$/);
     assert.ok(!JSON.stringify([seen.argv, seen.execArgv]).includes(SESSION), "no session id");
     assert.deepEqual(seen.env, []);
-    // review #21175: the program is the one fixed text; every value is in argv.
+    // Sieve #21175: the program is the one fixed text; every value is in argv.
     assert.deepEqual(seen.execArgv.slice(-3), ["--input-type=module", "-e", common.HOOK_BUDGET_WRITER]);
     // Control: the same run without the stall keeps T.
     const control = await hookWithin(2_000, "pre-tool-use", zcodeInput("PreToolUse", { toolCallId: "call_zc_ctl" }), env(h));
@@ -1255,7 +1344,7 @@ describe("Hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     assert.equal(await keptSoon(() => common.readHookBudget(data, SESSION), T_790), T_790);
   });
 
-  // review #21175: the writer runs the fixed program with this hook's own folder,
+  // Sieve #21175: the writer runs the fixed program with this hook's own folder,
   // the hook-budget folder, the name and T. Importing the hook's module there
   // runs none of the hook, even with a configured proxy in its home and a
   // hook's input on a stdin left open: it ends at once, prints nothing, calls
@@ -1358,7 +1447,7 @@ describe("PermissionRequest", () => {
     assert.equal(out.hookSpecificOutput.decision.message, "Denied by ModelWarden: The operator denied this call.");
     handler = () => ({ status: 200, body: { answer: "deny", status: "expired", ttl_secs: 240 } });
     ({ out } = await hook("permission-request", zcodeInput("PermissionRequest"), env(home())));
-    assert.match(out.hookSpecificOutput.decision.message, /^Not answered in the ModelWarden approvals CLI within 4 minutes; denied/);
+    assert.match(out.hookSpecificOutput.decision.message, /^Not answered on the ModelWarden Approvals page within 4 minutes; denied/);
   });
 
   test("nothing on wait, queued, errors or an unreachable proxy: the person answers", async () => {
@@ -1383,6 +1472,32 @@ describe("PermissionRequest", () => {
     );
     assert.equal(stdout, "");
     assert.equal(requests.length, before);
+  });
+
+  // Owner #2526: the licence warning rides on the deny message the person
+  // sees; an allow stays a plain allow and a wait prints nothing.
+  test("a licence warning is appended to a deny only, never changing the answer", async () => {
+    const warning = {
+      code: "license_expiring",
+      message: "ModelWarden license: proxying stops on 5 Nov 2026 12:00 UTC unless the license is renewed.",
+      cutoff: "2026-11-05T12:00:00Z",
+      consequence: "proxying_stops",
+      warning_id: "fedcba9876543210",
+    };
+    handler = () => ({
+      status: 200,
+      body: { answer: "deny", status: "denied", reason: "The operator denied this call.", ttl_secs: 240, license_warning: warning },
+    });
+    let { out } = await hook("permission-request", zcodeInput("PermissionRequest"), env(home()));
+    assert.equal(out.hookSpecificOutput.decision.behavior, "deny");
+    assert.match(out.hookSpecificOutput.decision.message, /^Denied by ModelWarden: The operator denied this call\. /);
+    assert.ok(out.hookSpecificOutput.decision.message.endsWith(warning.message));
+    handler = () => ({ status: 200, body: { answer: "allow", status: "approved", ttl_secs: 240, license_warning: warning } });
+    ({ out } = await hook("permission-request", zcodeInput("PermissionRequest"), env(home())));
+    assert.deepEqual(out, { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
+    handler = () => ({ status: 200, body: { answer: "wait", ttl_secs: 240, license_warning: warning } });
+    const { stdout } = await hook("permission-request", zcodeInput("PermissionRequest"), env(home()));
+    assert.equal(stdout, "");
   });
 });
 

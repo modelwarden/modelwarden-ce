@@ -3,16 +3,16 @@
 //
 // ZCode runs this hook while its approval card is open. For a call
 // ModelWarden asked about, the hook lists the same call on the ModelWarden
-// approvals CLI (mw-proxy approvals) (POST /v1/hooks/permission-hold, naming the call's id) and
+// Approvals page (POST /v1/hooks/permission-hold, naming the call's id) and
 // waits; ZCode takes the first answer, the person's or this hook's.
-// - An operator's approval via `mw-proxy approve <token>` answers the card
-//   `allow`, for that one call (the proxy answers `allow` only then).
-// - An operator's denial via `mw-proxy deny <token>`, or the hold expiring
-//   unanswered, answers `deny`.
+// - An operator's approval on the Approvals page answers the card `allow`,
+//   for that one call (the proxy answers `allow` only then, and only with
+//   dashboard login enabled).
+// - An operator's denial, or the hold expiring unanswered, answers `deny`.
 // - Anything else prints nothing, so the card keeps waiting for the person:
 //   a card ModelWarden did not ask for (the proxy answers `wait` at once), no
-//   hold (approvals off), a queued hold, an unreachable proxy, a timeout or an
-//   error.
+//   hold (approvals or dashboard login off), a queued hold, an unreachable
+//   proxy, a timeout or an error.
 // Only identifiers and the tool input go to the proxy; never the prompts.
 // hooks.json runs it as `node "…/permission-request.mjs" || exit 0` (the same
 // in sh and cmd.exe): without Node.js the card is left to the person. The
@@ -34,6 +34,7 @@ import {
   requestWithFailover,
   resolveSettings,
   sessionIdOf,
+  takeLicenseWarning,
   textField,
   trustedForAllow,
   writeJson,
@@ -109,9 +110,13 @@ async function main() {
     case "deny": {
       const message =
         answer.status === "expired"
-          ? `Not answered in the ModelWarden approvals CLI within ${minutes(answer.ttl_secs)}; denied. This call cannot be approved later; do not retry unless the user asks.`
+          ? `Not answered on the ModelWarden Approvals page within ${minutes(answer.ttl_secs)}; denied. This call cannot be approved later; do not retry unless the user asks.`
           : `Denied by ModelWarden: ${typeof answer.reason === "string" ? answer.reason : "the approval was not granted"}`;
-      respond("deny", message);
+      // A licence warning rides on the deny message, which the person sees.
+      // An allow has no message field, and nothing is printed without an
+      // answer, so the warning is not taken there.
+      const warning = takeLicenseWarning(answer.license_warning);
+      respond("deny", warning === undefined ? message : `${message} ${warning}`);
       return;
     }
     default:

@@ -135,6 +135,10 @@ pub(crate) async fn self_consistency_round<F: Future>(round: u32, future: F) -> 
     SELF_CONSISTENCY_ROUND.scope(round, future).await
 }
 
+pub(crate) fn current_self_consistency_round() -> u32 {
+    SELF_CONSISTENCY_ROUND.try_with(|round| *round).unwrap_or(0)
+}
+
 /// Called only after parsing an actual successful provider exchange as a verdict.
 pub(crate) fn note_completed_verdict() {
     let _ = OBSERVER.try_with(|state| {

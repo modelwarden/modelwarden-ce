@@ -150,7 +150,15 @@ test("Claude and inert Codex views have one host-specific identity", () => {
   assert.equal(codexMarketplace.name, "modelwarden-cc-local");
   assert.equal(codexMarketplace.plugins[0].name, "modelwarden-cc");
   assert.equal(codexMarketplace.plugins[0].policy.installation, "NOT_AVAILABLE");
-  assert.ok(!existsSync(path.join(PLUGIN, ".mcp.json")));
+  const ccMcp = read(path.join(PLUGIN, ".mcp.json"));
+  assert.deepEqual(Object.keys(ccMcp.mcpServers), ["modelwarden-admin"]);
+  assert.equal(ccMcp.mcpServers["modelwarden-admin"].command, "python3");
+  assert.deepEqual(ccMcp.mcpServers["modelwarden-admin"].args, [
+    "${CLAUDE_PLUGIN_ROOT}/scripts/modelwarden_admin_mcp.py",
+    "--harness",
+    "claude-code",
+  ]);
+  assert.ok(existsSync(path.join(PLUGIN, "scripts", "modelwarden_admin_mcp.py")));
   assert.ok(!existsSync(path.join(PACKAGE, "modelwarden")));
   const hooks = read(path.join(HOOKS, "hooks.json")).hooks;
   assert.ok(hooks.PreToolUse.length > 0 && hooks.SessionStart.length > 0);

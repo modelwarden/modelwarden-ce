@@ -66,11 +66,24 @@ impl CircuitBreaker {
     /// count meets or exceeds `max_consecutive`, the call is blocked and
     /// NOT recorded (so the history reflects only actually-executed calls).
     pub fn check(&mut self, session_id: &str, tool_name: &str, args_hash: u64) -> bool {
+        self.check_with_allowance(session_id, tool_name, args_hash, 1)
+    }
+
+    pub fn check_with_allowance(
+        &mut self,
+        session_id: &str,
+        tool_name: &str,
+        args_hash: u64,
+        limit_multiplier: u32,
+    ) -> bool {
         let now = Instant::now();
         self.gc_idle_sessions(now);
         self.ensure_session_capacity(session_id);
 
-        let history_cap = (self.max_consecutive as usize)
+        let effective_max = self
+            .max_consecutive
+            .saturating_mul(limit_multiplier.clamp(1, 4));
+        let history_cap = (effective_max as usize)
             .saturating_add(1)
             .max(MIN_HISTORY_CAP);
         let state = self.sessions.entry(session_id.to_string()).or_default();
@@ -89,7 +102,7 @@ impl CircuitBreaker {
             .take_while(|r| r.tool_name == tool_name && r.args_hash == args_hash)
             .count() as u32;
 
-        if consecutive >= self.max_consecutive {
+        if consecutive >= effective_max {
             self.trip_count.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -328,5 +341,18 @@ mod tests {
             assert!(!cb.check(&format!("s-{i}"), "ls", 1));
         }
         assert!(cb.sessions.len() <= MAX_BREAKER_SESSIONS);
+    }
+
+    #[test]
+    fn passive_wait_poll_allowance_is_bounded_3x_while_normal_stays_at_1x() {
+        let mut cb = CircuitBreaker::new(4);
+        for _ in 0..4 {
+            assert!(!cb.check("s-norm", "exec_command", 42));
+        }
+        assert!(cb.check("s-norm", "exec_command", 42));
+        for _ in 0..12 {
+            assert!(!cb.check_with_allowance("s-poll", "exec_command", 42, 3));
+        }
+        assert!(cb.check_with_allowance("s-poll", "exec_command", 42, 3));
     }
 }

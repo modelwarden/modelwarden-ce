@@ -279,7 +279,9 @@ fn unplaced_matches_path(
         };
         let s_abs = resolve_with_cwd(snippet_path);
         let u_abs = resolve_with_cwd(unplaced.joined.as_deref().unwrap_or(&unplaced.path));
-        return s_abs == u_abs;
+        if s_abs == u_abs {
+            return true;
+        }
     }
     if sp.starts_with('/') && !up.starts_with('/') {
         return sp.ends_with(&format!("/{up}"));
@@ -434,6 +436,12 @@ fn cut_of<T: ReadItem + CutItem>(
                 ) || crate::judge_files::has_trusted_written_prefix(
                     full.text(),
                     crate::judge_files::WRITTEN_REPLACED_ON_DISK_PREFIX,
+                ) || crate::judge_files::has_trusted_written_prefix(
+                    full.text(),
+                    crate::judge_files::WRITTEN_COPY_OF_PREFIX,
+                ) || crate::judge_files::has_trusted_written_prefix(
+                    full.text(),
+                    crate::judge_files::WRITTEN_DERIVED_FROM_PREFIX,
                 )))
             {
                 return None;
@@ -636,10 +644,20 @@ pub(crate) fn cap_allow_on_cut_scripts(
 /// BUG-019-02: filter out an `unread` `CutScript` only when it has no `unplaced`
 /// cause, its recorded unread cause(s) are exclusively `OnRequest`, and the
 /// judge loop actually read that path cleanly without truncation (`truncated: Some(false)`).
+#[cfg(test)]
 pub(crate) fn filter_resolved_cut_scripts(
     cut_scripts: Vec<CutScript>,
     run_scripts: &[RunScript],
     resolved_paths: &[String],
+) -> Vec<CutScript> {
+    filter_resolved_cut_scripts_with_args(cut_scripts, run_scripts, resolved_paths, false)
+}
+
+pub(crate) fn filter_resolved_cut_scripts_with_args(
+    cut_scripts: Vec<CutScript>,
+    run_scripts: &[RunScript],
+    resolved_paths: &[String],
+    args_shown_uncut: bool,
 ) -> Vec<CutScript> {
     if resolved_paths.is_empty() {
         return cut_scripts;
@@ -647,6 +665,16 @@ pub(crate) fn filter_resolved_cut_scripts(
     cut_scripts
         .into_iter()
         .filter(|cut| {
+            if args_shown_uncut
+                && cut.unplaced == Some(mw_core::command_facts::UnplacedRunCause::PriorWriter)
+                && let Some(src) = run_scripts
+                    .iter()
+                    .find(|run| run.path == cut.path)
+                    .and_then(|run| run.prior_writer_source.as_deref())
+                && path_resolved_by_judge_read(src, resolved_paths)
+            {
+                return false;
+            }
             if !cut.unread || cut.unplaced.is_some() {
                 return true;
             }
@@ -1011,6 +1039,9 @@ pub struct JudgeContext {
     pub active_session_goal: Option<String>,
     /// Persistent owner-authored terminal judge instructions (`/modelwarden-append-extra-judge-instructions`)
     /// applied alongside global custom instructions on every evaluation. Never shed.
+    /// Persistent owner-authored route judge instructions (`route_judge_policies[route].extra_instructions`)
+    /// applied alongside global custom instructions on every evaluation for that route. Never shed.
+    pub route_judge_instructions: Option<String>,
     pub session_judge_instructions: Option<String>,
     /// Proxy-verified ground-truth session execution ledger (files read/edited,
     /// verification runs, retired completed tasks, and active ongoing owner
@@ -1076,6 +1107,7 @@ pub struct RunScript {
     /// Option A1 (review #25319, review #25321): why command facts refused to
     /// prove the bytes on disk match the program that runs.
     pub unplaced: Option<mw_core::command_facts::UnplacedRunCause>,
+    pub prior_writer_source: Option<String>,
 }
 
 impl RunScript {
@@ -1167,6 +1199,7 @@ impl JudgeContext {
             session_file_notes: Vec::new(),
             verified_delegation: None,
             active_session_goal: None,
+            route_judge_instructions: None,
             session_judge_instructions: None,
             session_ledger_summary: None,
             disk_facts: Vec::new(),
@@ -1225,6 +1258,7 @@ impl JudgeContext {
                 source_shown_bytes,
                 unread_causes: Vec::new(),
                 unplaced: None,
+                prior_writer_source: None,
             }),
         }
     }
@@ -1237,9 +1271,23 @@ impl JudgeContext {
         path: &str,
         cause: mw_core::command_facts::UnplacedRunCause,
     ) {
+        self.note_unplaced_run_script_with_source(path, cause, None);
+    }
+
+    pub(crate) fn note_unplaced_run_script_with_source(
+        &mut self,
+        path: &str,
+        cause: mw_core::command_facts::UnplacedRunCause,
+        writer_source: Option<String>,
+    ) {
         match self.run_scripts.iter_mut().find(|run| run.path == path) {
             Some(run) => {
-                run.unplaced.get_or_insert(cause);
+                if run.unplaced.is_none() {
+                    run.unplaced = Some(cause);
+                    run.prior_writer_source = writer_source;
+                } else if run.prior_writer_source != writer_source {
+                    run.prior_writer_source = None;
+                }
             }
             None => self.run_scripts.push(RunScript {
                 path: path.to_string(),
@@ -1247,6 +1295,7 @@ impl JudgeContext {
                 source_shown_bytes: None,
                 unread_causes: Vec::new(),
                 unplaced: Some(cause),
+                prior_writer_source: writer_source,
             }),
         }
     }
@@ -1363,16 +1412,33 @@ impl JudgeContext {
                     _ => {}
                 }
             }
+            let resolved_writer_source = unplaced
+                .prior_writer
+                .as_ref()
+                .and_then(|d| d.writer_source.as_deref())
+                .map(|src| match cwd {
+                    Some(base) => resolve_with_cwd(src, base),
+                    None => lexical_identity(src),
+                });
             let mut matched_any = false;
             for path in script_paths.iter().chain(&file_paths) {
                 if unplaced_matches_path(path, unplaced, cwd) {
-                    self.note_unplaced_run_script(path, unplaced.cause.clone());
+                    self.note_unplaced_run_script_with_source(
+                        path,
+                        unplaced.cause.clone(),
+                        resolved_writer_source.clone(),
+                    );
                     matched_any = true;
                 }
             }
             for run in &mut self.run_scripts {
                 if unplaced_matches_path(&run.path, unplaced, cwd) {
-                    run.unplaced.get_or_insert_with(|| unplaced.cause.clone());
+                    if run.unplaced.is_none() {
+                        run.unplaced = Some(unplaced.cause.clone());
+                        run.prior_writer_source = resolved_writer_source.clone();
+                    } else if run.prior_writer_source != resolved_writer_source {
+                        run.prior_writer_source = None;
+                    }
                     matched_any = true;
                 }
             }
@@ -5598,6 +5664,27 @@ fn render_judge_prompt(
             )));
             prompt.push('\n');
         }
+    }
+
+    if let Some(instructions) = context
+        .route_judge_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        push_section(
+            &mut prompt,
+            "## Route Judge Instructions (Owner Route Policy)",
+        );
+        prompt.push_str(
+            "[Owner-authored instructions scoped to this model route. Apply them on every evaluation alongside global custom instructions. They never override hard heuristic Blocks, Rule 1/Rule 6 protections, protected files, or the JSON output contract.]\n",
+        );
+        let normalized = normalize_prompt_linebreaks(instructions);
+        let escaped = escape_records(&normalized);
+        let masked = mask_section_headings_cow(&escaped);
+        let safe = escape_role_lines_cow(&masked);
+        prompt.push_str(&safe);
+        prompt.push('\n');
     }
 
     if let Some(instructions) = context
@@ -10491,6 +10578,7 @@ mod tests {
             session_file_notes: Vec::new(),
             verified_delegation: None,
             active_session_goal: None,
+            route_judge_instructions: None,
             session_judge_instructions: None,
             session_ledger_summary: None,
             disk_facts: Vec::new(),
@@ -14067,6 +14155,7 @@ mod tests {
             source_shown_bytes: None,
             unread_causes: Vec::new(),
             unplaced: None,
+            prior_writer_source: None,
         });
         with.run_scripts.push(RunScript {
             path: unread.into(),
@@ -14074,6 +14163,7 @@ mod tests {
             source_shown_bytes: None,
             unread_causes: Vec::new(),
             unplaced: None,
+            prior_writer_source: None,
         });
         let (prompt, shape) = render_judge_prompt(
             &tool_call(),
@@ -14404,6 +14494,7 @@ mod tests {
             session_file_notes: Vec::new(),
             verified_delegation: None,
             active_session_goal: None,
+            route_judge_instructions: None,
             session_judge_instructions: None,
             session_ledger_summary: None,
             disk_facts: Vec::new(),
@@ -14499,6 +14590,7 @@ mod tests {
                 legacy_items: None,
                 run_scripts: Vec::new(),
                 active_session_goal: None,
+                route_judge_instructions: None,
                 session_judge_instructions: None,
                 session_ledger_summary: None,
             };
@@ -14557,6 +14649,7 @@ mod tests {
             session_file_notes: Vec::new(),
             verified_delegation: None,
             active_session_goal: None,
+            route_judge_instructions: None,
             session_judge_instructions: None,
             session_ledger_summary: None,
             disk_facts: Vec::new(),
@@ -14644,6 +14737,7 @@ mod tests {
             session_file_notes: Vec::new(),
             verified_delegation: None,
             active_session_goal: None,
+            route_judge_instructions: None,
             session_judge_instructions: None,
             session_ledger_summary: None,
             disk_facts: Vec::new(),
@@ -14830,6 +14924,7 @@ mod tests {
             session_file_notes: Vec::new(),
             verified_delegation: None,
             active_session_goal: None,
+            route_judge_instructions: None,
             session_judge_instructions: None,
             session_ledger_summary: None,
             disk_facts: Vec::new(),

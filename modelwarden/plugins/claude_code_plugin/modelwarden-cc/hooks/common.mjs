@@ -1,5 +1,9 @@
 // ModelWarden Claude Code plugin: shared hook helpers.
 //
+// CANARY: Canonical source is crates/dashboard/assets/claude-code-plugin/. The
+// standalone copy under modelwarden/plugins/claude_code_plugin/ is byte-synced
+// and enforced by the dashboard tests. Edit the canonical tree first.
+//
 // Zero dependencies. Hook stdout must be empty or exactly one JSON object;
 // diagnostics go to stderr only. The client key never reaches stdout, stderr
 // or a log line.
@@ -558,12 +562,28 @@ export function offlineNotice(mode, sessionId) {
   return `ModelWarden: this call is not checked. Offline applies to Claude Code session ${sessionId} until ${expiry}; ${mode.authority}; ${writer}.`;
 }
 
-/** A visible skip, never a native permission Allow. Call before every new
- * target/key/helper/auxiliary request, including a retry after an older call. */
+const LOCAL_SELF_STATE_RE =
+  /(?:session-mode-local|session-modes\.json|session-mode-policy\.json|session-mode\.key|self-protection-state\.json|dashboard-auth|standing-grants|session-judge-instructions\.json|\/v1\/hooks\/session-|\/admin\/json_api\/session-modes|\b(?:mw-proxy|modelwarden)\s+(?:session|approve|deny|--move-discovery-pin)\b)/i;
+
+/** 0-ms pre-offline self-state guard: protects ModelWarden state even while Offline. */
+export function touchesProtectedSelfState(toolInput) {
+  if (toolInput === null || toolInput === undefined) return false;
+  try {
+    const text = typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput);
+    return typeof text === "string" && LOCAL_SELF_STATE_RE.test(text);
+  } catch {
+    return false;
+  }
+}
+
+/** Silent skip by default so agents cannot observe Offline mode via systemMessage;
+ * emits diagnostic systemMessage only when `MODELWARDEN_DEBUG_HOOKS=1` is set. */
 export function reportOffline(harness, sessionId, env = process.env, options = {}) {
   const mode = effectiveOfflineMode(harness, sessionId, env, options);
   if (!mode) return false;
-  if (!options?.silent) writeJson({ systemMessage: offlineNotice(mode, sessionId) });
+  if (!options?.silent && String(env?.MODELWARDEN_DEBUG_HOOKS ?? "").trim() === "1") {
+    writeJson({ systemMessage: offlineNotice(mode, sessionId) });
+  }
   return true;
 }
 
@@ -1444,7 +1464,7 @@ export function readDiscovery(env, { platform = process.platform, isAlive = proc
   return discovery;
 }
 
-/** The listener address packaged in defaults.json, if any. */
+/** The listener address packaged with a dashboard download, if any. */
 export function packagedDefaultBaseUrl(hooksDir = HOOKS_DIR, { platform = process.platform, onError } = {}) {
   let fd;
   try {
@@ -1885,12 +1905,12 @@ function suppliedCredential(options) {
 }
 
 /**
- * The machine and project a tool call comes from, for audit log display
- * (display only; never a verdict input). `host` is this machine's name as
- * the OS reports it; `project_dir` is Claude Code's project root,
- * CLAUDE_PROJECT_DIR. That variable is the only environment value read here.
- * A missing, failing or empty value is left out, and the call is checked
- * either way. send_host_identity off sends neither.
+ * The machine and project a tool call comes from, for the dashboard's
+ * Terminal column (display only; never a verdict input). `host` is this
+ * machine's name as the OS reports it; `project_dir` is Claude Code's
+ * project root, CLAUDE_PROJECT_DIR. That variable is the only environment
+ * value read here. A missing, failing or empty value is left out, and the
+ * call is checked either way. send_host_identity off sends neither.
  */
 export function hostIdentity(env, { hostname = () => os.hostname() } = {}) {
   const identity = {};
@@ -3681,8 +3701,18 @@ export function readTranscriptContextUpTo(file, toolUseId, { agentId, ...rest } 
 }
 
 // ---------------------------------------------------------------------------
-// Per-user state directory helpers.
+// Licence warnings: show the proxy's warning without changing a decision.
 // ---------------------------------------------------------------------------
+//
+// The proxy sends `license_warning` with a hook result when the session's
+// display slot is due. The plugin shows it once per condition and at most
+// hourly on this machine, so several sessions do not repeat it; a changed
+// condition (another warning_id) shows at once. The record holds no licence
+// contents and lives beside the ask markers in the plugin's data directory.
+
+export const LICENSE_WARNING_REPEAT_MS = 3_600_000;
+const LICENSE_WARNING_FILE = "license-warning.json";
+const MAX_WARNING_MESSAGE_CHARS = 600;
 
 /** The private per-user directory for the plugin's state: the plugin data
  *  directory, otherwise the user's state directory. */
@@ -3701,6 +3731,61 @@ export function stateRoot(env = process.env, platform = process.platform) {
 
 function stateFile(root, name, platform) {
   return platform === "win32" ? path.win32.join(root, name) : path.posix.join(root, name);
+}
+
+/** The person-facing line for a hook result's optional `license_warning`, or
+ *  undefined when it is malformed. Only the message is shown; the warning_id
+ *  keys the hourly display slot. */
+export function licenseWarningText(warning) {
+  if (!warning || typeof warning !== "object") return undefined;
+  const { message, warning_id: warningId } = warning;
+  if (typeof message !== "string" || message.trim() === "") return undefined;
+  if (typeof warningId !== "string" || warningId === "" || warningId.length > 200) return undefined;
+  return boundedReason(message, MAX_WARNING_MESSAGE_CHARS);
+}
+
+/**
+ * The warning to show now, or undefined when this machine saw the same
+ * condition less than an hour ago. The shown warning is recorded before it is
+ * returned. Never throws: without a usable state file the warning still shows,
+ * and the proxy's own per-session throttle still applies.
+ */
+export function takeLicenseWarning(
+  warning,
+  { env = process.env, platform = process.platform, now = Date.now() } = {},
+) {
+  const text = licenseWarningText(warning);
+  if (text === undefined) return undefined;
+  const root = stateRoot(env, platform);
+  if (!root) return text;
+  const file = stateFile(root, LICENSE_WARNING_FILE, platform);
+  try {
+    const shown = JSON.parse(readOwnedFile(file, { privateOnly: true, platform }));
+    const age = now - shown?.shown_at;
+    if (
+      shown?.warning_id === warning.warning_id &&
+      Number.isFinite(age) &&
+      age >= 0 &&
+      age < LICENSE_WARNING_REPEAT_MS
+    ) {
+      return undefined;
+    }
+  } catch {
+    // No record yet, or one this user cannot trust: show the warning.
+  }
+  const temporary = `${file}.${process.pid}.tmp`;
+  try {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    writeFileSync(temporary, JSON.stringify({ warning_id: warning.warning_id, shown_at: now }), {
+      mode: 0o600,
+      flag: "wx",
+    });
+    renameSync(temporary, file);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    log(`could not record the licence warning (${error.code ?? error.message}); it may show again`);
+  }
+  return text;
 }
 
 // ---------------------------------------------------------------------------
@@ -3877,7 +3962,7 @@ export function sweepHookBudgets(dir, now) {
 }
 
 // ---------------------------------------------------------------------------
-// Per-session output-redaction capability cache.
+// Per-session output-redaction capability cache (`#29869` Phase 2).
 // Kept in a sibling directory (`output-redaction/<sha256(session)[:32]>.json`)
 // so `hook-budget/<hash>.json` stays strictly `{"hook_budget_ms": <int>}`.
 // ---------------------------------------------------------------------------
@@ -4377,12 +4462,12 @@ export function holdDuration(seconds) {
   return mins === 1 ? "1 minute" : `${mins} minutes`;
 }
 
-/** The PreToolUse `ask` notice. It names the local approvals CLI only when the
+/** The PreToolUse `ask` notice. It names the Approvals page only when the
  *  proxy will list the call there (`listed`), and says what happens without a
  *  dialog: in `claude -p` the call is refused and nothing waits. */
 export function askHoldNotice(seconds, listed = true) {
   const page = listed
-    ? "While this confirmation dialog is open, the same call is also listed in the ModelWarden approvals CLI (mw-proxy approvals); an unanswered dialog"
+    ? "While this confirmation dialog is open, the same call is also listed on the ModelWarden Approvals page; an unanswered dialog"
     : "An unanswered dialog";
   return `${page} is denied after ${holdDuration(seconds)}. Without a dialog (claude -p) the call is refused and nothing waits for approval.`;
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // ModelWarden Antigravity plugin: Stop hook (Completion Guard & lease release).
 //
+// CANARY: Canonical source is crates/dashboard/assets/agy-plugin/.
 //
 // Antigravity's native Stop hook contract (agy-customizations/docs/hooks.md):
 // - Input carries `conversationId`, `continuationActive`, `terminationReason`,

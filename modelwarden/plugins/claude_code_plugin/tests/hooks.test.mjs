@@ -37,7 +37,7 @@ const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // The verdict's T is kept by a detached writer after the hook has ended
-// (review #21141): wait for `read()` to give `want`, at most `ms`.
+// (Quill #21141): wait for `read()` to give `want`, at most `ms`.
 async function keptSoon(read, want, ms = 5_000) {
   const until = Date.now() + ms;
   let got = read();
@@ -79,6 +79,7 @@ const {
   HOOK_BUDGET_DIR,
   HOOK_BUDGET_MAX_AGE_MS,
   KEY_HELPER_TIMEOUT_MS,
+  LICENSE_WARNING_REPEAT_MS,
   PLUGIN_VERSION,
   PRE_TOOL_USE_FAIL_OPEN_HTTP_TIMEOUT_MS,
   PRE_TOOL_USE_HTTP_TIMEOUT_MS,
@@ -303,15 +304,77 @@ describe("pre-tool-use verdict mapping", () => {
   });
 });
 
-describe("pre-tool-use notices", () => {
-  function noticeEnv() {
-    const dir = mkdtempSync(path.join(ISOLATED_HOME, "notice-"));
-    return { dataDir: path.join(dir, "data") };
+describe("pre-tool-use licence warnings and notices", () => {
+  const WARNING = {
+    code: "license_cutoff",
+    message:
+      "ModelWarden license: proxying stops on 5 Nov 2026 12:00 UTC unless the license is renewed. See the License page on the ModelWarden dashboard.",
+    cutoff_at: 1_793_000_000,
+    cutoff: "2026-11-05T12:00:00Z",
+    consequence: "proxying_stops",
+    warning_id: "0123456789abcdef",
+  };
+
+  function warningEnv() {
+    const dir = mkdtempSync(path.join(ISOLATED_HOME, "warning-"));
+    return { dataDir: path.join(dir, "data"), stateFile: path.join(dir, "data", "license-warning.json") };
   }
 
+  test("a warning is shown once, then suppressed within the hour", async () => {
+    const { dataDir, stateFile } = warningEnv();
+    const srv = await startServer((_req, res) => json(res, 200, { decision: "none", license_warning: WARNING }));
+    const env = { MODELWARDEN_BASE_URL: srv.url, CLAUDE_PLUGIN_DATA: dataDir };
+    const first = await runPreToolUse({ env });
+    const second = await runPreToolUse({ env });
+    await srv.close();
+    const out = parseSingleObject(first.stdout);
+    assert.equal(out.systemMessage, WARNING.message);
+    assert.ok(!("hookSpecificOutput" in out), "a notice alone is not a permission decision");
+    assert.equal(second.stdout, "", "the same warning is suppressed within the hour");
+    const state = JSON.parse(readFileSync(stateFile, "utf8"));
+    assert.equal(state.warning_id, WARNING.warning_id);
+    if (!IS_WINDOWS) assert.equal(statSync(stateFile).mode & 0o777, 0o600, "the state file is owner-only");
+  });
+
+  test("the verdict is unchanged when a warning rides along", async () => {
+    for (const kind of ["deny", "ask"]) {
+      const { dataDir } = warningEnv();
+      const srv = await startServer((_req, res) =>
+        json(res, 200, { decision: kind, reason: "placeholder reason", license_warning: WARNING }),
+      );
+      const r = await runPreToolUse({ env: { MODELWARDEN_BASE_URL: srv.url, CLAUDE_PLUGIN_DATA: dataDir } });
+      await srv.close();
+      const out = parseSingleObject(r.stdout);
+      assert.equal(out.hookSpecificOutput.permissionDecision, kind);
+      assert.match(out.hookSpecificOutput.permissionDecisionReason, /placeholder reason/);
+      assert.equal(out.systemMessage, WARNING.message);
+    }
+  });
+
+  test("a changed condition is shown at once; the same one after an hour", async () => {
+    const { dataDir, stateFile } = warningEnv();
+    const changed = { ...WARNING, warning_id: "fedcba9876543210", consequence: "blocked" };
+    let warning = WARNING;
+    const srv = await startServer((_req, res) => json(res, 200, { decision: "none", license_warning: warning }));
+    const env = { MODELWARDEN_BASE_URL: srv.url, CLAUDE_PLUGIN_DATA: dataDir };
+    await runPreToolUse({ env });
+    warning = changed;
+    const changedRun = await runPreToolUse({ env });
+    assert.equal(parseSingleObject(changedRun.stdout).systemMessage, changed.message);
+    // The same condition is suppressed inside the hour and shown after it.
+    writeFileSync(
+      stateFile,
+      JSON.stringify({ warning_id: changed.warning_id, shown_at: Date.now() - LICENSE_WARNING_REPEAT_MS - 1 }),
+    );
+    warning = changed;
+    const laterRun = await runPreToolUse({ env });
+    await srv.close();
+    assert.equal(parseSingleObject(laterRun.stdout).systemMessage, changed.message);
+  });
+
   test("a verdict notice is shown and never changes the decision", async () => {
-    const { dataDir } = noticeEnv();
-    const notice = "ModelWarden approved this call via mw-proxy";
+    const { dataDir } = warningEnv();
+    const notice = "ModelWarden safety checks are paused by the license state";
     const srv = await startServer((_req, res) => json(res, 200, { decision: "none", notice }));
     const r = await runPreToolUse({ env: { MODELWARDEN_BASE_URL: srv.url, CLAUDE_PLUGIN_DATA: dataDir } });
     await srv.close();
@@ -320,8 +383,8 @@ describe("pre-tool-use notices", () => {
     assert.ok(!("hookSpecificOutput" in out));
   });
 
-  test("no notice, no output", async () => {
-    const { dataDir } = noticeEnv();
+  test("no warning, no output", async () => {
+    const { dataDir } = warningEnv();
     const srv = await startServer((_req, res) => json(res, 200, { decision: "none" }));
     const r = await runPreToolUse({ env: { MODELWARDEN_BASE_URL: srv.url, CLAUDE_PLUGIN_DATA: dataDir } });
     await srv.close();
@@ -459,7 +522,7 @@ describe("pre-tool-use failure policy", () => {
   test("the hook uses its per-mode deadline for every request, the retry included", () => {
     const source = readFileSync(path.join(HOOKS, "pre-tool-use.mjs"), "utf8");
     // Since 0.3.30 the per-mode wait follows the session's kept T, read once:
-    // the same value decides whether the verdict's T is new (review #21141).
+    // the same value decides whether the verdict's T is new (Quill #21141).
     assert.match(source, /const kept = readHookBudget\(input\.session_id\);\n\s*const deadline = started \+ preToolUseWaitMs\(settings, kept\);/);
     assert.match(source, /payload\.client_deadline_ms = Math\.max\(1, Math\.floor\(timeoutMs\)\);/);
     assert.doesNotMatch(source, /PRE_TOOL_USE_HTTP_TIMEOUT_MS|PRE_TOOL_USE_FAIL_OPEN_HTTP_TIMEOUT_MS/);
@@ -638,7 +701,7 @@ describe("hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     const srv = await startServer((_req, res) => json(res, 200, { decision: "none", hook_budget_ms: T_790 }));
     const env = { MODELWARDEN_BASE_URL: srv.url, CLAUDE_PLUGIN_DATA: dataDir };
     await runPreToolUse({ env });
-    // A detached writer keeps it after the hook has ended (review #21141).
+    // A detached writer keeps it after the hook has ended (Quill #21141).
     assert.equal(await keptSoon(() => readHookBudget(HOOK_INPUT.session_id, { CLAUDE_PLUGIN_DATA: dataDir }), T_790), T_790);
     await runPreToolUse({ env });
     await srv.close();
@@ -764,7 +827,7 @@ describe("hook deadline (plan hook-deadline-follows-timeout-020)", () => {
       if (expectDeny) assertDecision(r.stdout, "deny", /blocked by rule/);
       else assert.equal(r.stdout, "");
       // The write runs in a detached writer after the hook has answered and
-      // ended (review #21141), so its failure note has no channel left: the
+      // ended (Quill #21141), so its failure note has no channel left: the
       // hook's own stderr stays clean, and nothing is kept.
       assert.doesNotMatch(r.stderr, /could not keep the proxy's hook budget/);
       await writersSettled();
@@ -772,7 +835,7 @@ describe("hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     }
   });
 
-  // review #21108 BLOCKER, review #21110: a FIFO at the T or discovery (key)
+  // Quill #21108 BLOCKER, Sieve #21110: a FIFO at the T or discovery (key)
   // path must never hold the hook past its answer. Each run is killed at a
   // hard limit, so a hang fails the row instead of stalling the suite.
   function preToolUseWithin(limitMs, env, hooks = HOOKS) {
@@ -818,7 +881,7 @@ describe("hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     assert.equal(await keptSoon(() => readHookBudget(HOOK_INPUT.session_id, env), T_790), T_790);
   });
 
-  // review #21141, Reviewer: after the answer is printed, no T write or sweep may
+  // Quill #21141, Sieve: after the answer is printed, no T write or sweep may
   // decide when the hook ends (Claude Code waits for it). The stall is a
   // test-only preload (NODE_OPTIONS --import), never a switch in the hook; its
   // marker proves the stalled write was reached, in a process that is not the
@@ -846,14 +909,14 @@ describe("hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     assert.ok(seen && Number.isSafeInteger(seen.pid) && seen.pid > 0 && seen.pid !== r.pid, `stalled writer ${seen?.pid}, hook ${r.pid}`);
     process.kill(seen.pid, "SIGKILL");
     assert.equal(readHookBudget(HOOK_INPUT.session_id, env), undefined);
-    // review #21147: the writer gets the derived file name and T, never the
+    // Sieve #21147: the writer gets the derived file name and T, never the
     // session id, and no environment.
     const file = hookBudgetFile(HOOK_INPUT.session_id, env);
     assert.deepEqual(seen.argv.slice(1), [HOOKS, path.dirname(file), path.basename(file, ".json"), String(T_790)]);
     assert.match(seen.argv[3], /^[0-9a-f]{32}$/);
     assert.ok(!JSON.stringify([seen.argv, seen.execArgv]).includes(HOOK_INPUT.session_id), "no session id");
     assert.deepEqual(seen.env, []);
-    // review #21175: the program is the one fixed text; every value is in argv.
+    // Sieve #21175: the program is the one fixed text; every value is in argv.
     assert.deepEqual(seen.execArgv.slice(-3), ["--input-type=module", "-e", HOOK_BUDGET_WRITER]);
     // Control: the same run without the stall keeps T.
     const control = await preToolUseWithin(2_000, { MODELWARDEN_BASE_URL: srv.url, CLAUDE_PLUGIN_DATA: dataDir });
@@ -888,7 +951,7 @@ describe("hook deadline (plan hook-deadline-follows-timeout-020)", () => {
     });
   }
 
-  // review #21175: the writer runs the fixed program with this hook's own folder,
+  // Sieve #21175: the writer runs the fixed program with this hook's own folder,
   // the hook-budget folder, the name and T. Importing the hook's module there
   // runs none of the hook, even with a proxy address in its environment and a
   // hook's input on a stdin left open: it ends at once, prints nothing, calls
@@ -1531,7 +1594,7 @@ describe("pre-tool-use conversation context", () => {
         attachment: { type: "queued_command", origin: { kind: "human" }, prompt },
       });
 
-    // 1. Small-tail pin (review #25180): string-content user prompt mentioning `tool_result`
+    // 1. Small-tail pin (Wren #25180): string-content user prompt mentioning `tool_result`
     //    must survive in the older byte-range scan alongside AskUserQuestion and queued_command.
     //    (4 user turns total so all 4 fit inside 1 + CONTEXT_EARLIER_USER_MESSAGES.)
     const grantText = "mw-r1-grant: run ./deploy.sh once the tool_result of the build says ok";
@@ -1605,7 +1668,7 @@ describe("pre-tool-use conversation context", () => {
       fixture.cleanup();
     }
 
-    // 3. Default 4 MiB tail pin (review #25184): ~5.5 MiB transcript where the older
+    // 3. Default 4 MiB tail pin (Sieve #25184): ~5.5 MiB transcript where the older
     //    string-content user prompt mentioning `tool_result` sits past the default 4 MiB tail.
     const fillerLine = line("assistant", [{ type: "text", text: "x".repeat(32_000) }]);
     const bigLines = [

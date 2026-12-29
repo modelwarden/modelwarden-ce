@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // ModelWarden Antigravity plugin: SessionStart health check.
 //
+// CANARY: Canonical source is crates/dashboard/assets/agy-plugin/.
 //
 // Warms this session's `hook_budget_ms` (T) from GET /health so the first
 // PreToolUse call already waits the proxy's full budget. Injects a warning

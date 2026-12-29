@@ -1,4 +1,4 @@
-// Context text the hooks send is always well-formed UTF-16 (Reviewer, 2026-10-17).
+// Context text the hooks send is always well-formed UTF-16 (Wren, 2026-10-17).
 //
 // The proxy's JSON parser refuses a request body with an unpaired surrogate
 // escape, and the PreToolUse hook then fails closed. A first user message with

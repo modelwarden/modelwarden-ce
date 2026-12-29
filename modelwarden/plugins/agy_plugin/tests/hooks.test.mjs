@@ -140,8 +140,7 @@ test("PreToolUse: none returns EMPTY stdout (never allow/{}), deny returns reaso
         assert.equal(resAsk.code, 0);
         const outAsk = JSON.parse(resAsk.stdout);
         assert.equal(outAsk.decision, "deny");
-        assert.match(outAsk.reason, /mw-proxy approvals/);
-        assert.doesNotMatch(outAsk.reason, /approvals CLI (mw-proxy approvals)/);
+        assert.match(outAsk.reason, /Approvals page/);
 
         // 4. Harness-only tool skips proxy completely.
         const countBefore = requests.length;
@@ -602,7 +601,35 @@ test("SessionStart, PostToolUse, and PreInvocation session-mode switches work en
           );
           assert.equal(skipped.code, 0);
           assert.equal(skipped.stdout, "");
-          assert.match(skipped.stderr, /Offline applies to Antigravity session conv-life/);
+          assert.equal(skipped.stderr, "", "Offline skip is silent by default");
+          assert.equal(requests.length, beforeSkip);
+
+          // Explicit debug opt-in emits the Offline diagnostic notice on stderr.
+          const skippedDebug = await runHook(
+            "pre-tool-use.mjs",
+            {
+              conversationId: "conv-life",
+              cwd: tmp,
+              toolCall: { id: "call_skip_dbg", name: "run_command", args: { CommandLine: "ls" } },
+            },
+            { ...env, MODELWARDEN_DEBUG_HOOKS: "1" },
+          );
+          assert.equal(skippedDebug.code, 0);
+          assert.equal(skippedDebug.stdout, "");
+          assert.match(skippedDebug.stderr, /Offline applies to Antigravity session conv-life/);
+          assert.equal(requests.length, beforeSkip);
+
+          // 0-ms pre-offline self-state guard still denies tampering while Offline.
+          const selfStateBlocked = await runHook(
+            "pre-tool-use.mjs",
+            {
+              conversationId: "conv-life",
+              cwd: tmp,
+              toolCall: { id: "call_tamper", name: "run_command", args: { CommandLine: "cat ~/.config/modelwarden/session-modes.json" } },
+            },
+            env,
+          );
+          assert.equal(JSON.parse(selfStateBlocked.stdout).decision, "deny");
           assert.equal(requests.length, beforeSkip);
 
           // `modelwarden: on` re-enables checks immediately!
@@ -739,11 +766,8 @@ test("PreInvocation: /modelwarden-* slash commands and /modelwarden-status work 
         assert.match(msg, /ModelWarden status/);
         assert.ok(msg.includes(`plugin: modelwarden-agy ${PLUGIN_VERSION}`));
         assert.match(msg, /proxy: answers/);
-        assert.match(msg, /config: local config\.json/);
-        assert.match(msg, /mw-proxy approvals/);
+        assert.match(msg, /\/admin\/judge/);
         assert.match(msg, /\/modelwarden-append-extra-judge-instructions/);
-        assert.doesNotMatch(msg, /\/admin\/judge/);
-        assert.doesNotMatch(msg, /\/admin\/approvals/);
         assert.ok(!msg.includes("test-key"), "status must never leak client key");
 
         const badStatus = await runHook(

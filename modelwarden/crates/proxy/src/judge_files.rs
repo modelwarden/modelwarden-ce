@@ -3941,8 +3941,8 @@ pub(crate) use written::{
     FILE_TEXT_MARKER, STALE_CONTENT_PREFIX, WRITTEN_ON_DISK, split_replaced_on_disk,
 };
 pub(crate) use written::{
-    WRITTEN_APPENDED_ON_DISK, WRITTEN_FROM_COMMAND, WRITTEN_REPLACED_ON_DISK_PREFIX,
-    has_trusted_written_prefix,
+    WRITTEN_APPENDED_ON_DISK, WRITTEN_COPY_OF_PREFIX, WRITTEN_DERIVED_FROM_PREFIX,
+    WRITTEN_FROM_COMMAND, WRITTEN_REPLACED_ON_DISK_PREFIX, has_trusted_written_prefix,
 };
 #[cfg(all(test, unix))]
 mod written_tests;

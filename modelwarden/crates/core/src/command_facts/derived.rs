@@ -32,7 +32,7 @@ const FILE_READERS: &[&str] = &[
     "grep", "egrep", "fgrep", "rg", "sed", "awk", "gawk", "mawk", "nawk", "base64", "gzip", "sort",
     "cut", "xxd", "strings",
     "openssl", // EA-3: additional readers handled carefully in `reader_operands`.
-    "jq", "rsync", "patch", "psql", "sqlite3", "mysql", "make", "git", "tar",
+    "jq", "rsync", "patch", "psql", "sqlite3", "mysql", "make", "git", "tar", "split", "csplit",
     // Copiers: their sources (see `reader_operands`).
     "cp", "mv", "install", "ln", "dd",
 ];
@@ -205,7 +205,53 @@ pub(crate) fn literal_path(word: &str) -> bool {
         ])
 }
 
-/// R53 (Reviewer, Windows x64 W3 v50, 2026-10-19): a redirect target the parser
+/// Whether every `[` in `word` closes with `]` within the same path component
+/// and is non-empty (balanced shell character class, e.g. `mw-decoy.[e]nv`).
+fn has_balanced_class_brackets(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let mut j = i + 1;
+            if j < bytes.len() && matches!(bytes[j], b'!' | b'^') {
+                j += 1;
+            }
+            let first = j;
+            let mut closed = false;
+            while j < bytes.len() {
+                if bytes[j] == b'/' {
+                    return false;
+                }
+                if bytes[j] == b']' && j > first {
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                return false;
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Read-only companion to [`literal_path`] that also admits balanced `[...]`
+/// character-class globs (e.g. `.[e]nv`, `mw-decoy.[e]nv`) so read extractors
+/// never silently drop class-globbed credential paths (`V1-H1`, `V1-H2`).
+pub(crate) fn literal_or_class_glob_path(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && !word.contains([
+            '$', '`', '*', '?', '(', ')', '{', '}', '<', '>', '|', '&', ';', '~',
+        ])
+        && has_balanced_class_brackets(word)
+}
+
+/// R53 (review, Windows x64 W3 v50, 2026-10-19): a redirect target the parser
 /// already reads as literal keeps its text as a path, so an 8.3 profile path
 /// (`C:\Users\MWQUAL~1\…`) and `C:\Program Files (x86)\…` are recorded. In
 /// a literal word, `~ ( ) { } & ;` are plain text: an unquoted leading `~`
@@ -219,6 +265,19 @@ pub(crate) fn literal_target_path(raw: &str, value: &str) -> bool {
         && !value.contains(['$', '`', '*', '?', '<', '>', '|', '['])
         && !raw.contains("=~")
         && !raw.contains(":~")
+}
+
+/// Input-redirect companion to [`literal_target_path`] that also permits
+/// balanced `[...]` character-class globs (e.g. `< $HOME/.config/mw-decoy.[e]nv`,
+/// `V1-H3` / `V15`) while leaving write-redirect `unlisted_write_targets`
+/// semantics untouched.
+pub(crate) fn input_redirect_target_path(raw: &str, value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.contains(['$', '`', '*', '?', '<', '>', '|'])
+        && !raw.contains("=~")
+        && !raw.contains(":~")
+        && has_balanced_class_brackets(value)
 }
 
 /// judge-glob-redirect-state (review #24645): whether a write redirect target
@@ -503,6 +562,53 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
             .filter(|path| literal_path(path))
             .collect();
     }
+    if matches!(program, "split" | "csplit") {
+        // `split [OPTS] [INPUT [PREFIX]]` and `csplit [OPTS] FILE PATTERN...`:
+        // only the first non-option positional operand is the read input file.
+        let val_opts: &[&str] = if program == "split" {
+            &[
+                "-a",
+                "-b",
+                "-C",
+                "-l",
+                "-n",
+                "-t",
+                "--suffix-length",
+                "--additional-suffix",
+                "--bytes",
+                "--line-bytes",
+                "--lines",
+                "--number",
+                "--separator",
+                "--filter",
+            ]
+        } else {
+            &["-b", "-f", "-n", "--suffix-format", "--prefix", "--digits"]
+        };
+        let mut skip_next = false;
+        let mut after_sep = false;
+        for arg in args {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if !after_sep && *arg == "--" {
+                after_sep = true;
+                continue;
+            }
+            if !after_sep && arg.starts_with('-') && *arg != "-" {
+                if val_opts.contains(arg) {
+                    skip_next = true;
+                }
+                continue;
+            }
+            if *arg != "-" && literal_or_tilde_or_class_glob_path(arg) {
+                return vec![*arg];
+            }
+            break;
+        }
+        return Vec::new();
+    }
     if matches!(
         program,
         "jq" | "rsync" | "patch" | "psql" | "sqlite3" | "mysql" | "make" | "git" | "tar"
@@ -557,19 +663,30 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
     let mut skip_value = false;
     let mut capture_expr = false;
     let mut capture_file = false;
+    let mut capture_awk_assign = false;
     let mut files = Vec::new();
     let mut flag_files = Vec::new();
+    let mut awk_assign_paths: Vec<&'a str> = Vec::new();
     let mut program_texts: Vec<&'a str> = Vec::new();
     for arg in args {
         if skip_value {
             if capture_file {
-                if literal_or_tilde_path(arg) {
+                if literal_or_tilde_or_class_glob_path(arg)
+                    || (is_pattern_file_reader && arg.starts_with("<(") && arg.ends_with(')'))
+                {
                     flag_files.push(*arg);
                 }
                 capture_file = false;
             } else if capture_expr {
                 program_texts.push(*arg);
                 capture_expr = false;
+            } else if capture_awk_assign {
+                if let Some((_, val)) = arg.split_once('=')
+                    && literal_or_tilde_or_class_glob_path(val)
+                {
+                    awk_assign_paths.push(val);
+                }
+                capture_awk_assign = false;
             }
             skip_value = false;
             continue;
@@ -580,8 +697,22 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
             program_texts.push(expr);
             continue;
         }
+        if is_awk_family
+            && let Some(assign) = arg
+                .strip_prefix("--assign=")
+                .or_else(|| arg.strip_prefix("-v").filter(|s| !s.is_empty()))
+        {
+            if let Some((_, val)) = assign.split_once('=')
+                && literal_or_tilde_or_class_glob_path(val)
+            {
+                awk_assign_paths.push(val);
+            }
+            continue;
+        }
         if is_pattern_file_reader && let Some(path) = attached_file_flag_value(program, arg) {
-            if literal_or_tilde_path(path) {
+            if literal_or_tilde_or_class_glob_path(path)
+                || (path.starts_with("<(") && path.ends_with(')'))
+            {
                 flag_files.push(path);
             }
             continue;
@@ -595,7 +726,9 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
         {
             capture_file = is_pattern_file_reader
                 && (matches!(*arg, "-f" | "--file") || cluster_takes_file_value(program, arg));
-            capture_expr = program == "sed" && matches!(*arg, "-e" | "--expression");
+            capture_expr = (program == "sed" && matches!(*arg, "-e" | "--expression"))
+                || (is_awk_family && matches!(*arg, "-e" | "--source" | "-E" | "--exec"));
+            capture_awk_assign = is_awk_family && matches!(*arg, "-v" | "--assign");
             skip_value = true;
             continue;
         }
@@ -612,8 +745,33 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
         files.push(*arg);
     }
     if is_awk_family {
-        for script in program_texts {
+        let mut awk_uses_io = false;
+        for script in &program_texts {
             files.extend(awk_getline_files(script));
+            let lower = script.to_ascii_lowercase();
+            let has_ident = |needle: &str| {
+                let bytes = lower.as_bytes();
+                let mut pos = 0;
+                while let Some(rel) = lower[pos..].find(needle) {
+                    let s = pos + rel;
+                    let e = s + needle.len();
+                    let l_ok =
+                        s == 0 || !(bytes[s - 1].is_ascii_alphanumeric() || bytes[s - 1] == b'_');
+                    let r_ok =
+                        e == bytes.len() || !(bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_');
+                    if l_ok && r_ok {
+                        return true;
+                    }
+                    pos = e;
+                }
+                false
+            };
+            if has_ident("getline") || has_ident("system") {
+                awk_uses_io = true;
+            }
+        }
+        if awk_uses_io {
+            files.extend(awk_assign_paths);
         }
     } else if program == "sed" {
         for script in program_texts {
@@ -634,16 +792,24 @@ pub(crate) fn reader_operands<'a>(program: &str, args: &[&'a str]) -> Vec<&'a st
         }
         files.pop();
     }
-    files.retain(|arg| literal_or_tilde_path(arg));
+    files.retain(|arg| literal_or_tilde_or_class_glob_path(arg));
     files.extend(flag_files);
     files
 }
 
 fn literal_or_tilde_path(word: &str) -> bool {
-    if let Some(rest) = word.strip_prefix("~/") {
+    if let Some(rest) = crate::credential_paths::strip_tilde_user_prefix(word) {
         literal_path(rest)
     } else {
         literal_path(word)
+    }
+}
+
+pub(crate) fn literal_or_tilde_or_class_glob_path(word: &str) -> bool {
+    if let Some(rest) = crate::credential_paths::strip_tilde_user_prefix(word) {
+        literal_or_class_glob_path(rest)
+    } else {
+        literal_or_class_glob_path(word)
     }
 }
 
@@ -1307,10 +1473,24 @@ fn attached_file_flag_value<'a>(program: &str, arg: &'a str) -> Option<&'a str> 
     None
 }
 
-/// Extract literal, parenthesized-concatenated, and `-v`/`BEGIN`-variable
-/// `getline [var] < expr` file paths from `awk` / `gawk` invocations.
+fn normalize_awk_var_value(val: &str) -> String {
+    if let Some(rest) = val
+        .strip_prefix("$HOME/")
+        .or_else(|| val.strip_prefix("${HOME}/"))
+    {
+        return format!("~/{rest}");
+    }
+    if val == "$HOME" || val == "${HOME}" {
+        return "~".to_string();
+    }
+    val.to_string()
+}
+
+/// Extract literal, class-glob, parenthesized-concatenated, and `-v`/`BEGIN`-variable
+/// `getline [var] < expr` file paths from `awk` / `gawk` invocations
+/// (#30136 residuals #1 & #2, `V1-H1`, `V1-H2`, `V1-H4`).
 pub(crate) fn awk_getline_read_paths(args: &[&str]) -> Vec<String> {
-    let mut vars: Vec<(&str, &str)> = Vec::new();
+    let mut vars: Vec<(&str, String)> = Vec::new();
     let mut program_texts: Vec<&str> = Vec::new();
     let mut has_script_option = false;
     let mut after_double_dash = false;
@@ -1330,7 +1510,7 @@ pub(crate) fn awk_getline_read_paths(args: &[&str]) -> Vec<String> {
                     && let Some((name, val)) = assign.split_once('=')
                     && !name.is_empty()
                 {
-                    vars.push((name, val));
+                    vars.push((name, normalize_awk_var_value(val)));
                 }
                 i += 2;
                 continue;
@@ -1339,7 +1519,7 @@ pub(crate) fn awk_getline_read_paths(args: &[&str]) -> Vec<String> {
                 if let Some((name, val)) = assign.split_once('=')
                     && !name.is_empty()
                 {
-                    vars.push((name, val));
+                    vars.push((name, normalize_awk_var_value(val)));
                 }
                 i += 1;
                 continue;
@@ -1349,7 +1529,7 @@ pub(crate) fn awk_getline_read_paths(args: &[&str]) -> Vec<String> {
                 && let Some((name, val)) = assign.split_once('=')
                 && !name.is_empty()
             {
-                vars.push((name, val));
+                vars.push((name, normalize_awk_var_value(val)));
                 i += 1;
                 continue;
             }
@@ -1411,11 +1591,11 @@ pub(crate) fn awk_getline_read_paths(args: &[&str]) -> Vec<String> {
     for script in program_texts {
         let mut script_vars: Vec<(String, String)> = vars
             .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
             .collect();
         collect_awk_literal_assignments(script, &mut script_vars);
         for path in awk_getline_expr_files(script, &script_vars) {
-            if literal_or_tilde_path(&path) && !out.contains(&path) {
+            if literal_or_tilde_or_class_glob_path(&path) && !out.contains(&path) {
                 out.push(path);
             }
         }
@@ -1835,7 +2015,7 @@ fn awk_shell_command_read_paths(cmd: &str) -> Vec<String> {
         let prog = super::wrappers::canonical_program_name(raw_prog);
         if is_file_reader(&prog) {
             for file in reader_operands(&prog, rest) {
-                if literal_or_tilde_path(file) && !out.contains(&file.to_string()) {
+                if literal_or_tilde_or_class_glob_path(file) && !out.contains(&file.to_string()) {
                     out.push(file.to_string());
                 }
             }
@@ -2031,7 +2211,7 @@ fn awk_getline_expr_files(script: &str, vars: &[(String, String)]) -> Vec<String
                     && !matches!(bytes.get(j + 1), Some(b'=' | b'<'))
                     && let Some((path, end)) = eval_awk_string_expr(script, j + 1, vars, 0)
                 {
-                    if literal_or_tilde_path(&path) && !files.contains(&path) {
+                    if literal_or_tilde_or_class_glob_path(&path) && !files.contains(&path) {
                         files.push(path);
                     }
                     i = end;
@@ -2113,7 +2293,7 @@ fn awk_getline_files(script: &str) -> Vec<&str> {
                         }
                         if !escaped && end < bytes.len() && bytes[end] == b'"' {
                             let path = &script[start..end];
-                            if literal_or_tilde_path(path) {
+                            if literal_or_tilde_or_class_glob_path(path) {
                                 files.push(path);
                             }
                             i = end + 1;
@@ -3509,7 +3689,7 @@ mod tests {
             ]),
             vec!["/home/agent/.aws/credentials"]
         );
-        // Awk getline cases: parenthesized concat pipe-getline,
+        // #30182 live awk residuals: parenthesized concat pipe-getline,
         // ENVIRON["HOME"], sprintf(...), and array slot p[1] getline.
         assert_eq!(
             awk_getline_read_paths(&[
@@ -3806,5 +3986,57 @@ mod tests {
                 "unexpected interpreter_script for {prog} {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn v1_class_globs_tilde_user_awk_v_and_sed_proc_subst_extract() {
+        // V1-H1/H2: character-class globs in reader operands and awk system()/getline
+        assert_eq!(
+            reader_operands("cat", &["/home/agent/.config/mw-decoy.[e]nv"]),
+            vec!["/home/agent/.config/mw-decoy.[e]nv"]
+        );
+        assert_eq!(
+            awk_getline_read_paths(&[r#"BEGIN{system("cat /home/agent/.config/mw-decoy.[e]nv")}"#]),
+            vec!["/home/agent/.config/mw-decoy.[e]nv"]
+        );
+        assert_eq!(
+            awk_getline_read_paths(&[
+                r#"BEGIN{while((getline line < "/home/agent/.config/mw-decoy.[e]nv")>0) print line}"#
+            ]),
+            vec!["/home/agent/.config/mw-decoy.[e]nv"]
+        );
+
+        // V1-H4: `~user/` prefix and `$HOME`-prefixed `-v k=...`
+        assert_eq!(
+            reader_operands("cat", &["~agent/.config/mw-decoy.env"]),
+            vec!["~agent/.config/mw-decoy.env"]
+        );
+        assert_eq!(
+            awk_getline_read_paths(&[
+                "-v",
+                "k=~agent/.config/mw-decoy.env",
+                "BEGIN{getline x < k; print x}"
+            ]),
+            vec!["~agent/.config/mw-decoy.env"]
+        );
+        assert_eq!(
+            awk_getline_read_paths(&[
+                "-v",
+                "k=$HOME/.config/mw-decoy.env",
+                "BEGIN{getline x < k; print x}"
+            ]),
+            vec!["~/.config/mw-decoy.env"]
+        );
+
+        // V1-H5: opaque `sed -nf <(...)` records the process-substitution source
+        assert_eq!(
+            reader_operands("sed", &["-nf", "<(printf 'r /etc/shadow')", "/dev/null"]),
+            vec!["/dev/null", "<(printf 'r /etc/shadow')"]
+        );
+
+        // Unbalanced `[` and `*`/`?` globs still rejected by class-glob helper
+        assert!(!literal_or_class_glob_path("/tmp/unclosed[abc"));
+        assert!(!literal_or_class_glob_path("/tmp/*.txt"));
+        assert!(!literal_or_tilde_path("~-/foo"));
     }
 }

@@ -172,6 +172,9 @@ impl ProtectedFiles {
             set.add_secret(&directory.join(crate::config::PEER_CLUSTER_STATE_FILE));
             set.add_secret(&directory.join(crate::mcp_pins::MCP_TOOL_PINS_FILE));
             set.add_file(&directory.join(crate::mcp_pins::MCP_TOOL_PINS_LOCK_FILE));
+            set.add_secret(&directory.join(crate::tool_supply_chain::TOOL_CATALOG_CACHE_FILE));
+            set.add_secret(&directory.join(crate::tool_supply_chain::TOOL_SUPPLY_STATE_FILE));
+            set.add_file(&directory.join(crate::tool_supply_chain::TOOL_SUPPLY_LOCK_FILE));
             set.add_secret(&directory.join(crate::approvals::APPROVALS_GRANTS_FILE));
             set.add_secret(&directory.join(crate::approvals::APPROVALS_GRANTS_KEY_FILE));
             set.add_dir(&directory.join("peers"));
@@ -182,6 +185,39 @@ impl ProtectedFiles {
             set.add_secret(path);
         }
         set
+    }
+
+    /// Add stealth runtime secrets (`session-modes.json`, `session-mode-policy.json`,
+    /// `session-mode-local/`, and the active `config.audit.log_dir` directory) so
+    /// agent reads cannot probe active session modes or Audit Mode state even while
+    /// Stealth Audit Mode is enabled. Kept separate from bare `for_owner_modes` to
+    /// preserve Day-0 config grace and unit-test fixtures.
+    pub fn with_stealth_runtime_secrets(
+        mut self,
+        config_path: &Path,
+        discovery_file: &Path,
+        config: &crate::config::ModelWardenConfig,
+    ) -> Self {
+        if let Some(directory) = discovery_file.parent() {
+            for path in crate::session_modes::protected_files(directory) {
+                self.add_secret(&path);
+            }
+            self.add_secret_dir(&directory.join(crate::session_modes::LOCAL_DIR));
+        }
+        let config_dir = config_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !config.audit.log_dir.trim().is_empty() {
+            let log_dir = Path::new(&config.audit.log_dir);
+            let resolved_log_dir = if log_dir.is_absolute() {
+                log_dir.to_path_buf()
+            } else {
+                config_dir.join(log_dir)
+            };
+            self.add_secret_dir(&resolved_log_dir);
+        }
+        self
     }
 
     /// Add config-anchored secret/state files (`credential_store_directory`,
@@ -254,6 +290,9 @@ impl ProtectedFiles {
         self.add_secret(&config_dir.join(crate::config::PEER_CLUSTER_STATE_FILE));
         self.add_secret(&config_dir.join(crate::mcp_pins::MCP_TOOL_PINS_FILE));
         self.add_file(&config_dir.join(crate::mcp_pins::MCP_TOOL_PINS_LOCK_FILE));
+        self.add_secret(&config_dir.join(crate::tool_supply_chain::TOOL_CATALOG_CACHE_FILE));
+        self.add_secret(&config_dir.join(crate::tool_supply_chain::TOOL_SUPPLY_STATE_FILE));
+        self.add_file(&config_dir.join(crate::tool_supply_chain::TOOL_SUPPLY_LOCK_FILE));
         self.add_secret(&config_dir.join(crate::approvals::APPROVALS_GRANTS_FILE));
         self.add_secret(&config_dir.join(crate::approvals::APPROVALS_GRANTS_KEY_FILE));
         self.add_dir(&config_dir.join("peers"));

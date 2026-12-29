@@ -239,7 +239,7 @@ fn parse_rpm(status: i32, output: &str) -> Option<Option<String>> {
     }
 }
 
-type PackageKey = (String, u64, i64);
+type PackageKey = (String, u64, i64, Option<(u64, u64)>);
 
 fn package_cache() -> &'static Mutex<HashMap<PackageKey, Option<Option<String>>>> {
     static CACHE: OnceLock<Mutex<HashMap<PackageKey, Option<Option<String>>>>> = OnceLock::new();
@@ -251,6 +251,7 @@ async fn cached_owning_package(path: &str, facts: &FileFacts) -> Option<Option<S
         path.to_string(),
         facts.size,
         facts.modified_unix_secs.unwrap_or(-1),
+        facts.identity,
     );
     if let Some(found) = package_cache()
         .lock()

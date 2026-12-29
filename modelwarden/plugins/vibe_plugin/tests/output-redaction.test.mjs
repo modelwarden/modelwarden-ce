@@ -61,7 +61,7 @@ function runPostTool(payload, url, dataDir) {
   });
 }
 
-describe("vibe post_tool output redaction", () => {
+describe("vibe post_tool output redaction (#29869)", () => {
   test("off mode stays silent and sends no tool_result", async () => {
     const srv = await startServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "application/json" });

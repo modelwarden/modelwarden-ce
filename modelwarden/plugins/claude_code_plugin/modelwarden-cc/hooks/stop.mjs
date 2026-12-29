@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // ModelWarden Claude Code plugin: Stop hook (Completion Guard & lease release).
 //
+// CANARY: Canonical source is crates/dashboard/assets/claude-code-plugin/.
 //
 // Strictly fail-open: unreachable proxy, timeout, non-200, invalid JSON, or
 // any runtime error exits 0 silently without blocking the turn.

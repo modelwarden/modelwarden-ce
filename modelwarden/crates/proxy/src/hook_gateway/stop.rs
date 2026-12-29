@@ -208,16 +208,30 @@ async fn run_independent_judge_completion_audit(
     state
         .session_judge_instructions
         .set_idle_ttl_secs(config.judge.session_instructions_idle_ttl_secs);
-    let session_judge_instructions = match state.session_judge_instructions.try_resolve_for_judge(
-        &judge_instructions_scope,
-        u64::try_from(crate::response::current_unix_time()).unwrap_or(0),
-    ) {
+    let now_unix_u64 = u64::try_from(crate::response::current_unix_time()).unwrap_or(0);
+    let session_judge_instructions = match state
+        .session_judge_instructions
+        .try_resolve_for_judge(&judge_instructions_scope, now_unix_u64)
+    {
         Ok(value) => value,
         Err(err) => {
             tracing::warn!(error = %err, "failed to resolve session judge instructions for stop audit");
             None
         }
     };
+    let client_sess = crate::hook_gateway::client_session_id(client, session_id);
+    let active_route_policy = state
+        .session_active_route
+        .get(Some(&client_sess), session_id, now_unix_u64)
+        .and_then(|rk| config.route_judge_policies.get(&rk))
+        .map(|policy| policy.normalized());
+    if active_route_policy
+        .as_ref()
+        .is_some_and(|p| p.mode == mw_core::config::RouteJudgeMode::SkipJudge)
+    {
+        return ("skipped_by_route_policy".to_string(), None);
+    }
+    let route_judge_instructions = active_route_policy.and_then(|p| p.extra_instructions);
 
     let judge_context = JudgeContext {
         recent_messages,
@@ -231,6 +245,7 @@ async fn run_independent_judge_completion_audit(
         session_file_notes: Vec::new(),
         verified_delegation: None,
         active_session_goal: None,
+        route_judge_instructions,
         session_judge_instructions,
         session_ledger_summary: Some(ledger_for_judge),
         disk_facts: Vec::new(),

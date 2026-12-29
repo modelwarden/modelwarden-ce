@@ -61,9 +61,10 @@ pub fn ansi_csi_sgr_len(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// If `bytes[start..]` begins with an ANSI CSI escape sequence
-/// (`\x1b\[[0-?]*[ -/]*[@-~]`) or OSC escape sequence
-/// (`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`), return its byte length (bounded so
-/// unclosed sequences stay O(1)).
+/// (`\x1b\[[0-?]*[ -/]*[@-~]`), OSC escape sequence
+/// (`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`), or 7-bit DCS/SOS/PM/APC control
+/// string (`\x1b[PX^_].*?\x1b\\`), return its byte length (bounded so unclosed
+/// sequences stay O(1)).
 pub fn ansi_csi_or_osc_len(bytes: &[u8], start: usize) -> Option<usize> {
     if bytes.get(start) != Some(&0x1b) {
         return None;
@@ -91,6 +92,19 @@ pub fn ansi_csi_or_osc_len(bytes: &[u8], start: usize) -> Option<usize> {
                 if bytes[i] == 0x07 {
                     return Some(i + 1 - start);
                 }
+                if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                    return Some(i + 2 - start);
+                }
+                i += 1;
+            }
+            None
+        }
+        // 7-bit ECMA-48 control strings: DCS (`ESC P`), SOS (`ESC X`),
+        // PM (`ESC ^`), APC (`ESC _`), terminated by 7-bit ST (`ESC \`).
+        Some(b'P' | b'X' | b'^' | b'_') => {
+            let limit = (start + 1024).min(bytes.len());
+            let mut i = start + 2;
+            while i < limit {
                 if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
                     return Some(i + 2 - start);
                 }
@@ -1270,6 +1284,57 @@ fn is_built_in_from_parts(
         }
     }
 
+    // FB-R4: Match `hmac_key1`, `hmac.key_value`, `hmackey1`, `app_hmac_key_v2`,
+    // etc. without over-matching bare `key` or non-secret metadata suffixes.
+    const NON_SECRET_HMAC_SUFFIXES: &[&str] = &[
+        "id",
+        "ids",
+        "ref",
+        "refs",
+        "len",
+        "length",
+        "size",
+        "count",
+        "path",
+        "file",
+        "url",
+        "uri",
+        "env",
+        "name",
+        "type",
+        "format",
+        "alg",
+        "algorithm",
+        "mode",
+        "enabled",
+        "disabled",
+        "hash",
+    ];
+    let has_hmac_key_pair = segs.windows(2).enumerate().any(|(idx, pair)| {
+        pair[0] == "hmac"
+            && (pair[1] == "key"
+                || pair[1] == "keys"
+                || pair[1].strip_prefix("key").is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                }))
+            && segs[idx + 2..]
+                .last()
+                .is_none_or(|tail| !NON_SECRET_HMAC_SUFFIXES.contains(&tail.as_str()))
+    });
+    if has_hmac_key_pair {
+        return true;
+    }
+    if let Some(pos) = normalized.find("hmackey") {
+        let after = &normalized[pos + "hmackey".len()..];
+        if after.is_empty()
+            || after == "s"
+            || after.bytes().all(|b| b.is_ascii_digit())
+            || matches!(after, "value" | "val" | "data" | "bytes" | "material")
+        {
+            return true;
+        }
+    }
+
     false
 }
 
@@ -1441,7 +1506,7 @@ mod tests {
         let raw = "prefix sk\u{200B}-proj-ABCDEFGHIJKLMNOPQRST\u{200B} suffix";
         let view = CleanScanView::new(raw);
         let start = view.as_str().find("sk-proj-").unwrap();
-        let end = start + concat!("sk-p", "roj-ABCDEFGHIJKLMNOPQRST").len();
+        let end = start + "sk-proj-ABCDEFGHIJKLMNOPQRST".len();
         let (orig_start, orig_end) = view.orig_span(start, end);
         assert_eq!(
             &raw[orig_start..orig_end],
@@ -1561,14 +1626,8 @@ mod tests {
         assert!(!is_plausible_sk_token("sk-deployment-scripts"));
         assert!(!is_plausible_sk_token("SK-PRODUCTION-CLUSTER"));
         assert!(is_plausible_sk_token("sk-abcdefghijklmnopqrst"));
-        assert!(is_plausible_sk_token(concat!(
-            "sk-p",
-            "roj-ABCDEFGHIJKLMNOPQRST"
-        )));
-        assert!(is_plausible_sk_token(concat!(
-            "sk-a",
-            "nt-api03-ABCDEFGHIJKLMNOPQRST"
-        )));
+        assert!(is_plausible_sk_token("sk-proj-ABCDEFGHIJKLMNOPQRST"));
+        assert!(is_plausible_sk_token("sk-ant-api03-ABCDEFGHIJKLMNOPQRST"));
         assert!(is_plausible_sk_token("SK-aB3k9zQ1mN2pR4sT"));
     }
 
@@ -1782,5 +1841,57 @@ mod tests {
         for key in ["signature", "cookie_count", "authentication_method"] {
             assert!(!is_built_in_sensitive_key(key), "benign {key:?}");
         }
+    }
+
+    #[test]
+    fn fb_r4_hmac_key_variants_match_without_overmatching_bare_key() {
+        for key in [
+            "hmac_key",
+            "hmac_key1",
+            "hmac.key_value",
+            "hmac_key_v2",
+            "app_hmac_key1",
+            "hmackey1",
+            "hmacKeyValue",
+        ] {
+            assert!(
+                is_built_in_sensitive_key(key),
+                "expected sensitive: {key:?}"
+            );
+        }
+        for benign in [
+            "key",
+            "key1",
+            "key_value",
+            "primary_key",
+            "hmac_key_id",
+            "hmac_key_len",
+            "hmac_key_path",
+            "hmac_key_ref",
+        ] {
+            assert!(
+                !is_built_in_sensitive_key(benign),
+                "unexpectedly matched benign key: {benign:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pc_l5_ansi_csi_or_osc_len_strips_7bit_dcs_sos_pm_apc_terminated_by_st() {
+        for introducer in [b'P', b'X', b'^', b'_'] {
+            let seq = format!("\x1b{}payload\x1b\\", introducer as char);
+            assert_eq!(
+                ansi_csi_or_osc_len(seq.as_bytes(), 0),
+                Some(seq.len()),
+                "introducer {:?}",
+                introducer as char
+            );
+            let obfuscated = format!("sk{seq}-proj-ABCDEFGHIJKLMNOPQRST");
+            let view = CleanScanView::new(&obfuscated);
+            assert_eq!(view.as_str(), "sk-proj-ABCDEFGHIJKLMNOPQRST");
+            assert!(contains_canonical_secret(&obfuscated));
+        }
+        // Unterminated 7-bit control string returns None without panicking.
+        assert_eq!(ansi_csi_or_osc_len(b"\x1bPunterminated", 0), None);
     }
 }

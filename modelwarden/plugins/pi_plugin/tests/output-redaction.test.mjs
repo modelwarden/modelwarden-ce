@@ -46,7 +46,7 @@ function withEnv(overrides, fn) {
   });
 }
 
-describe("pi tool_result output redaction", () => {
+describe("pi tool_result output redaction (#29869)", () => {
   test("stays inert when off and preserves image + structuredContent on redact", async () => {
     const srv = await startServer((_req, res, body) => {
       res.writeHead(200, { "Content-Type": "application/json" });

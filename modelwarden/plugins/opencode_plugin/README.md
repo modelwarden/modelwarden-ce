@@ -6,7 +6,9 @@ This plugin does two things:
   conversation can use any model, including OpenCode's own providers. Before each
   tool that acts outside OpenCode runs, the plugin asks your ModelWarden proxy, and
   a call ModelWarden refuses never runs. OpenCode's own to-do list and questions
-  to you are not checked. See [Tool-call checks](#tool-call-checks).
+  to you are not checked. Without a valid licence, every checked call is refused
+  with ModelWarden's licence message, which says how to get a free licence at
+  modelwarden.ai. See [Tool-call checks](#tool-call-checks).
 - **It adds ModelWarden's routes to OpenCode's model picker** and identifies each
   conversation to the proxy. Choose a model under the `modelwarden` provider to
   send the model requests themselves through ModelWarden. Installing the plugin
@@ -18,19 +20,18 @@ tool calls are checked.
 **OpenCode 1 and OpenCode 2.** One file works in both. In OpenCode 2 it checks
 tool calls (with the Judge context and held approvals), adds the ModelWarden
 models to the model picker and sends the conversation identity, as in OpenCode 1.
-OpenCode 2 does not show its notices (such as when a call may be waiting for
-your approval): they are log lines there, visible only with
-`opencode --print-logs`. Decide held calls via `mw-proxy approvals` /
-`mw-proxy approve <token>` / `mw-proxy deny <token>`; a held call shows as a
-running tool call until then. **Earlier copies (`modelwarden-opencode.mjs`) do
-not load in OpenCode 2 at all, and OpenCode 2 gives no warning: install this
-file as below before you upgrade.**
+OpenCode 2 does not show its notices (license warnings, and that a call may be
+waiting for your approval): they are log lines there, visible only with
+`opencode --print-logs`. Watch the dashboard's **License** page, and decide held
+calls on its **Approvals** page; a held call shows as a running tool call until
+then. **Earlier ModelWarden
+downloads (`modelwarden-opencode.mjs`) do not load in OpenCode 2 at all, and
+OpenCode 2 gives no warning: install this file as below before you upgrade.**
 
 ## Install and select a model
 
-1. Start your ModelWarden proxy and locate
-   `./modelwarden/plugins/opencode_plugin/modelwarden-opencode.js` in this
-   repository.
+1. Start your ModelWarden proxy. In its dashboard, open **Integrations → Plugins**
+   and download `modelwarden-opencode.js`.
 2. Save it in OpenCode's global plugin folder, `~/.config/opencode/plugins/`
    (create the folder if it does not exist), as `modelwarden-opencode.js`.
    OpenCode 1 and 2 both load every `.js` file in that folder; no `opencode.json`
@@ -93,9 +94,10 @@ another file). The plugin ignores that file when another user could have written
 it or when the proxy that wrote it is no longer running.
 
 **Address**, first match wins: `MODELWARDEN_BASE_URL`, then the running proxy's
-`client.json`, then the built-in default (`http://127.0.0.1:3758/v1`). Tool
-checks, session modes, the model list and the `modelwarden` provider's model
-requests all use it.
+`client.json`, then the address of the dashboard you downloaded the plugin from
+(this repository's standalone mirror: `http://127.0.0.1:3758/v1`). Tool checks,
+session modes, licence warnings, the model list and the `modelwarden` provider's
+model requests all use it.
 
 **Client key**, first match wins: the `apiKey` of a `modelwarden` provider entry
 in `opencode.json` (OpenCode 1), `MODELWARDEN_API_KEY`, the key helper below, then
@@ -127,15 +129,18 @@ OpenCode calls the plugin before it runs any tool. The plugin sends the call
 - **Refused:** the call does not run. The model receives
   `Blocked by ModelWarden: <reason>` as the tool's result, with a link to the
   call's audit event when there is one.
-- **Confirmation needed:** with the local approval flow enabled in `config.json`,
-  ModelWarden holds the call in the local approvals CLI (`mw-proxy approvals`)
-  while OpenCode waits. Approve it with `mw-proxy approve <token>` and the call
-  runs; deny it with `mw-proxy deny <token>` and the call is refused. If nobody
-  decides in time, your expiry setting applies: refused by default, or the call
-  runs when the expiry action is `allow`. After 15 seconds without a verdict the
-  plugin shows a toast naming the approvals CLI (in OpenCode 2, a log line seen
-  only with `opencode --print-logs`). Without the approval flow, the call is
+- **Confirmation needed:** with approvals enabled on an active license (Free,
+  Community Edition, Professional, or Enterprise), ModelWarden holds the call on the
+  dashboard's **Approvals** page (and via local CLI `mw-proxy approve <id>`),
+  with its usual notifications, while OpenCode waits. Approve it and the call
+  runs; deny it and the call is refused. If nobody decides in time, your expiry
+  setting applies: refused by default, or the call runs when the expiry action is
+  `allow`. After 15 seconds without a verdict the plugin shows a toast naming the
+  page (in OpenCode 2, a log line seen only with `opencode --print-logs`). Without
+  the approval flow, the call is
   refused.
+- **No valid licence:** the call is refused with ModelWarden's licence message,
+  which links to modelwarden.ai. This happens even when fail-open is set.
 
 **Fail-closed by default.** If the proxy is unreachable, rejects the client key,
 answers with an error or gives no verdict in time, the call is refused. That
@@ -301,8 +306,8 @@ both commands itself, so neither reaches the model.
 Ask OpenCode, with any provider, to perform one harmless tool call, such as
 printing the working directory. For this check, ModelWarden must have safety
 checking enabled and both `audit.enabled` and `audit.log_allowed` set to `true`
-to record allowed calls. Find the matching call in ModelWarden's audit log
-and compare its time, tool and session. A call checked by the plugin shows
+to record allowed calls. Find the matching call on the dashboard's **Audit**
+page and compare its time, tool and session. A call checked by the plugin shows
 the provider `hook:opencode`; a call on a ModelWarden route shows its route. The
 model list confirms discovery; a corresponding audit event confirms that the call
 reached the configured safety checks. A successful chat reply alone does not
@@ -318,13 +323,12 @@ authentication error, check the client key supplied to the OpenCode process.
 
 ## Update, disable or remove
 
-To update, copy the updated `./modelwarden/plugins/opencode_plugin/modelwarden-opencode.js`
-from this repository over `~/.config/opencode/plugins/modelwarden-opencode.js`,
-and restart OpenCode. Set `MODELWARDEN_BASE_URL` (or rely on `client.json`
-discovery) when using a non-default proxy address. The `PLUGIN_VERSION` constant
-at the top of the file identifies the installed copy, and version 1.0.0 and later
-send it with the identity headers so Audit can name the plugin build (the current
-1.1.6 included):
+To update, download the new file from the dashboard, replace
+`~/.config/opencode/plugins/modelwarden-opencode.js`, and restart OpenCode.
+Re-download after changing the proxy's listening address as well. The
+`PLUGIN_VERSION` constant at the top of the file identifies the installed copy,
+and version 1.0.0 and later send it with the identity headers so Audit can name
+the plugin build (the current 1.1.6 included):
 
 ```sh
 grep PLUGIN_VERSION ~/.config/opencode/plugins/modelwarden-opencode.js
@@ -345,19 +349,21 @@ credentials.
 ## Rolling out to an organisation
 
 To load the plugin for every developer, run one ModelWarden proxy per device and
-deliver the plugin through OpenCode's managed settings.
+deliver the plugin through OpenCode's managed settings. See
+`docs/opencode-pi-rollout.md` in the ModelWarden distribution for the tested
+setup, what developers can and cannot switch off, and the limits.
 
 ## Conversation identity and learning
 
 The plugin discovers ModelWarden models and attaches the current OpenCode conversation ID as `x-modelwarden-session` to ModelWarden requests. The same conversation keeps the same ID; separate conversations have separate IDs. Other providers and unrelated request headers are preserved. A valid conversation ID replaces any differently cased copies of this header, avoiding merged session values.
 
-Smart Judge learning requires this explicit conversation identity, configured settings, enabled allocation storage and the normal confidence/distinct-session rules. A static ID shared by every conversation, or a new ID for each request, does not represent distinct conversations correctly. If OpenCode provides no valid ID, the plugin does not invent one. Requests can still be judged, but headerless outcomes cannot create new learned decisions.
+Smart Judge learning requires this explicit conversation identity, its licensed settings, enabled allocation storage and the normal confidence/distinct-session rules. A static ID shared by every conversation, or a new ID for each request, does not represent distinct conversations correctly. If OpenCode provides no valid ID, the plugin does not invent one. Requests can still be judged, but headerless outcomes cannot create new learned decisions.
 
 Clients without this plugin can supply `x-modelwarden-session` themselves, keeping one nonempty ID stable throughout each conversation and choosing a different ID for the next conversation. Do not put credentials or conversation text in the header.
 
-## Terminal identity in the audit log
+## Terminal identity in Audit and Logs
 
-With a valid conversation ID, the plugin also sends display-only headers, so audit logs can tell terminals and machines apart:
+With a valid conversation ID, the plugin also sends display-only headers, so the dashboard's **Audit** and **Logs** pages can tell terminals and machines apart:
 
 - `x-modelwarden-client: opencode`;
 - `x-modelwarden-client-version`: this plugin's `PLUGIN_VERSION` (`1.1.6`), so Audit can name the plugin build;
@@ -367,7 +373,11 @@ With a valid conversation ID, the plugin also sends display-only headers, so aud
 
 The proxy only shows these values. They never change a decision, and the judge never reads them: its file root still comes from `x-modelwarden-cwd` or the working directory OpenCode states in its instructions. A directory or host value that is not printable ASCII, or is longer than 512 characters, is not sent. To leave out the host name and the title, set `MODELWARDEN_SEND_HOST_IDENTITY=0` (or `false`, `no`, `off`) in OpenCode's environment; the directory and conversation are still sent. Older copies of the plugin send only the conversation ID: their rows still name the conversation, with the client shown as unknown, the directory taken from OpenCode's instructions when stated, and no host.
 
-Subagent conversations that OpenCode's task tool starts are reported under the conversation that started them: their tool calls and model requests carry the root conversation ID (the parent chain is followed up to 8 hops, and any lookup failure keeps the subagent's own ID), while `agent_id`/`agent_type` still name the subagent in the audit log.
+Subagent conversations that OpenCode's task tool starts are reported under the conversation that started them: their tool calls and model requests carry the root conversation ID (the parent chain is followed up to 8 hops, and any lookup failure keeps the subagent's own ID), while `agent_id`/`agent_type` still name the subagent in Audit and Logs.
+
+## License warnings
+
+When ModelWarden's license needs attention (for example, it is about to lapse or has stopped), the plugin shows the warning as an OpenCode toast (in OpenCode 2, a log line seen only with `opencode --print-logs`; the dashboard's License page shows it too): at once for a new warning, then at most hourly per conversation. It checks the proxy's `/v1/license-warning` endpoint at most once a minute per conversation that uses the ModelWarden provider, in both OpenCode versions, with the client key described under [Address and key](#address-and-key), and never delays a request. A warning that comes with a tool-call verdict is shown the same way. The warning never enters the conversation.
 
 ## Session-start health check
 
@@ -379,4 +389,4 @@ Every command OpenCode's shell tool runs gets `MODELWARDEN_LAUNCHED_BY=opencode`
 
 ## Maintainer reference
 
-The canonical source is `modelwarden/plugins/opencode_plugin/modelwarden-opencode.js`. The proxy side of the exactly-once check is in `crates/proxy/src/hook_gateway/dedupe.rs`.
+The canonical source is `crates/dashboard/assets/opencode-plugin.mjs.template`. Its rendered golden asset and this standalone file (`modelwarden-opencode.js`) must stay synchronized. `opencode_session_header_test` exercises the actual dashboard download in Node, including same/different conversations, provider isolation and invalid host input; `plugin_identity_header_test` covers the terminal identity headers and the host opt-out; `opencode_tool_hook_test` covers the tool-call checks against a fake proxy (each verdict, licence refusals, licence-warning toasts, the fail policy, the deadline and the key's privacy) and the judge context (`opencode_context_checks.mjs`: only typed words count as the user's, labelled templates and subagents, the first message kept, tool-call records and the escaping of every imitation, the 2 s cap and the opt-out) and OpenCode 2 (`opencode_v2_checks.mjs`: the default export's `setup` and `server()`, the v2 tool hook with each verdict and licence refusal, notices as log lines, the Judge context from v2's typed messages, subagents, the no-tool-hook warning and the old-install notice). The proxy side of the exactly-once check is in `crates/proxy/src/hook_gateway/dedupe.rs`. These inert fixtures are separate from a real OpenCode client smoke and browser acceptance.

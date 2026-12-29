@@ -289,7 +289,7 @@ class HookRuntime(unittest.TestCase):
         self.assertEqual(decision_of(stdout), ("deny", "Blocked by ModelWarden: r"))
 
     def test_a_label_or_link_with_a_final_newline_is_ignored(self):
-        # Python's `$` matches before a final newline; the patterns end in `\Z` (review #21073).
+        # Python's `$` matches before a final newline; the patterns end in `\Z` (Sieve #21073).
         event = "12345678-1234-1234-1234-123456789abc"
         self.assertIsNone(hook._label("rule:x\n"))
         self.assertEqual(hook._label("rule:x"), "rule:x")
@@ -309,12 +309,12 @@ class HookRuntime(unittest.TestCase):
 
     def test_a_notice_goes_to_stderr_only(self):
         home = Home(self)
-        proxy = Proxy(lambda h: reply(h, 200, {"decision": "none", "notice": "approved via mw-proxy"}))
+        proxy = Proxy(lambda h: reply(h, 200, {"decision": "none", "notice": "approved in the dashboard"}))
         self.addCleanup(proxy.close)
         home.enable(proxy.url)
         code, stdout, stderr = run_hook("pre-tool-use", BASH_INPUT, home.env())
         self.assertEqual((code, stdout), (0, ""))
-        self.assertIn("approved via mw-proxy", stderr)
+        self.assertIn("approved in the dashboard", stderr)
 
     def test_every_failure_is_fail_closed(self):
         home = Home(self)
@@ -654,12 +654,12 @@ class HookDeadline(unittest.TestCase):
             (home.managed / hook.HOOK_BUDGET_DIR).write_text("x")
             _c, stdout, stderr = run_hook("pre-tool-use", BASH_INPUT, home.env())
             self.assertEqual((decision_of(stdout) or (None,))[0], kind, stdout)
-            # The writer thread is silent (review #21177): a note there could hold stderr while
+            # The writer thread is silent (Quill #21177): a note there could hold stderr while
             # the hook exits. It used to say "could not keep the proxy's hook budget".
             self.assertNotIn("hook budget", stderr)
             self.assertIsNone(hook.read_hook_budget(home.env(), SESSION))
 
-    # review #21108 BLOCKER, review #21110: a FIFO at the kept-T, key or state path must never
+    # Quill #21108 BLOCKER, Sieve #21110: a FIFO at the kept-T, key or state path must never
     # hold the hook (Codex runs the call on a timeout). The hook runs as its own process under a
     # hard limit, so a hang fails the row instead of stalling the suite.
     def run_within(self, home: "Home", limit: float = 5.0):
@@ -687,7 +687,7 @@ class HookDeadline(unittest.TestCase):
         # After the answer, the write renames the kept T over the FIFO.
         self.assertEqual(hook.read_hook_budget(home.env(), SESSION), self.T_790)
 
-    # review #21141, Reviewer: after the answer is written, no T write or sweep may decide when the
+    # Quill #21141, Sieve: after the answer is written, no T write or sweep may decide when the
     # hook ends (Codex waits for it). Run through Codex's own command (run-hook.sh); the stall is a
     # test-only sitecustomize on PYTHONPATH, never a switch in the hook, and its marker proves the
     # stalled write was reached, off the main thread. The limit covers the exit and stdout's end.
@@ -727,7 +727,7 @@ class HookDeadline(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "the POSIX launcher")
     def test_a_writer_thread_holding_stderr_never_holds_the_exit(self):
-        # review #21177: the exit after the 0.25 s wait flushes nothing, so a writer thread stuck
+        # Quill #21177: the exit after the 0.25 s wait flushes nothing, so a writer thread stuck
         # inside a stderr write (its buffer lock held) cannot keep the hook.
         home = Home(self)
         proxy = self.proxy({"decision": "deny", "reason": "blocked by rule", "hook_budget_ms": self.T_790})
@@ -774,7 +774,7 @@ class HookDeadline(unittest.TestCase):
         self.assertTrue(foreign.exists(), "a file the plugin did not write stays")
 
     def test_the_sweep_reads_at_most_1000_entries(self):
-        # review #21147: a huge folder can't keep the writer busy.
+        # Sieve #21147: a huge folder can't keep the writer busy.
         home = Home(self)
         home.enable("http://127.0.0.1:9")
         env = home.env()
@@ -853,16 +853,79 @@ class Launcher(unittest.TestCase):
         self.assertEqual((code, decision_of(stdout)), (0, ("deny", "Blocked by ModelWarden: no")))
 
 
-class SessionStartHook(unittest.TestCase):
-    """In Community Edition, SessionStart is a silent no-op and makes no network requests."""
+class LicenceWarning(unittest.TestCase):
+    """Wren's licence-warning contract (slice 6.6): a warning is shown to the person as the
+    hook's top-level systemMessage, never in the permission reason; the decision is unchanged."""
 
-    def test_session_start_is_silent_and_makes_no_requests(self):
+    WARNING = {
+        "code": "license_cutoff",
+        "message": "Your licence ends soon; renew to keep protection.",
+        "cutoff_at": 1800000000,
+        "cutoff": "2027-01-15T08:00:00Z",
+        "consequence": "protection_stops",
+        "warning_id": "w-1",
+    }
+    SHOWN = "ModelWarden licence: Your licence ends soon; renew to keep protection. (cutoff 2027-01-15T08:00:00Z)"
+
+    def _hook(self, answer):
         home = Home(self)
-        proxy = Proxy(lambda h: reply(h, 200, {}))
+        proxy = Proxy(lambda h: reply(h, 200, answer))
         self.addCleanup(proxy.close)
         home.enable(proxy.url)
-        self.assertEqual(run_hook("session-start", {"session_id": SESSION}, home.env()), (0, "", ""))
-        self.assertEqual(proxy.requests, [])
+        return run_hook("pre-tool-use", BASH_INPUT, home.env())
+
+    def test_an_allowed_call_shows_the_warning_and_stays_allowed(self):
+        code, stdout, _err = self._hook({"decision": "none", "license_warning": self.WARNING})
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout), {"systemMessage": self.SHOWN})
+
+    def test_a_deny_keeps_its_reason_and_adds_the_warning_beside_it(self):
+        _code, stdout, _err = self._hook({"decision": "deny", "reason": "blocked by rule", "license_warning": self.WARNING})
+        self.assertEqual(decision_of(stdout), ("deny", "Blocked by ModelWarden: blocked by rule"))
+        self.assertEqual(json.loads(stdout)["systemMessage"], self.SHOWN)
+
+    def test_a_refusal_warning_with_no_cutoff_is_shown_without_one(self):
+        # Wren's contract: when execution is already refused (code license_required or
+        # update_required) cutoff_at and cutoff are null. That blocked warning is the most
+        # important one: shown as the message alone, never treated as malformed.
+        for code in ("license_required", "update_required"):
+            with self.subTest(code=code):
+                blocked = {"code": code, "message": "ModelWarden must be updated to keep running.", "cutoff_at": None,
+                           "cutoff": None, "consequence": "blocked", "warning_id": f"w-{code}"}
+                _code, stdout, _err = self._hook({"decision": "deny", "reason": "update required", "code": code, "license_warning": blocked})
+                self.assertEqual(json.loads(stdout)["systemMessage"], "ModelWarden licence: ModelWarden must be updated to keep running.")
+
+    def test_the_proxys_own_cutoff_text_is_shown_not_a_reformatted_time(self):
+        warning = dict(self.WARNING, cutoff_at=1, cutoff="2027-01-15T08:00:00Z")
+        _code, stdout, _err = self._hook({"decision": "none", "license_warning": warning})
+        self.assertIn("(cutoff 2027-01-15T08:00:00Z)", json.loads(stdout)["systemMessage"])
+
+    def test_a_malformed_or_missing_warning_shows_nothing(self):
+        for warning in ({"message": 5}, {"message": "  "}, "text", None):
+            with self.subTest(warning=warning):
+                _code, stdout, _err = self._hook({"decision": "none", "license_warning": warning})
+                self.assertEqual(stdout, "")
+
+    def test_session_start_shows_a_pending_warning_once(self):
+        home = Home(self)
+        proxy = Proxy(lambda h: reply(h, 200, {"warning": self.WARNING}))
+        self.addCleanup(proxy.close)
+        home.enable(proxy.url)
+        code, stdout, _err = run_hook("session-start", {"session_id": SESSION}, home.env())
+        self.assertEqual((code, json.loads(stdout)), (0, {"systemMessage": self.SHOWN}))
+        self.assertEqual([(r.get("method"), r["path"]) for r in proxy.requests], [("GET", "/v1/license-warning")])
+
+    def test_session_start_is_silent_without_a_warning_or_on_any_failure(self):
+        for status, answer in ((200, {"warning": None}), (500, {"error": "x"}), (200, b"not json")):
+            with self.subTest(status=status, answer=answer):
+                home = Home(self)
+                proxy = Proxy(lambda h, status=status, answer=answer: reply(h, status, answer))
+                self.addCleanup(proxy.close)
+                home.enable(proxy.url)
+                self.assertEqual(run_hook("session-start", {"session_id": SESSION}, home.env()), (0, "", ""))
+        unreachable = Home(self)
+        unreachable.enable("http://127.0.0.1:9")
+        self.assertEqual(run_hook("session-start", {"session_id": SESSION}, unreachable.env()), (0, "", ""))
 
     def test_session_start_is_silent_when_hooks_mode_is_not_set_up(self):
         home = Home(self)
@@ -1123,7 +1186,7 @@ class Controller(unittest.TestCase):
         self.assert_refused_writing_nothing("hooks_unverified", "hooks/alias.sh", "link")
 
     def test_the_digest_rule_matches_the_proxys_test_vector(self):
-        # The same vector as the proxy's plugin_files_digest contract: the two sides' contract.
+        # The same vector as mw-dashboard's plugin_files_digest_rule_is_pinned: the two sides' contract.
         files = {"hooks/run-hook.sh": "bb", ".codex-plugin/plugin.json": "aa"}
         self.assertEqual(controller._plugin_files_digest(files), "83b38338c219fee7ed9cd714fb7fbcb768eb188e2669bc65ecf72fcd893a0802")
         files["hooks/z.txt"] = "cc"
@@ -2011,7 +2074,7 @@ class HookTranscriptContext(unittest.TestCase):
             self.call("function_call", name="exec_command", arguments=7, call_id="c5"),
             self.call("custom_tool_call", name="apply_patch", call_id="c6"),
             self.call("local_shell_call", call_id="c7", action="rm"),
-            # A model-chosen name with a final newline is no label (review #21073): with `$` it
+            # A model-chosen name with a final newline is no label (Sieve #21073): with `$` it
             # passed, and the record broke as `[tool call Bash` / `: {…}]`.
             self.call("function_call", name="Bash\n", arguments='{"cmd": "ls"}', call_id="c8"),
         ]
@@ -2029,7 +2092,7 @@ class HookTranscriptContext(unittest.TestCase):
         self.assertNotIn("SECRET", json.dumps(got))
 
     def test_the_call_being_checked_is_never_its_own_history_record(self):
-        # review #21108: Codex may already have written the current call to the rollout; with no
+        # Quill #21108: Codex may already have written the current call to the rollout; with no
         # call-ID filter it went out as an earlier record, whole, besides the judged call.
         lines = [
             self.user("tidy up"),
@@ -2305,7 +2368,7 @@ class HookTranscriptContext(unittest.TestCase):
                 self.assertEqual(hook._agent_relay(text), expected, text)
 
     def test_the_newest_words_go_whole_and_there_is_no_total(self):
-        # Owner #20231, review #20250; since 0.4.21 (owner 2026-11-24) no total of the plugin's
+        # Owner #20231, Vellum #20250; since 0.4.21 (owner 2026-11-24) no total of the plugin's
         # own either: 60 replies of the old 32,000-character cut, past the old 1,280,000, all go.
         prompt = "Publish the notes. " + "Keep every section as written. " * 4_000 + "LAST-PROMPT-END"
         replies = [self.assistant(f"reply {n} " + "r" * 32_000) for n in range(60)]
@@ -2511,7 +2574,7 @@ class HookTerminalName(unittest.TestCase):
 
 
 class HookHostIdentity(unittest.TestCase):
-    """0.4.3: the call carries this machine's host name for audit log display
+    """0.4.3: the call carries this machine's host name for the dashboard's terminal column
     (display only, never a verdict input) unless send_host_identity is off."""
 
     def sent_body(self, home, proxy, payload, **env):
@@ -2770,13 +2833,15 @@ class TestStopHook(unittest.TestCase):
         self.addCleanup(proxy.close)
         home.enable(proxy.url)
 
+        # Hard anti-loop guard: stop_hook_active=true exits 0 silently without POSTing.
         for payload in ({**self.STOP_INPUT, "stop_hook_active": True}, {**self.STOP_INPUT, "stopHookActive": True}):
             proxy.requests.clear()
             self.assertEqual(run_hook("stop", payload, home.env()), (0, "", ""))
             self.assertEqual(proxy.requests, [])
 
-        emoji_msg = "🚀" * 5000
-        cjk_prompt = "漢" * 6000
+        # Subagent agent_id forwarded verbatim + multibyte UTF-8 truncation <= 16 KiB.
+        emoji_msg = "🚀" * 5000  # 20,000 UTF-8 bytes
+        cjk_prompt = "漢" * 6000  # 18,000 UTF-8 bytes
         p2 = Proxy(lambda h: reply(h, 200, {"action": "allow"}))
         self.addCleanup(p2.close)
         home.enable(p2.url)
@@ -2803,20 +2868,25 @@ class TestStopHook(unittest.TestCase):
 
     def test_strictly_fail_open_on_transport_http_parse_timeout_and_missing_state(self):
         home = Home(self)
+        # Missing state -> silent exit 0
         self.assertEqual(run_hook("stop", self.STOP_INPUT, home.env()), (0, "", ""))
 
+        # Unreachable proxy -> silent exit 0
         home.enable("http://127.0.0.1:9")
         self.assertEqual(run_hook("stop", self.STOP_INPUT, home.env()), (0, "", ""))
 
+        # Malformed stdin / missing session_id -> silent exit 0
         for raw in ("{not-json", json.dumps({"hook_event_name": "Stop"})):
             self.assertEqual(run_hook("stop", raw, home.env()), (0, "", ""))
 
+        # HTTP 500 and invalid JSON response -> silent exit 0
         for status, val in ((500, {"error": "fail"}), (200, b"not-json")):
             p = Proxy(lambda h, s=status, v=val: reply(h, s, v))
             self.addCleanup(p.close)
             home.enable(p.url)
             self.assertEqual(run_hook("stop", self.STOP_INPUT, home.env()), (0, "", ""))
 
+        # Timeout -> silent exit 0 within bounded duration
         gate = threading.Event()
         slow = Proxy(lambda h: gate.wait(10))
         self.addCleanup(gate.set)
@@ -2837,33 +2907,33 @@ class ManagedFencePreservationTests(unittest.TestCase):
             f"{controller.HOOKS_BEGIN_MARKER}\n"
             '[hooks.state."old-hook"]\n'
             f'trusted_hash = "{digest_a}"\n\n'
-            "[mcp_servers.example]\n"
-            'command = "example-mcp"\n'
-            'args = ["--socket", "/run/example/control"]\n'
+            "[mcp_servers.kontinuum]\n"
+            'command = "kontinuum-mcp"\n'
+            'args = ["--socket", "/run/user/1000/kontinuum/control"]\n'
             f"{controller.HOOKS_END_MARKER}\n"
         )
 
-        # Refresh keeps [mcp_servers.example] intact and outside the managed fence.
+        # Refresh keeps [mcp_servers.kontinuum] intact and outside the managed fence.
         refreshed = controller._render_hooks_config(config_text, [("new-hook", digest_b)])
         parsed_refreshed = tomllib.loads(refreshed)
         self.assertEqual(
-            parsed_refreshed["mcp_servers"]["example"],
-            {"command": "example-mcp", "args": ["--socket", "/run/example/control"]},
+            parsed_refreshed["mcp_servers"]["kontinuum"],
+            {"command": "kontinuum-mcp", "args": ["--socket", "/run/user/1000/kontinuum/control"]},
         )
         self.assertIn('[hooks.state."new-hook"]', refreshed)
         begin_idx = refreshed.index(controller.HOOKS_BEGIN_MARKER)
         end_idx = refreshed.index(controller.HOOKS_END_MARKER)
-        mcp_idx = refreshed.index("[mcp_servers.example]")
+        mcp_idx = refreshed.index("[mcp_servers.kontinuum]")
         self.assertTrue(mcp_idx < begin_idx or mcp_idx > end_idx)
 
-        # Remove/disable also preserves [mcp_servers.example].
+        # Remove/disable also preserves [mcp_servers.kontinuum].
         stripped, old_block = controller._split_hooks_block(config_text)
         self.assertIsNotNone(old_block)
-        self.assertNotIn("[mcp_servers.example]", old_block)
+        self.assertNotIn("[mcp_servers.kontinuum]", old_block)
         parsed_stripped = tomllib.loads(stripped)
         self.assertEqual(
-            parsed_stripped["mcp_servers"]["example"],
-            {"command": "example-mcp", "args": ["--socket", "/run/example/control"]},
+            parsed_stripped["mcp_servers"]["kontinuum"],
+            {"command": "kontinuum-mcp", "args": ["--socket", "/run/user/1000/kontinuum/control"]},
         )
         self.assertNotIn("old-hook", parsed_stripped.get("hooks", {}).get("state", {}))
 
@@ -2875,19 +2945,19 @@ class ManagedFencePreservationTests(unittest.TestCase):
             f"[model_providers.{controller.PROVIDER_ID}]\n"
             'name = "ModelWarden"\n'
             'base_url = "http://127.0.0.1:3758/v1"\n\n'
-            "[mcp_servers.example]\n"
-            'command = "example-mcp"\n'
-            'args = ["--socket", "/run/example/control"]\n'
+            "[mcp_servers.kontinuum]\n"
+            'command = "kontinuum-mcp"\n'
+            'args = ["--socket", "/run/user/1000/kontinuum/control"]\n'
             f"{controller.END_MARKER}\n"
         )
 
         without_block, managed_block = controller._managed_block(config_text)
         self.assertIsNotNone(managed_block)
-        self.assertNotIn("[mcp_servers.example]", managed_block)
+        self.assertNotIn("[mcp_servers.kontinuum]", managed_block)
         parsed_without = tomllib.loads(without_block)
         self.assertEqual(
-            parsed_without["mcp_servers"]["example"],
-            {"command": "example-mcp", "args": ["--socket", "/run/example/control"]},
+            parsed_without["mcp_servers"]["kontinuum"],
+            {"command": "kontinuum-mcp", "args": ["--socket", "/run/user/1000/kontinuum/control"]},
         )
         self.assertNotIn("model_providers", parsed_without)
 

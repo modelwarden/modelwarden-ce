@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "modelwarden-admin": {
+      "command": "python3",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/scripts/modelwarden_admin_mcp.py",
+        "--harness",
+        "claude-code"
+      ]
+    }
+  }
+}

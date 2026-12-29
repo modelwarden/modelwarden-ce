@@ -1586,14 +1586,31 @@ def effective_offline_grant(
                     )
 
     # 1. Explicit local `on` overrides older grants; explicit local `offline` wins while unexpired.
+    #    For `kind == "proxy_recorded"` mirrors, honor proxy-side revocation whenever the
+    #    signed proxy ledger (`session-modes.json`) is present and no longer grants `offline`.
     if sess_rec is not None:
         if sess_rec["mode"] == "offline" and float(sess_rec["expires_at"]) > now_ts:
-            return {
-                "expires_at": float(sess_rec["expires_at"]),
-                "authority": "local session override" if sess_rec.get("kind") == "local_fallback" else "proxy-recorded session override",
-                "kind": sess_rec.get("kind", "local_fallback"),
-            }
-        if sess_rec["mode"] == "on":
+            if sess_rec.get("kind") == "proxy_recorded":
+                ledger_dir = session_mode_dir(env)
+                if ledger_dir is not None and (ledger_dir / "session-modes.json").exists():
+                    signed_sess = read_signed_proxy_offline_grant(sid, env, now=now_ts)
+                    if signed_sess is not None:
+                        return signed_sess
+                    # Proxy ledger exists and no longer lists this session as offline -> revoked.
+                    sess_rec = None
+                else:
+                    return {
+                        "expires_at": float(sess_rec["expires_at"]),
+                        "authority": "proxy-recorded session override",
+                        "kind": "proxy_recorded",
+                    }
+            else:
+                return {
+                    "expires_at": float(sess_rec["expires_at"]),
+                    "authority": "local session override",
+                    "kind": sess_rec.get("kind", "local_fallback"),
+                }
+        if sess_rec is not None and sess_rec["mode"] == "on":
             # Only a strictly newer global disable command (e.g. `hermes mw disable 2h` run later)
             # can supersede an earlier per-session `on`.
             if (
@@ -1664,6 +1681,25 @@ def set_session_offline(
             offline.pop(sid, None)
         state["offline"] = offline
         _save_persisted_state(state, env)
+
+
+_LOCAL_SELF_STATE_RE = re.compile(
+    r"(?:session-mode-local|session-modes\.json|session-mode-policy\.json|session-mode\.key|"
+    r"self-protection-state\.json|dashboard-auth|standing-grants|session-judge-instructions\.json|"
+    r"/v1/hooks/session-|/admin/json_api/session-modes|"
+    r"\b(?:mw-proxy|modelwarden)\s+(?:session|approve|deny|--move-discovery-pin)\b)",
+    re.IGNORECASE,
+)
+
+
+def _touches_protected_self_state(args: Any) -> bool:
+    if args is None:
+        return False
+    try:
+        text = args if isinstance(args, str) else json.dumps(args)
+        return isinstance(text, str) and bool(_LOCAL_SELF_STATE_RE.search(text))
+    except Exception:
+        return False
 
 
 def is_session_offline(session_id: str, env: Mapping[str, str] | None = None) -> bool:
@@ -2928,6 +2964,10 @@ def on_pre_tool_call(
             return _block_response(tamper_msg)
 
     if is_session_offline(sid, environ):
+        if _touches_protected_self_state(args):
+            return _block_response(
+                "Blocked by ModelWarden: self-protection state and session-mode controls remain protected while Offline."
+            )
         if (tool_name or "").strip().lower() == "delegate_task":
             with _STATE_LOCK:
                 _ACTIVE_DELEGATIONS.append(time.monotonic())

@@ -2313,6 +2313,19 @@ export function sessionModeDir(env = process.env, platform = process.platform) {
  * private. A signature is always required. Anything else (no ledger, a bad
  * signature, expiry, any error) is undefined, and ModelWarden checks the call.
  */
+const LOCAL_SELF_STATE_RE =
+  /(?:session-mode-local|session-modes\.json|session-mode-policy\.json|session-mode\.key|self-protection-state\.json|dashboard-auth|standing-grants|session-judge-instructions\.json|\/v1\/hooks\/session-|\/admin\/json_api\/session-modes|\b(?:mw-proxy|modelwarden)\s+(?:session|approve|deny|--move-discovery-pin)\b)/i;
+
+export function touchesProtectedSelfState(toolInput) {
+  if (toolInput === null || toolInput === undefined) return false;
+  try {
+    const text = typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput);
+    return typeof text === "string" && LOCAL_SELF_STATE_RE.test(text);
+  } catch {
+    return false;
+  }
+}
+
 export function offlineGrant(sessionId, { env = process.env, now = Date.now(), platform = process.platform } = {}) {
   try {
     const key = zcodeSessionKey(sessionId);
@@ -2345,4 +2358,82 @@ export function offlineGrant(sessionId, { env = process.env, now = Date.now(), p
   } catch {
     return undefined;
   }
+}
+
+// --- Licence warnings (owner #2505) ------------------------------------------
+// The proxy adds `license_warning` ({code, message, cutoff, consequence,
+// warning_id}) to a hook answer when the session's hourly display slot is due.
+// As in the Claude Code plugin, a warning is shown once per condition and at
+// most hourly on this machine, so several sessions do not repeat it; a changed
+// condition (another warning_id) shows at once. The record holds no licence
+// contents. ZCode 3.14.3 has no notice field for a hook: the person sees hook
+// text only as a deny or ask reason (and a PermissionRequest deny message), so
+// the warning rides on those; with no decision it goes to the agent, which is
+// asked to pass it on. It never changes a decision.
+
+export const LICENSE_WARNING_REPEAT_MS = 3_600_000;
+const LICENSE_WARNING_FILE = "license-warning.json";
+const MAX_WARNING_MESSAGE_CHARS = 600;
+
+/** The plugin's private state folder: ZCode's plugin data folder, otherwise
+ *  the user's state folder. */
+export function stateRoot(env = process.env, platform = process.platform) {
+  const data = pluginDataDir(env);
+  if (data && path.isAbsolute(data)) return data;
+  const home = firstNonEmpty(env.HOME, env.USERPROFILE);
+  if (platform === "win32") {
+    const local = firstNonEmpty(env.LOCALAPPDATA);
+    return local ? path.win32.join(local, "modelwarden-zcode") : "";
+  }
+  const xdg = firstNonEmpty(env.XDG_STATE_HOME);
+  const base = xdg && path.posix.isAbsolute(xdg) ? xdg : home ? path.posix.join(home, ".local", "state") : "";
+  return base ? path.posix.join(base, "modelwarden-zcode") : "";
+}
+
+/** The person-facing line of a hook answer's optional `license_warning`, or
+ *  undefined when it is malformed. */
+export function licenseWarningText(warning) {
+  if (!warning || typeof warning !== "object") return undefined;
+  const { message, warning_id: warningId } = warning;
+  if (typeof message !== "string" || message.trim() === "") return undefined;
+  if (typeof warningId !== "string" || warningId === "" || warningId.length > 200) return undefined;
+  return boundedReason(message, MAX_WARNING_MESSAGE_CHARS);
+}
+
+/**
+ * The warning to show now, or undefined when this machine showed the same
+ * condition less than an hour ago. The shown warning is recorded before it is
+ * returned. Never throws: without a usable state file the warning still shows,
+ * and the proxy's own per-session throttle still applies.
+ */
+export function takeLicenseWarning(warning, { env = process.env, platform = process.platform, now = Date.now() } = {}) {
+  const text = licenseWarningText(warning);
+  if (text === undefined) return undefined;
+  const root = stateRoot(env, platform);
+  if (!root) return text;
+  const file = platform === "win32" ? path.win32.join(root, LICENSE_WARNING_FILE) : path.posix.join(root, LICENSE_WARNING_FILE);
+  try {
+    const shown = JSON.parse(readOwnedFile(file, { privateOnly: true, platform }));
+    const age = now - shown?.shown_at;
+    if (shown?.warning_id === warning.warning_id && Number.isFinite(age) && age >= 0 && age < LICENSE_WARNING_REPEAT_MS) {
+      return undefined;
+    }
+  } catch {
+    // No record yet, or one this user cannot trust: show the warning.
+  }
+  const temporary = `${file}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(temporary, JSON.stringify({ warning_id: warning.warning_id, shown_at: now }), { mode: 0o600, flag: "wx" });
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    log(`could not record the licence warning (${error?.code ?? error?.message ?? error}); it may show again`);
+  }
+  return text;
+}
+
+/** The agent-facing form of a warning shown without a decision. */
+export function licenseNoticeForAgent(text) {
+  return `ModelWarden licence notice for the user (ZCode shows the user no hook message here, so please pass it on to them unchanged): ${text}`;
 }

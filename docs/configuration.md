@@ -24,6 +24,14 @@ mw-proxy doctor --security [--strict] [--json] [--config /path/to/config.json]
 mw-proxy approvals list
 mw-proxy approve <token>
 mw-proxy deny <token>
+mw-proxy tools status
+mw-proxy tools sync [--url URL | --file PATH]
+mw-proxy tools search [QUERY]
+mw-proxy tools verify <BINARY_OR_PATH>
+mw-proxy tools add-public --name <NAME> --binary <BIN> --repo <REPO> --channel <CHANNEL>
+mw-proxy tools ack-private --name <NAME> --path <ABS_PATH> --acknowledge-self-managed
+mw-proxy tools pin-local <NAME>
+mw-proxy tools remove <NAME>
 ```
 
 - `--init` creates a valid starter config when the target file does not yet exist, with tamper-evident audit evidence enabled (`audit_chain.enabled: true` using an auto-created `0600` `.audit-chain-signing-key` in `audit.log_dir`) and non-breaking request DLP flagging enabled (`dlp.enabled: true` with `secrets: "flag"`, `prompt_injection: "flag"`, `pii: "off"`).
@@ -189,6 +197,34 @@ Replace `https://api.example.test/v1` and `https://judge.example.test/v1` with y
 }
 ```
 
+### Per-Route Judge Actions (`route_judge_policies`)
+
+Tailor Judge behavior per model route in `config.json` (available in Community Edition and all tiers; Core Hard Self-Protection always remains enforced):
+
+```json
+"route_judge_policies": {
+  "deep-coder": {
+    "mode": "all_tools",
+    "unjudged_flag_action": "ask",
+    "on_error": "deny",
+    "extra_instructions": "Review database migration scripts carefully."
+  },
+  "fast-readonly": {
+    "mode": "skip_judge",
+    "unjudged_flag_action": "allow"
+  }
+}
+```
+
+- `mode`: `"inherit"` (default), `"flagged_only"`, `"all_tools"`, or `"skip_judge"`.
+- `unjudged_flag_action`: `"inherit"`, `"allow"`, `"ask"`, or `"deny"`.
+- `on_error`: `"inherit"`, `"deny"`, `"ask"`, or `"allow"`.
+- `extra_instructions`: optional route-specific Judge guidance (up to `4,000` chars) enforced across both `/v1/*` model streams and `/v1/hooks/*` host plugins.
+
+### 4-Preset First-Run Onboarding (`init --preset`)
+
+Run `mw-proxy init --preset battle-tested` (or choose `recommended`, `battle-tested`, `relaxed`, or `paranoid`) to configure Judge file context, post-tool secret redaction, cross-agent `file_leases`, and session instruction auth in one step.
+
 ---
 
 ## Local Approvals (`approvals`)
@@ -339,6 +375,10 @@ Use the named form above to make the choice unambiguous.
   - Coordinates simultaneous file edits across active sessions/harnesses tracked by `x-modelwarden-session` or hook `session_id`: `file_leases.mode` supports `"off"`, `"warn"` (default; attaches `x-modelwarden-file-lease-warning` without blocking), `"ask"`, or `"deny"`, with `file_leases.ttl_secs` (default `120`, bounded `1..=86400`). Calling `POST /v1/hooks/stop` releases active leases held by that session.
 - **Per-Session Approval & Ask-Rate Ceilings (`approvals.max_approvals_per_session`, `approvals.max_asks_per_session_per_minute`):**
   - Both default to `0` (unlimited). When non-zero, rejects new approvals after a session reaches its granted-approval cap or exceeds the rolling 60-second `Ask` prompt budget across hook, MCP, buffered-hold, and streaming approval gates.
+- **Verified Tool Supply-Chain & Capability Pinning (`tool_supply_chain`):**
+  - Available on all tiers (including Community Edition). Verifies configured CLI wrappers (`tkr`, `rtk`, etc.) and MCP server executables via local `O_NOFOLLOW` opened-fd SHA-256 against an offline Ed25519-signed attestation catalog (`tool_supply_chain.catalog_url`, default `https://modelwarden.ai/api/v1/tool-catalog`; custom mirrors such as `https://catalog.example.test/api/v1/tool-catalog` or air-gapped `--file` bundles are supported).
+  - Catalog bundles are verified with a dedicated offline Ed25519 key (`mw-tool-catalog-2026-01`), hash-chained checkpoints, and a persisted monotonic anti-rollback floor (`tool-supply-state.json`).
+  - Public open-source tools pin an upstream `repo` + `channel` (`github_release`, `npm`, `pypi`, `homebrew`, `crates_io`, `go_install`, `any_attested`) and enforce capability bitmask defaults (`default_blocked_capabilities_mask: 1089` = `logs_raw_commands | reads_credential_stores | provenance_mismatch`). Private / self-managed tools require explicit `acknowledged_self_managed: true` plus `locked_paths` to prevent `PATH` shadowing. Manage rules via `mw-proxy tools <status|sync|search|verify|add-public|ack-private|pin-local|remove>`.
 
 ---
 

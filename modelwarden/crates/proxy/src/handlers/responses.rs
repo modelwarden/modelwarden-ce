@@ -1080,6 +1080,27 @@ async fn responses_with_transport(
             all_bindings_disabled,
             ..
         } = resolution;
+        {
+            let effective_route = route_canonical
+                .as_deref()
+                .or(route_key.as_deref())
+                .unwrap_or(&model);
+            let route_now_unix = u64::try_from(crate::response::current_unix_time()).unwrap_or(0);
+            if session_scope.is_explicit {
+                state.session_active_route.record(
+                    &session_id,
+                    Some(&mode_session_id),
+                    effective_route,
+                    route_now_unix,
+                );
+            }
+            let _ = config.apply_route_judge_policy(effective_route);
+            if enforcement_mode
+                == Some(crate::hook_gateway::session_modes::EnforcementMode::SessionHeuristicsOnly)
+            {
+                config.heuristics_only = true;
+            }
+        }
         // Never-attempted bindings, classified ONCE at resolution time so the
         // recorded reason/remaining reflects the skip decision (plan §5.4) and
         // terminal emission stays a pure write.
@@ -1244,7 +1265,7 @@ async fn responses_with_transport(
                 let request_body_value = request_body_value.clone();
                 let timeouts = config.upstream_timeouts.clone();
                 let prompt_caching = config.prompt_caching.clone();
-                let mut virtual_context = config.virtual_context.clone();
+                let mut virtual_context = config.effective_virtual_context().clone();
                 if !session_scope.is_explicit {
                     virtual_context.paging_enabled = false;
                 }

@@ -12,3 +12,5 @@ modelwarden: append-extra-judge-instructions clear
 ```
 
 The owner submits the line directly (or types `/modelwarden-append-extra-judge-instructions`, `$modelwarden-append-extra-judge-instructions`, or `/modelwarden append-extra-judge-instructions`). The trusted ModelWarden UserPromptSubmit hook handles it before inference. Tell the owner that choosing this skill opens these instructions. Never submit the line, send keystrokes, call the session-judge-instructions endpoint, or change configuration on the owner's behalf.
+
+Out-of-band operator tip: prefer `mw instructions <set|append|show|clear> [text]` (or `mw-proxy session instructions ...`) from a separate host terminal tab so judge instructions never touch the agent transcript.

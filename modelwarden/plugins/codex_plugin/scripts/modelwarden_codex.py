@@ -53,8 +53,8 @@ MAX_CONFIG_BYTES = 4 * 1024 * 1024
 MAX_CREDENTIAL_BYTES = 16 * 1024
 LOCK_TIMEOUT_SECONDS = 5.0
 PROVIDER_ID = "modelwarden"
-# Display-only terminal identity (user04): static provider headers that let
-# audit logs name the client and machine of a routed call.
+# Display-only terminal identity (user04): static provider headers that let the
+# dashboard's Audit and Logs pages name the client and machine of a routed call.
 # They never change a decision. The host name is recorded once, at setup.
 ROUTED_CLIENT_HEADER = "x-modelwarden-client"
 ROUTED_HOST_HEADER = "x-modelwarden-host"
@@ -3042,7 +3042,7 @@ HOOKS_DEFAULT_TIMEOUT_SECONDS = 1100
 # Stale-trust A2 (plan codex-stale-trust.md §3-§4): every enable checks the installed plugin's
 # files against the package the proxy serves (`GET /v1/hooks/plugin-digest`, A1), since
 # everything under a Codex home is agent-writable. The digest rule is a contract with the
-# proxy (proxy `plugin_files_digest`): sha256 over one "path\tsha256\n" line per file,
+# proxy (mw-dashboard `plugin_files_digest`): sha256 over one "path\tsha256\n" line per file,
 # in path order.
 PLUGIN_DIGEST_FORMAT = "sha256-lines-v1"
 PLUGIN_DIGEST_PATH = "/v1/hooks/plugin-digest?client=codex"
@@ -3941,7 +3941,7 @@ def _plugin_files(root: Path) -> dict[str, str]:
 
 def _installed_plugin_root(paths: Paths, entries: list[dict[str, Any]] | None, *, strict: bool) -> Path | None:
     """The installed plugin root Codex runs the hooks from: the folder Codex's own hook commands
-    name (Codex expands ${PLUGIN_ROOT}, reviewer's Phase 0 kit on 0.169/0.172), else the only version
+    name (Codex expands ${PLUGIN_ROOT}, verified against Codex 0.169/0.172), else the only version
     folder of this plugin in Codex's plugin cache. ``strict=False`` returns None when that can't
     be told yet (the first check, before hooks/list)."""
     named: set[str] = set()
@@ -4064,13 +4064,13 @@ def _verify_installed_plugin(root: Path, served: Mapping[str, Any]) -> dict[str,
         raise _error(
             "hooks_skew",
             f"the ModelWarden proxy serves Codex plugin {served['plugin_version']} but {installed or 'another version'} is "
-            "installed; update the plugin from the ModelWarden repository (or update the proxy) so both match, then enable hooks mode again",
+            "installed; update the plugin from the ModelWarden dashboard (or update the proxy) so both match, then enable hooks mode again",
         )
     differing = sorted((set(disk) ^ set(expected)) | {path for path in set(disk) & set(expected) if disk[path] != expected[path]})
     raise _error(
         "hooks_unverified",
         f"the installed plugin's file {differing[0]} differs from the package the ModelWarden proxy serves; reinstall the plugin "
-        "from the ModelWarden repository, restart Codex, then enable hooks mode again",
+        "from the ModelWarden dashboard, restart Codex, then enable hooks mode again",
     )
 
 
@@ -4103,7 +4103,7 @@ HOOK_LINE_UNCONFIRMED = (
 # there a change means changed hook code is running, not that the checks are off (plan §0, r17).
 HOOK_LINE_CHANGED_LEGACY = (
     "ModelWarden's hook files changed during this Codex session ({reason}), so its hooks may now run code that "
-    "wasn't checked when hooks mode was enabled. Reinstall the plugin from the ModelWarden repository, restart "
+    "wasn't checked when hooks mode was enabled. Reinstall the plugin from the ModelWarden dashboard, restart "
     "Codex, then enable hooks mode again."
 )
 HOOK_LINE_CHANGED_UNKNOWN = (

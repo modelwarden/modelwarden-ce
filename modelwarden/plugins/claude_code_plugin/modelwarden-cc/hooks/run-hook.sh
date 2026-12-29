@@ -1,6 +1,7 @@
 #!/bin/sh
 # ModelWarden Claude Code plugin: hook launcher.
 #
+# CANARY: Canonical source is crates/dashboard/assets/claude-code-plugin/.
 #
 # Claude Code lets a tool call run when a hook exits non-zero (other than 2),
 # crashes or cannot start. This launcher therefore turns a missing Node.js or

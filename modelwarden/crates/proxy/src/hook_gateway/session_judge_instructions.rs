@@ -31,6 +31,7 @@ const ORIGINS: &[&str] = &[
     "opencode_command",
     "pi_command",
     "hermes_command",
+    "operator_cli",
 ];
 
 const PLUGIN_COMMAND_ORIGINS: &[(&str, &str)] = &[
@@ -42,6 +43,9 @@ const PLUGIN_COMMAND_ORIGINS: &[(&str, &str)] = &[
 fn origin_valid_for_client(origin: &str, client: &str) -> bool {
     if !ORIGINS.contains(&origin) {
         return false;
+    }
+    if origin == "operator_cli" {
+        return true;
     }
     let normalized = mw_core::config::normalize_hook_client_label(client);
     if let Some((_, bound_client)) = PLUGIN_COMMAND_ORIGINS
@@ -173,7 +177,9 @@ pub(crate) async fn handle_hook_session_judge_instructions_delete(
 }
 
 fn has_presented_api_key(headers: &HeaderMap) -> bool {
-    headers.contains_key(axum::http::header::AUTHORIZATION) || headers.contains_key("x-api-key")
+    headers.contains_key(axum::http::header::AUTHORIZATION)
+        || headers.contains_key("x-api-key")
+        || headers.contains_key("x-modelwarden-client-key")
 }
 
 async fn handle_inner(

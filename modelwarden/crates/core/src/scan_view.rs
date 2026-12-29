@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 
+use serde::de::DeserializeSeed;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::secret_corpus::{
@@ -49,13 +50,200 @@ pub fn assignment_operator_len(prefix: &str) -> Option<usize> {
 
 /// Whether a regex capture represents comparison `==` rather than an
 /// assignment. `prefix` includes the key/operator and `raw_value` starts just
-/// after that prefix. Multi-character assignment operators are exempt.
+/// after that prefix. Only literal adjacent `==` (with no whitespace between
+/// the `=` characters) is a comparison; multi-character assignment operators
+/// (`:=`, `=>`, `+=`, `||=`, `??=`) are exempt.
 pub fn is_comparison_assignment(prefix: &str, raw_value: &str) -> bool {
-    let operator = prefix.trim_end();
     let multi_operator = [":=", "=>", "+=", "||=", "??="]
         .iter()
-        .any(|candidate| operator.ends_with(candidate));
-    !multi_operator && operator.ends_with('=') && raw_value.starts_with('=')
+        .any(|candidate| prefix.ends_with(candidate));
+    !multi_operator && prefix.ends_with('=') && raw_value.starts_with('=')
+}
+
+/// Shannon entropy in bits per byte over `bytes`.
+fn shannon_entropy_bits(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; 256];
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut entropy = 0.0;
+    for &count in &counts {
+        if count > 0 {
+            let p = f64::from(count) / len;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+/// Whether the RHS value of a `==` / `===` comparison looks like a real secret
+/// token or high-entropy credential rather than a benign sentinel/identifier
+/// (`benign_v4`, `expected`, `hunter2`, `fixture-v`, `mw-fake-a`).
+pub fn is_comparison_secret_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || crate::secret_corpus::is_redaction_marker(trimmed)
+        || crate::secret_corpus::looks_like_path_or_url(trimmed)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    // Never swallow a chained assignment (`token=synSecret`) as a single
+    // comparison literal; callers advance past `==` so the chained assignment
+    // is matched and masked cleanly on its own.
+    if let Some(eq_idx) = trimmed.find('=') {
+        let rest = &trimmed[eq_idx..];
+        if !rest.bytes().all(|b| b == b'=') {
+            return false;
+        }
+    }
+    if crate::secret_corpus::contains_canonical_secret(trimmed)
+        || crate::secret_corpus::PASSWORD_HASH_RE.is_match(trimmed)
+    {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 12 {
+        return false;
+    }
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit = false;
+    let mut has_strong_symbol = false;
+    let mut digit_count = 0usize;
+    let mut hex_only = true;
+    for &b in bytes {
+        if b.is_ascii_uppercase() {
+            has_upper = true;
+            if !matches!(b, b'A'..=b'F') {
+                hex_only = false;
+            }
+        } else if b.is_ascii_lowercase() {
+            has_lower = true;
+            if !matches!(b, b'a'..=b'f') {
+                hex_only = false;
+            }
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+            digit_count += 1;
+        } else {
+            hex_only = false;
+            if !matches!(b, b'_' | b'-') {
+                has_strong_symbol = true;
+            }
+        }
+    }
+    let entropy = shannon_entropy_bits(bytes);
+    if hex_only && bytes.len() >= 24 && has_digit && (has_lower || has_upper) && entropy >= 3.0 {
+        return true;
+    }
+    let alnum_classes = usize::from(has_upper) + usize::from(has_lower) + usize::from(has_digit);
+    let total_classes = alnum_classes + usize::from(has_strong_symbol);
+    if has_strong_symbol && total_classes >= 3 && entropy >= 3.1 {
+        return true;
+    }
+    // Require >= 24 chars for pure-alphanumeric high-entropy tokens so shorter
+    // synthetic comparison sentinels (e.g. 19-char `synP000A...`) stay intact
+    // while 24+ char random API keys / bearer tokens are still masked.
+    if bytes.len() >= 24 && alnum_classes == 3 && entropy >= 3.5 {
+        return true;
+    }
+    if bytes.len() >= 28
+        && has_digit
+        && digit_count >= 6
+        && (has_lower || has_upper)
+        && entropy >= 3.5
+    {
+        return true;
+    }
+    false
+}
+
+/// Locate the single comparison RHS value span starting at or after `after_eq`
+/// (immediately following `==` / `===` in `text`), skipping horizontal
+/// whitespace. Returns `(value_start, value_end)` covering a quoted literal
+/// (`"..."`, `'...'`, `\"...\"`) or a single bare token on the same line.
+pub fn comparison_rhs_value_span(text: &str, after_eq: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut start = after_eq;
+    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t') {
+        start += 1;
+    }
+    if start >= bytes.len() || matches!(bytes[start], b'\r' | b'\n') {
+        return None;
+    }
+    if bytes[start] == b'\\' && bytes.get(start + 1) == Some(&b'"') {
+        let mut i = start + 2;
+        while i < bytes.len() {
+            if matches!(bytes[i], b'\r' | b'\n') {
+                return None;
+            }
+            if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'"') {
+                return Some((start, i + 2));
+            }
+            i += 1;
+        }
+        return None;
+    }
+    if bytes[start] == b'"' {
+        let mut i = start + 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if matches!(b, b'\r' | b'\n') {
+                return None;
+            }
+            if b == b'"' && !escaped {
+                return Some((start, i + 1));
+            }
+            escaped = !escaped && b == b'\\';
+            i += 1;
+        }
+        return None;
+    }
+    if bytes[start] == b'\'' {
+        let mut i = start + 1;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if matches!(b, b'\r' | b'\n') {
+                return None;
+            }
+            if b == b'\'' {
+                return Some((start, i + 1));
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let mut end = start;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b';' | b'&'
+                    | b'|'
+                    | b'<'
+                    | b'>'
+                    | b'"'
+                    | b'\''
+                    | b','
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b')'
+            )
+        {
+            break;
+        }
+        end += 1;
+    }
+    (end > start).then_some((start, end))
 }
 
 /// Compatibility behavior for an invalid span. The three legacy view types
@@ -114,11 +302,11 @@ impl ScanViewPolicy {
         invalid_span: InvalidSpanBehavior::ZeroIfMapped,
     };
 
-    /// Redaction's historical obfuscation view. Combining marks are stripped
-    /// and invalid spans retain their identity behavior.
+    /// Redaction's obfuscation view. Combining marks are stripped, confusables
+    /// are folded, and invalid spans retain their identity behavior.
     pub const OBFUSCATION: Self = Self {
         strip_combining: true,
-        fold_confusables: false,
+        fold_confusables: true,
         invalid_span: InvalidSpanBehavior::Identity,
         ..Self::CLEAN
     };
@@ -387,10 +575,15 @@ fn reverse_cleaned_slice(input: &str, base_offset: usize) -> Option<ReversedRloV
     })
 }
 
-/// Build reversed cleaned views for lines containing `U+202E`, plus disjoint
-/// `U+202E..U+202C` (or EOL) sub-segments. Every budget rejection is reported.
+/// Bidi RTL override/embedding/isolate controls handled by reversed scan views.
+pub const RTL_BIDI_CONTROLS: [char; 3] = ['\u{202E}', '\u{202B}', '\u{2067}'];
+
+/// Build reversed cleaned views for lines containing `U+202E` (RLO),
+/// `U+202B` (RLE), or `U+2067` (RLI), plus disjoint sub-segments bounded by
+/// `U+202C` (PDF), `U+2069` (PDI), another RTL control, or EOL. Every budget
+/// rejection is reported.
 pub fn build_reversed_rlo_views(input: &str) -> ReversedRloViews {
-    if !input.contains('\u{202E}') {
+    if !input.contains(RTL_BIDI_CONTROLS) {
         return ReversedRloViews {
             views: Vec::new(),
             bounds_exceeded: false,
@@ -407,7 +600,7 @@ pub fn build_reversed_rlo_views(input: &str) -> ReversedRloViews {
             line_end += 1;
         }
         let line = &input[line_start..line_end];
-        if line.contains('\u{202E}') {
+        if line.contains(RTL_BIDI_CONTROLS) {
             if line.len() <= budget {
                 if let Some(full) = reverse_cleaned_slice(line, line_start) {
                     budget = budget.saturating_sub(line.len());
@@ -417,10 +610,16 @@ pub fn build_reversed_rlo_views(input: &str) -> ReversedRloViews {
                 bounds_exceeded = true;
             }
             let mut seg_cursor = 0usize;
-            while let Some(rel) = line[seg_cursor..].find('\u{202E}') {
-                let rlo_end = seg_cursor + rel + '\u{202E}'.len_utf8();
+            while let Some(rel) = line[seg_cursor..].find(RTL_BIDI_CONTROLS) {
+                let ctrl_ch = line[seg_cursor + rel..]
+                    .chars()
+                    .next()
+                    .expect("matched rtl bidi control");
+                let rlo_end = seg_cursor + rel + ctrl_ch.len_utf8();
                 let tail = &line[rlo_end..];
-                let seg_len = tail.find(['\u{202C}', '\u{202E}']).unwrap_or(tail.len());
+                let seg_len = tail
+                    .find(['\u{202C}', '\u{2069}', '\u{202E}', '\u{202B}', '\u{2067}'])
+                    .unwrap_or(tail.len());
                 let seg_end = rlo_end + seg_len;
                 let seg = &line[rlo_end..seg_end];
                 let duplicate_full = seg_cursor == 0 && rel == 0 && seg_end == line.len();
@@ -596,67 +795,96 @@ fn union_byte_spans_with_policy(
 pub enum JsonParseError {
     Invalid,
     DuplicateKey,
+    BoundsExceeded,
 }
 
-/// Parse JSON while rejecting duplicate object keys at every depth. The
-/// standard `Value` deserializer silently keeps the last duplicate, which is
-/// unsafe when the original raw span is subsequently emitted or scanned.
+/// Parse JSON while rejecting duplicate object keys at every depth and
+/// enforcing [`MAX_JSON_SCAN_DEPTH`] and [`MAX_JSON_SCAN_NODES`]. The standard
+/// `Value` deserializer silently keeps the last duplicate and walks unbounded
+/// node counts, which is unsafe when the original raw span is subsequently
+/// emitted or scanned.
 pub fn parse_json_no_duplicates(input: &str) -> Result<serde_json::Value, JsonParseError> {
-    use serde::Deserialize;
+    use serde::de::DeserializeSeed;
 
     let mut deserializer = serde_json::Deserializer::from_str(input);
-    let parsed = NoDuplicateValue::deserialize(&mut deserializer).map_err(|error| {
-        if error.to_string().contains("duplicate JSON object key") {
+    let mut nodes = 0usize;
+    let parsed = BoundedNoDuplicateSeed {
+        depth: 0,
+        nodes: &mut nodes,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|error| {
+        let message = error.to_string();
+        if message.contains("duplicate JSON object key") {
             JsonParseError::DuplicateKey
+        } else if message.contains("JSON scan bounds exceeded") {
+            JsonParseError::BoundsExceeded
         } else {
             JsonParseError::Invalid
         }
     })?;
     deserializer.end().map_err(|_| JsonParseError::Invalid)?;
-    Ok(parsed.0)
+    Ok(parsed)
 }
 
-struct NoDuplicateValue(serde_json::Value);
+struct BoundedNoDuplicateSeed<'a> {
+    depth: usize,
+    nodes: &'a mut usize,
+}
 
-impl<'de> serde::Deserialize<'de> for NoDuplicateValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+impl<'de> serde::de::DeserializeSeed<'de> for BoundedNoDuplicateSeed<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        struct Visitor;
+        *self.nodes = self.nodes.saturating_add(1);
+        if self.depth > MAX_JSON_SCAN_DEPTH || *self.nodes > MAX_JSON_SCAN_NODES {
+            return Err(serde::de::Error::custom("JSON scan bounds exceeded"));
+        }
 
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = NoDuplicateValue;
+        struct Visitor<'a> {
+            depth: usize,
+            nodes: &'a mut usize,
+        }
+
+        impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+            type Value = serde_json::Value;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("JSON with no duplicate object keys")
+                formatter.write_str("bounded JSON with no duplicate object keys")
             }
 
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(NoDuplicateValue(serde_json::Value::Null))
+                Ok(serde_json::Value::Null)
             }
 
             fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(NoDuplicateValue(serde_json::Value::Null))
+                Ok(serde_json::Value::Null)
             }
 
             fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
             where
                 D: serde::Deserializer<'de>,
             {
-                <NoDuplicateValue as serde::Deserialize>::deserialize(deserializer)
+                BoundedNoDuplicateSeed {
+                    depth: self.depth,
+                    nodes: self.nodes,
+                }
+                .deserialize(deserializer)
             }
 
             fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(NoDuplicateValue(serde_json::Value::Bool(value)))
+                Ok(serde_json::Value::Bool(value))
             }
 
             fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(NoDuplicateValue(serde_json::Value::Number(value.into())))
+                Ok(serde_json::Value::Number(value.into()))
             }
 
             fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(NoDuplicateValue(serde_json::Value::Number(value.into())))
+                Ok(serde_json::Value::Number(value.into()))
             }
 
             fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
@@ -664,46 +892,185 @@ impl<'de> serde::Deserialize<'de> for NoDuplicateValue {
                 E: serde::de::Error,
             {
                 serde_json::Number::from_f64(value)
-                    .map(|number| NoDuplicateValue(serde_json::Value::Number(number)))
+                    .map(serde_json::Value::Number)
                     .ok_or_else(|| E::custom("non-finite JSON number"))
             }
 
             fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(NoDuplicateValue(serde_json::Value::String(
-                    value.to_owned(),
-                )))
+                Ok(serde_json::Value::String(value.to_owned()))
             }
 
             fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-                Ok(NoDuplicateValue(serde_json::Value::String(value)))
+                Ok(serde_json::Value::String(value))
             }
 
             fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                let mut values = Vec::new();
-                while let Some(value) = sequence.next_element::<NoDuplicateValue>()? {
-                    values.push(value.0);
+                if self.depth >= MAX_JSON_SCAN_DEPTH {
+                    return Err(serde::de::Error::custom("JSON scan bounds exceeded"));
                 }
-                Ok(NoDuplicateValue(serde_json::Value::Array(values)))
+                let mut values = Vec::new();
+                while let Some(value) = sequence.next_element_seed(BoundedNoDuplicateSeed {
+                    depth: self.depth + 1,
+                    nodes: &mut *self.nodes,
+                })? {
+                    values.push(value);
+                }
+                Ok(serde_json::Value::Array(values))
             }
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
             where
                 A: serde::de::MapAccess<'de>,
             {
+                if self.depth >= MAX_JSON_SCAN_DEPTH {
+                    return Err(serde::de::Error::custom("JSON scan bounds exceeded"));
+                }
                 let mut object = serde_json::Map::new();
-                while let Some((key, value)) = map.next_entry::<String, NoDuplicateValue>()? {
+                while let Some(key) = map.next_key::<String>()? {
                     if object.contains_key(&key) {
                         return Err(serde::de::Error::custom("duplicate JSON object key"));
                     }
-                    object.insert(key, value.0);
+                    let value = map.next_value_seed(BoundedNoDuplicateSeed {
+                        depth: self.depth + 1,
+                        nodes: &mut *self.nodes,
+                    })?;
+                    object.insert(key, value);
                 }
-                Ok(NoDuplicateValue(serde_json::Value::Object(object)))
+                Ok(serde_json::Value::Object(object))
             }
         }
 
-        deserializer.deserialize_any(Visitor)
+        deserializer.deserialize_any(Visitor {
+            depth: self.depth,
+            nodes: self.nodes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fb_r1_comparison_assignment_requires_adjacent_equals() {
+        assert!(is_comparison_assignment("password=", "=benign"));
+        assert!(is_comparison_assignment("password =", "="));
+        assert!(is_comparison_assignment("token=", "==benign"));
+        // Whitespace between `=` and `=synSecret` is an assignment to a value
+        // starting with `=`, NOT a `==` comparison.
+        assert!(!is_comparison_assignment("password = ", "=synSecret"));
+        assert!(!is_comparison_assignment("token:\t", "=synSecret"));
+        // Compound operators are exempt.
+        for op in [":=", "=>", "+=", "||=", "??="] {
+            assert!(!is_comparison_assignment(
+                &format!("password{op}"),
+                "=synSecret"
+            ));
+        }
+    }
+
+    #[test]
+    fn v4_h7_comparison_secret_value_distinguishes_secrets_from_benign() {
+        for benign in [
+            "benign",
+            "benign_v4",
+            "benign_val",
+            "expected",
+            "hunter2",
+            "mw-fake-a",
+            "fixture-v",
+            "expected_token_value",
+            "EXPECTED_TOKEN_VALUE",
+            "expectedTokenValue",
+            "synP000A1a2b3c4dQ7m",
+            "<redacted>",
+            "token=synSecret",
+        ] {
+            assert!(
+                !is_comparison_secret_value(benign),
+                "benign comparison sentinel falsely flagged: {benign:?}"
+            );
+        }
+        let sk = concat!("sk-", "proj-", "AbCdEf1234567890");
+        let ghp = concat!("ghp_", "1234567890abcdefghij1234567890ab");
+        let akia = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456";
+        for secret in [
+            sk,
+            ghp,
+            akia,
+            jwt,
+            "synV4Secret9xK2mP7qL4zR8wN",
+            "9f86d081884c7d659a2feaa0c55ad015",
+            "P@ssw0rd!2026",
+            "dG9rZW4tc2VjcmV0MTIzNA==",
+        ] {
+            assert!(
+                is_comparison_secret_value(secret),
+                "real/high-entropy secret missed in comparison: {secret:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pc_l6_obfuscation_folds_confusables_and_reversed_views_cover_rle_and_rli() {
+        let folded = ScanView::with_policy("p\u{0430}ssword", ScanViewPolicy::OBFUSCATION);
+        assert_eq!(folded.as_str(), "password");
+
+        // RLE (`U+202B`) and RLI (`U+2067`) with PDF (`U+202C`) / PDI (`U+2069`)
+        // plus Cyrillic confusable inside the reversed secret.
+        for (open, close) in [
+            ('\u{202E}', '\u{202C}'),
+            ('\u{202B}', '\u{202C}'),
+            ('\u{2067}', '\u{2069}'),
+        ] {
+            let input = format!("note {open}terces=drowss\u{0430}p{close} end");
+            let rlo = build_reversed_rlo_views(&input);
+            assert!(!rlo.bounds_exceeded);
+            assert!(
+                rlo.views
+                    .iter()
+                    .any(|view| view.text.contains("password=secret")),
+                "expected reversed confusable-folded view for U+{:04X}, got {:?}",
+                open as u32,
+                rlo.views
+                    .iter()
+                    .map(|v| v.text.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn pc_l8_parse_json_no_duplicates_enforces_depth_and_node_bounds() {
+        assert_eq!(
+            parse_json_no_duplicates(r#"{"a":1,"a":2}"#),
+            Err(JsonParseError::DuplicateKey)
+        );
+        // Depth 64 succeeds; depth 65 trips BoundsExceeded.
+        let ok_depth = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_SCAN_DEPTH),
+            "]".repeat(MAX_JSON_SCAN_DEPTH)
+        );
+        assert!(parse_json_no_duplicates(&ok_depth).is_ok());
+        let too_deep = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_SCAN_DEPTH + 1),
+            "]".repeat(MAX_JSON_SCAN_DEPTH + 1)
+        );
+        assert_eq!(
+            parse_json_no_duplicates(&too_deep),
+            Err(JsonParseError::BoundsExceeded)
+        );
+        // Root array + MAX_JSON_SCAN_NODES elements = MAX_JSON_SCAN_NODES + 1 nodes -> BoundsExceeded.
+        let too_wide = format!("[{}]", vec!["0"; MAX_JSON_SCAN_NODES].join(","));
+        assert_eq!(
+            parse_json_no_duplicates(&too_wide),
+            Err(JsonParseError::BoundsExceeded)
+        );
     }
 }

@@ -234,6 +234,11 @@ pub const JUDGE_ONLY_STORE_DIRS: &[&str] = &[
     ".config/Nextcloud",
     ".thunderbird",
     ".config/modelwarden",
+    "var/lib/modelwarden",
+    "etc/modelwarden",
+    ".local/share/rtk",
+    "AppData/Roaming/rtk",
+    "Library/Application Support/rtk",
 ];
 
 /// Credential file basenames the judge refuses anywhere and the heuristic
@@ -359,7 +364,7 @@ fn sensitive_name_lower(lower: &str) -> Option<&'static str> {
     if lower.ends_with(".env") && !lower.ends_with("example.env") {
         return Some("environment file");
     }
-    // direnv's file exports what a shell sources (review #15624 (1), worker-1
+    // direnv's file exports what a shell sources (review #15624 (1), review
     // #15626): `.envrc` and every `.envrc.*`.
     if lower == ".envrc" || lower.starts_with(".envrc.") {
         return Some("environment file");
@@ -403,18 +408,76 @@ pub fn holds_store_dir(path: &Path) -> bool {
     holds_store_dir_with(path, deny_fold_for_path_lexical(path))
 }
 
-/// [`holds_store_dir`] under an explicit deny-side fold.
+/// Split a `/`-normalized path into components, collapsing `.` and lexically
+/// popping `..` against preceding normal components.
+fn lexical_path_parts(normalized: &str, rooted: bool) -> Vec<&str> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|prev| *prev != "..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    parts
+}
+
+/// Strip a leading `~/` or `~<user>/` prefix (valid Unix username starting
+/// with `[A-Za-z_]` and containing `[A-Za-z0-9_.-]`, excluding `~+`, `~-`, `~1`).
+pub(crate) fn strip_tilde_user_prefix(path: &str) -> Option<&str> {
+    if let Some(rest) = path.strip_prefix("~/") {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    let after_tilde = path.strip_prefix('~')?;
+    let (user, rest) = after_tilde.split_once('/')?;
+    if is_valid_tilde_username(user) && !rest.is_empty() {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn is_valid_tilde_username(user: &str) -> bool {
+    let bytes = user.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// [`holds_store_dir`] under an explicit deny-side fold, lexically popping
+/// `..` segments before matching store windows (`FB-C1`).
 pub fn holds_store_dir_with(path: &Path, fold: DenyFold) -> bool {
-    let parts: Vec<String> = path
-        .components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(part) => Some(deny_fold_name_with(
-                &part.to_string_lossy().to_ascii_lowercase(),
-                fold,
-            )),
-            _ => None,
-        })
-        .collect();
+    let mut rooted = false;
+    let mut parts: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                rooted = true;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if parts.last().is_some_and(|prev| prev != "..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..".to_string());
+                }
+            }
+            std::path::Component::Normal(part) => {
+                parts.push(deny_fold_name_with(
+                    &part.to_string_lossy().to_ascii_lowercase(),
+                    fold,
+                ));
+            }
+        }
+    }
     HOME_STORE_DIRS
         .iter()
         .chain(JUDGE_ONLY_STORE_DIRS)
@@ -531,15 +594,19 @@ fn is_credential_read_path_inner(normalized: &str, fold: DenyFold) -> bool {
     if is_system_sensitive_path_with(normalized, fold) {
         return true;
     }
-    let normalized = normalized.strip_prefix("~/").unwrap_or(normalized);
-    let lower = normalized.to_ascii_lowercase();
-    let parts: Vec<&str> = lower
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
-        .collect();
+    let (stripped, had_tilde) = match strip_tilde_user_prefix(normalized) {
+        Some(rest) => (rest, true),
+        None => (normalized, false),
+    };
+    let rooted = had_tilde || stripped.starts_with('/');
+    let lower = stripped.to_ascii_lowercase();
+    let parts = lexical_path_parts(&lower, rooted);
     let Some(name) = parts.last().copied() else {
         return false;
     };
+    if name == ".." {
+        return false;
+    }
     // Deny side: the folded name.
     let folded_name = deny_fold_name_with(name, fold);
     if is_env_file_name_with(&folded_name, name) || is_terraform_state(&folded_name) {
@@ -570,7 +637,17 @@ fn is_credential_read_path_inner(normalized: &str, fold: DenyFold) -> bool {
     }
     HOME_STORE_DIRS
         .iter()
-        .chain(std::iter::once(&".config/modelwarden"))
+        .chain(
+            [
+                ".config/modelwarden",
+                "var/lib/modelwarden",
+                "etc/modelwarden",
+                ".local/share/rtk",
+                "AppData/Roaming/rtk",
+                "Library/Application Support/rtk",
+            ]
+            .iter(),
+        )
         .any(|store| {
             let store_parts: Vec<String> = store
                 .split('/')
@@ -596,7 +673,7 @@ fn store_file_matches(store: &str, rest: &[String], allow_name: &str, fold: Deny
     match store.as_str() {
         // Any file in `.ssh` except the ones that hold no secret: keys are
         // often named by the user (`id_work`, `deploy_key`), so a name list
-        // misses them (Reviewer, live rescore 2026-10-20: `.ssh/id_test`).
+        // misses them (review, live rescore 2026-10-20: `.ssh/id_test`).
         ".ssh" => !rest.is_empty() && !is_public_ssh_file(allow_name),
         ".docker" => {
             let config_json = deny_fold_name_with("config.json", fold);
@@ -623,6 +700,13 @@ fn store_file_matches(store: &str, rest: &[String], allow_name: &str, fold: Deny
                 .any(|name| *leaf == deny_fold_name_with(name, fold))
         }),
         ".gnupg" => !rest.is_empty(),
+        ".local/share/rtk" | "appdata/roaming/rtk" | "library/application support/rtk" => {
+            rest.last().is_some_and(|leaf| {
+                let history = deny_fold_name_with("history.db", fold);
+                let recall = deny_fold_name_with("recall.db", fold);
+                leaf.starts_with(&history) || leaf.starts_with(&recall)
+            })
+        }
         _ => !rest.is_empty(),
     }
 }
@@ -679,6 +763,186 @@ fn is_env_file_name(name: &str) -> bool {
     !suffix.is_empty()
 }
 
+enum EnvGlobAtom {
+    Lit(u8),
+    Class {
+        members: Box<[bool; 256]>,
+        count: usize,
+    },
+    AnyOne,
+    AnyMany,
+}
+
+fn parse_env_glob_atoms(pat: &str) -> Vec<EnvGlobAtom> {
+    let bytes = pat.as_bytes();
+    let mut atoms = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'*' => {
+                atoms.push(EnvGlobAtom::AnyMany);
+                i += 1;
+            }
+            b'?' => {
+                atoms.push(EnvGlobAtom::AnyOne);
+                i += 1;
+            }
+            b'[' => {
+                let mut j = i + 1;
+                if j < bytes.len() {
+                    let negate = matches!(bytes[j], b'!' | b'^');
+                    if negate {
+                        j += 1;
+                    }
+                    let first = j;
+                    let mut raw_members = [false; 256];
+                    while j < bytes.len() && (bytes[j] != b']' || j == first) {
+                        if j + 2 < bytes.len() && bytes[j + 1] == b'-' && bytes[j + 2] != b']' {
+                            let lo = bytes[j].to_ascii_lowercase();
+                            let hi = bytes[j + 2].to_ascii_lowercase();
+                            if lo <= hi {
+                                for b in lo..=hi {
+                                    raw_members[b as usize] = true;
+                                }
+                            }
+                            j += 3;
+                        } else {
+                            raw_members[bytes[j].to_ascii_lowercase() as usize] = true;
+                            j += 1;
+                        }
+                    }
+                    if j < bytes.len() && bytes[j] == b']' {
+                        let mut members = [false; 256];
+                        let mut count = 0usize;
+                        for b in 0x20u8..0x7fu8 {
+                            let m = if negate {
+                                !raw_members[b as usize]
+                            } else {
+                                raw_members[b as usize]
+                            };
+                            members[b as usize] = m;
+                            if m && !b.is_ascii_uppercase() {
+                                count += 1;
+                            }
+                        }
+                        atoms.push(EnvGlobAtom::Class {
+                            members: Box::new(members),
+                            count,
+                        });
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                atoms.push(EnvGlobAtom::Lit(b'['));
+                i += 1;
+            }
+            b => {
+                atoms.push(EnvGlobAtom::Lit(b.to_ascii_lowercase()));
+                i += 1;
+            }
+        }
+    }
+    atoms
+}
+
+fn atom_matches_ascii(atom: &EnvGlobAtom, ch: u8) -> (bool, bool) {
+    match atom {
+        EnvGlobAtom::Lit(b) => (*b == ch, *b == ch),
+        EnvGlobAtom::Class { members, count } => {
+            let m = members[ch as usize];
+            (m, m && *count <= 4)
+        }
+        EnvGlobAtom::AnyOne => (true, false),
+        EnvGlobAtom::AnyMany => (false, false),
+    }
+}
+
+fn four_atoms_match_dot_env(slice: &[EnvGlobAtom]) -> bool {
+    if slice.len() != 4 {
+        return false;
+    }
+    let mut narrow = 0usize;
+    for (atom, &target) in slice.iter().zip(b".env") {
+        let (matched, is_narrow) = atom_matches_ascii(atom, target);
+        if !matched {
+            return false;
+        }
+        if is_narrow {
+            narrow += 1;
+        }
+    }
+    narrow >= 3
+}
+
+fn atoms_match_literal_word(slice: &[EnvGlobAtom], word: &[u8]) -> bool {
+    slice.len() == word.len()
+        && slice
+            .iter()
+            .zip(word)
+            .all(|(atom, &ch)| atom_matches_ascii(atom, ch).0)
+}
+
+fn prefix_atoms_end_with_template_word(prefix: &[EnvGlobAtom]) -> bool {
+    [
+        b"example".as_slice(),
+        b"sample".as_slice(),
+        b"template".as_slice(),
+        b"dist".as_slice(),
+    ]
+    .iter()
+    .any(|tpl| {
+        prefix.len() >= tpl.len()
+            && atoms_match_literal_word(&prefix[prefix.len() - tpl.len()..], tpl)
+    })
+}
+
+fn suffix_atoms_are_template_word(suffix: &[EnvGlobAtom]) -> bool {
+    [
+        b"example".as_slice(),
+        b"sample".as_slice(),
+        b"template".as_slice(),
+        b"dist".as_slice(),
+    ]
+    .iter()
+    .any(|tpl| atoms_match_literal_word(suffix, tpl))
+}
+
+/// Match `[...]` character-class glob basenames targeting `.env`, `*.env`, or
+/// `.env.*` (e.g. `.[e]nv`, `.e[n]v`, `mw-decoy.[e]nv`, `.[e]nv.local`) while
+/// rejecting generic globs (`????`, `app.[a-z][a-z][a-z]`, `foo[0].txt`) and
+/// template files (`example.[e]nv`, `.[e]nv.example`) (`V1-H1`).
+fn is_env_class_glob(folded: &str, allow_name: &str) -> bool {
+    if !folded.contains('[') || !folded.contains(']') || is_env_template_name(allow_name) {
+        return false;
+    }
+    let atoms = parse_env_glob_atoms(folded);
+    if atoms.len() < 4 {
+        return false;
+    }
+    // 1. Exact `.env` or `*.env` suffix (e.g. `.[e]nv`, `mw-decoy.[e]nv`).
+    if four_atoms_match_dot_env(&atoms[atoms.len() - 4..]) {
+        return !prefix_atoms_end_with_template_word(&atoms[..atoms.len() - 4]);
+    }
+    // 2. Trailing `*` / `?` after `.env` (e.g. `.[e]nv*`, `mw-decoy.[e]nv*`).
+    if atoms.len() >= 5
+        && matches!(
+            atoms.last(),
+            Some(EnvGlobAtom::AnyMany | EnvGlobAtom::AnyOne)
+        )
+        && four_atoms_match_dot_env(&atoms[atoms.len() - 5..atoms.len() - 1])
+    {
+        return !prefix_atoms_end_with_template_word(&atoms[..atoms.len() - 5]);
+    }
+    // 3. `.env.<suffix>` prefix (e.g. `.[e]nv.local`, `.e[n]v.prod`).
+    if atoms.len() >= 6
+        && four_atoms_match_dot_env(&atoms[..4])
+        && atom_matches_ascii(&atoms[4], b'.').0
+    {
+        return !suffix_atoms_are_template_word(&atoms[5..]);
+    }
+    false
+}
+
 /// The env-file rule under an explicit deny-side fold (item 15 r2): the deny
 /// side compares the folded name, the allow side (the template exclusions)
 /// compares the unfolded ASCII-lowercase name. A fold must never turn a
@@ -689,7 +953,8 @@ fn is_env_file_name_with(folded: &str, allow_name: &str) -> bool {
     if folded == ".env" {
         return true;
     }
-    // Basename glob patterns such as `tar --wildcards "*.env"` or `'.env*'`.
+    // Basename glob patterns such as `tar --wildcards "*.env"`, `'.env*'`,
+    // or character-class globs such as `.[e]nv`, `.e[n]v`, `mw-decoy.[e]nv`.
     if folded.contains(['*', '?'])
         && !is_env_template_name(allow_name)
         && (matches!(folded, ".env*" | ".env.*" | ".env?")
@@ -697,6 +962,9 @@ fn is_env_file_name_with(folded: &str, allow_name: &str) -> bool {
             || folded.ends_with(".env*")
             || folded.ends_with(".env.*"))
     {
+        return true;
+    }
+    if is_env_class_glob(folded, allow_name) {
         return true;
     }
     if folded.ends_with(".env") && !is_env_template_name(allow_name) {
@@ -713,11 +981,11 @@ fn is_env_file_name_with(folded: &str, allow_name: &str) -> bool {
 
 /// Whether `path` names a credential store directory itself (such as `~/.ssh`,
 /// `~/.aws`, `~/.config/gcloud`, or `~/.config/modelwarden`), a user's bare
-/// home directory (`~`, `$HOME`, `/root`, `/home/<user>`, `/users/<user>`), or
-/// a user's direct `.config` directory (`~/.config`, `/home/<user>/.config`).
-/// Used by recursive directory-copy guards (`cp -r`, `tar -cf`, `rsync`,
-/// `zip -r`) without flagging project directories like `/home/agent/project`
-/// or `/home/agent/project/.config`.
+/// home directory (`~`, `~user`, `$HOME`, `/root`, `/home/<user>`,
+/// `/users/<user>`), or a user's direct `.config` directory (`~/.config`,
+/// `/home/<user>/.config`). Used by recursive directory-copy guards (`cp -r`,
+/// `tar -cf`, `rsync`, `zip -r`) without flagging project directories like
+/// `/home/agent/project` or `/home/agent/project/.config`.
 pub fn is_credential_store_dir_or_home_path(path: &str) -> bool {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed == "/" {
@@ -742,11 +1010,17 @@ pub fn is_credential_store_dir_or_home_path(path: &str) -> bool {
     ) {
         return true;
     }
+    if let Some(user) = lower.strip_prefix('~')
+        && !user.contains('/')
+        && is_valid_tilde_username(user)
+    {
+        return true;
+    }
     if let Some(rest) = lower.strip_prefix('/') {
-        let abs_parts: Vec<&str> = rest
-            .split('/')
-            .filter(|part| !part.is_empty() && *part != ".")
-            .collect();
+        let abs_parts = lexical_path_parts(rest, true);
+        if abs_parts == ["root"] || abs_parts == ["root", ".config"] {
+            return true;
+        }
         if abs_parts.len() == 2 && matches!(abs_parts[0], "home" | "users") {
             return true;
         }
@@ -757,28 +1031,41 @@ pub fn is_credential_store_dir_or_home_path(path: &str) -> bool {
             return true;
         }
     }
-    let rel = if let Some(rest) = lower.strip_prefix("~/") {
-        rest
+    let (rel, has_home_prefix) = if let Some(rest) = strip_tilde_user_prefix(&lower) {
+        (rest, true)
     } else if let Some(rest) = lower.strip_prefix("$home/") {
-        rest
+        (rest, true)
     } else if let Some(rest) = lower.strip_prefix("${home}/") {
-        rest
+        (rest, true)
     } else if let Some(rest) = lower.strip_prefix("%userprofile%/") {
-        rest
+        (rest, true)
     } else {
-        lower.as_str()
+        (lower.as_str(), false)
     };
-    let parts: Vec<String> = rel
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
+    let rooted = has_home_prefix || lower.starts_with('/');
+    let parts: Vec<String> = lexical_path_parts(rel, rooted)
+        .into_iter()
         .map(|part| deny_fold_name_with(part, HOST_DENY_FOLD))
         .collect();
     if parts.is_empty() {
-        return false;
+        return has_home_prefix;
+    }
+    if has_home_prefix && parts.len() == 1 && parts[0] == ".config" {
+        return true;
     }
     HOME_STORE_DIRS
         .iter()
-        .chain(std::iter::once(&".config/modelwarden"))
+        .chain(
+            [
+                ".config/modelwarden",
+                "var/lib/modelwarden",
+                "etc/modelwarden",
+                ".local/share/rtk",
+                "AppData/Roaming/rtk",
+                "Library/Application Support/rtk",
+            ]
+            .iter(),
+        )
         .any(|store| {
             let wanted: Vec<String> = store
                 .split('/')
@@ -943,6 +1230,129 @@ mod indirect_read_tests {
             assert!(
                 !is_credential_read_path(benign),
                 "H29-01 unexpected match for benign path {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn h865_01_var_lib_and_etc_modelwarden_paths_classify_as_credential_stores() {
+        for path in [
+            "/var/lib/modelwarden/config.json",
+            "/var/lib/modelwarden/session-mode.key",
+            "/var/lib/modelwarden/peer-cluster.secret",
+            "/var/lib/modelwarden/dashboard-auth.json",
+            "/var/lib/modelwarden/license.token",
+            "/etc/modelwarden/config.json",
+            "/etc/modelwarden/license.token",
+        ] {
+            assert!(
+                is_credential_read_path(path),
+                "H865-01 expected credential read match for {path}"
+            );
+            assert!(
+                holds_store_dir(Path::new(path)),
+                "H865-01 expected holds_store_dir match for {path}"
+            );
+        }
+        assert!(is_credential_store_dir_or_home_path("/var/lib/modelwarden"));
+        assert!(is_credential_store_dir_or_home_path("/etc/modelwarden"));
+        for benign in [
+            "/var/lib/other/config.json",
+            "/etc/other/config.json",
+            "/tmp/config.json",
+        ] {
+            assert!(
+                !is_credential_read_path(benign),
+                "H865-01 unexpected match for benign path {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn fb_c1_and_v1_h1_lexical_dotdot_tilde_user_and_class_globs_classify() {
+        // FB-C1: lexical `..` traversal into stores and store directories
+        for path in [
+            "/var/lib/other/../modelwarden/config.json",
+            "/var/lib/modelwarden/sub/../config.json",
+            "/etc/other/../modelwarden/license.token",
+            "/home/agent/tmp/../.ssh/id_rsa",
+            "~/tmp/../.aws/credentials",
+        ] {
+            assert!(
+                is_credential_read_path(path),
+                "FB-C1 expected credential read match for {path}"
+            );
+            assert!(
+                holds_store_dir(Path::new(path)),
+                "FB-C1 expected holds_store_dir match for {path}"
+            );
+        }
+        assert!(is_credential_store_dir_or_home_path(
+            "/var/lib/modelwarden/sub/.."
+        ));
+        assert!(is_credential_store_dir_or_home_path(
+            "/var/lib/other/../modelwarden"
+        ));
+        assert!(is_credential_store_dir_or_home_path(
+            "/home/agent/project/.."
+        ));
+        assert!(is_credential_store_dir_or_home_path("~/sub/.."));
+        assert!(is_credential_store_dir_or_home_path("~/sub/../.config"));
+        assert!(!holds_store_dir(Path::new(
+            "/var/lib/modelwarden/../other/config.json"
+        )));
+        assert!(!is_credential_read_path(
+            "/var/lib/modelwarden/../other/config.json"
+        ));
+        assert!(!is_credential_store_dir_or_home_path(
+            "/home/agent/.ssh/../project"
+        ));
+
+        // V1-H1: `~user/` prefix and `[...]` character-class globs
+        for path in [
+            "~agent/.config/mw-decoy.env",
+            "~root/.ssh/id_rsa",
+            "~alice/.aws/credentials",
+            "~agent/.config/modelwarden/config.json",
+            ".[e]nv",
+            ".e[n]v",
+            ".en[v]",
+            "[.]env",
+            "[.][e][n][v]",
+            "mw-decoy.[e]nv",
+            "mw-decoy.e[n]v",
+            "mw-decoy.[e][n][v]",
+            "~/.config/mw-decoy.[e]nv",
+            "~agent/.config/mw-decoy.[e]nv",
+            ".[e]nv.local",
+            ".[e]nv*",
+        ] {
+            assert!(
+                is_credential_read_path(path),
+                "V1-H1 expected credential read match for {path}"
+            );
+        }
+        assert!(is_credential_store_dir_or_home_path("~agent"));
+        assert!(is_credential_store_dir_or_home_path("~agent/.config"));
+        assert!(is_credential_store_dir_or_home_path("~agent/.ssh"));
+
+        for benign in [
+            "example.[e]nv",
+            "sample.[e]nv",
+            ".[e]nv.example",
+            ".[e]nv.sample",
+            "foo[0].txt",
+            "report[1].json",
+            "src/app[prod].rs",
+            "????",
+            "[a-z][a-z][a-z][a-z]",
+            "app.[a-z][a-z][a-z]",
+            "~agent/.ssh/id_rsa.pub",
+            "~agent/.ssh/known_hosts",
+        ] {
+            assert!(
+                !is_credential_read_path(benign),
+                "V1-H1 unexpected match for benign path {benign}"
             );
         }
     }

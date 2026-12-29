@@ -717,6 +717,19 @@ function offlineGrant(state, sessionID, now = Date.now()) {
 // chain is walked (bounded, cached, at most ROOT_LOOKUP_MS) only while the
 // ledger holds an Offline grant for this harness at all. A failed walk keeps
 // the child's own session.
+const LOCAL_SELF_STATE_RE =
+    /(?:session-mode-local|session-modes\.json|session-mode-policy\.json|session-mode\.key|self-protection-state\.json|dashboard-auth|standing-grants|session-judge-instructions\.json|\/v1\/hooks\/session-|\/admin\/json_api\/session-modes|\b(?:mw-proxy|modelwarden)\s+(?:session|approve|deny|--move-discovery-pin)\b)/i;
+
+function touchesProtectedSelfState(toolInput) {
+    if (toolInput === null || toolInput === undefined) return false;
+    try {
+        const text = typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput);
+        return typeof text === "string" && LOCAL_SELF_STATE_RE.test(text);
+    } catch {
+        return false;
+    }
+}
+
 async function offlineFor(client, sessionID) {
     const state = offlineLedger();
     if (!state) return false;
@@ -3529,7 +3542,14 @@ async function checkToolCall(context, input, output) {
     // Offline (the owner's signed grant for this session, or for the parent
     // conversation of a subagent, as Claude Code's subagents share theirs): as
     // if ModelWarden were not installed.
-    if (await offlineFor(context.client, sessionID)) return;
+    if (await offlineFor(context.client, sessionID)) {
+        if (touchesProtectedSelfState(output?.args)) {
+            throw new Error(
+                "Blocked by ModelWarden: self-protection state and session-mode controls remain protected while Offline.",
+            );
+        }
+        return;
+    }
     // A subagent's call belongs to the conversation that started it, as Claude
     // Code reports it: the root session is the enforcement key (stop, mode,
     // streak) and the child stays the display-only agent id. Any failure keeps

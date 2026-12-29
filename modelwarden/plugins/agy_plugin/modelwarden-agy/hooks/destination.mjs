@@ -1,6 +1,7 @@
 // K-72 URL comparison and policy. No filesystem, DNS, credentials or transport.
 // Explicit URL admission stays separate from narrower legacy inference.
 //
+// CANARY: Canonical source is crates/dashboard/assets/agy-plugin/.
 
 function authorityParts(value) {
   const match = /^(https?):\/\/([^/?#\\]*)/i.exec(value);

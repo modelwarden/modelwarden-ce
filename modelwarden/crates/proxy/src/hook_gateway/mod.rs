@@ -2538,7 +2538,7 @@ async fn evaluate(
 ) -> Response {
     let trace_id = Uuid::new_v4();
     let Admitted {
-        config,
+        mut config,
         view,
         permit,
         credentials,
@@ -2554,6 +2554,20 @@ async fn evaluate(
         Ok(admitted) => admitted,
         Err(response) => return response,
     };
+    let hook_now_unix = u64::try_from(crate::response::current_unix_time()).unwrap_or(0);
+    let hook_client_sess = client_session_id(&hook.client, &hook.session_id);
+    let active_route_key =
+        state
+            .session_active_route
+            .get(Some(&hook_client_sess), &hook.session_id, hook_now_unix);
+    let route_judge_instructions = active_route_key
+        .as_deref()
+        .and_then(|route_key| config.apply_route_judge_policy(route_key));
+    if enforcement_mode
+        == Some(crate::hook_gateway::session_modes::EnforcementMode::SessionHeuristicsOnly)
+    {
+        config.heuristics_only = true;
+    }
     // A pipeline for this request unit: it shares the template's breaker,
     // chain, judge-budget and behavioral history, and waits for a licence
     // slot within the hook's budget (plan S-3).
@@ -2565,6 +2579,7 @@ async fn evaluate(
         ),
     );
     pipeline.set_session_goal_context(Some(hook.client.clone()), hook.agent_id.is_some());
+    pipeline.set_route_judge_instructions(route_judge_instructions);
     let mut allocations =
         pipeline.scope_allocations(view.as_ref().map(|view| view.snapshot()), permit, true);
     let mut scoped =
@@ -2954,6 +2969,12 @@ async fn evaluate(
     };
     if let Verdict::None { notice } = verdict {
         let mut final_notice = notice;
+        if let Some(sc_notice) = crate::tool_verifier::extract_supply_chain_notice(&evaluation) {
+            final_notice = Some(match final_notice {
+                Some(existing) => std::borrow::Cow::Owned(format!("{existing}\n{sc_notice}")),
+                None => std::borrow::Cow::Owned(sc_notice),
+            });
+        }
         if config.enabled
             && !config.audit_only
             && config.heuristics.adr_governance

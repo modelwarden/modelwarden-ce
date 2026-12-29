@@ -673,6 +673,12 @@ pub struct PortableRoutesProviders {
         serialize_with = "super::serialization::serialize_hashmap_sorted"
     )]
     pub model_limits: HashMap<String, ModelLimitConfig>,
+    #[serde(
+        default,
+        serialize_with = "super::serialization::serialize_hashmap_sorted",
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    pub route_judge_policies: HashMap<String, super::RouteJudgePolicy>,
     #[serde(default)]
     pub provider_security: ProviderSecurityConfig,
     #[serde(default)]
@@ -833,6 +839,7 @@ pub fn extract_portable_bundle(
             provider_accounts,
             provider_models: config.provider_models.clone(),
             model_limits: config.model_limits.clone(),
+            route_judge_policies: config.route_judge_policies.clone(),
             provider_security: config.provider_security.clone(),
             pricing: config.pricing.clone(),
             prompt_caching: config.prompt_caching.clone(),
@@ -1125,6 +1132,7 @@ pub fn merge_portable_bundle(
         merged.provider_accounts = accounts;
         merged.provider_models = incoming.provider_models.clone();
         merged.model_limits = incoming.model_limits.clone();
+        merged.route_judge_policies = incoming.route_judge_policies.clone();
         merged.provider_security = incoming.provider_security.clone();
         merged.pricing = incoming.pricing.clone();
         merged.prompt_caching = incoming.prompt_caching.clone();
@@ -1245,6 +1253,22 @@ pub struct InboundPeerRecord {
     pub over_tls: bool,
 }
 
+/// Compact summary of one locally routable route advertised by a peer proxy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerRouteSummary {
+    pub route: String,
+    pub owner_node_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub active_provider_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formats: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_limits: Option<ModelLimitConfig>,
+    #[serde(default)]
+    pub updated_at_epoch_secs: u64,
+}
+
 /// Persisted synchronization cursor and conflict state for a cluster node.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PeerSyncState {
@@ -1263,6 +1287,9 @@ pub struct PeerSyncState {
     /// `MAX_TRACKED_INBOUND_PEERS` by oldest `last_seen_epoch_secs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inbound_peers: BTreeMap<String, InboundPeerRecord>,
+    /// Persisted federated catalog of routes advertised by each peer profile.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_routes: BTreeMap<String, Vec<PeerRouteSummary>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync_at_epoch_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

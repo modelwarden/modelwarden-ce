@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // ModelWarden Antigravity plugin: PreToolUse hook.
 //
+// CANARY: Canonical source is crates/dashboard/assets/agy-plugin/.
 //
 // Sends every tool call Antigravity is about to run to the local ModelWarden
 // proxy (POST /v1/hooks/tool-call) and maps the verdict onto Antigravity's
@@ -8,7 +9,7 @@
 // - ModelWarden "none"  -> exit 0 with EMPTY stdout (no opinion; Antigravity's
 //   normal permission flow applies; NEVER emits "allow" or "{}").
 // - ModelWarden "deny"  -> exit 0 with {"decision":"deny","reason":"..."}.
-// - ModelWarden "ask"   -> held for local operator approval via `mw-proxy approvals`
+// - ModelWarden "ask"   -> held on the ModelWarden Approvals page by the proxy
 //   inside /v1/hooks/tool-call; if an older proxy ever returns "ask", denied
 //   (Antigravity's "force_ask" can run unchecked under always-proceed / -p).
 //
@@ -57,11 +58,13 @@ import {
   readHookBudget,
   readTranscriptContext,
   reportOffline,
+  touchesProtectedSelfState,
   requestWithFailover,
   requestedHoldSeconds,
   resolveAttribution,
   resolveSettings,
   sanitizeLabel,
+  takeLicenseWarning,
   trustedForAllow,
   unreachableKind,
   validHookBudget,
@@ -119,6 +122,8 @@ function denyDecision(reason) {
 }
 
 function logUserMessages(verdict) {
+  const warning = takeLicenseWarning(verdict?.license_warning);
+  if (warning !== undefined) log(warning);
   if (typeof verdict?.notice === "string" && verdict.notice.trim() !== "") {
     log(boundedReason(verdict.notice));
   }
@@ -174,7 +179,15 @@ async function main() {
 
   // Only this conversation's own Offline grant counts: an env-sourced
   // MODELWARDEN_PARENT_SESSION is never trusted to bypass checks locally.
-  if (reportOffline(HOOK_CLIENT, ownSessionId)) return;
+  if (reportOffline(HOOK_CLIENT, ownSessionId)) {
+    if (touchesProtectedSelfState(toolCall?.args)) {
+      writeJson({
+        decision: "deny",
+        reason: "Blocked by ModelWarden: self-protection state and session-mode controls remain protected while Offline.",
+      });
+    }
+    return;
+  }
   if (isHarnessOnlyTool(rawToolName)) return;
 
   const settings = resolveSettings(process.env);
@@ -314,13 +327,12 @@ async function main() {
       emitJson(denyDecision(`Blocked by ModelWarden: ${denyText}${linkSuffix}`));
       return;
     case "ask":
-      // Antigravity hooks wait for local approval (`mw-proxy approvals`) inside
-      // /v1/hooks/tool-call and fail closed if an older proxy returns "ask".
-      // Never emit force_ask/allow here, because force_ask can run unchecked
-      // under always-proceed or -p mode.
+      // Antigravity hooks wait for confirmation on the ModelWarden Approvals
+      // page inside /v1/hooks/tool-call. Never emit force_ask/allow here,
+      // because force_ask can run unchecked under always-proceed or -p mode.
       emitJson(
         denyDecision(
-          `ModelWarden requires confirmation: ${askText}${linkSuffix}. Blocked because Antigravity hooks confirm through the ModelWarden approvals CLI (mw-proxy approvals) and fail closed on Ask responses.`,
+          `ModelWarden requires confirmation: ${askText}${linkSuffix}. Blocked because Antigravity hooks confirm through the ModelWarden Approvals page.`,
         ),
       );
       return;

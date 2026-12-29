@@ -35,7 +35,7 @@ REPORTS: list[tuple] = []
 VERSION = "0.4.21"
 
 
-# Codex Windows port. While no hook launcher is proven here (native Windows), the
+# Codex Windows port (ADO Run 67; Sieve #26153). While no hook launcher is proven here (native Windows, plan I0), the
 # start verdict is amber hooks_launcher_unproven before any file check. Rows that test the file checks run with that
 # predicate off (file_checks_only), LauncherUnproven has the launcher's own rows, and the native rows expect it
 # (assert_start_ok). Others' access is granted with an access entry on Windows (D6), mode bits elsewhere.
@@ -453,7 +453,7 @@ class Capture:
 
 
 class LauncherUnproven(unittest.TestCase):
-    """While no hook launcher is proven here, the start verdict is amber hooks_launcher_unproven
+    """Sieve #26153: while no hook launcher is proven here (I0), the start verdict is amber hooks_launcher_unproven
     and never current; a refused state and hooks mode off keep their own verdicts, and the files are not looked at."""
 
     def verdict(self, lab: Lab, served, *, windows: bool = True) -> tuple[str, str | None]:
@@ -495,7 +495,7 @@ class LauncherUnproven(unittest.TestCase):
 
 
 class FileRules(unittest.TestCase):
-    """review #23589: the state and key are read with the hook's own rules, so the key never goes
+    """Sieve #23589: the state and key are read with the hook's own rules, so the key never goes
     where the hook would not send it."""
 
     def setUp(self) -> None:
@@ -520,7 +520,7 @@ class FileRules(unittest.TestCase):
         return controller.hook_watch_start(facts, controller.hook_watch_served(facts, self.lab.home))
 
     def test_control_a_private_state_and_key_fetch_once_with_the_key(self):
-        assert_start_ok(self, self.run_start())  # native row: amber where no launcher is proven
+        assert_start_ok(self, self.run_start())  # Sieve #26153's native row: amber where no launcher is proven
         self.assertEqual(self.capture.requests, ["Bearer mw-test-key"])
 
     def test_a_group_writable_state_is_not_trusted(self):
@@ -544,7 +544,7 @@ class FileRules(unittest.TestCase):
         self.assertEqual(self.capture.requests, [])
 
     def test_files_owned_by_another_user_are_not_trusted(self):
-        # review #23598: the owner rule without root (other_owner: the uid moved, or SYSTEM as the owner on Windows).
+        # Sieve #23598: the owner rule without root (other_owner: the uid moved, or SYSTEM as the owner on Windows).
         with other_owner():
             state, line = self.run_start()
         self.assertEqual(state, "unconfirmed")
@@ -977,7 +977,7 @@ class ReportWatch(unittest.TestCase):
         self.assertEqual(calls, ["state", "state", "heartbeat"])
 
     def test_with_no_launcher_proven_the_watch_never_turns_current(self):
-        # check_once never sets current, so the start's amber stays.
+        # Sieve #26153 (B1m): check_once never sets current, so the start's amber stays.
         self.lab.state()
         with mock.patch.object(controller, "_hooks_launcher_unproven", return_value=True), \
                 mock.patch.object(controller, "hook_report_send", lambda *_a: 204):

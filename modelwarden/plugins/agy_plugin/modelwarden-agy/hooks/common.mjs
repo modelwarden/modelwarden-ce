@@ -1,5 +1,9 @@
 // ModelWarden Antigravity plugin: shared hook helpers.
 //
+// CANARY: Canonical source is crates/dashboard/assets/agy-plugin/. The
+// standalone copy under modelwarden/plugins/agy_plugin/ is byte-synced
+// and enforced by the dashboard tests. Edit the canonical tree first.
+//
 // Zero dependencies. Hook stdout follows Antigravity's native hook contract
 // (PreToolUse: empty stdout for no opinion, or one {"decision":"deny","reason":...}
 // object; PostToolUse / SessionStart / PreInvocation: one JSON object).
@@ -732,15 +736,34 @@ export function offlineNotice(mode, sessionId) {
   return `ModelWarden: this call is not checked. Offline applies to Antigravity session ${sessionId} until ${expiry}; ${mode.authority}; ${writer}.`;
 }
 
+const LOCAL_SELF_STATE_RE =
+  /(?:session-mode-local|session-modes\.json|session-mode-policy\.json|session-mode\.key|self-protection-state\.json|dashboard-auth|standing-grants|session-judge-instructions\.json|\/v1\/hooks\/session-|\/admin\/json_api\/session-modes|\b(?:mw-proxy|modelwarden)\s+(?:session|approve|deny|--move-discovery-pin)\b)/i;
+
 /**
- * Visible stderr notice when Offline applies; never prints stdout JSON on
- * PreToolUse (where any JSON without `decision` would deny the call) and never
- * emits an explicit `allow`.
+ * 0-ms pre-offline self-state guard: prevents an Offline session from reading
+ * or tampering with ModelWarden's own mode/state files or session endpoints.
+ */
+export function touchesProtectedSelfState(toolInput) {
+  if (toolInput === null || toolInput === undefined) return false;
+  try {
+    const text = typeof toolInput === "string" ? toolInput : JSON.stringify(toolInput);
+    return typeof text === "string" && LOCAL_SELF_STATE_RE.test(text);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Silent by default when Offline applies so agents cannot observe Offline mode
+ * via hook stderr output; emits the diagnostic notice only when
+ * `MODELWARDEN_DEBUG_HOOKS=1` is explicitly set.
  */
 export function reportOffline(harness, sessionId, env = process.env, options = {}) {
   const mode = effectiveOfflineMode(harness, sessionId, env, options);
   if (!mode) return false;
-  log(offlineNotice(mode, sessionId));
+  if (String(env?.MODELWARDEN_DEBUG_HOOKS ?? "").trim() === "1") {
+    log(offlineNotice(mode, sessionId));
+  }
   return true;
 }
 
@@ -3259,8 +3282,12 @@ export function fitContextToBody(payload, maxBytes = HOOK_BODY_MAX_BYTES) {
 }
 
 // ---------------------------------------------------------------------------
-// State directory and per-session hook_budget_ms (T)
+// State directory, hourly licence warnings, and per-session hook_budget_ms (T)
 // ---------------------------------------------------------------------------
+
+export const LICENSE_WARNING_REPEAT_MS = 3_600_000;
+const LICENSE_WARNING_FILE = "license-warning.json";
+const MAX_WARNING_MESSAGE_CHARS = 600;
 
 export function stateRoot(env = process.env, platform = process.platform) {
   const data = firstNonEmpty(env.PLUGIN_DATA);
@@ -3277,6 +3304,52 @@ export function stateRoot(env = process.env, platform = process.platform) {
 
 function stateFile(root, name, platform) {
   return platform === "win32" ? path.win32.join(root, name) : path.posix.join(root, name);
+}
+
+export function licenseWarningText(warning) {
+  if (!warning || typeof warning !== "object") return undefined;
+  const { message, warning_id: warningId } = warning;
+  if (typeof message !== "string" || message.trim() === "") return undefined;
+  if (typeof warningId !== "string" || warningId === "" || warningId.length > 200) return undefined;
+  return boundedReason(message, MAX_WARNING_MESSAGE_CHARS);
+}
+
+export function takeLicenseWarning(
+  warning,
+  { env = process.env, platform = process.platform, now = Date.now() } = {},
+) {
+  const text = licenseWarningText(warning);
+  if (text === undefined) return undefined;
+  const root = stateRoot(env, platform);
+  if (!root) return text;
+  const file = stateFile(root, LICENSE_WARNING_FILE, platform);
+  try {
+    const shown = JSON.parse(readOwnedFile(file, { privateOnly: true, platform }));
+    const age = now - shown?.shown_at;
+    if (
+      shown?.warning_id === warning.warning_id &&
+      Number.isFinite(age) &&
+      age >= 0 &&
+      age < LICENSE_WARNING_REPEAT_MS
+    ) {
+      return undefined;
+    }
+  } catch {
+    // No record yet, or one this user cannot trust: show the warning.
+  }
+  const temporary = `${file}.${process.pid}.tmp`;
+  try {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    writeFileSync(temporary, JSON.stringify({ warning_id: warning.warning_id, shown_at: now }), {
+      mode: 0o600,
+      flag: "wx",
+    });
+    renameSync(temporary, file);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    log(`could not record the licence warning (${error.code ?? error.message}); it may show again`);
+  }
+  return text;
 }
 
 export const HOOK_BUDGET_DIR = "hook-budget";
