@@ -304,7 +304,10 @@ fn assignment_matches(name: &str, value: &str, prog: &str, critical_only: bool) 
         "CURL_HOME" => prog == "curl",
         "WGETRC" => prog == "wget",
         "XDG_CONFIG_HOME" | "HOME" => CONFIG_HOME_LAUNCHERS.contains(&prog),
-        "TMPDIR" => TMPDIR_LAUNCHERS.contains(&prog),
+        "TMPDIR" => {
+            !matches!(value.trim_end_matches('/'), "/tmp" | "/var/tmp")
+                && TMPDIR_LAUNCHERS.contains(&prog)
+        }
         _ => false,
     }
 }
@@ -1174,6 +1177,8 @@ mod tests {
             "LD_PRELOAD=/tmp/x.so builtin command -v ls",
             "FOO=bar; export FOO; nice -n 10 ls",
             "mkdir -p /tmp/cache && cd /tmp/proj && TMPDIR=/tmp/cache timeout 900 bash tests/gate.sh",
+            "TMPDIR=/var/tmp git status",
+            "export TMPDIR=/tmp; python3 -c pass",
         ] {
             assert!(
                 !env_code_loading_critical(&call(benign)) && !env_code_loading(&call(benign)),

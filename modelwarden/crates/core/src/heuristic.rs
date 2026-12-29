@@ -37,6 +37,7 @@ mod ssrf_destination;
 mod transcript_write;
 mod vibe_execution;
 mod workspace_boundary;
+pub use workspace_boundary::verified_git_workspace_roots;
 
 /// Trait for heuristic evaluation of tool calls.
 pub trait HeuristicEvaluator: Send + Sync {

@@ -2761,11 +2761,19 @@ impl JudgeFileGuard<'_> {
         // target-verified workspace/toolchain symlinks whose resolved target
         // passes allowlist/Nix store checks (Bug 14).
         let contained = self.root.as_ref().is_ok_and(|root| {
-            let limit = self.containment(root);
-            lexically_contained(limit, &candidate)
-                && canonical.as_ref().is_none_or(|path| {
-                    path.starts_with(limit) || self.symlink_target_admitted(&candidate, path)
-                })
+            let matches_limit = |limit: &Path| {
+                lexically_contained(limit, &candidate)
+                    && canonical.as_ref().is_none_or(|path| {
+                        path.starts_with(limit) || self.symlink_target_admitted(&candidate, path)
+                    })
+            };
+            matches_limit(self.containment(root))
+                || (Path::new(requested).is_absolute()
+                    && self.home.as_deref().is_some_and(|home| {
+                        mw_core::heuristic::verified_git_workspace_roots(root, Some(home))
+                            .iter()
+                            .any(|extra| matches_limit(extra))
+                    }))
         });
         if contained && additional.is_none() {
             if let Some(real) = canonical.as_deref()

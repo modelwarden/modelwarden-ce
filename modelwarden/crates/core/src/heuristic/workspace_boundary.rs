@@ -1325,6 +1325,29 @@ fn extract_patch_paths(patch: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Return bidirectionally verified git repository and linked-worktree
+/// directory roots associated with `cwd` (excluding `.git` metadata dirs
+/// themselves, `$HOME`, ancestors of `$HOME`, and system roots).
+pub fn verified_git_workspace_roots(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let Ok(home_canon) = std::fs::canonicalize(home) else {
+        return Vec::new();
+    };
+    let mut raw_roots = Vec::new();
+    discover_git_roots(cwd, Some(home), Some(&home_canon), &mut raw_roots);
+    raw_roots
+        .into_iter()
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()) != Some(".git")
+                && !p.components().any(|c| c.as_os_str() == ".git")
+                && p != &home_canon
+                && !home_canon.starts_with(p)
+        })
+        .collect()
+}
+
 fn discover_git_roots(
     cwd: &Path,
     home: Option<&Path>,
@@ -2152,6 +2175,27 @@ mod tests {
         assert!(
             roots.iter().any(|p| p == &valid_canon),
             "legitimate bidirectional worktree should be accepted: {roots:?}"
+        );
+
+        let fake_home = tmp.path().join("fake-home");
+        std::fs::create_dir_all(&fake_home).expect("mkdir fake-home");
+        let verified = verified_git_workspace_roots(&caller_wt_dir, Some(&fake_home));
+        let repo_canon = std::fs::canonicalize(&repo).unwrap_or(repo);
+        assert!(
+            verified.iter().any(|p| p == &repo_canon),
+            "verified_git_workspace_roots must include parent repo root: {verified:?}"
+        );
+        assert!(
+            verified.iter().any(|p| p == &valid_canon),
+            "verified_git_workspace_roots must include verified sibling worktree: {verified:?}"
+        );
+        assert!(
+            !verified
+                .iter()
+                .any(|p| p.components().any(|c| c.as_os_str() == ".git")
+                    || p == &unlinked
+                    || p == Path::new("/etc")),
+            "verified_git_workspace_roots must exclude .git metadata, unlinked, and /etc: {verified:?}"
         );
     }
 }
