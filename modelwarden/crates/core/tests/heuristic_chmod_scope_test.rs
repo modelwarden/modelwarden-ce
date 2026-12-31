@@ -32,7 +32,7 @@ fn blocked_by(verdict: &HeuristicVerdict, rule: &str) -> bool {
 }
 
 /// An engine whose chmod rows are same-name replacements of the built-in
-/// rows (only the description differs), so they keep the legacy whole-text
+/// rows (legacy matching, independent of the current defaults), so they keep the legacy whole-text
 /// semantics: the oracle for "unchanged".
 fn legacy_engine() -> HeuristicEngine {
     let rows: Vec<Pattern> = default_patterns()
@@ -40,6 +40,14 @@ fn legacy_engine() -> HeuristicEngine {
         .filter(|row| row.name == "chmod_suid" || row.name == "chmod_symbolic_suid")
         .map(|mut row| {
             row.description.push_str(" (same-name replacement)");
+            // Freeze the legacy pattern. The default has since stopped
+            // treating removal of set-id bits as a grant.
+            if row.name == "chmod_symbolic_suid" {
+                row.pattern_type = mw_core::heuristic::PatternType::ArgRegex {
+                    cmd: "chmod".into(),
+                    regex: r"(?:u|g|o|a)?[-+=][rwxXst]*(?:s|S)(?:[rwxXst]*)\b".into(),
+                };
+            }
             row
         })
         .collect();
@@ -124,8 +132,8 @@ const SYMBOLIC_SPECIAL_MODES: &[&str] = &[
     "chmod u=rwxs /tmp/mwmarker",
     "chmod 755 /tmp/mwmarker-a && chmod u+s /tmp/mwmarker-b",
     "sudo chmod u+s /tmp/mwmarker",
-    "chmod 700 mwmarker-dir && chmod -s /tmp/mwmarker",
-    "chmod 700 mwmarker-dir && chmod g-s,u+x /tmp/mwmarker",
+    "chmod 700 mwmarker-dir && chmod +s /tmp/mwmarker",
+    "chmod 700 mwmarker-dir && chmod g+s,u+x /tmp/mwmarker",
 ];
 
 #[test]
@@ -158,6 +166,20 @@ fn special_modes_behind_wrappers_still_block() {
 #[test]
 fn symbolic_setuid_and_setgid_still_block() {
     let engine = HeuristicEngine::new();
+    for removal in [
+        "chmod 700 mwmarker-dir && chmod -s /tmp/mwmarker",
+        "chmod 700 mwmarker-dir && chmod g-s,u+x /tmp/mwmarker",
+    ] {
+        assert_eq!(
+            engine.evaluate(&bash(removal)),
+            HeuristicVerdict::Allow,
+            "{removal}"
+        );
+        assert!(blocked_by(
+            &legacy_engine().evaluate(&bash(removal)),
+            "chmod_symbolic_suid"
+        ));
+    }
     for command in SYMBOLIC_SPECIAL_MODES {
         let verdict = engine.evaluate(&bash(command));
         assert!(

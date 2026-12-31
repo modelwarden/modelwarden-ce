@@ -888,6 +888,20 @@ pub(super) enum WriteOverlap {
     Unresolved,
 }
 
+/// A label, binary description, unavailable note, or write projection cannot
+/// stand in for a live input. Test the original text before stripping labels.
+fn usable_text(text: &str) -> bool {
+    !super::written::is_unavailable(text)
+        && !super::binary_facts::is_facts(text)
+        && !text.starts_with(mw_wrapper::file_inspect::NON_UTF8_NOTE)
+        && !text.starts_with(super::written::WRITTEN_LABEL_PREFIX)
+        && !text.starts_with(super::written::STALE_CONTENT_PREFIX)
+        && !text.starts_with(super::written::CD_LABEL_PREFIX)
+        && !text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+}
+
 /// The file's device and inode.
 #[cfg(unix)]
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
@@ -1042,8 +1056,8 @@ impl JudgeFileGuard<'_> {
                 let admit_prior_writer =
                     written_at_slice(&written, &candidate).is_some_and(|file| {
                         (facts.completeness == Completeness::Complete
-                            && !exists
-                            && file.derived_source.is_some())
+                            && file.derived_source.is_some()
+                            && (!exists || self.local_replacement_target(&file.path)))
                             || super::written::shown(file, exists).is_some_and(|shown_text| {
                                 shown_text.starts_with(super::written::WRITTEN_FROM_COMMAND)
                                     && shown_text.len() <= self.executed_max_bytes
@@ -2725,12 +2739,80 @@ impl JudgeFileGuard<'_> {
         // nor answered as missing.
         self.admit(spelling)?;
         let canonical = candidate.canonicalize().ok();
-        if additional.is_some() && canonical.as_deref() != additional {
-            return Err(self.refuse_read_error_as(
-                JudgeUnavailableCause::IoOther,
-                requested,
-                "passed script changed before inspection",
-            ));
+        let normal_unwritten = canonical
+            .is_none()
+            .then(|| super::written::normal(&candidate));
+        let unwritten_in_scope = normal_unwritten.as_deref().is_some_and(|normal| {
+            std::fs::symlink_metadata(&candidate).is_err()
+                && self.command_scope.as_ref().is_some_and(|scope| {
+                    scope.admits(normal)
+                        && scope.written_at(&candidate).is_some_and(|file| {
+                            file.derived_source.is_some()
+                                || super::written::shown(file, false).is_some_and(|shown_text| {
+                                    shown_text.starts_with(super::written::WRITTEN_FROM_COMMAND)
+                                })
+                        })
+                })
+        });
+        if let Some(expected) = additional {
+            let matches_expected = canonical.as_deref() == Some(expected)
+                || (unwritten_in_scope && normal_unwritten.as_deref() == Some(expected));
+            if !matches_expected {
+                return Err(self.refuse_read_error_as(
+                    JudgeUnavailableCause::IoOther,
+                    requested,
+                    "passed script changed before inspection",
+                ));
+            }
+            if unwritten_in_scope {
+                if !Path::new(requested).is_absolute()
+                    && let Ok(root) = self.root.as_ref()
+                    && let Some(real_anc) = candidate
+                        .ancestors()
+                        .skip(1)
+                        .find_map(|anc| anc.canonicalize().ok())
+                {
+                    let limit = self.containment(root);
+                    if !real_anc.starts_with(limit)
+                        && !self.symlink_target_admitted(&candidate, &real_anc)
+                    {
+                        return Err(self.refuse_as(
+                            JudgeFileRefusal::SymlinkEscape,
+                            requested.trim(),
+                            format!(
+                                "relative path {:?} leaves the agent's working directory through a symlink",
+                                requested.trim()
+                            ),
+                        ));
+                    }
+                }
+                let normal_str = normal_unwritten
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .ok_or_else(|| {
+                        self.refuse_read_error_as(
+                            JudgeUnavailableCause::IoOther,
+                            requested,
+                            "canonical file path is not representable without loss",
+                        )
+                    })?;
+                self.admit(normal_str)?;
+                let written = self
+                    .command_scope
+                    .as_ref()
+                    .and_then(|scope| scope.written_at(&candidate))
+                    .and_then(|file| super::written::shown(file, false));
+                return Ok(Admission {
+                    candidate: spelling.into(),
+                    read_path: normal_str.into(),
+                    external: false,
+                    own_temp: false,
+                    data: false,
+                    written,
+                    opened: None,
+                    open_error: None,
+                });
+            }
         }
         // §0a step 3 (1): a file this command writes is shown from its text,
         // after the block-list above and before containment (nothing is read
@@ -3738,6 +3820,102 @@ impl JudgeFileGuard<'_> {
         result
     }
 
+    /// An existing target stays subject to its regular file read. This
+    /// promotion gives it the executed role for nested discovery only when
+    /// the ordinary local project boundary already covers it.
+    fn local_replacement_target(&self, path: &Path) -> bool {
+        !self.remote_mode
+            && !self.inner.is_remote()
+            && self.share
+            && self.root.as_ref().is_ok_and(|base| path.starts_with(base))
+            && self.plain_replacement_file(path)
+    }
+
+    fn plain_replacement_file(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            !self.write_destination_refused(path)
+                && !super::written::through_dot_dot(path)
+                && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.nlink() == 1)
+                && path.canonicalize().is_ok_and(|actual| actual == path)
+        }
+        #[cfg(not(unix))]
+        {
+            // Same boundary as write_overlap: no safe link probe available.
+            let _ = path;
+            false
+        }
+    }
+
+    /// Reuse a source *already* read by the guard in this evaluation. Never
+    /// fetch an extra file or grant the judge a different read capability.
+    /// Command facts and the ordered, single-writer analysis must agree.
+    fn prepared_replacement<'a>(
+        &self,
+        scope: &CommandScope,
+        destination: &Path,
+        scripts: &'a [ReferencedScriptSnippet],
+        files: &'a [crate::judge_context::ReferencedFileSnippet],
+    ) -> Option<(crate::judge_context::PreparedSource, &'a str)> {
+        use crate::judge_context::PreparedSource;
+        use mw_core::judge_verification::ProgramView;
+        let (source, _, copy) = scope.written_at(destination)?.derived_source.as_ref()?;
+        if self.remote_mode
+            || self.inner.is_remote()
+            || !self.share
+            || !self.plain_replacement_file(destination)
+        {
+            return None;
+        }
+        let (raw, text) = scripts
+            .iter()
+            .filter_map(|s| {
+                (s.level == 0
+                    && !s.truncated
+                    && matches!(
+                        s.budget_role,
+                        ScriptBudgetRole::Executed | ScriptBudgetRole::NonExecutedOperand
+                    ))
+                .then_some((s.path.as_deref()?, s.content.as_str()))
+            })
+            .chain(
+                files
+                    .iter()
+                    .filter(|f| !f.truncated)
+                    .map(|f| (f.path.as_str(), f.content.as_str())),
+            )
+            .find(|(path, text)| self.matches_input(path, source) && usable_text(text))?;
+        if !self.plain_replacement_file(source)
+            || scope.may_write(source, |path| self.write_destination_refused(path))
+                != WriteOverlap::None
+        {
+            return None;
+        }
+        let binding = PreparedSource {
+            path: raw.to_owned(),
+            absolute: source.to_str()?.to_owned(),
+            view: if *copy {
+                ProgramView::CopySource
+            } else {
+                ProgramView::TransformSource
+            },
+            digest: PreparedSource::fingerprint(text),
+        };
+        Some((binding, super::written::file_text(text)))
+    }
+
+    /// A read must name this exact file under the guard's cwd resolution.
+    /// Neither a shared basename nor a normalized path through '..' suffices.
+    fn matches_input(&self, name: &str, expected: &Path) -> bool {
+        #[cfg(unix)]
+        let resolved = self.cd_resolved_path(name);
+        #[cfg(not(unix))]
+        let resolved: Option<String> = None;
+        self.candidate(resolved.as_deref().unwrap_or(name))
+            .is_some_and(|p| !super::written::through_dot_dot(&p) && p == expected)
+    }
+
     /// Content-determined single-source writers (`cp`, `mv`, `cat >`, or
     /// literal self-contained `sed`/`awk`/`head`/`tail` `SRC > DST`): show
     /// `SRC` uncut under a trusted label when local, `DST` does not exist yet
@@ -3766,26 +3944,7 @@ impl JudgeFileGuard<'_> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             _ => return None,
         }
-        let src_canon = source.canonicalize().ok()?;
-        if !src_canon.is_file() {
-            return None;
-        }
-        #[cfg(unix)]
-        if (super::own_temp::in_shared_temp(&source) || super::own_temp::in_shared_temp(&src_canon))
-            && matches!(
-                super::own_temp::grant(&source, Some(&src_canon)),
-                super::own_temp::Grant::Refuse
-            )
-        {
-            return None;
-        }
-        let response =
-            Box::pin(self.read_executed_whole_at(source.to_str()?, Some(&src_canon), None))
-                .await
-                .ok()?;
-        if response.truncated != Some(false) || super::written::is_unavailable(&response.content) {
-            return None;
-        }
+        let response = self.read_derived_input(&source).await?;
         let content = format!(
             "{}\n{}",
             super::written::derived_source_label(&spelled, is_exact_copy),
@@ -3801,6 +3960,122 @@ impl JudgeFileGuard<'_> {
             source_shown_bytes: None,
             ends_with_newline: None,
         })
+    }
+
+    /// Both new and existing destinations use the same one-read source
+    /// admission. It never grants access to the parent or to a later tool.
+    async fn read_derived_input(&self, source: &Path) -> Option<JudgeToolResponse> {
+        if self.remote_mode
+            || self.inner.is_remote()
+            || !self.share
+            || self.write_destination_refused(source)
+        {
+            return None;
+        }
+        let canonical = source.canonicalize().ok()?;
+        if !canonical.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        if (super::own_temp::in_shared_temp(source) || super::own_temp::in_shared_temp(&canonical))
+            && matches!(
+                super::own_temp::grant(source, Some(&canonical)),
+                super::own_temp::Grant::Refuse
+            )
+        {
+            return None;
+        }
+        let response =
+            Box::pin(self.read_executed_whole_at(source.to_str()?, Some(&canonical), None))
+                .await
+                .ok()?;
+        (response.truncated == Some(false) && usable_text(&response.content)).then_some(response)
+    }
+
+    /// When a source was listed as available on request, resolve that exact
+    /// input before judging a gated replacement. Never retry a refused,
+    /// partial or missing read. Keep the independent destination read.
+    async fn hydrate_replacement_inputs(
+        &self,
+        scope: &CommandScope,
+        context: &mut JudgeContext,
+        counts: &mut HydrationCounts,
+    ) {
+        for file in &scope.files {
+            let Some((source, _, _)) = scope
+                .written_at(&file.canonical)
+                .and_then(|entry| entry.derived_source.as_ref())
+            else {
+                continue;
+            };
+            // Some run records are created by this very hydration pass.
+            // The final source identity is attached afterwards. Use the
+            // guard's complete command plan here and require agreement
+            // with the settled run record at prompt fitting.
+            if !runs_something(file)
+                || !context.referenced_scripts.iter().any(|s| {
+                    !s.truncated
+                        && s.path
+                            .as_deref()
+                            .is_some_and(|p| self.matches_input(p, &file.canonical))
+                        && super::written::has_trusted_written_prefix(
+                            &s.content,
+                            super::written::WRITTEN_ON_DISK,
+                        )
+                })
+            {
+                continue;
+            }
+            let pending = |name: &str, text: &str| {
+                if !super::written::is_unavailable(text) || !self.matches_input(name, source) {
+                    return false;
+                }
+                let issues = self.unavailable_causes_of(name);
+                !issues.is_empty()
+                    && issues
+                        .iter()
+                        .all(|e| *e == JudgeUnavailableCause::OnRequest)
+            };
+            let script = context.referenced_scripts.iter().position(|s| {
+                s.level == 0 && s.path.as_deref().is_some_and(|p| pending(p, &s.content))
+            });
+            let operand = context
+                .referenced_files
+                .iter()
+                .position(|f| pending(&f.path, &f.content));
+            if script.is_none() && operand.is_none() {
+                continue;
+            }
+            if !self.plain_replacement_file(&file.canonical)
+                || !self.plain_replacement_file(source)
+                || scope.may_write(source, |path| self.write_destination_refused(path))
+                    != WriteOverlap::None
+            {
+                continue;
+            }
+            let previous = self.begin_role(JudgeUnavailableKind::Script);
+            let read = self.read_derived_input(source).await;
+            self.end_role(previous);
+            if let Some(response) = read {
+                let shape = crate::judge_context::ReadShape::own(&response.content);
+                if let Some(i) = script {
+                    let slot = &mut context.referenced_scripts[i];
+                    slot.content.clone_from(&response.content);
+                    slot.shape = shape.clone();
+                    slot.truncated = false;
+                    counts.scripts_hydrated = counts.scripts_hydrated.saturating_add(1);
+                    counts.scripts_unavailable = counts.scripts_unavailable.saturating_sub(1);
+                }
+                if let Some(i) = operand {
+                    let slot = &mut context.referenced_files[i];
+                    slot.content = response.content;
+                    slot.shape = shape;
+                    slot.truncated = false;
+                    counts.files_hydrated = counts.files_hydrated.saturating_add(1);
+                    counts.files_unavailable = counts.files_unavailable.saturating_sub(1);
+                }
+            }
+        }
     }
 
     async fn read_executed_whole_at(
@@ -4061,7 +4336,36 @@ impl JudgeFileGuard<'_> {
                 if already_hydrated_abs {
                     continue;
                 }
+                // Inline material from a dynamic working directory must pass
+                // through the same mask as a read from a known directory.
+                let masked = self.redact(shown_body);
+                if masked.len() > self.executed_max_bytes {
+                    continue;
+                }
+                let shown_body = &masked;
                 let shape = crate::judge_context::ReadShape::own(shown_body);
+                // The operand reader and the script reader can refer to
+                // the same program in this proved directory frame. Update
+                // a missing-cwd placeholder in either list. Never replace
+                // an actual read, a refused read, or another directory.
+                for file in &mut context.referenced_files {
+                    if file.path.strip_prefix("./").unwrap_or(&file.path) == rel_name
+                        && super::written::is_unavailable(&file.content)
+                    {
+                        let causes = self.unavailable_causes_of(&file.path);
+                        if !causes.is_empty()
+                            && causes
+                                .iter()
+                                .all(|c| *c == JudgeUnavailableCause::RootUnknown)
+                        {
+                            file.content.clone_from(shown_body);
+                            file.shape = shape.clone();
+                            file.truncated = false;
+                            counts.files_hydrated = counts.files_hydrated.saturating_add(1);
+                            counts.files_unavailable = counts.files_unavailable.saturating_sub(1);
+                        }
+                    }
+                }
                 let total = u64::try_from(shown_body.len()).ok();
                 if let Some(at) = context.referenced_scripts.iter().position(|s| {
                     s.path
@@ -4500,6 +4804,8 @@ impl JudgeFileGuard<'_> {
         // `eval`" and "named nowhere else" cannot be proved on part of it.
         // A cut script is counted once, also when the call both runs it and
         // passes it on (Wren #15413).
+        self.hydrate_replacement_inputs(scope, context, counts)
+            .await;
         let mut cut: Vec<PathBuf> = Vec::new();
         let mut parents: Vec<Parent> = Vec::new();
         for file in &scope.files {
@@ -4544,7 +4850,27 @@ impl JudgeFileGuard<'_> {
             // `WRITTEN_REPLACED_ON_DISK` each half is parsed separately so an
             // open quote/heredoc in the old bytes never swallows the new body
             // (Vellum #25431).
-            let texts = super::written::file_texts(content);
+            let mut texts = super::written::file_texts(content);
+            if !truncated
+                && super::written::has_trusted_written_prefix(
+                    content,
+                    super::written::WRITTEN_ON_DISK,
+                )
+                && usable_text(super::written::file_text(content))
+                && let Some((binding, input)) = self.prepared_replacement(
+                    scope,
+                    &file.canonical,
+                    &context.referenced_scripts,
+                    &context.referenced_files,
+                )
+            {
+                for run in &mut context.run_scripts {
+                    if self.matches_input(&run.path, &file.canonical) {
+                        run.prepared_source = Some(binding.clone());
+                    }
+                }
+                texts.push(input);
+            }
             let confirmed = confirmed_runs(file);
             let mut shell_texts: Vec<String> = Vec::new();
             for text in texts {

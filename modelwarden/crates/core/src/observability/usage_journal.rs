@@ -1374,6 +1374,11 @@ fn run_worker(
     hooks: Hooks,
 ) {
     let mut writer = DayWriter::new(dir, policy.clone(), health.clone());
+    // The channel size is fixed at open, independently of live retention.
+    let queue_capacity = policy
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue_capacity;
     let mut reported_dropped = 0u64;
     let mut reported_oversize = 0u64;
     let mut pending_write_failed: Option<(u64, Option<i64>, Option<i64>)> = None;
@@ -1410,6 +1415,12 @@ fn run_worker(
             .any(|command| matches!(command, Control::Close(_)));
         if closing {
             drain_receiver(&receiver, &mut batch);
+        } else if !controls.is_empty() {
+            // Data and controls use separate queues. A flush can arrive after
+            // batch collection, or when batch_max left earlier records queued.
+            // Take one queue's worth after observing the flush. FIFO ordering
+            // covers every prior record without chasing concurrent producers.
+            batch.extend(receiver.try_iter().take(queue_capacity));
         }
         let now = now_ms();
         let mut out: Vec<Pending> = Vec::new();
@@ -2349,6 +2360,50 @@ mod tests {
             "the rest of the day is dropped and counted"
         );
         journal.close(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn flush_includes_records_queued_after_batch_collection() {
+        // Hold the worker at a second synchronous checkpoint. Reading the
+        // file after the first reply then cannot race the *next* batch.
+        const SEED: usize = 0x61f105;
+        for batch_max in [1, 2, 5, 11] {
+            let temp = temp_dir();
+            let dir = log_dir(&temp);
+            let count = batch_max + 1 + SEED % (batch_max + 3);
+            let journal = open_named(
+                &dir,
+                JournalPolicy {
+                    queue_capacity: count,
+                    batch_max,
+                    ..policy()
+                },
+                all_named(&["prov", "route", "model"]),
+            );
+            journal.flush().unwrap();
+            let at = now_ms().div_euclid(86_400_000) * 86_400_000 + 1_000;
+            let pause = journal.test_hooks().pause();
+            for i in 0..count {
+                journal.record(usage("prov", "route", Some("model")), at + i as i64);
+            }
+            assert_eq!(journal.dropped(), 0);
+            let (first, ack) = mpsc::sync_channel(1);
+            let (barrier, resume) = mpsc::sync_channel(0);
+            {
+                let control = journal.control.lock().unwrap();
+                control.send(Control::Flush(first)).unwrap();
+                control.send(Control::Flush(barrier)).unwrap();
+            }
+            drop(pause);
+            ack.recv_timeout(FLUSH_TIMEOUT).unwrap().unwrap();
+            let written = read_lines(&day_path(&dir, at))
+                .into_iter()
+                .filter(|v| v["kind"] == "usage")
+                .count();
+            resume.recv_timeout(FLUSH_TIMEOUT).unwrap().unwrap();
+            journal.close(Duration::from_secs(5)).unwrap();
+            assert_eq!(written, count, "seed {SEED:x} batch_max={batch_max}");
+        }
     }
 
     #[test]

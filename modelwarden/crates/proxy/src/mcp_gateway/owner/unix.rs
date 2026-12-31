@@ -21,7 +21,6 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-const MAX_REQUEST_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CLIENTS: usize = 8;
 const IO_DEADLINE: Duration = Duration::from_secs(2);
 /// R3-M1: fixed-size per-boot random auth token pinning the owner socket
@@ -371,8 +370,7 @@ async fn read_frame(stream: &mut UnixStream, limit: usize) -> io::Result<Vec<u8>
     if length == 0 || length > limit {
         return Err(io::Error::other("MCP owner frame size rejected"));
     }
-    let mut bytes = vec![0_u8; length];
-    stream.read_exact(&mut bytes).await?;
+    let bytes = crate::input_budget::read_payload(stream, length).await?;
     let mut trailing = [0_u8; 1];
     if stream.read(&mut trailing).await? != 0 {
         return Err(io::Error::other("MCP owner trailing frame data rejected"));
@@ -387,8 +385,7 @@ async fn read_frame_exact(stream: &mut UnixStream, limit: usize) -> io::Result<V
     if length == 0 || length > limit {
         return Err(io::Error::other("MCP owner frame size rejected"));
     }
-    let mut bytes = vec![0_u8; length];
-    stream.read_exact(&mut bytes).await?;
+    let bytes = crate::input_budget::read_payload(stream, length).await?;
     // Reject any immediately buffered trailing bytes without waiting for EOF so
     // the client can keep its write half open for disconnect detection.
     let mut trailing = [0_u8; 1];
@@ -462,7 +459,7 @@ fn serialize_bounded(value: &impl serde::Serialize, limit: usize) -> io::Result<
 }
 
 async fn read_request(stream: &mut UnixStream, context: &Context) -> io::Result<OwnerRequest> {
-    let bytes = read_frame_exact(stream, MAX_REQUEST_BYTES).await?;
+    let bytes = read_frame_exact(stream, crate::input_budget::frame_bytes()).await?;
     let request: OwnerRequest = serde_json::from_slice(&bytes)
         .map_err(|_| io::Error::other("invalid MCP owner request"))?;
     if !request.valid_context(&context.id) {
@@ -644,10 +641,10 @@ async fn exchange_inner(
         return Err(io::Error::other("MCP owner receiver rejected"));
     }
     stream.write_all(&token).await?;
-    let bytes = serialize_bounded(request, MAX_REQUEST_BYTES)?;
+    let bytes = serialize_bounded(request, crate::input_budget::frame_bytes())?;
     // Keep the client write half open while awaiting the reply so the server
     // detects client timeout/disconnect immediately via EOF/error.
-    write_frame_keep_open(&mut stream, &bytes, MAX_REQUEST_BYTES).await?;
+    write_frame_keep_open(&mut stream, &bytes, crate::input_budget::frame_bytes()).await?;
     // Contact becomes sticky only after peer verification and framed request
     // delivery: a rejected peer or pre-delivery failure does not poison the
     // client, while a lost reply after delivery never enables offline fallback.
@@ -881,27 +878,29 @@ mod tests {
                     .unwrap()
             });
             let mut stream = UnixStream::connect(&context.socket).await.unwrap();
-            write_frame(&mut stream, &bytes, MAX_REQUEST_BYTES)
+            write_frame(&mut stream, &bytes, crate::input_budget::frame_bytes())
                 .await
                 .unwrap();
             assert!(server.await.unwrap().is_err());
             drop(lease);
         }
 
+        // On wide hosts the request ceiling can exceed the largest length
+        // on this wire. Exercise the reader at a representable boundary.
+        let frame_limit = crate::input_budget::frame_bytes().min(4096);
+        let oversized = u32::try_from(frame_limit + 1).unwrap();
         let (listener, lease) = bind(&context).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            tokio::time::timeout(IO_DEADLINE, read_frame(&mut stream, MAX_REQUEST_BYTES))
+            tokio::time::timeout(IO_DEADLINE, read_frame(&mut stream, frame_limit))
                 .await
                 .unwrap()
         });
         let mut stream = UnixStream::connect(&context.socket).await.unwrap();
-        stream
-            .write_all(&((MAX_REQUEST_BYTES as u32) + 1).to_be_bytes())
-            .await
-            .unwrap();
+        stream.write_all(&oversized.to_be_bytes()).await.unwrap();
         stream.shutdown().await.unwrap();
-        assert!(server.await.unwrap().is_err());
+        let refusal = server.await.unwrap().unwrap_err();
+        assert_eq!(refusal.to_string(), "MCP owner frame size rejected");
         drop(lease);
     }
 

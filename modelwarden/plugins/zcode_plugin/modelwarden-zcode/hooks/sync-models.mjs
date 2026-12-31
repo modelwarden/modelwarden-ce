@@ -30,6 +30,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 
 const DEFAULT_BASE = "http://127.0.0.1:3758/v1";
 const PROVIDER_NAME = "modelwarden";
@@ -321,8 +322,204 @@ function mapModel(raw, existing) {
   return entry;
 }
 
+async function fetchCatalog(base, apiKey) {
+  const validatedBase = validateSyncBaseUrl(base);
+  if (!validatedBase) {
+    throw new Error("refusing unvalidated or plaintext non-loopback sync endpoint");
+  }
+  validatedBase.pathname = `${validatedBase.pathname.replace(/\/$/, "")}/models`;
+  const headers = { "Content-Type": "application/json" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const res = await fetch(validatedBase.href, {
+    headers,
+    redirect: "error",
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const body = await readBoundedResponseJson(res, MAX_CATALOG_BYTES);
+  if (!body || !Array.isArray(body.data) || body.data.length === 0 || body.data.length > MAX_CATALOG_MODELS) {
+    throw new Error("empty or malformed /models response");
+  }
+  if (!body.data.every(validateCatalogEntry)) {
+    throw new Error("catalog failed schema validation");
+  }
+  if (new Set(body.data.map(m => m.id)).size !== body.data.length) {
+    throw new Error("duplicate model ID");
+  }
+  return body.data;
+}
+
+// Current ZCode stores provider-qualified rules separately from the legacy
+// desktop settings. Each API accepts a different fixed option map. Only a
+// validated level name comes from the catalog, never executable map text.
+const effortMaps = new Map([
+  ["openai-chat-completions", '{"reasoning_effort": reasoningLevel}'],
+  ["openai-responses", '{"reasoning": {"effort": reasoningLevel}}'],
+  ["anthropic-messages", 'reasoningLevel == "off" ? {"thinking":{"type":"disabled"}} : {"output_config":{"effort":reasoningLevel}}'],
+]);
+const effortOrder = ["off", "low", "medium", "high", "xhigh", "max"];
+const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const personalFile = path.join(home, ".zcode", "v2", "provider_config.json");
+const personalCache = path.join(cacheDir, "personal-models.json");
+
+function personalFields(model, api) {
+  const fields = {};
+  const context = usableContext(model);
+  const output = model.limit?.output ?? model.output ?? model.max_completion_tokens;
+  if (Number.isSafeInteger(context) && context > 0) fields["properties.contextWindow"] = context;
+  if (Number.isSafeInteger(output) && output > 0) fields["optionSpecs.maxOutputTokens.max"] = output;
+  const caps = model.capabilities;
+  if (typeof caps?.toolcall === "boolean") fields["properties.supportsToolCall"] = caps.toolcall;
+  for (const modality of ALLOWED_MODALITIES) {
+    const value = caps?.input?.[modality];
+    const label = modality[0].toUpperCase() + modality.slice(1);
+    if (typeof value === "boolean") fields["properties.inputFormat.supports" + label] = value;
+  }
+  const levels = effortOrder.filter(level => Object.hasOwn(model.variants ?? {}, level));
+  const preferred = model.options?.reasoning_effort ?? model.options?.reasoningEffort;
+  if (model.reasoning === false || (!levels.length && Object.hasOwn(model.variants ?? {}, "default"))) {
+    fields["optionSpecs.reasoningLevel"] = { values: ["default"], map: "{}" };
+  } else if (levels.length) {
+    // ZCode presents the last value as the default in the picker.
+    if (levels.includes(preferred)) levels.push(...levels.splice(levels.indexOf(preferred), 1));
+    fields["optionSpecs.reasoningLevel"] = { values: levels, map: effortMaps.get(api) };
+  }
+  return fields;
+}
+
+// Ownership is per field. Never restore an old snapshot over an operator
+// edit or insert a second rule for a model managed manually by ZCode.
+function mergePersonalFields(target, proposed, previous) {
+  const owned = {};
+  for (const [key, value] of Object.entries(proposed)) {
+    const parts = key.split(".");
+    const leaf = parts.pop();
+    let parent = target;
+    for (const property of parts) {
+      if (!Object.hasOwn(parent, property)) parent[property] = {};
+      parent = parent[property];
+      if (!object(parent)) break;
+    }
+    if (!object(parent)) continue;
+    if (Object.hasOwn(parent, leaf) && !deepEqual(parent[leaf], previous?.[key])) continue;
+    if (!Object.hasOwn(parent, leaf) && Object.hasOwn(previous ?? {}, key)) continue;
+    parent[leaf] = value;
+    owned[key] = value;
+  }
+  return owned;
+}
+
+async function replacePrivate(file, bytes, original) {
+  const temp = file + "." + process.pid + "." + randomUUID() + ".tmp";
+  const handle = await fsp.open(temp, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(bytes);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    if (original) {
+      const current = readOwnedFileSync(file);
+      if (current.stat.dev !== original.stat.dev || current.stat.ino !== original.stat.ino ||
+          !current.raw.equals(original.raw)) throw new Error("concurrent change");
+    }
+    await fsp.rename(temp, file);
+  } finally {
+    await fsp.unlink(temp).catch(() => {});
+  }
+}
+
+async function syncPersonal() {
+  let original;
+  try {
+    original = readOwnedFileSync(personalFile);
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+  const doc = JSON.parse(original.raw.toString("utf8"));
+  const providers = doc?.config?.providerConfigRules?.providerRules;
+  const rules = doc?.config?.modelConfigRules;
+  if (doc?.schemaVersion !== 1 || !Array.isArray(providers) ||
+      !Array.isArray(rules?.providerModelRules) || !Array.isArray(rules?.manualProviderModelRules)) {
+    throw new Error("unexpected personal registry format");
+  }
+  const matches = providers.filter(p => p?.providerName?.toLowerCase() === PROVIDER_NAME);
+  if (!matches.length) {
+    // A personal store exists but has no matching account. Leave it intact.
+    // The legacy setup still handles older desktop configurations.
+    return false;
+  }
+  const {providerId, config} = matches[0];
+  const api = config?.api?.type;
+  const base = validateSyncBaseUrl(config?.api?.baseUrl);
+  if (matches.length !== 1 || typeof providerId !== "string" || !providerId || config?.group !== "standard-personal" ||
+      !effortMaps.has(api) || !base || !Array.isArray(config.personalModelIds) ||
+      (config.modelOrder != null && !Array.isArray(config.modelOrder))) {
+    throw new Error("ambiguous or unsupported personal provider");
+  }
+  const mine = new Map();
+  for (const row of rules.providerModelRules) {
+    if (row.providerId !== providerId) continue;
+    if (!object(row.config) || mine.has(row.modelId)) throw new Error("invalid personal rule");
+    mine.set(row.modelId, row.config);
+  }
+  const manual = new Set(rules.manualProviderModelRules.filter(m => m.providerId === providerId).map(m => m.modelId));
+  const scope = createHash("sha256").update(JSON.stringify([providerId, api, base.href])).digest("hex");
+  let previous;
+  try {
+    const cache = JSON.parse(readOwnedFileSync(personalCache, MAX_CATALOG_BYTES).raw.toString("utf8"));
+    if (cache.version === 1 && cache.scope === scope && Array.isArray(cache.owned)) previous = cache;
+  } catch { /* Missing cache leaves every existing field user-owned. */ }
+  const age = Date.now() - previous?.savedAt;
+  if (!CHECK_ONLY && !FORCE && age >= 0 && age < CACHE_TTL_MS) return true;
+  const old = new Map(previous?.owned ?? []);
+  const rows = await fetchCatalog(base.href, config.access?.type === "api-key" ? config.access.apiKey : undefined);
+  const ids = new Set(config.personalModelIds);
+  const order = new Set(config.modelOrder ?? []);
+  const owned = [];
+  const before = JSON.stringify(doc);
+  for (const row of rows) {
+    const id = row.id;
+    if (manual.has(id)) continue;
+    if (!ids.has(id)) { config.personalModelIds.push(id); ids.add(id); }
+    if (config.modelOrder && !order.has(id)) { config.modelOrder.push(id); order.add(id); }
+    const fields = personalFields(row, api);
+    if (!Object.keys(fields).length) continue;
+    const target = mine.get(id) ?? {};
+    const written = mergePersonalFields(target, fields, old.get(id));
+    if (!mine.has(id)) {
+      rules.providerModelRules.push({providerId, modelId:id, config:target});
+      mine.set(id, target);
+    }
+    owned.push([id, written]);
+  }
+  const changed = before !== JSON.stringify(doc);
+  if (changed && !CHECK_ONLY) {
+    const next = Buffer.from(JSON.stringify(doc, null, 2));
+    if (next.length > MAX_CONFIG_BYTES) throw new Error("personal registry too large");
+    await replacePrivate(personalFile + ".bak-modelwarden", original.raw);
+    await replacePrivate(personalFile, next, original);
+  }
+  if (!CHECK_ONLY) {
+    await fsp.mkdir(cacheDir, {recursive:true, mode:0o700});
+    await replacePrivate(personalCache, JSON.stringify({version:1, scope, savedAt:Date.now(), owned}));
+  }
+  await appendLog(new Date().toISOString() + " PERSONAL: " + rows.length + " models, " +
+    (CHECK_ONLY ? "check only" : changed ? "updated" : "no change"));
+  return true;
+}
+
 async function main() {
   const startedAt = new Date();
+  try {
+    if (await syncPersonal()) return;
+  } catch {
+    // Never log a parse error or response containing personal settings.
+    await appendLog(startedAt.toISOString() + " PERSONAL-ABORT: unable to refresh the personal registry. Check configuration, permissions and proxy connectivity.");
+    return;
+  }
   const runOutcome = { action: "none", detail: "" };
 
   // ── Step 1: read config (parse-abort = loss prevention; R7-18 no-follow/owned/bounded) ──
@@ -476,27 +673,7 @@ async function main() {
   // ── Step 5: fetch (cache stale/missing, or --force) ──────────────────────
   if (!catalog && !drift) {
     try {
-      const validatedBase = validateSyncBaseUrl(base);
-      if (!validatedBase) {
-        throw new Error("refusing unvalidated or plaintext non-loopback sync endpoint");
-      }
-      validatedBase.pathname = `${validatedBase.pathname.replace(/\/$/, "")}/models`;
-      const headers = { "Content-Type": "application/json" };
-      if (entry.options?.apiKey) headers.Authorization = `Bearer ${entry.options.apiKey}`;
-      const res = await fetch(validatedBase.href, {
-        headers,
-        redirect: "error",
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const body = await readBoundedResponseJson(res, MAX_CATALOG_BYTES);
-      if (!body || !Array.isArray(body.data) || body.data.length === 0 || body.data.length > MAX_CATALOG_MODELS) {
-        throw new Error("empty or malformed /models response");
-      }
-      if (!body.data.every(validateCatalogEntry)) {
-        throw new Error("catalog failed schema validation");
-      }
-      catalog = body.data;
+      catalog = await fetchCatalog(base, entry.options?.apiKey);
       fetchedOk = true;
       runOutcome.action = bootstrap ? "bootstrap-fetch" : "fetch";
     } catch (e) {

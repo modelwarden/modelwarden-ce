@@ -122,7 +122,7 @@ fn a_literal_cd_from_the_start_that_proves_nothing_is_assumed() {
         // the starting folder.
         ("cd /fixture/p || cat x && cat y", assumed("/fixture/p")),
         (
-            "set -e; cd /fixture/p; echo go; cat y",
+            "set -e; set +e; cd /fixture/p; echo go; cat y",
             assumed("/fixture/p"),
         ),
         // The reader's own output redirection is not an earlier part.
@@ -166,7 +166,7 @@ fn a_change_after_the_cd_keeps_the_folder_as_assumed_after_changes() {
         "cd /fixture/p; echo x >> y; cat y",
         "cd /fixture/p; python3 - <<'EOF'\nopen('o', 'w').write('1')\nEOF\ncat y",
         "cd /fixture/p && touch z; cat y",
-        "set -e; cd /fixture/p; make; cat y",
+        "set -e; set +e; cd /fixture/p; make; cat y",
     ] {
         assert_eq!(
             base_of(command, "cat"),
@@ -660,10 +660,23 @@ fn what_can_make_a_cd_fail_or_land_elsewhere_loses_the_folder() {
     // child shell in the last stage (delta review D1, measured: neither
     // shell moves).
     for (command, expected) in [
-        ("set -e; cd /fixture/p; cat y", assumed("/fixture/p")),
+        ("set -e; cd /fixture/p; cat y", proved("/fixture/p")),
+        ("set -e; cd /fixture/p; make; cat y", proved("/fixture/p")),
+        (
+            "set -e; cd /fixture/p; echo go; cat y",
+            proved("/fixture/p"),
+        ),
+        (
+            "set -e; true && set +e; cd /fixture/p; cat y",
+            assumed("/fixture/p"),
+        ),
+        (
+            "false && set -e; cd /fixture/p; cat y",
+            assumed("/fixture/p"),
+        ),
         (
             "set -euo pipefail; cd /fixture/p; cat y",
-            assumed("/fixture/p"),
+            proved("/fixture/p"),
         ),
         ("set +x; cd /fixture/p; cat y", assumed("/fixture/p")),
         ("set -- a -r; cd /fixture/p; cat y", assumed("/fixture/p")),

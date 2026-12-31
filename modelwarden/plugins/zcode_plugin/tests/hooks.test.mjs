@@ -1621,7 +1621,7 @@ describe("Package", () => {
     assert.equal(read(path.join(PLUGIN, ".zcode-plugin", "plugin.json")).version, common.PLUGIN_VERSION);
     assert.equal(read(path.join(PLUGIN, ".codex-plugin", "plugin.json")).version, common.PLUGIN_VERSION);
     assert.equal(read(path.join(PACKAGE, "marketplace.json")).plugins[0].version, common.PLUGIN_VERSION);
-    assert.equal(common.PLUGIN_VERSION, "0.2.5");
+    assert.equal(common.PLUGIN_VERSION, "0.2.6");
   });
 
   test("slash commands (/modelwarden-* and /modelwarden-zcode:*) and status are parsed", () => {

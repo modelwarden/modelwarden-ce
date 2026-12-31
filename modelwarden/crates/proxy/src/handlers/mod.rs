@@ -231,7 +231,9 @@ pub(crate) fn filter_required_capability_bindings(
         );
     }
     excluded.capability.extend(outcome.excluded);
-    outcome.providers
+    let mut providers = outcome.providers;
+    function_transport::select_for_request(&mut providers, protocol, request_body);
+    providers
 }
 
 /// Request-time strict structured-output filter (fail-closed). A request that
@@ -1445,3 +1447,8 @@ mod context_gate_tests {
         assert_eq!(pending.attempt_pass, 2);
     }
 }
+
+pub(crate) mod function_transport;
+
+#[cfg(test)]
+mod function_transport_tests;

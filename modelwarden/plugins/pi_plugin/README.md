@@ -252,6 +252,14 @@ person's forwarded post stays the person's words. Since 1.7.4 a post relayed
 from another agent (a banner of the form `… · from NAME · …`, NAME not ending
 in `(person)`) is not your words either: it never takes the place of your
 newest words or of an earlier request, as ModelWarden itself reads it.
+Version 1.7.8 updates the selected ModelWarden route in the current Pi
+session when its capabilities change. Run `/modelwarden-refresh` after
+editing routes. You can keep the same model selected. When a previous
+model forced reasoning off, switching to a reasoning route uses its
+advertised default if you have no saved thinking preference. Existing
+per-model and global choices take precedence. A provider can still apply
+its own default when Pi sends no explicit effort.
+
 Version 1.7.7 publishes pi-ai's `supportsGoogleThoughtSignatures` compat on
 ModelWarden routes. Pi-ai versions implementing that flag keep Google's opaque
 tool-call signature on the assistant tool call and replay it only for the same

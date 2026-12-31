@@ -1257,6 +1257,7 @@ async fn resolve_route_inner(
         let claude_subscription_endpoint = config
             .provider_security
             .is_trusted_anthropic_endpoint(&endpoint);
+        let uses_configured_endpoint = p.endpoint == endpoint;
         entries.push(ProviderEntry {
             name: p.name.clone(),
             endpoint,
@@ -1295,6 +1296,13 @@ async fn resolve_route_inner(
                     config.proxy.catalog_over_guess,
                     || crate::thinking_profiles::catalog_profile_for_binding(&config, &p),
                 )
+                .or_else(|| {
+                    if uses_configured_endpoint {
+                        crate::thinking_profiles::public_openai_profile(&p)
+                    } else {
+                        None
+                    }
+                })
                 .map(|resolved| resolved.profile)
             } else {
                 None

@@ -77,6 +77,27 @@ def _resolve_live_base_and_key(
     return base, key
 
 
+def _model_capabilities(item: dict[str, Any]) -> dict[str, Any]:
+    """Translate only typed fields understood by the Hermes model catalog."""
+    caps = item.get("capabilities")
+    caps = caps if isinstance(caps, dict) else {}
+    inputs = caps.get("input")
+    inputs = inputs if isinstance(inputs, dict) else {}
+    flags = {
+        "supports_vision": inputs.get("image"),
+        "supports_reasoning": item.get("reasoning", caps.get("reasoning")),
+        "supports_tools": caps.get("toolcall"),
+    }
+    result: dict[str, Any] = {k: v for k, v in flags.items() if isinstance(v, bool)}
+    limit = item.get("limit")
+    context = limit.get("context") if isinstance(limit, dict) else None
+    if context is None:
+        context = item.get("context")
+    if type(context) is int and context > 0:
+        result["context_window"] = context
+    return result
+
+
 class ModelWardenProviderProfile(ProviderProfile):
     """Hermes provider profile backed by a local or remote ModelWarden proxy."""
 
@@ -90,15 +111,37 @@ class ModelWardenProviderProfile(ProviderProfile):
         extra_headers: dict[str, str] = {"x-modelwarden-client": "hermes"}
         if isinstance(session_id, str) and session_id.strip():
             extra_headers["x-modelwarden-session"] = session_id.strip()
-        return {}, {"extra_headers": extra_headers}
+        kwargs: dict[str, Any] = {"extra_headers": extra_headers}
+        # Hermes supplies an optional session choice. Leave an unset choice
+        # absent so the selected route can apply its own default.
+        if isinstance(reasoning_config, dict):
+            effort = reasoning_config.get("effort")
+            if reasoning_config.get("enabled") is False:
+                kwargs["reasoning_effort"] = "none"
+            elif isinstance(effort, str):
+                effort = effort.strip().lower()
+                effort = {"off": "none", "ultra": "max"}.get(effort, effort)
+                if effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
+                    kwargs["reasoning_effort"] = effort
+        return {}, kwargs
 
     def fetch_models(
         self,
         *,
         api_key: str | None = None,
+        base_url: str | None = None,
         timeout: float = 8.0,
     ) -> list[str] | None:
         base, resolved_key = _resolve_live_base_and_key(api_key=api_key)
+        # A picker can supply a base URL. Never send a locally resolved key
+        # to a different server or use another server's catalog for it.
+        if base_url:
+            requested = base_url.strip().rstrip("/")
+            if not requested.endswith("/v1"):
+                requested += "/v1"
+            if requested != base:
+                self.model_capabilities = {}
+                return None
         url = base.rstrip("/") + "/models"
         req = urllib.request.Request(url)
         if resolved_key:
@@ -111,8 +154,16 @@ class ModelWardenProviderProfile(ProviderProfile):
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             items = data if isinstance(data, list) else data.get("data", [])
-            return [m["id"] for m in items if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip()]
+            models = [m for m in items if isinstance(m, dict)
+                      and isinstance(m.get("id"), str) and m["id"].strip()]
+            # Replace the complete per-route snapshot so a refresh also
+            # withdraws removed routes and flags. No global vision default.
+            self.model_capabilities = {
+                m["id"]: flags for m in models if (flags := _model_capabilities(m))
+            }
+            return [m["id"] for m in models]
         except Exception as exc:
+            self.model_capabilities = {}
             logger.debug("fetch_models(modelwarden): %s", exc)
             return None
 

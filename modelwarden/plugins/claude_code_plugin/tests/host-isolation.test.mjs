@@ -135,7 +135,7 @@ test("Claude and inert Codex views have one host-specific identity", () => {
   assert.equal(marketplace.plugins[0].source, "./modelwarden-cc");
   assert.equal(claude.name, "modelwarden-cc");
   assert.equal(codex.name, claude.name);
-  assert.equal(claude.version, "0.3.32");
+  assert.equal(claude.version, "0.3.33");
   // The shared constant and both host manifests name one version.
   const common = readFileSync(path.join(HOOKS, "common.mjs"), "utf8");
   const pluginVersion = common.match(/export const PLUGIN_VERSION = "([^"]+)";/)?.[1];

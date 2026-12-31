@@ -24,8 +24,8 @@ pub const FILE_NAME: &str = "learned-transports.json";
 
 /// The two flip-eligible wire families (megaplan W6.1: exactly two flip
 /// signatures — chat-family call answered in Anthropic format, messages-
-/// family call answered in OpenAI format). Responses-family bindings
-/// neither learn nor apply learned transports.
+/// family call answered in OpenAI format). Tool-specific operation
+/// preferences are independent and never change this model-wide choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LearnedTransport {
@@ -55,8 +55,49 @@ struct ScopedTransportRecord {
 /// scheme, host, effective port, path, and SHA-256 digests of query/userinfo.
 const SCOPED_SCHEMA_VERSION: u32 = 2;
 
+/// A successful correction to a rejected function-tool request. Kept apart
+/// from the model-wide Chat/Messages family hints: text traffic stays put.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolWire {
+    Chat,
+    Responses,
+    #[serde(other)]
+    Unknown,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ToolRoute {
+    scope: String,
+    wire: ToolWire,
+}
+
+/// Include the account and deployed model but never persist user arguments,
+/// prompts, identifiers or auth material. Length framing avoids aliasing.
+pub(crate) fn tool_scope(
+    endpoint: &str,
+    account: &str,
+    provider: &str,
+    model: &str,
+    effort: &str,
+    stream: bool,
+) -> String {
+    let identity = serde_json::to_vec(&(
+        "tools-v1",
+        scope_endpoint(endpoint),
+        account,
+        provider,
+        model.trim(),
+        effort,
+        stream,
+    ))
+    .expect("tool scope contains only strings and a flag");
+    sha256_hex(&identity)
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct LearnedFile {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tool_routes_v1: Vec<ToolRoute>,
     #[serde(rename = "models", default)]
     models: HashMap<String, LearnedTransport>,
     /// Persisted recency order (oldest-first), included so hydration
@@ -77,6 +118,7 @@ struct LearnedFile {
 
 #[derive(Default)]
 struct LearningStateInner {
+    tool_routes: Vec<ToolRoute>,
     transports: HashMap<String, LearnedTransport>,
     /// Recency order (oldest first); last item = most recently learned.
     order: Vec<String>,
@@ -87,6 +129,7 @@ struct LearningStateInner {
 }
 
 /// Process-global learned wire-transport registry.
+#[derive(Default)]
 pub struct LearnedTransportStore {
     inner: Mutex<LearningStateInner>,
 }
@@ -205,6 +248,7 @@ fn normalize_persisted_scoped_endpoint(endpoint: &str) -> Option<String> {
 }
 
 struct ParsedLearnedFile {
+    tool_routes: Vec<ToolRoute>,
     models: HashMap<String, LearnedTransport>,
     order: Vec<String>,
     scoped: HashMap<(String, String), LearnedTransport>,
@@ -280,7 +324,26 @@ fn parse_file(content: &str) -> Result<ParsedLearnedFile, String> {
         }
     }
 
+    let mut tool_routes = Vec::new();
+    for row in file
+        .tool_routes_v1
+        .into_iter()
+        .rev()
+        .take(MAX_LEARNED_MODELS)
+    {
+        if row.wire != ToolWire::Unknown
+            && row.scope.len() == 64
+            && row.scope.bytes().all(|b| b.is_ascii_hexdigit())
+            && !tool_routes
+                .iter()
+                .any(|existing: &ToolRoute| existing.scope == row.scope)
+        {
+            tool_routes.push(row);
+        }
+    }
+    tool_routes.reverse();
     Ok(ParsedLearnedFile {
+        tool_routes,
         models,
         order,
         scoped,
@@ -289,6 +352,52 @@ fn parse_file(content: &str) -> Result<ParsedLearnedFile, String> {
 }
 
 impl LearnedTransportStore {
+    pub(crate) fn tool_wire(&self, scope: &str) -> Option<ToolWire> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .tool_routes
+            .iter()
+            .rev()
+            .find(|r| r.scope == scope)
+            .map(|r| r.wire)
+    }
+
+    pub(crate) fn set_tool_wire(&self, scope: String, wire: ToolWire) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .tool_routes
+            .iter()
+            .any(|r| r.scope == scope && r.wire == wire)
+        {
+            return;
+        }
+        inner.tool_routes.retain(|r| r.scope != scope);
+        if inner.tool_routes.len() >= MAX_LEARNED_MODELS {
+            inner.tool_routes.remove(0);
+        }
+        inner.tool_routes.push(ToolRoute { scope, wire });
+        Self::persist_locked(&inner);
+    }
+
+    pub(crate) fn forget_tool_wire(&self, scope: &str, wire: ToolWire) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let count = inner.tool_routes.len();
+        inner
+            .tool_routes
+            .retain(|r| r.scope != scope || r.wire != wire);
+        if count != inner.tool_routes.len() {
+            Self::persist_locked(&inner);
+        }
+    }
+
+    pub fn tool_route_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tool_routes
+            .len()
+    }
+
     /// Attach the persistence path and hydrate existing state. First call
     /// wins; later calls are no-ops (startup-only contract). Corrupt or
     /// truncated files log a warning and start empty — never a panic.
@@ -307,6 +416,7 @@ impl LearnedTransportStore {
                 .and_then(parse_file)
             {
                 Ok(parsed) => {
+                    inner.tool_routes = parsed.tool_routes;
                     inner.order = parsed.order;
                     inner.transports = parsed.models;
                     inner.scoped = parsed.scoped;
@@ -436,7 +546,8 @@ impl LearnedTransportStore {
     /// entries removed and persists the empty store.
     pub fn clear(&self) -> usize {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let cleared = inner.transports.len() + inner.scoped.len();
+        let cleared = inner.transports.len() + inner.scoped.len() + inner.tool_routes.len();
+        inner.tool_routes.clear();
         inner.transports.clear();
         inner.order.clear();
         inner.scoped.clear();
@@ -489,7 +600,7 @@ impl LearnedTransportStore {
 
     pub fn len(&self) -> usize {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.transports.len() + inner.scoped.len()
+        inner.transports.len() + inner.scoped.len() + inner.tool_routes.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -525,6 +636,7 @@ impl LearnedTransportStore {
             })
             .collect();
         let file = LearnedFile {
+            tool_routes_v1: inner.tool_routes.clone(),
             models,
             order: inner.order.clone(),
             scoped_schema_version: SCOPED_SCHEMA_VERSION,
@@ -714,6 +826,60 @@ mod tests {
             _temporary: temporary,
             file: dir.join(FILE_NAME),
         }
+    }
+
+    #[test]
+    fn learned_tool_wires_are_scoped_persistent_bounded_and_clearable() {
+        let path = temp_path("tools");
+        let new_store = || LearnedTransportStore {
+            inner: Mutex::new(LearningStateInner::default()),
+        };
+        let store = new_store();
+        store.load_from_path(path.as_ref());
+        let scope = |acct, model, effort, stream| {
+            tool_scope(
+                "https://upstream.example.test/v1",
+                acct,
+                "route-model",
+                model,
+                effort,
+                stream,
+            )
+        };
+        let id = scope("account-a", "future-model", "medium", true);
+        store.set_tool_wire(id.clone(), ToolWire::Responses);
+        assert!(store.lookup("future-model").is_none());
+        for miss in [
+            scope("account-b", "future-model", "medium", true),
+            scope("account-a", "another", "medium", true),
+            scope("account-a", "future-model", "low", true),
+            scope("account-a", "future-model", "medium", false),
+        ] {
+            assert_eq!(store.tool_wire(&miss), None);
+        }
+        let text = std::fs::read_to_string(path.as_ref()).unwrap();
+        assert!(!text.contains("account-a") && !text.contains("future-model"));
+        let restored = new_store();
+        restored.load_from_path(path.as_ref());
+        assert_eq!(restored.tool_wire(&id), Some(ToolWire::Responses));
+        restored.set_tool_wire(id.clone(), ToolWire::Chat);
+        restored.forget_tool_wire(&id, ToolWire::Responses);
+        assert_eq!(restored.tool_wire(&id), Some(ToolWire::Chat));
+        assert_eq!(restored.clear(), 1);
+        assert!(restored.tool_wire(&id).is_none());
+        let cold = new_store();
+        cold.load_from_path(path.as_ref());
+        assert_eq!(cold.tool_route_count(), 0);
+        let nonpersistent = new_store();
+        for n in 0..=MAX_LEARNED_MODELS {
+            nonpersistent.set_tool_wire(sha256_hex(&n.to_le_bytes()), ToolWire::Responses);
+        }
+        assert_eq!(nonpersistent.tool_route_count(), MAX_LEARNED_MODELS);
+        assert!(
+            nonpersistent
+                .tool_wire(&sha256_hex(&0_usize.to_le_bytes()))
+                .is_none()
+        );
     }
 
     #[test]

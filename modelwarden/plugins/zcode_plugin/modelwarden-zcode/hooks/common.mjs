@@ -23,7 +23,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** The plugin's version, mirrored by the three manifests. */
-export const PLUGIN_VERSION = "0.2.5";
+export const PLUGIN_VERSION = "0.2.6";
 /** The hook gateway's client label for ZCode. */
 export const CLIENT = "zcode";
 export const DEFAULT_BASE_URL = "http://127.0.0.1:3758";

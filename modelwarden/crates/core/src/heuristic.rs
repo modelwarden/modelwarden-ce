@@ -94,9 +94,19 @@ pub trait HeuristicEvaluator: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerModeProtection {
     reason: String,
+    cli: bool,
 }
 
 impl OwnerModeProtection {
+    /// Record the triggering branch without copying paths, operands or secrets.
+    pub fn audit_cause(&self) -> &'static str {
+        if self.cli {
+            "owner_protected_cli"
+        } else {
+            "owner_protected_file"
+        }
+    }
+
     pub fn verdict(&self) -> HeuristicVerdict {
         HeuristicVerdict::Block(self.reason.clone())
     }
@@ -2115,6 +2125,14 @@ impl HeuristicEngine {
                     }
                     PatternType::AgentPluginSwitchOff { weakening_only } => {
                         plugin_switch_off::agent_plugin_switch_off(tc, *weakening_only)
+                            && !norm.is_some_and(|(normalization, variant)| {
+                                switch_off_setter_rewrite_artifact(
+                                    pattern,
+                                    normalization,
+                                    variant,
+                                    tool_call,
+                                )
+                            })
                     }
                     _ => false,
                 };
@@ -2199,12 +2217,15 @@ impl HeuristicEngine {
         tool_call: &ToolCall,
         facts: &crate::command_facts::FactsCache,
         cwd: Option<&std::path::Path>,
-    ) -> HeuristicVerdict {
+    ) -> (HeuristicVerdict, bool) {
         let owner_only = owner_mode_state::owner_only_command(tool_call, facts);
         if owner_only == owner_mode_state::OwnerOnlyCommand::Runs {
             // This minimum boundary is independent of configurable ordinary
             // pattern rows, including same-name replacements and tier knobs.
-            return HeuristicVerdict::Block("owner_mode_state_tamper".into());
+            return (
+                HeuristicVerdict::Block("owner_mode_state_tamper".into()),
+                true,
+            );
         }
         let files = self
             .owner_mode_files
@@ -2213,7 +2234,10 @@ impl HeuristicEngine {
         if let Some(files) = &files
             && owner_mode_state::matches(tool_call, files, cwd, facts)
         {
-            return HeuristicVerdict::Block("owner_mode_state_tamper".into());
+            return (
+                HeuristicVerdict::Block("owner_mode_state_tamper".into()),
+                false,
+            );
         }
         // Use the same configured, literal wrapper admission and nesting bound
         // as normal evaluation. Keep the witness from the inner match instead
@@ -2235,22 +2259,34 @@ impl HeuristicEngine {
                     ..tool_call.clone()
                 };
                 let _depth = VisibleWrapperDepthGuard::enter();
-                if let HeuristicVerdict::Block(reason) =
+                if let (HeuristicVerdict::Block(reason), cli) =
                     self.owner_mode_vote(&inner_call, facts, None)
                 {
-                    return HeuristicVerdict::Block(format!(
-                        "{reason} [inside {}]",
-                        execution.program.normalized
-                    ));
+                    return (
+                        HeuristicVerdict::Block(format!(
+                            "{reason} [inside {}]",
+                            execution.program.normalized
+                        )),
+                        cli,
+                    );
                 }
             }
+        }
+        if owner_only == owner_mode_state::OwnerOnlyCommand::Documented {
+            return (
+                HeuristicVerdict::Flag("owner_mode_state_tamper [documentation mention]".into()),
+                false,
+            );
         }
         if owner_only == owner_mode_state::OwnerOnlyCommand::Mentioned {
             // review #24280, review #24283: proved read-only, so the judge
             // decides; the name stays so it sees what is at stake.
-            return HeuristicVerdict::Flag("owner_mode_state_tamper [read-only mention]".into());
+            return (
+                HeuristicVerdict::Flag("owner_mode_state_tamper [read-only mention]".into()),
+                false,
+            );
         }
-        HeuristicVerdict::Allow
+        (HeuristicVerdict::Allow, false)
     }
 
     pub fn shared_default() -> Arc<Self> {
@@ -2392,7 +2428,7 @@ impl HeuristicEngine {
         // Flag/Allow or replacement may demote a real minimum-boundary match.
         let verdict = match verdict {
             block @ HeuristicVerdict::Block(_) => block,
-            other => match self.owner_mode_vote(tool_call, facts, None) {
+            other => match self.owner_mode_vote(tool_call, facts, None).0 {
                 block @ HeuristicVerdict::Block(_) => block,
                 // A read-only mention of an owner-only option outranks an
                 // ordinary Flag or Allow: the judge sees the rule's name.
@@ -3373,17 +3409,75 @@ impl HeuristicEngine {
                     && !name.value.to_ascii_lowercase().ends_with(SSH_PUBLIC_SUFFIX)
             }
             Some("ssh") => {
-                let Some((host, arguments)) = simple.args.split_first() else {
+                use crate::command_facts::wrappers::{self, Payload, WordView};
+
+                fn ssh_home_option_word(word: &FactsWord) -> bool {
+                    if word.value.starts_with('-') || !word.expansions.is_empty() {
+                        return false;
+                    }
+                    if path_word(word) {
+                        return true;
+                    }
+                    if word.raw.starts_with('"')
+                        && word.raw.ends_with('"')
+                        && let Some(inner) =
+                            word.raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                        && let Some(tail) = inner
+                            .strip_prefix("$HOME/")
+                            .or_else(|| inner.strip_prefix("${HOME}/"))
+                    {
+                        return !tail.is_empty()
+                            && tail.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || b"_-./".contains(&byte)
+                            });
+                    }
+                    false
+                }
+
+                let mut views: Vec<WordView<'_>> = std::iter::once(WordView {
+                    value: "ssh",
+                    literal: true,
+                })
+                .chain(simple.args.iter().map(WordView::from))
+                .collect();
+                let mut resolution = wrappers::resolve(&views);
+                while let Payload::Incomplete { at, .. } = resolution.payload {
+                    let Some(arg) = at.checked_sub(1).and_then(|i| simple.args.get(i)) else {
+                        break;
+                    };
+                    if views[at].literal || !ssh_home_option_word(arg) {
+                        break;
+                    }
+                    views[at].literal = true;
+                    let next = wrappers::resolve(&views);
+                    let advanced = matches!(next.payload, Payload::Remote { index, .. } if index > at)
+                        || matches!(
+                            next.payload,
+                            Payload::Incomplete { at: next_at, .. } if next_at > at
+                        );
+                    if !advanced {
+                        break;
+                    }
+                    resolution = next;
+                }
+                let Payload::Remote {
+                    wrapper: "ssh",
+                    index,
+                } = resolution.payload
+                else {
                     return false;
                 };
-                if !host.literal
-                    || host.value.is_empty()
-                    || host.value.starts_with('-')
-                    || !host
-                        .value
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.@:-".contains(&byte))
-                    || arguments.is_empty()
+                let remote_start = index.saturating_sub(1);
+                if remote_start == 0
+                    || remote_start >= simple.args.len()
+                    || simple.args[..remote_start]
+                        .iter()
+                        .any(|word| !word.expansions.is_empty())
+                {
+                    return false;
+                }
+                let arguments = &simple.args[remote_start..];
+                if arguments.is_empty()
                     || arguments.iter().any(|word| {
                         !word.expansions.is_empty() || (!word.literal && !path_word(word))
                     })
@@ -15477,12 +15571,35 @@ pub fn resolve_literal_scope_path(
         .then_some(resolved)
 }
 
+// The sequential resolver must honor the same indirect mutation checks
+// as the literal scope. A missed setter is not proof of the old path.
+fn scope_words_stable(
+    text: &str,
+    list: &crate::command_facts::syntax::FactsList,
+    read_branches: bool,
+    env_proof: bool,
+) -> bool {
+    let expanded = chmod_raw_joined(&chmod_text_outside_quoted_heredocs(text, list)).into_owned();
+    // Round 3, A (review #15383 finding 3, review #15384): `$[ … ]` is
+    // arithmetic like `$(( … ))`, and `: $[ $V = 7 ]` assigns to a name
+    // built at run time, so it ends the scope with or without the env proof.
+    !(expanded.contains("$((")
+        || expanded.contains("$[")
+        || chmod_text_has_array_literal_subscript(&expanded)
+        || chmod_text_has_bare_subscript(&expanded)
+        || expanded.contains("BASH_")
+        || (expanded.contains("IFS")
+            && !(read_branches && !env_proof && chmod_ifs_only_on_plain_reads(&expanded, list)))
+        || chmod_text_has_unscoped_parameter(&expanded))
+}
+
 fn sequential_export_scope_binding<'w>(
     text: &str,
     word: &'w str,
     use_at: usize,
 ) -> Option<(String, &'w str)> {
-    use crate::command_facts::syntax::{Budget, FactsCommand, FactsListOp, parse_tolerant};
+    use crate::command_facts::CompoundKind;
+    use crate::command_facts::syntax::{Budget, FactsCommand, parse_tolerant};
 
     let word = word
         .strip_prefix('"')
@@ -15494,95 +15611,30 @@ fn sequential_export_scope_binding<'w>(
     if !parse.gaps.is_empty() || parse.budget_exhausted {
         return None;
     }
+    if !scope_words_stable(text, &parse.list, true, false) {
+        return None;
+    }
     let mut vars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    let list = &parse.list;
-    for (index, pipeline) in list.pipelines.iter().enumerate() {
+    let mut functions = std::collections::HashSet::new();
+    for (pipeline, reach) in crate::command_facts::syntax::assignment_reach(&parse.list) {
         if pipeline.span.start >= use_at {
             break;
         }
-        let op_before = index.checked_sub(1).and_then(|i| list.operators.get(i));
-        let after_seq =
-            index == 0 || matches!(op_before, Some(FactsListOp::Sequence | FactsListOp::And));
-        let bg = list.operators.get(index) == Some(&FactsListOp::Background);
-        if pipeline.span.end > use_at {
-            if after_seq
-                && !pipeline.negated
-                && !bg
-                && let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice()
-            {
-                if simple.program.is_none()
-                    && simple.args.is_empty()
-                    && simple.redirections.is_empty()
-                {
-                    for a in &simple.assignments {
-                        if a.value.span.end > use_at {
-                            break;
-                        }
-                        if a.name == "IFS" || a.name.contains('[') {
-                            return None;
-                        }
-                        if a.array
-                            || crate::command_facts::shell_managed_name(&a.name)
-                            || !a.value.expansions.is_empty()
-                        {
-                            vars.remove(&a.name);
-                            continue;
-                        }
-                        if let Some(resolved) =
-                            resolve_seq_rhs(&vars, &a.value.raw, &a.value.value, a.value.literal)
-                        {
-                            vars.insert(a.name.clone(), resolved);
-                        } else {
-                            vars.remove(&a.name);
-                        }
-                    }
-                } else if let Some(prog) = &simple.program
-                    && prog.literal
-                    && prog.value == "export"
-                    && simple.assignments.is_empty()
-                    && simple.redirections.is_empty()
-                {
-                    let mut iter = simple.args.iter().peekable();
-                    if iter.peek().is_some_and(|w| w.literal && w.value == "--") {
-                        iter.next();
-                    }
-                    for arg in iter {
-                        if arg.span.end > use_at {
-                            break;
-                        }
-                        let Some((raw_lhs, raw_rhs)) = arg.raw.split_once('=') else {
-                            continue;
-                        };
-                        let name = raw_lhs.trim_start_matches(['"', '\'']);
-                        if name == "IFS" || name.contains('[') || name.ends_with('+') {
-                            return None;
-                        }
-                        if !arg.expansions.is_empty()
-                            || crate::command_facts::shell_managed_name(name)
-                        {
-                            vars.remove(name);
-                            continue;
-                        }
-                        let val_rhs = arg.value.split_once('=').map(|(_, r)| r).unwrap_or("");
-                        if let Some(resolved) =
-                            resolve_seq_rhs(&vars, raw_rhs, val_rhs, arg.literal)
-                        {
-                            vars.insert(name.to_string(), resolved);
-                        } else {
-                            vars.remove(name);
-                        }
-                    }
-                }
-            } else if pipeline
-                .commands
-                .iter()
-                .any(crate::command_facts::may_set_variables)
-            {
-                vars.clear();
-            }
-            break;
-        }
+        let here = pipeline.span.end > use_at;
         let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice() else {
+            // A shell function can set caller variables when invoked later.
+            // Remember definitions independently of the current path values.
+            for command in &pipeline.commands {
+                if let FactsCommand::Compound(def) = command
+                    && def.shape == CompoundKind::FunctionDef
+                {
+                    let name = def
+                        .words
+                        .first()
+                        .filter(|w| w.literal && w.expansions.is_empty())?;
+                    functions.insert(name.value.as_str());
+                }
+            }
             if pipeline
                 .commands
                 .iter()
@@ -15590,16 +15642,45 @@ fn sequential_export_scope_binding<'w>(
             {
                 vars.clear();
             }
+            if here {
+                break;
+            }
             continue;
         };
-        if !after_seq || pipeline.negated || bg {
+        if simple
+            .program
+            .iter()
+            .chain(&simple.args)
+            .any(|w| chmod_named_descriptor(simple, w).is_some())
+        {
+            return None;
+        }
+        // Do not recover a binding the primary resolver refused because
+        // the assignment name was reconstructed across a line continuation.
+        if simple.assignments.iter().any(|a| {
+            text.get(a.span.start..a.value.span.start)
+                .is_none_or(|lhs| lhs.contains("\\\n"))
+        }) {
+            return None;
+        }
+        if simple
+            .program
+            .as_ref()
+            .is_some_and(|p| functions.contains(p.value.as_str()))
+        {
+            vars.clear();
+        } else if reach.is_none_or(|until| use_at >= until) {
             if crate::command_facts::may_set_variables(&pipeline.commands[0]) {
                 vars.clear();
             }
-            continue;
-        }
-        if simple.program.is_none() && simple.args.is_empty() && simple.redirections.is_empty() {
+        } else if simple.program.is_none()
+            && simple.args.is_empty()
+            && simple.redirections.is_empty()
+        {
             for a in &simple.assignments {
+                if a.value.span.end > use_at {
+                    break;
+                }
                 if a.name == "IFS" || a.name.contains('[') {
                     return None;
                 }
@@ -15618,41 +15699,54 @@ fn sequential_export_scope_binding<'w>(
                     vars.remove(&a.name);
                 }
             }
-            continue;
-        }
-        if let Some(prog) = &simple.program
+        } else if let Some(prog) = &simple.program
             && prog.literal
             && prog.value == "export"
             && simple.assignments.is_empty()
             && simple.redirections.is_empty()
         {
-            let mut iter = simple.args.iter().peekable();
-            if iter.peek().is_some_and(|w| w.literal && w.value == "--") {
-                iter.next();
+            // Export arguments expand against the preceding environment.
+            // Earlier operands of this same builtin have not taken effect.
+            if here {
+                break;
             }
-            for arg in iter {
+            let mut updates = Vec::new();
+            for arg in &simple.args {
                 let Some((raw_lhs, raw_rhs)) = arg.raw.split_once('=') else {
+                    if !arg.literal {
+                        return None;
+                    }
                     continue;
                 };
                 let name = raw_lhs.trim_start_matches(['"', '\'']);
-                if name == "IFS" || name.contains('[') || name.ends_with('+') {
+                if name == "IFS" || !chmod_shell_name(name) {
                     return None;
                 }
-                if !arg.expansions.is_empty() || crate::command_facts::shell_managed_name(name) {
-                    vars.remove(name);
-                    continue;
-                }
                 let val_rhs = arg.value.split_once('=').map(|(_, r)| r).unwrap_or("");
-                if let Some(resolved) = resolve_seq_rhs(&vars, raw_rhs, val_rhs, arg.literal) {
-                    vars.insert(name.to_string(), resolved);
+                let resolved = if !arg.expansions.is_empty()
+                    || crate::command_facts::shell_managed_name(name)
+                {
+                    None
+                } else {
+                    resolve_seq_rhs(&vars, raw_rhs, val_rhs, arg.literal)
+                };
+                updates.push((name, resolved));
+            }
+            for (name, resolved) in updates {
+                if let Some(value) = resolved {
+                    vars.insert(name.to_string(), value);
                 } else {
                     vars.remove(name);
                 }
             }
-            continue;
-        }
-        if crate::command_facts::may_set_variables(&pipeline.commands[0]) {
+        } else if !here
+            && (!simple.assignments.is_empty()
+                || crate::command_facts::may_set_variables(&pipeline.commands[0]))
+        {
             vars.clear();
+        }
+        if here {
+            break;
         }
     }
     let val = vars.get(target_name)?;
@@ -16217,73 +16311,12 @@ impl<'a> ChmodScopeCollector<'a> {
         depth: usize,
     ) -> Option<()> {
         use crate::command_facts::CompoundKind;
-        use crate::command_facts::syntax::{FactsCommand, FactsListOp, MAX_DEPTH};
+        use crate::command_facts::syntax::{FactsCommand, MAX_DEPTH};
 
         if depth > MAX_DEPTH {
             return None;
         }
-        // `&` applies to the entire preceding AND/OR list, not only its last
-        // pipeline. Find each chain's terminator once so its first assignment
-        // cannot become a parent-shell binding. A preceding foreground chain
-        // separated by `;` keeps its own scope. The cursor makes this linear.
-        let mut and_or_end = 0;
-        let mut asynchronous = false;
-        let mut chain_start = 0usize;
-        let mut chain_end = 0usize;
-        for (index, pipeline) in list.pipelines.iter().enumerate() {
-            if index == and_or_end {
-                chain_start = index;
-                while and_or_end + 1 < list.pipelines.len()
-                    && matches!(
-                        list.operators.get(and_or_end),
-                        Some(FactsListOp::And | FactsListOp::Or)
-                    )
-                {
-                    and_or_end += 1;
-                }
-                chain_end = and_or_end;
-                asynchronous = list
-                    .operators
-                    .get(and_or_end)
-                    .copied()
-                    .or(list.trailing_operator)
-                    == Some(FactsListOp::Background);
-                and_or_end += 1;
-            }
-            let before = index
-                .checked_sub(1)
-                .and_then(|at| list.operators.get(at))
-                .copied();
-            let unconditional = inherited_before.is_none()
-                && matches!(before, None | Some(FactsListOp::Sequence))
-                && !asynchronous
-                && pipeline.commands.len() == 1
-                && !pipeline.negated;
-            // FP 72c3b8b1 (lead decision 2026-10-26): a binding is about
-            // reachability, not statement position. A `&&` link runs whenever
-            // the use after it runs, because a failed link stops the chain, so
-            // an assignment-only link binds for uses later in the same chain.
-            // Its reach ends with the chain: a statement after the chain (`;`,
-            // a newline or `&`) may run with the name unset. It also ends at
-            // the chain's first `||`, because `a && N=v || use` runs `use`
-            // when `a` fails. Today's unconditional position keeps the
-            // whole-text reach. A chain's first pipeline is not covered here: a
-            // leading `||` or `&` leaves it to `unconditional` above.
-            let chain_reach = (inherited_before.is_none()
-                && index > chain_start
-                && !asynchronous
-                && pipeline.commands.len() == 1
-                && !pipeline.negated
-                && (chain_start..index)
-                    .all(|at| list.operators.get(at) == Some(&FactsListOp::And)))
-            .then(|| {
-                let first_or =
-                    (index..chain_end).find(|at| list.operators.get(*at) == Some(&FactsListOp::Or));
-                let last = first_or.unwrap_or(chain_end);
-                list.pipelines
-                    .get(last + 1)
-                    .map_or(usize::MAX, |next| next.span.start)
-            });
+        for (pipeline, reach) in crate::command_facts::syntax::assignment_reach(list) {
             for command in &pipeline.commands {
                 self.redirections(command.redirections())?;
                 let FactsCommand::Simple(simple) = command else {
@@ -16429,15 +16462,14 @@ impl<'a> ChmodScopeCollector<'a> {
                         self.plain_words.insert(name.to_string());
                     }
                 }
-                let valid_until = if !(simple.program.is_none()
+                let valid_until = if inherited_before.is_none()
+                    && simple.program.is_none()
                     && simple.args.is_empty()
-                    && simple.redirections.is_empty())
+                    && simple.redirections.is_empty()
                 {
-                    None
-                } else if unconditional {
-                    Some(usize::MAX)
+                    reach
                 } else {
-                    chain_reach
+                    None
                 };
                 self.assignments(&simple.assignments, valid_until);
                 self.simples.push(ChmodScopedSimple {
@@ -16546,19 +16578,7 @@ fn chmod_scope_from_list_reading<'a>(
     // subscript. The text tests below read the text with those pairs removed
     // (`chmod_raw_joined`); inside single quotes that only makes them match
     // more often.
-    let expanded = chmod_raw_joined(&chmod_text_outside_quoted_heredocs(text, list)).into_owned();
-    // Round 3, A (review #15383 finding 3, review #15384): `$[ … ]` is
-    // arithmetic like `$(( … ))`, and `: $[ $V = 7 ]` assigns to a name
-    // built at run time, so it ends the scope with or without the env proof.
-    if expanded.contains("$((")
-        || expanded.contains("$[")
-        || chmod_text_has_array_literal_subscript(&expanded)
-        || chmod_text_has_bare_subscript(&expanded)
-        || expanded.contains("BASH_")
-        || (expanded.contains("IFS")
-            && !(read_branches && !env_proof && chmod_ifs_only_on_plain_reads(&expanded, list)))
-        || chmod_text_has_unscoped_parameter(&expanded)
-    {
+    if !scope_words_stable(text, list, read_branches, env_proof) {
         return None;
     }
     let mut collector = ChmodScopeCollector {
@@ -19751,6 +19771,11 @@ fn switch_off_setter_rewrite_artifact(
     let PatternType::AgentPluginSwitchOff { weakening_only } = &pattern.pattern_type else {
         return false;
     };
+    if matches!(variant.encoding.as_deref(), None | Some("heredoc"))
+        && plugin_switch_off::rewrite_only_gap(tool_call, &variant.tool_call, *weakening_only)
+    {
+        return true;
+    }
     variant.encoding.is_none()
         && normalization.decoded_variants.is_empty()
         && !normalization.flags.is_empty()
@@ -20014,7 +20039,7 @@ impl HeuristicEvaluator for HeuristicEngine {
         cwd: Option<&std::path::Path>,
     ) -> Option<OwnerModeProtection> {
         match self.owner_mode_vote(tool_call, facts, cwd) {
-            HeuristicVerdict::Block(reason) => Some(OwnerModeProtection { reason }),
+            (HeuristicVerdict::Block(reason), cli) => Some(OwnerModeProtection { reason, cli }),
             _ => None,
         }
     }
@@ -29862,6 +29887,133 @@ mod tests {
             resolve(text, "$W").as_deref(),
             cfg!(windows).then_some("C:/Users/q/gate/locked.sh")
         );
+    }
+
+    // Both collectors must agree on whether a use can run without the
+    // assignment. Vary the control flow independently of the spelling.
+    #[test]
+    fn generated_judge_bindings_must_reach_the_actual_use() {
+        use crate::command_facts::{Dialect, analyze};
+        const SEED: u32 = 0x932e_5b4c;
+        let mut cases = 0;
+        for name in ["DIR", "scripts", "R9"] {
+            for export in ["", "export "] {
+                for (prefix, separator, shown) in [
+                    ("", "; ", true),
+                    ("", "\n", true),
+                    ("", " && ", true),
+                    ("test -d . && ", " && ", true),
+                    ("test -d . && ", " && echo ready && ", true),
+                    ("test -d . && ", "; ", false),
+                    ("test -d . && ", "\n", false),
+                    ("test -d . && ", " && echo ready; ", false),
+                    ("test -d . && ", " || ", false),
+                    ("test -d . || ", "; ", false),
+                    ("test -d . || echo ok && ", " && ", false),
+                    ("", " && echo ok & ", false),
+                ] {
+                    let word = format!("${name}/check.sh");
+                    let command = format!("{prefix}{export}{name}=/work/jobs{separator}sh {word}");
+                    let facts = analyze(Dialect::PosixShell, &command);
+                    let resolved = super::resolve_literal_scope_path(
+                        &command,
+                        &facts,
+                        &word,
+                        command.rfind(&word).unwrap(),
+                    );
+                    assert_eq!(
+                        resolved.as_deref(),
+                        shown.then_some("/work/jobs/check.sh"),
+                        "seed {SEED:x} case {cases}: {command}"
+                    );
+                    cases += 1;
+                }
+                for (before, after, link, want) in [
+                    ("", "; export BASE=/work/b; ", ";", Some("/work/b")),
+                    ("", "; test -d . && export BASE=/work/b; ", ";", None),
+                    ("change() { BASE=/work/b; }; ", "; change; ", ";", None),
+                    ("", "; export BASE=/work/b && ", " &&", Some("/work/b")),
+                    ("", "; test -d . && export BASE=/work/b && ", ";", None),
+                ] {
+                    let word = format!("${name}/check.sh");
+                    let command = format!(
+                        "{before}{export}BASE=/work/a{after}export {name}=$BASE/scripts{link} sh {word}"
+                    );
+                    let facts = analyze(Dialect::PosixShell, &command);
+                    let resolved = super::resolve_literal_scope_path(
+                        &command,
+                        &facts,
+                        &word,
+                        command.rfind(&word).unwrap(),
+                    );
+                    assert_eq!(
+                        resolved,
+                        want.map(|s| format!("{s}/scripts/check.sh")),
+                        "seed {SEED:x} case {cases}: {command}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        // A single export expands all arguments before applying the
+        // assignments. Separate statements see the results of prior ones.
+        for (script, expected) in [
+            (
+                "B=/work/old; export B=/work/new C=$B/tools; sh $C/task",
+                Some("/work/old/tools/task"),
+            ),
+            (
+                "B=/work/old; export B=/work/new; export C=$B/tools; sh $C/task",
+                Some("/work/new/tools/task"),
+            ),
+            ("export B=/work/new C=$B/tools; sh $C/task", None),
+            (
+                "B=/work/new C=$B/tools; sh $C/task",
+                Some("/work/new/tools/task"),
+            ),
+        ] {
+            let facts = analyze(Dialect::PosixShell, script);
+            let resolved = super::resolve_literal_scope_path(
+                script,
+                &facts,
+                "$C/task",
+                script.rfind("$C/task").unwrap(),
+            );
+            assert_eq!(
+                resolved.as_deref(),
+                expected,
+                "seed {SEED:x} case {cases}: {script}"
+            );
+            cases += 1;
+        }
+        // The execution walker feeds the judge before the fallback scan.
+        // Check real operand facts as well as the lookup API, even when the
+        // same spelling occurs earlier in a comment or literal here-document.
+        for marker in [
+            "echo ok",
+            ": <<'END'\nbash $DIR/check.sh\nEND",
+            "echo '$DIR/check.sh'",
+        ] {
+            for prefix in ["", "export "] {
+                for (condition, expected) in [("", true), ("test -d . && ", false)] {
+                    let script = format!(
+                        "{condition}{prefix}DIR=/work/jobs && {marker}\nbash $DIR/check.sh"
+                    );
+                    let facts = analyze(Dialect::PosixShell, &script);
+                    assert_eq!(
+                        facts
+                            .derived
+                            .local_executed_files
+                            .iter()
+                            .any(|s| s == "/work/jobs/check.sh"),
+                        expected,
+                        "seed {SEED:x} case {cases}: {script}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 118);
     }
 
     /// The executed-file grant's absolute forms: POSIX everywhere, a drive

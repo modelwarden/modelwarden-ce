@@ -155,6 +155,14 @@ fn files_read_skip_patterns_dynamic_words_and_quoted_text() {
 /// included, where this shell's variables apply.
 #[test]
 fn a_reader_through_a_recorded_path_variable_reads_that_path() {
+    assert_eq!(
+        files("D=/tmp/mw-d; export D=/tmp/mw-e; cat $D/a.txt"),
+        ["/tmp/mw-e/a.txt"]
+    );
+    assert_eq!(
+        files("true; D=/tmp/mw-d; cat $D/a.txt"),
+        ["/tmp/mw-d/a.txt"]
+    );
     assert_eq!(files("D=/tmp/mw-d; cat $D/a.txt"), ["/tmp/mw-d/a.txt"]);
     assert_eq!(
         files("D=/tmp/mw-d; head -n 5 \"${D}/a.txt\""),
@@ -184,11 +192,11 @@ fn a_reader_through_an_unsure_variable_reads_nothing() {
         // From the environment, or set after something that may change it.
         "cat $D/a.txt",
         "D=/tmp/mw-d; read D; cat $D/a.txt",
-        "D=/tmp/mw-d; export D=/tmp/mw-e; cat $D/a.txt",
+        "D=/tmp/mw-d; export D=$UNSET; cat $D/a.txt",
         "D=/tmp/mw-d; for D in x; do :; done; cat $D/a.txt",
         "D=/tmp/mw-d; source ./env.sh; cat $D/a.txt",
-        // Not a leading assignment.
-        "true; D=/tmp/mw-d; cat $D/a.txt",
+        // The assignment may not run.
+        "true && D=/tmp/mw-d; cat $D/a.txt",
         // A relative or unresolved value, or a chain through an unknown name.
         "D=mw-rel; cat $D/a.txt",
         "D=$HOME/x; cat $D/a.txt",

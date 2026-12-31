@@ -1,0 +1,4 @@
+interface:
+  short_description: "Session controls and status for this Codex home"
+policy:
+  allow_implicit_invocation: false

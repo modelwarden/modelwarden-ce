@@ -611,9 +611,17 @@ fn safe_plain_git(args: &[FactsWord]) -> bool {
 /// filter without an option that runs a command.
 fn text_filter(name: &str, args: &[FactsWord]) -> bool {
     FILTERS.contains(&name)
-        && !args
-            .iter()
-            .any(|word| runs_a_command(&word.value) || word.value.starts_with("--compress-program"))
+        && !args.iter().any(|word| {
+            runs_a_command(&word.value)
+                || word.value.starts_with("--compress-program")
+                || (name == "sort"
+                    && (word.value.starts_with("--compress")
+                        || word.value == "-o"
+                        || word.value.starts_with("--output")
+                        || (word.value.starts_with('-')
+                            && !word.value.starts_with("--")
+                            && word.value.contains('o'))))
+        })
 }
 
 /// An assignment of a literal value to a name that changes no later

@@ -1419,6 +1419,12 @@ impl InMemoryAuditStore {
     /// The ids of the events in memory: the same ids `events()` returns (redaction never changes an id), without
     /// cloning or redacting the events. For callers that only check whether an event is still held.
     pub fn event_ids(&self) -> std::collections::HashSet<String> {
+        self.event_ids_at(|_| true)
+    }
+
+    /// Restrict by timestamp before allocating IDs. The predicate receives
+    /// only the immutable timestamp and runs under the store lock.
+    pub fn event_ids_at(&self, keep: impl Fn(&str) -> bool) -> std::collections::HashSet<String> {
         self.events
             .lock()
             .unwrap_or_else(|e| {
@@ -1426,12 +1432,24 @@ impl InMemoryAuditStore {
                 e.into_inner()
             })
             .iter()
+            .filter(|stored| keep(&stored.event.timestamp))
             .map(|stored| stored.event.event_id.to_string())
             .collect()
     }
 
     /// `events()` without the events whose id is in `skip`; only the others are cloned and redacted.
     pub fn events_except(&self, skip: &std::collections::HashSet<String>) -> Vec<AuditEvent> {
+        self.events_except_at(Some(skip), |_| true)
+    }
+
+    /// Keep the same redaction snapshot and order as events_except. The
+    /// timestamp and ID are invariant under projection. No other fields are
+    /// inspected until the event has passed through the redaction policy.
+    pub fn events_except_at(
+        &self,
+        skip: Option<&std::collections::HashSet<String>>,
+        keep: impl Fn(&str) -> bool,
+    ) -> Vec<AuditEvent> {
         let (keys, epoch) = self.redaction_snapshot();
         let events: Vec<(AuditEvent, u64)> = self
             .events
@@ -1441,7 +1459,10 @@ impl InMemoryAuditStore {
                 e.into_inner()
             })
             .iter()
-            .filter(|stored| !skip.contains(&stored.event.event_id.to_string()))
+            .filter(|stored| {
+                keep(&stored.event.timestamp)
+                    && skip.is_none_or(|ids| !ids.contains(&stored.event.event_id.to_string()))
+            })
             .map(|stored| (stored.event.clone(), stored.epoch))
             .collect();
         events

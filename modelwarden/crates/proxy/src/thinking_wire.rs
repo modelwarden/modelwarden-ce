@@ -246,6 +246,19 @@ pub(crate) fn wire_for(
     })
 }
 
+/// Explicit Messages effort when the destination uses a single effort
+/// control. A disabled thinking switch takes precedence on these wires.
+pub(crate) fn bridged_messages_effort(body: &Value) -> Option<&'static str> {
+    let level = body
+        .pointer("/output_config/effort")
+        .and_then(Value::as_str)
+        .and_then(ThinkingLevel::parse)?;
+    if body.pointer("/thinking/type").and_then(Value::as_str) == Some("disabled") {
+        return Some(ThinkingLevel::Off.as_str());
+    }
+    Some(level.as_str())
+}
+
 /// The level a client asked for, from any of the request spellings.
 pub(crate) fn requested_level(object: &Map<String, Value>) -> Option<ThinkingLevel> {
     object

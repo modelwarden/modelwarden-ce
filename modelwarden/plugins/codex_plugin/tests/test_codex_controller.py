@@ -2039,6 +2039,24 @@ model = "profile-model"
         self.assertIn("integrity check", selected.stderr)
         self.assertEqual(FixtureHandler.request_count(), 0)
 
+    @actions_refused_here("status")
+    def test_profile_discovery_is_independent_of_routing_and_read_only(self):
+        for state in ("true", "false"):
+            with self.subTest(state=state):
+                self.codex_home.mkdir(parents=True, exist_ok=True)
+                root = self.codex_home / "config.toml"
+                original = ('[plugins."modelwarden-codex@modelwarden-codex-local"]\n'
+                            f'enabled = {state}\n'
+                            'unrelated = "do-not-project"\n').encode()
+                root.write_bytes(original)
+                response = self.run_controller("status", key=None)
+                self.assertEqual(response.returncode, 0, response.stderr)
+                result = json.loads(response.stdout)
+                self.assertFalse(result["installed"])
+                self.assertEqual(result["plugin_registration"], "enabled" if state == "true" else "disabled")
+                self.assertNotIn("do-not-project", response.stdout)
+                self.assertEqual(root.read_bytes(), original)
+
     @actions_refused_here("status", "uninstall")
     def test_read_only_absent_status_and_uninstall_create_no_artifacts(self) -> None:
         status = self.run_controller("status", key=None)

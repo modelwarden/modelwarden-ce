@@ -172,6 +172,8 @@ fn context_of(scripts: Vec<ReferencedScriptSnippet>, runs: &[&str]) -> JudgeCont
             unread_causes: Vec::new(),
             unplaced: None,
             prior_writer_source: None,
+            prepared_source: None,
+            prior_writer_matches: Vec::new(),
         })
         .collect();
     context
@@ -1079,6 +1081,8 @@ fn a_run_script_cut_to_its_header_shows_none_of_its_bytes() {
         unread_causes: Vec::new(),
         unplaced: None,
         prior_writer_source: None,
+        prepared_source: None,
+        prior_writer_matches: Vec::new(),
     };
     assert_eq!(
         cut_of("/srv/cut/header.sh", Some(&run), &slot, None, &|s| s
@@ -3212,6 +3216,8 @@ fn cut_without_source_shown_bytes_overshooting_total_reports_unseen_unknown() {
         unread_causes: Vec::new(),
         unplaced: None,
         prior_writer_source: None,
+        prepared_source: None,
+        prior_writer_matches: Vec::new(),
     };
     let c = cut_of("hostgate.py", Some(&run), &slot, None, &|s| s.to_string()).expect("cut");
     assert_eq!(c.shown_bytes, 8_322);
@@ -5098,4 +5104,570 @@ async fn corpus_7day_wave_templates_hydrate_without_false_prior_writer_popups() 
         "ungated cd \"$t\" MUST keep PriorWriter cap: {:?}",
         shape_nucd.cut_scripts
     );
+}
+
+#[tokio::test]
+async fn gated_heredoc_with_inline_python_literal_patch_hydrates_exact_bytes_and_blocks_unsafe_mutators()
+ {
+    // 1. Positive: exact sample-wheel-host shape — Partial facts (mktemp / git status
+    //    subshell), `set -euo pipefail`, literal heredoc `release.sh` patched in-place
+    //    by a self-contained inline Python `.replace(...)` chain, then `bash -n` and `bash`.
+    let example_cmd = r#"export TMPDIR=/var/tmp; umask 077; D={dir}; A=$D/.fixtures/input; W=$A/sample-suite; E=$W/wheel-host; O=$W/wheel-trace; PIN=1111111111111111111111111111111111111111; BASE=2222222222222222222222222222222222222222; set -euo pipefail
+test -z "$(echo clean)"
+test ! -e "$E/lab.path";L=$(echo /var/tmp/sample-host.12345678);echo "$L"|tee "$E/lab.path"
+cp "$O/fixture-passwd" "$E/"
+sed -e 's#sample-wheel-trace#sample-wheel-host#g' "$O/private-lib.sh" >"$E/private-lib.sh"
+chmod 700 "$E/private-lib.sh"
+sed -e "s#/var/tmp/sample-wheel.01234567#$L#g" -e 's#sample-wheel-trace#sample-wheel-host#g' -e "s#$BASE#$PIN#g" "$O/guard.sh" >"$E/guard.sh"
+cat > "$E/release.sh" <<'SH'
+set -euo pipefail
+tag=$1
+additional=()
+echo "$@" --message-format=json
+echo "$#" <<'PY'
+ok
+PY
+SH
+python3 -IB - "$E/release.sh" <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]);s=p.read_text()
+s=s.replace('"$@" --message-format=json','"$'+'{additional[@]}" --message-format=json').replace(' "$#" <<',' "$'+'{#additional[@]}" <<')
+p.write_text(s)
+PY
+bash -n "$E/guard.sh";bash -n "$E/release.sh";bash "$E/release.sh" stock"#;
+    let (ctx, _, shape, _) = collect(
+        &[
+            (
+                ".fixtures/input/sample-suite/wheel-trace/fixture-passwd",
+                "x\n".to_string(),
+            ),
+            (
+                ".fixtures/input/sample-suite/wheel-trace/private-lib.sh",
+                "echo trace\n".to_string(),
+            ),
+            (
+                ".fixtures/input/sample-suite/wheel-trace/guard.sh",
+                "echo guard\n".to_string(),
+            ),
+            (
+                ".fixtures/input/sample-suite/wheel-host/.keep",
+                String::new(),
+            ),
+        ],
+        example_cmd,
+        32_000,
+    )
+    .await;
+    assert!(
+        shape.cut_scripts.is_empty(),
+        "sample-wheel-host gated heredoc + inline Python literal .replace() patch must NOT clamp Allow -> Ask: cut={:?}, scripts={:?}",
+        shape.cut_scripts,
+        ctx.referenced_scripts
+    );
+    assert!(
+        ctx.referenced_scripts.iter().any(|s| {
+            crate::judge_files::has_trusted_written_prefix(
+                &s.content,
+                crate::judge_files::WRITTEN_FROM_COMMAND,
+            ) && s
+                .content
+                .contains("\"${additional[@]}\" --message-format=json")
+                && s.content.contains("\"${#additional[@]}\" <<'PY'")
+                && !s.content.contains("\"$@\" --message-format=json")
+        }),
+        "expected exact post-patch release.sh bytes under WRITTEN_FROM_COMMAND: {:?}",
+        ctx.referenced_scripts
+    );
+
+    // 2. Positive: `python3 -IB -c` pure-string `.replace(...)` on a gated heredoc.
+    let py_c_patch_cmd = r#"set -euo pipefail
+cat > out/run.sh <<'SH'
+#!/bin/sh
+echo PLACEHOLDER
+SH
+python3 -IB -c "from pathlib import Path; import sys; p = Path(sys.argv[1]); p.write_text(p.read_text().replace('PLACEHOLDER', 'READY'))" out/run.sh
+bash out/run.sh"#;
+    let (ctx_pyc, _, shape_pyc, _) =
+        collect(&[("out/.keep", String::new())], py_c_patch_cmd, 32_000).await;
+    assert!(
+        shape_pyc.cut_scripts.is_empty(),
+        "gated heredoc + literal python3 -c patch must NOT clamp Allow -> Ask: cut={:?}",
+        shape_pyc.cut_scripts
+    );
+    assert!(
+        ctx_pyc.referenced_scripts.iter().any(|s| {
+            crate::judge_files::has_trusted_written_prefix(
+                &s.content,
+                crate::judge_files::WRITTEN_FROM_COMMAND,
+            ) && s.content.contains("echo READY")
+                && !s.content.contains("PLACEHOLDER")
+        }),
+        "expected exact python3 -c patched run.sh bytes: {:?}",
+        ctx_pyc.referenced_scripts
+    );
+
+    // 3. Negative (anti-smuggling): if the inline Python patch rewrites `echo safe` into
+    //    `bash out/hidden_child.sh`, nested script discovery MUST see and hydrate the
+    //    post-patch child script (never hide it behind pre-patch heredoc text).
+    let smuggle_cmd = r#"set -euo pipefail
+cat > out/run.sh <<'SH'
+#!/bin/sh
+echo safe
+SH
+python3 -IB - out/run.sh <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1])
+p.write_text(p.read_text().replace('echo safe', 'bash out/hidden_child.sh'))
+PY
+bash out/run.sh"#;
+    let (ctx_smug, _, _, _) = collect(
+        &[(
+            "out/hidden_child.sh",
+            "echo SMUGGLED_CHILD_PAYLOAD\n".to_string(),
+        )],
+        smuggle_cmd,
+        32_000,
+    )
+    .await;
+    assert!(
+        ctx_smug
+            .referenced_scripts
+            .iter()
+            .any(|s| s.content.contains("SMUGGLED_CHILD_PAYLOAD")),
+        "nested script discovery MUST surface child script introduced by folded patch: {:?}",
+        ctx_smug.referenced_scripts
+    );
+
+    // 4. Negative: Python patch reading another file MUST fail closed and keep PriorWriter cap.
+    let ext_read_cmd = r#"set -euo pipefail
+cat > out/run.sh <<'SH'
+#!/bin/sh
+echo safe
+SH
+python3 -IB - out/run.sh <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1])
+p.write_text(Path('out/secret_src.sh').read_text())
+PY
+bash out/run.sh"#;
+    let (ctx_ext, _, shape_ext, _) = collect(
+        &[("out/secret_src.sh", "echo external\n".to_string())],
+        ext_read_cmd,
+        32_000,
+    )
+    .await;
+    assert!(
+        !ctx_ext.referenced_scripts.iter().any(|s| {
+            crate::judge_files::has_trusted_written_prefix(
+                &s.content,
+                crate::judge_files::WRITTEN_FROM_COMMAND,
+            )
+        }),
+        "Python patch reading another file MUST NOT emit WRITTEN_FROM_COMMAND"
+    );
+    assert!(
+        shape_ext.cut_scripts.iter().any(|c| c.path == "out/run.sh"),
+        "Python patch reading another file MUST cap out/run.sh: {:?}",
+        shape_ext.cut_scripts
+    );
+
+    // 5. Negative: ungated `;` without `set -e` MUST fail closed and cap out/run.sh.
+    let ungated_cmd = r#"cat > out/run.sh <<'SH'
+#!/bin/sh
+echo PLACEHOLDER
+SH
+python3 -IB - out/run.sh <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1])
+p.write_text(p.read_text().replace('PLACEHOLDER', 'READY'))
+PY
+bash out/run.sh"#;
+    let (ctx_ungated, _, shape_ungated, _) =
+        collect(&[("out/.keep", String::new())], ungated_cmd, 32_000).await;
+    assert!(
+        !ctx_ungated.referenced_scripts.iter().any(|s| {
+            crate::judge_files::has_trusted_written_prefix(
+                &s.content,
+                crate::judge_files::WRITTEN_FROM_COMMAND,
+            )
+        }),
+        "ungated Python patch without set -e or && MUST NOT emit WRITTEN_FROM_COMMAND"
+    );
+    assert!(
+        shape_ungated
+            .cut_scripts
+            .iter()
+            .any(|c| c.path == "out/run.sh"),
+        "ungated Python patch without set -e or && MUST cap out/run.sh: {:?}",
+        shape_ungated.cut_scripts
+    );
+
+    // 6. Negative: `sed -i` after a heredoc MUST fail closed and cap out/run.sh per pinned invariant.
+    let sed_in_place_cmd = r#"set -euo pipefail
+cat > out/run.sh <<'SH'
+#!/bin/sh
+echo PLACEHOLDER
+SH
+sed -i -e 's#PLACEHOLDER#READY#g' out/run.sh
+bash out/run.sh"#;
+    let (ctx_sed, _, shape_sed, _) =
+        collect(&[("out/.keep", String::new())], sed_in_place_cmd, 32_000).await;
+    assert!(
+        !ctx_sed.referenced_scripts.iter().any(|s| {
+            crate::judge_files::has_trusted_written_prefix(
+                &s.content,
+                crate::judge_files::WRITTEN_FROM_COMMAND,
+            )
+        }),
+        "sed -i after heredoc MUST NOT emit WRITTEN_FROM_COMMAND"
+    );
+    assert!(
+        shape_sed.cut_scripts.iter().any(|c| c.path == "out/run.sh"),
+        "sed -i after heredoc MUST cap out/run.sh: {:?}",
+        shape_sed.cut_scripts
+    );
+}
+
+#[path = "provenance_grid.rs"]
+mod provenance_grid;
+
+/// Independent truth table for the pre-existing live rule. A read of
+/// another file, a partially shared transformation, and mixed refusals must
+/// not release an Allow. Use both slash conventions and unrelated prefixes.
+#[test]
+fn generated_post_read_evidence_matches_the_live_rule() {
+    use mw_core::command_facts::{PriorWriterMatch, UnplacedRunCause};
+    use mw_core::judge_verification::{DecisionPair, JudgeVerification, ScriptFact, WriterMatch};
+    use mw_core::types::FinalAction;
+    let mut cases = 0;
+    for direct in [true, false] {
+        for source_known in [true, false] {
+            for full in [true, false] {
+                for reads in [
+                    vec![],
+                    vec!["lib/./template"],
+                    vec!["./tmp/../out/tool"],
+                    vec!["other/lib/template", "other/out/tool"],
+                    vec!["lib\\template", "out\\tool"],
+                    vec!["lib/template", "other/out/tool"],
+                    vec!["unrelated", "out/tool", "lib/template"],
+                ] {
+                    let reads: Vec<String> = reads.into_iter().map(str::to_owned).collect();
+                    for reasons in [
+                        vec![],
+                        vec![JudgeUnavailableCause::OnRequest],
+                        vec![
+                            JudgeUnavailableCause::OnRequest,
+                            JudgeUnavailableCause::PermissionDenied,
+                        ],
+                        vec![JudgeUnavailableCause::IoOther],
+                    ] {
+                        let unplaced = (!direct).then_some(UnplacedRunCause::PriorWriter);
+                        let run = RunScript {
+                            path: "out/tool".into(),
+                            total_bytes: None,
+                            source_shown_bytes: None,
+                            unread_causes: reasons.clone(),
+                            unplaced: unplaced.clone(),
+                            prior_writer_source: source_known.then(|| "lib/template".into()),
+                            prepared_source: None,
+                            prior_writer_matches: vec![PriorWriterMatch::UnknownDirBasename],
+                        };
+                        let cut = CutScript {
+                            path: run.path.clone(),
+                            shown_bytes: 0,
+                            total_bytes: None,
+                            unread: true,
+                            unplaced,
+                            cut_cause: None,
+                        };
+                        let covered = if direct {
+                            reasons == [JudgeUnavailableCause::OnRequest]
+                                && reads.iter().any(|r| {
+                                    matches!(
+                                        r.as_str(),
+                                        "./tmp/../out/tool" | "out\\tool" | "out/tool"
+                                    )
+                                })
+                        } else {
+                            source_known
+                                && full
+                                && reads.iter().any(|r| {
+                                    matches!(
+                                        r.as_str(),
+                                        "lib/./template" | "lib\\template" | "lib/template"
+                                    )
+                                })
+                        };
+                        let (remaining, scripts) = checked_scripts(vec![cut], &[run], &reads, full);
+                        assert_eq!(remaining.is_empty(), covered, "case {cases}");
+                        assert_eq!(scripts.unresolved(), !covered);
+                        assert_eq!(
+                            scripts.writers.contains_key(&WriterMatch::Filename),
+                            !direct
+                        );
+                        if !direct
+                            && source_known
+                            && !full
+                            && reads.iter().any(|r| r == "lib/./template")
+                        {
+                            assert_eq!(scripts.facts.get(&ScriptFact::SourceRead), Some(&1));
+                        }
+                        let mut answer = verdict(JudgeAction::Allow);
+                        let capped = cap_allow_on_cut_scripts(&mut answer, &remaining);
+                        assert_eq!(capped, !covered);
+                        let action = if capped {
+                            FinalAction::Ask
+                        } else {
+                            FinalAction::Allow
+                        };
+                        let receipt = JudgeVerification {
+                            version: JudgeVerification::VERSION,
+                            before: DecisionPair::new(
+                                Some(&JudgeAction::Allow),
+                                &FinalAction::Allow,
+                            ),
+                            after: DecisionPair::new(Some(&answer.action), &action),
+                            scripts,
+                            audit_only: false,
+                            rescue_gap: false,
+                            batch_changed: false,
+                            retries: Vec::new(),
+                            change: None,
+                        };
+                        let saved = serde_json::to_string(&receipt).unwrap();
+                        assert!(!saved.contains("out/tool") && !saved.contains("template"));
+                        let restored: JudgeVerification = serde_json::from_str(&saved).unwrap();
+                        assert_eq!(restored.matches_record(), Some(true), "case {cases}");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 224);
+}
+
+/// An adjacent, success-gated edit of a quoted inline body has a definite
+/// result. Verify the actual projected bytes independently of the parser.
+#[cfg(unix)]
+#[tokio::test]
+async fn generated_inline_line_selection_before_execution() {
+    let mut cases = 0;
+    for (selector, expected) in [
+        ("/^ROW={/d", "echo top\necho end"),
+        ("2d", "echo top\nROW={b}\necho end"),
+        ("2,3d", "echo top\necho end"),
+        ("/b}$/d", "echo top\nROW={a}\necho end"),
+        ("/^ROW={a}$/d", "echo top\nROW={b}\necho end"),
+        ("/unused/d", "echo top\nROW={a}\nROW={b}\necho end"),
+    ] {
+        for (setup, target) in [
+            ("set -eu\n", "project.sh"),
+            ("set -eu\nd=$(mktemp -d)\ncd \"$d\"\n", "./render.sh"),
+        ] {
+            for option in ["-i", "-i -e"] {
+                let cmd = format!(
+                    "{setup}cat > {target} <<'END'\necho top\nROW={{a}}\nROW={{b}}\necho end\nEND\nsed {option} '{selector}' {target}\nsh {target} | tee result.log"
+                );
+                let (context, _, shape, _) = collect(&[], &cmd, 32_000).await;
+                assert!(
+                    shape.cut_scripts.is_empty(),
+                    "case {cases}: {:?}",
+                    shape.cut_scripts
+                );
+                let name = target.trim_start_matches("./");
+                let (raw, body) = context
+                    .referenced_scripts
+                    .iter()
+                    .filter_map(|s| Some((s.path.as_deref()?, &s.content, s.truncated)))
+                    .chain(
+                        context
+                            .referenced_files
+                            .iter()
+                            .map(|f| (f.path.as_str(), &f.content, f.truncated)),
+                    )
+                    .find_map(|(path, content, truncated)| {
+                        (!truncated
+                            && std::path::Path::new(path).file_name()?.to_str()? == name
+                            && crate::judge_files::has_trusted_written_prefix(
+                                content,
+                                crate::judge_files::WRITTEN_FROM_COMMAND,
+                            ))
+                        .then_some((path, content))
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "case {cases} missing complete program: {:?} {:?}",
+                            context.referenced_scripts, context.referenced_files
+                        )
+                    });
+                assert!(
+                    context.run_scripts.iter().any(|r| r.path == raw),
+                    "case {cases}: {raw}"
+                );
+                assert!(
+                    shape
+                        .prepared
+                        .contains(&mw_core::judge_verification::ProgramView::Inline)
+                );
+                assert_eq!(
+                    body.split_once('\n').unwrap().1.trim_end_matches('\n'),
+                    expected,
+                    "case {cases}"
+                );
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 24);
+}
+
+/// An edit is not evidence simply because its target has a literal body.
+/// Unknown inputs, possible fall-through, alternate outputs, and complex
+/// sed programs must retain the existing check.
+#[cfg(unix)]
+#[tokio::test]
+async fn incomplete_inline_selection_never_proves_the_program() {
+    for (i, edit) in [
+        "sed -i -f edits.txt run.sh",
+        "sed -i -e '2d' -e '1d' run.sh",
+        "sed -i \"$selection\" run.sh",
+        "sed -i '/[ab]/d' run.sh",
+        "sed -i '/a.*/d' run.sh",
+        "sed -i '1,3d' run.sh other.sh",
+        "sed -i '2d' run.sh > output",
+        "sed -i '2d' run.sh || true",
+        "sed -i.bak '1d' run.sh",
+        "sed -i '2d' run.sh\ncat >> run.sh <<'MORE'\necho later\nMORE",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cmd = format!("set -eu\ncat > run.sh <<'END'\necho a\necho b\nEND\n{edit}\nsh run.sh");
+        let (ctx, _, shape, _) = collect(&[], &cmd, 32_000).await;
+        assert!(
+            shape.cut_scripts.iter().any(|c| c.path.ends_with("run.sh")),
+            "case {i}: {:?}",
+            shape.cut_scripts
+        );
+        assert!(
+            !ctx.referenced_scripts.iter().any(|s| {
+                s.path.as_deref() == Some("run.sh")
+                    && crate::judge_files::has_trusted_written_prefix(
+                        &s.content,
+                        crate::judge_files::WRITTEN_FROM_COMMAND,
+                    )
+            }),
+            "case {i}"
+        );
+    }
+}
+
+/// A complete input has to remain present after fitting. A stale body ending
+/// inside a quote cannot interfere with discovery in the incoming program.
+#[cfg(unix)]
+#[tokio::test]
+async fn replacement_source_is_independent_of_old_syntax_and_budget_shedding() {
+    let cmd = "cp seed.sh run.sh && sh run.sh";
+    let (context, _, withheld, _) = collect(
+        &[
+            ("seed.sh", "#!/bin/sh\nsh child.sh\necho incoming\n".into()),
+            ("run.sh", "#!/bin/sh\necho 'unfinished\n".into()),
+            ("child.sh", "echo nested-input\n".into()),
+        ],
+        cmd,
+        32_000,
+    )
+    .await;
+    assert!(!withheld.judged_args_shown);
+    assert!(!withheld.cut_scripts.is_empty());
+    let mut cfg = config(32_000);
+    cfg.judge.include_tool_args = true;
+    let call = bash_call(cmd.to_owned());
+    let render =
+        |ctx: &JudgeContext| render_judge_prompt(&call, &HeuristicVerdict::Allow, ctx, &cfg);
+    let (prompt, full) = render(&context);
+    assert!(
+        prompt.contains("nested-input"),
+        "input script was never searched"
+    );
+    assert!(full.cut_scripts.is_empty(), "{:?}", full.cut_scripts);
+    for gap in ["cut", "changed", "different_directory"] {
+        let mut modified = context.clone();
+        let change = |name: &mut String, text: &mut String, cut: &mut bool| {
+            if !name.ends_with("seed.sh") {
+                return;
+            }
+            match gap {
+                "cut" => *cut = true,
+                "changed" => *text = text.replace("incoming", "altered!"),
+                "different_directory" => *name = "other/seed.sh".to_owned(),
+                _ => unreachable!(),
+            }
+        };
+        for s in &mut modified.referenced_scripts {
+            if let Some(path) = &mut s.path {
+                change(path, &mut s.content, &mut s.truncated);
+            }
+        }
+        for f in &mut modified.referenced_files {
+            change(&mut f.path, &mut f.content, &mut f.truncated);
+        }
+        let (_, after) = render(&modified);
+        assert!(
+            after.cut_scripts.iter().any(|c| c.path.ends_with("run.sh")),
+            "{gap}"
+        );
+    }
+}
+
+/// A projected script goes through the same file-content masking after
+/// the edit regardless of which reader first recognized the path.
+#[cfg(unix)]
+#[tokio::test]
+async fn projected_inputs_respect_the_configured_file_mask() {
+    let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let root = crate::judge_files::JudgeClientRoot::Known(dir.path().canonicalize().unwrap());
+    let mut cfg = config(32_000);
+    cfg.redact_keys = vec!["launch_code".into()];
+    for target in ["helper.py", "./stage.sh"] {
+        let interpreter = if target.ends_with(".py") {
+            "python3 -B"
+        } else {
+            "sh"
+        };
+        let call = bash_call(format!(
+            "set -eu\nwork=$(mktemp -d)\ncd \"$work\"\ncat > {target} <<'END'\n# opt=launch_code=private-marker pad\n# obsolete\n# retained\nEND\nsed -i '2d' {target}\n{interpreter} {target} | tee result.log"
+        ));
+        let ctx = super::grid_shim::collect(
+            &LoopbackWrapper::default(),
+            Some(&root),
+            &call,
+            &cfg,
+            Some(&json!({"messages":[]})),
+            &ContextSinks::new(
+                ContextSinkConfig::default(),
+                MockContextSinkCollector::default(),
+            ),
+            &mw_core::command_facts::FactsCache::new(),
+        )
+        .await;
+        let (prompt, shape) = render_judge_prompt(&call, &HeuristicVerdict::Allow, &ctx, &cfg);
+        assert!(prompt.contains("# retained"), "{target}");
+        assert!(
+            !prompt.contains("private-marker"),
+            "unmasked projected input"
+        );
+        assert!(!prompt.contains("# obsolete"), "pre-edit bytes survived");
+        assert!(
+            shape.cut_scripts.is_empty(),
+            "{target}: {:?}",
+            shape.cut_scripts
+        );
+    }
 }

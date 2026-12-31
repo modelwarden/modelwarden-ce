@@ -224,6 +224,17 @@ fn strip_tool_result_inner_images(part: &mut Value, image_type: &str) {
     inner.retain(|p| p.get("type").and_then(Value::as_str) != Some(image_type));
 }
 
+/// Responses stores a function's returned parts in `output`, separately
+/// from user content and from built-in tools with different schemas.
+pub(crate) fn response_tool_output_parts(item: &Value) -> &[Value] {
+    if item["type"] == "function_call_output"
+        && let Some(parts) = item.get("output").and_then(Value::as_array)
+    {
+        return parts;
+    }
+    &[]
+}
+
 pub(crate) fn request_has_images(protocol: WireProtocol, body: &Value) -> bool {
     let image_type = match protocol {
         WireProtocol::ChatCompletions => "image_url",
@@ -245,6 +256,9 @@ pub(crate) fn request_has_images(protocol: WireProtocol, body: &Value) -> bool {
                 .is_some_and(|input| {
                     input.iter().any(|item| {
                         content_parts_have_type(item, image_type)
+                            || response_tool_output_parts(item)
+                                .iter()
+                                .any(|part| part["type"] == image_type)
                             || item.get("type").and_then(Value::as_str) == Some(image_type)
                     })
                 })
@@ -424,6 +438,16 @@ pub(crate) fn strip_historical_images(protocol: WireProtocol, body: &Value) -> V
     // nested image blocks while preserving their sibling (text) content.
     let strip_nested_tool_results = protocol == WireProtocol::Messages;
     let strip_item_images = |item: &mut Value| {
+        if protocol == WireProtocol::Responses
+            && item["type"] == "function_call_output"
+            && let Some(parts) = item.get_mut("output").and_then(Value::as_array_mut)
+        {
+            let before = parts.len();
+            parts.retain(|part| part["type"] != image_type);
+            if before > 0 && parts.is_empty() {
+                item["output"] = Value::String(String::new());
+            }
+        }
         let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) else {
             return;
         };

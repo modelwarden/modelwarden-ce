@@ -12,6 +12,8 @@ pub enum McpServerTransport {
     /// Opt-in, offline Linux sandbox. A distinct transport also lets an
     /// older binary reject the request instead of running ordinary stdio.
     IsolatedStdio,
+    /// Explicit local Docker Linux guest, pinned by full image ID.
+    ContainerStdio,
     /// Remote MCP server speaking Streamable HTTP (`POST` JSON or `text/event-stream`,
     /// tracking `Mcp-Session-Id` and sending `DELETE` on session close).
     StreamableHttp,
@@ -22,7 +24,10 @@ pub enum McpServerTransport {
 
 impl McpServerTransport {
     pub fn is_stdio(&self) -> bool {
-        matches!(self, Self::Stdio | Self::IsolatedStdio)
+        matches!(
+            self,
+            Self::Stdio | Self::IsolatedStdio | Self::ContainerStdio
+        )
     }
 
     fn is_default_stdio(&self) -> bool {
@@ -72,6 +77,14 @@ pub struct McpServerConfig {
     /// Values are explicit absolute paths to ordinary host files.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub read_only_files: BTreeMap<String, String>,
+
+    /// Public HTTPS origins the host may GET on this isolated server's behalf.
+    /// No grant means no broker. The sandbox never receives a network interface.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub https_origins: Vec<String>,
+    /// Local Linux image ID for container_stdio. No registry pull or tag lookup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_image_id: Option<String>,
 
     /// Child argv (`stdio` transport only). `command[0]` is the executable;
     /// the rest are arguments.
@@ -137,6 +150,8 @@ impl std::fmt::Debug for McpServerConfig {
             .field("name", &self.name)
             .field("transport", &self.transport)
             .field("read_only_files", &self.read_only_files.len())
+            .field("https_origins", &self.https_origins.len())
+            .field("container_image", &self.container_image_id.is_some())
             .field("command", &"[REDACTED]")
             .field("command_refs", &"[REFERENCES]")
             .field("env", &"[REDACTED]")
@@ -158,6 +173,8 @@ impl Default for McpServerConfig {
             name: String::new(),
             transport: McpServerTransport::Stdio,
             read_only_files: BTreeMap::new(),
+            https_origins: Vec::new(),
+            container_image_id: None,
             command: Vec::new(),
             command_refs: BTreeMap::new(),
             env: BTreeMap::new(),
@@ -483,6 +500,48 @@ impl McpGatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_sandbox_grants_are_explicit_exact_and_transport_bound() {
+        let mut seed = 0x312c_fed0u32;
+        for i in 0..64 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let host = format!("docs-{seed}.example.test");
+            let mut cfg = McpServerConfig {
+                name: "reader".into(),
+                transport: McpServerTransport::ContainerStdio,
+                command: vec!["/opt/reader".into()],
+                container_image_id: Some(format!("sha256:{seed:064x}")),
+                https_origins: vec![format!("https://{host}:8443")],
+                ..Default::default()
+            };
+            assert!(
+                cfg.validate_launch().is_empty(),
+                "seed {seed} iteration {i}"
+            );
+            let encoded = serde_json::to_string(&cfg).unwrap();
+            assert_eq!(cfg, serde_json::from_str(&encoded).unwrap());
+            for bad in [
+                format!("http://{host}"),
+                format!("https://{host}/docs"),
+                format!("https://*.{host}"),
+                format!("https://user@{host}"),
+                format!("https://{host}?key=fixture"),
+                "https://127.0.0.1".into(),
+                "https://[::1]".into(),
+            ] {
+                cfg.https_origins = vec![bad];
+                assert!(
+                    !cfg.validate_launch().is_empty(),
+                    "seed {seed} iteration {i}"
+                );
+            }
+            cfg.transport = McpServerTransport::Stdio;
+            cfg.container_image_id = None;
+            cfg.https_origins = vec![format!("https://{host}")];
+            assert!(!cfg.validate_launch().is_empty(), "seed {seed}");
+        }
+    }
 
     #[test]
     fn isolated_stdio_is_explicit_and_survives_roundtrip() {

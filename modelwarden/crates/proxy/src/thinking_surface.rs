@@ -5,22 +5,15 @@
 //! only adds the source label and the route/binding identity; it does not
 //! re-implement precedence.
 
-#[cfg(test)]
 use std::collections::HashMap;
 
-#[cfg(test)]
 use mw_core::config::{ModelLimitConfig, ModelWardenConfig};
-#[cfg(test)]
 use mw_core::types::RouteProviderThinkingSnapshot;
 
-#[cfg(test)]
 use crate::dashboard_catalog::CatalogStore;
-#[cfg(test)]
 use crate::route::persisted_thinking_profile;
-#[cfg(test)]
 use crate::thinking_profiles::{client_binding_thinking, profile_from_discovered_limit};
 
-#[cfg(test)]
 pub(crate) fn snapshots_for_config(
     config: &ModelWardenConfig,
     live_limits: &HashMap<String, ModelLimitConfig>,
@@ -79,6 +72,7 @@ pub(crate) fn snapshots_for_config(
                     config.proxy.catalog_over_guess,
                     || crate::thinking_profiles::catalog_profile_for_binding(config, &resolved),
                 )
+                .or_else(|| crate::thinking_profiles::public_openai_profile(&resolved))
             } else {
                 None
             };

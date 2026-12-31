@@ -681,6 +681,10 @@ pub struct JudgeObservation {
     /// at the audit row's top level (`AuditEvent::judge_providers_in_play`).
     #[serde(skip)]
     pub providers_in_play: Option<u32>,
+    /// Runtime carrier only. Persist as an optional AuditEvent field alongside
+    /// request_measurements to preserve the closed observation wire format.
+    #[serde(skip)]
+    pub verification: Option<Box<crate::judge_verification::JudgeVerification>>,
 }
 
 /// Why the judge file guard withheld a file, as a fixed category label.
@@ -1119,6 +1123,7 @@ impl JudgeObservation {
             request_measurements: Vec::new(),
             provider_failures: Vec::new(),
             providers_in_play: None,
+            verification: None,
         }
     }
 

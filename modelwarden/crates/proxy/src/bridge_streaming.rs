@@ -8224,12 +8224,13 @@ mod tests {
         }
     }
 
-    /// Like [`spawn_sse_server`], but the body follows the headers only after
-    /// `delay`, so a stream's measured duration has a known lower bound.
+    /// Begin the upstream delay only after the client starts measuring.
+    /// Building the first context in a fresh process can exceed the delay.
     async fn spawn_delayed_sse_server(
         body: &'static [u8],
         delay: Duration,
-    ) -> std::net::SocketAddr {
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        let (start, ready) = tokio::sync::oneshot::channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -8244,12 +8245,15 @@ mod tests {
                 );
                 stream.write_all(header.as_bytes()).await.ok();
                 stream.flush().await.ok();
+                if ready.await.is_err() {
+                    return;
+                }
                 tokio::time::sleep(delay).await;
                 stream.write_all(body).await.ok();
                 stream.flush().await.ok();
             }
         });
-        addr
+        (addr, start)
     }
 
     async fn upstream_for_sse(body: Vec<u8>) -> reqwest::Response {
@@ -11445,7 +11449,7 @@ mod tests {
             // the lower bound below meaningful.
             const BODY_DELAY: Duration = Duration::from_millis(40);
             let body = text_success_body().await;
-            let addr = spawn_delayed_sse_server(leak_static(body), BODY_DELAY).await;
+            let (addr, start) = spawn_delayed_sse_server(leak_static(body), BODY_DELAY).await;
             let config = bridge_config_from_json(serde_json::json!({}));
             let entry = bridge_test_entry();
             let trace_store: Arc<RwLock<TraceStore>> = Arc::new(RwLock::new(TraceStore::new()));
@@ -11467,7 +11471,9 @@ mod tests {
                 Uuid::new_v4(),
             );
             let before = current_unix_ms();
-            let _ = collect_body(bridge_streaming_body(context)).await.unwrap();
+            let response = bridge_streaming_body(context);
+            start.send(()).expect("delayed fixture still listening");
+            let _ = collect_body(response).await.unwrap();
             let after = current_unix_ms();
             let tg = trace_store.read().await;
             let traces = tg.list(0, 10);

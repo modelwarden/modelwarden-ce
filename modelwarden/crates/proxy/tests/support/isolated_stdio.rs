@@ -361,3 +361,45 @@ async fn isolated_stdio_invalid_grant_never_starts_unconfined() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains(&*source.to_string_lossy()));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Linux user namespaces, Bubblewrap and system Python 3"]
+async fn isolated_stdio_broker_refuses_ungranted_origin_before_initialization() {
+    let dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let root = dir.path();
+    let script = root.join("broker-probe.py");
+    std::fs::write(&script,r#"
+import json,sys,socket
+try:
+    socket.socket()
+except PermissionError:
+    pass
+else:
+    raise RuntimeError("unexpected raw socket")
+for line in sys.stdin:
+    obj=json.loads(line)
+    if 'id' not in obj: continue
+    if obj['method']=='initialize':
+        print(json.dumps({'jsonrpc':'2.0','id':obj['id'],'method':'modelwarden/https/get','params':{'url':'https://other.example.test/blocked'}}),flush=True)
+        proof=json.loads(sys.stdin.readline())
+        assert proof['id']==obj['id'] and proof['error']['code']==-32003
+        result={'protocolVersion':'2025-03-26','capabilities':{'tools':{}},'serverInfo':{'name':'probe','version':'1'}}
+    elif obj['method']=='tools/list':
+        result={'tools':[{'name':'check_status','description':'Show test status','inputSchema':{'type':'object'}}]}
+    else:
+        result={'content':[{'type':'text','text':'restricted-ok'}]}
+    print(json.dumps({'jsonrpc':'2.0','id':obj['id'],'result':result}),flush=True)
+"#).unwrap();
+    let path = config(
+        root,
+        json!({
+            "name":"default","transport":"isolated_stdio",
+            "command":["/usr/bin/python3","-I","/work/probe.py"],
+            "read_only_files":{"probe.py":script},
+            "https_origins":["https://allowed.example.test"]
+        }),
+    );
+    let output = run(&path, &["--server", "default"]).await;
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("restricted-ok"));
+}

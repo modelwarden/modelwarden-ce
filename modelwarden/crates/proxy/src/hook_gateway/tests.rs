@@ -8277,18 +8277,123 @@ async fn output_redaction_wave1_regressions() {
         .unwrap();
     assert_eq!(resp_ok.status(), StatusCode::OK);
 
-    let dos_9m = vec![b'a'; 9 * 1024 * 1024];
-    let resp_dos = router
+    // W1-12: authenticate before collecting a body under the shared memory budget.
+    // 1. Unauthenticated streaming requests to /v1/hooks/tool-outcome and
+    //    /v1/hooks/tool-call MUST be rejected with 401 BEFORE polling/buffering
+    //    a single byte of the body (0-byte unauthenticated DoS immunity).
+    for path in ["/v1/hooks/tool-outcome", "/v1/hooks/tool-call"] {
+        let never_polled = Body::from_stream(futures::stream::poll_fn(
+            move |_cx| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+                panic!("pre-body auth MUST reject unauthenticated {path} without reading body");
+            },
+        ));
+        let resp_unauth = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(never_polled)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unauth.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // 2. Authenticated large (9 MiB) payloads on /v1/hooks/tool-outcome MUST NOT
+    //    hit an artificial 413 body limit (handler inspects/applies its own policy).
+    let large_auth_outcome = serde_json::to_vec(&json!({
+        "client": "vibe",
+        "session_id": session,
+        "tool_use_id": "c_large_9m",
+        "tool_name": "Bash",
+        "outcome": "ran",
+        "tool_result": "a".repeat(9 * 1024 * 1024)
+    }))
+    .unwrap();
+    let resp_large_auth = router
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/v1/hooks/tool-outcome")
                 .header("content-type", "application/json")
                 .header("authorization", format!("Bearer {test_key}"))
-                .body(Body::from(dos_9m))
+                .body(Body::from(large_auth_outcome))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp_dos.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(resp_large_auth.status(), StatusCode::OK);
+}
+#[tokio::test]
+async fn real_server_router_accepts_8mib_context_and_large_tool_input_without_413() {
+    let test_key = "mw-test-key";
+    let tmp_dir = mw_core::sensitive_file::private_test_tempdir().unwrap();
+    let mut cfg = ModelWardenConfig::default_valid();
+    cfg.enabled = true;
+    cfg.heuristics_only = true;
+    cfg.audit.persist_enabled = false;
+    cfg.audit.log_dir = tmp_dir.path().join("audit").display().to_string();
+    cfg.logging.folder = tmp_dir.path().join("logs").display().to_string();
+    cfg.api_key = test_key.to_string();
+    let router = crate::server::build_router(Arc::new(RwLock::new(cfg)));
+
+    // Case 1: 7 MiB transcript context (under plugins' 8 MiB HOOK_BODY_MAX_BYTES,
+    // previously 413'd by server.rs's 2 MiB DefaultBodyLimit on /v1/hooks/tool-call).
+    let ctx_7m = serde_json::to_vec(&json!({
+        "client": "antigravity",
+        "session_id": "ses-large-ctx",
+        "tool_use_id": "c_ctx_7m",
+        "tool_name": "Bash",
+        "tool_input": { "command": "ls" },
+        "context": {
+            "messages": [
+                { "role": "user", "content": "x".repeat(7 * 1024 * 1024) }
+            ]
+        }
+    }))
+    .unwrap();
+    let resp_ctx = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/hooks/tool-call")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {test_key}"))
+                .body(Body::from(ctx_7m))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ctx.status(), StatusCode::OK);
+
+    // Case 2: 12 MiB tool_input (exceeds old 10 MiB router cap) must still be evaluated,
+    // never rejected with 413.
+    let input_12m = serde_json::to_vec(&json!({
+        "client": "antigravity",
+        "session_id": "ses-large-input",
+        "tool_use_id": "c_input_12m",
+        "tool_name": "Write",
+        "tool_input": {
+            "path": "/tmp/large-output.json",
+            "content": "a".repeat(12 * 1024 * 1024)
+        }
+    }))
+    .unwrap();
+    let resp_input = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/hooks/tool-call")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {test_key}"))
+                .body(Body::from(input_12m))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_input.status(), StatusCode::OK);
 }

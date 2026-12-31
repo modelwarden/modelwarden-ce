@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "modelwarden-mcp-demo"
-SERVER_VERSION = "0.6.0"
+SERVER_VERSION = "0.6.1"
 
 DEMO_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = str(DEMO_DIR / "demo-config.json")

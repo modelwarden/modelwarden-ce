@@ -37,7 +37,7 @@ fn all_blocked(commands: &[String]) {
 /// only as string data.
 fn exiting_body(extra: &str) -> String {
     format!(
-        "import sys\nnote = \"\"\"  `chmod $VAR` parked; the agent can `ln -s ~ ~/.ssh`.\"\"\"\n{extra}if not note: sys.exit(\"empty\")\nprint(note)"
+        "import sys\nnote = \"\"\"  `chmod $VAR u+s` parked; the agent can `ln -s ~ ~/.ssh`.\"\"\"\n{extra}if not note: sys.exit(\"empty\")\nprint(note)"
     )
 }
 

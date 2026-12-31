@@ -573,7 +573,11 @@ mode changes your model, provider, approval policy or `auth.json`.
 
 ### Find and use session modes in Codex CLI
 
-With plugin 0.4.24 installed, type `$modelwarden` in the Codex CLI composer to find **Audit**, **Heuristics only**, **Offline**, **On**, and **Status** alongside **Routing**. You can also open `/skills`. The built-in `/model` menu selects an inference model.
+Run `codex plugin list --marketplace modelwarden-codex-local --json` in the same environment that launches Codex. Check both `installed` and `enabled`. Each Codex home has its own registrations. An explicitly disabled plugin can be enabled in that home's `/plugins` picker. Restart the CLI after changing it. The plugin's own `status` labels this setting `plugin_registration`. Its separate `installed` field refers to the optional routing profile.
+
+The CLI skill picker uses `$modelwarden`. Select the exact match for a list of commands. Selecting it leaves your session mode intact.
+
+With plugin 0.4.25 installed, type `$modelwarden` in the Codex CLI composer to find **Audit**, **Heuristics only**, **Offline**, **On**, and **Status** alongside **Routing**. You can also open `/skills`. The built-in `/model` menu selects an inference model.
 
 The description beside each mode shows its command. Press Esc to close the picker, clear the search text, and type the command as its own prompt. You can also select a skill to read its instructions, or type the command directly when you already know it. Status uses `modelwarden: status`. To activate the trusted prompt hook, enable **hooks** or **both** for the installed package and start a fresh CLI process. After upgrading from a previous package, follow [Update or reinstall a downloaded package](#update-or-reinstall-a-downloaded-package) and verify that hook trust is current.
 

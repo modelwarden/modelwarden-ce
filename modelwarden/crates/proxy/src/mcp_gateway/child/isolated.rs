@@ -40,7 +40,7 @@ fn buffer(data: &[u8]) -> io::Result<File> {
 
 /// Pin the file itself before forking. No symlink in the path is followed,
 /// no device is opened for I/O, and the launcher binds the checked fd.
-fn grant(path: &str) -> io::Result<File> {
+pub(super) fn grant(path: &str) -> io::Result<File> {
     let path = Path::new(path);
     if !path.is_absolute()
         || ["/proc", "/sys", "/dev"]

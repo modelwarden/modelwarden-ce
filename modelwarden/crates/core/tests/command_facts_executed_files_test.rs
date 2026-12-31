@@ -409,6 +409,14 @@ fn a_leading_literal_path_variable_resolves_an_executed_path() {
 /// the path unresolved: the capability is withheld, never guessed.
 #[test]
 fn a_variable_that_may_change_or_is_unknown_resolves_nothing() {
+    assert_eq!(
+        files("S=/fixture/a; export S=/fixture/b; bash $S/run.sh"),
+        ["/fixture/b/run.sh"]
+    );
+    assert_eq!(
+        files("true; S=/fixture/a; bash $S/run.sh"),
+        ["/fixture/a/run.sh"]
+    );
     for command in [
         "bash $S/run.sh",
         "S=relative/dir; bash $S/run.sh",
@@ -416,7 +424,7 @@ fn a_variable_that_may_change_or_is_unknown_resolves_nothing() {
         "S=$(pwd); bash $S/run.sh",
         "S=/fixture/a; S=$(pwd); bash $S/run.sh",
         "S=/fixture/a; read S; bash $S/run.sh",
-        "S=/fixture/a; export S=/fixture/b; bash $S/run.sh",
+        "S=/fixture/a; export S=$UNSET; bash $S/run.sh",
         "S=/fixture/a; declare S=/fixture/b; bash $S/run.sh",
         "S=/fixture/a; unset S; bash $S/run.sh",
         "S=/fixture/a; eval S=/fixture/b; bash $S/run.sh",
@@ -427,7 +435,7 @@ fn a_variable_that_may_change_or_is_unknown_resolves_nothing() {
         "S=/fixture/a; if true; then S=/fixture/b; fi; bash $S/run.sh",
         "S=/fixture/a; printf -v S %s /fixture/b; bash $S/run.sh",
         "S=/fixture/a | true; bash $S/run.sh",
-        "true; S=/fixture/a; bash $S/run.sh",
+        "true && S=/fixture/a; bash $S/run.sh",
         "S=/fixture/a; bash $S*/run.sh",
         "S=/fixture/a; bash $S/$T.sh",
         "S=/fixture/a; bash ${S:-/fixture/b}/run.sh",

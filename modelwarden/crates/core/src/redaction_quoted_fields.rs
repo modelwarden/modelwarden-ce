@@ -623,7 +623,8 @@ pub(super) fn mask_quoted_fields<'t>(
                     Some(k) => field.raw.as_bytes().get(k) == Some(&b'\''),
                     None => field.raw.starts_with('\''),
                 };
-                if crate::secret_corpus::looks_like_path_or_url(inner)
+                if crate::secret_corpus::is_redaction_marker(inner)
+                    || crate::secret_corpus::looks_like_path_or_url(inner)
                     || crate::judge_mask::contains_shell_expression(inner, single_quoted)
                 {
                     return FieldAction::Leave;
@@ -633,6 +634,13 @@ pub(super) fn mask_quoted_fields<'t>(
                         return FieldAction::Leave;
                     }
                     let trailing = &text[field.at + field.raw.len()..field.limit];
+                    if crate::secret_corpus::is_judge_regex_value_fragment(
+                        inner,
+                        field.kind == ValueKind::Literal,
+                        trailing,
+                    ) {
+                        return FieldAction::Leave;
+                    }
                     if field.kind != ValueKind::Literal
                         && crate::judge_mask::is_code_expression_rhs(field.raw, trailing)
                     {

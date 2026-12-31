@@ -1406,6 +1406,34 @@ fn ask_time(hook: &HookToolCall, config: &ModelWardenConfig) -> std::time::Durat
     std::time::Duration::from_millis(crate::hook_deadline::ask_time_ms(hold))
 }
 
+/// Pre-body authentication (and `/v1/hooks/tool-call` kill-switch) check so
+/// unauthenticated callers are rejected with 401 before Axum buffers any
+/// request body bytes when `DefaultBodyLimit::disable()` is active.
+pub(crate) async fn preflight_hook_route_auth(
+    state: &AppState,
+    path: &str,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    if path == mw_core::policy_rules::ServedEndpoint::HookToolCall.key()
+        && state.kill_switch.is_active().await
+    {
+        return Some(
+            with_hook_budget(
+                state,
+                Verdict::Deny(KILL_SWITCH_REASON.into()).into_response(),
+            )
+            .await,
+        );
+    }
+    let _writer = state.config_write_lock.lock().await;
+    let config = state.config.read().await;
+    let client_key = state.client_key.snapshot();
+    if !validate_hook_client_key(headers, &config, &client_key) {
+        return Some(error(StatusCode::UNAUTHORIZED, "Invalid API key"));
+    }
+    None
+}
+
 async fn decide_hook_tool_call(
     state: &AppState,
     headers: HeaderMap,

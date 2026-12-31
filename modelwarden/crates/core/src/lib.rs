@@ -47,6 +47,7 @@ pub mod judge_paths;
 pub mod judge_platform;
 pub mod judge_response_redaction;
 pub mod judge_stores;
+pub mod judge_verification;
 pub mod kill_switch;
 pub mod log_drain_credentials;
 pub mod log_drains;

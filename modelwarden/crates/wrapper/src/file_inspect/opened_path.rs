@@ -129,7 +129,9 @@ fn is_immutable_system_binary(canonical: &Path, meta: &std::fs::Metadata) -> boo
     let Some(path) = canonical.to_str() else {
         return false;
     };
-    SYSTEM_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+    SYSTEM_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
 }
 
 #[cfg(unix)]

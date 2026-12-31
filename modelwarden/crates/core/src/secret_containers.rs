@@ -28,7 +28,7 @@
 
 use std::sync::LazyLock;
 
-use regex::{Captures, Regex};
+use regex::Regex;
 
 /// How an unclosed bracketed container (`[` / `{`) or unclosed string inside
 /// one is bounded when no matching closer exists before EOF.
@@ -43,13 +43,24 @@ pub enum UnclosedPolicy {
     SingleLine,
 }
 
-/// A key (bare, quoted or escaped-quoted at arbitrary JSON escape depth), `:` or
-/// `=`, then `[` or `{`. Supports bounded whitespace-separated key names.
+/// A key (bare, quoted or escaped-quoted at arbitrary JSON escape depth), an
+/// assignment operator (`:=`, `=>`, `+=`, `||=`, `??=`, `=`, `:`), then `[` or
+/// `{`. Supports bounded whitespace-separated key names.
 static CONTAINER_FIELD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?:(\\*)(["']))?([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+){0,3})(?:\\*["'])?\s*[=:]\s*([\[{])"#,
+        r#"(?:(\\*)(["']))?([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+){0,3})(?:\\*["'])?\s*(?::=|=>|\+=|\|\|=|\?\?=|[=:])\s*([\[{])"#,
     )
     .expect("static secret container field")
+});
+
+/// A bracket-indexed key chain (`headers["x-api-key"] = { ... }`,
+/// `env["DB_PASS"] := [...]`, `cfg['auth']['token'] += { ... }`) followed by
+/// an assignment operator and `[` or `{`.
+static BRACKETED_CONTAINER_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"([A-Za-z0-9_.-]+)((?:\[(?:\\*["'][^"'\r\n\[\]]+\\*["']|[^\]\r\n\[\]=]+)\])+)\s*(?::=|=>|\+=|\|\|=|\?\?=|[=:])\s*([\[{])"#,
+    )
+    .expect("static bracketed secret container field")
 });
 
 /// A YAML key that opens a block: `key:` (optionally a list item's key)
@@ -80,7 +91,7 @@ static COMMA_RUN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         "(",
         crate::redaction::credential_start!(),
-        r#")([A-Za-z0-9_.-]+)(\s*=\s*)([^\s;&|<>"'\[\]{},]+(?:,[^\s;&|<>"'\[\]{},]+)+)"#,
+        r#")([A-Za-z0-9_.-]+)(\s*(?::=|=>|\+=|\|\|=|\?\?=|=)\s*)([^\s;&|<>"'\[\]{},]+(?:,[^\s;&|<>"'\[\]{},]+)+)"#,
     ))
     .expect("static comma run")
 });
@@ -226,9 +237,100 @@ pub fn mask_secret_containers_with_policy(
     mask_value: impl Fn(&str) -> Option<String>,
 ) -> String {
     let text = mask_bracketed(text, mask, policy, &is_secret_name, &mask_value);
+    let text = mask_bracketed_key_containers(&text, mask, policy, &is_secret_name, &mask_value);
     let text = mask_homoglyph_bracketed(&text, mask, policy, &is_secret_name);
     let text = mask_yaml_blocks(&text, mask, &is_secret_name, &mask_value);
     mask_comma_runs(&text, &is_secret_name, &mask_value)
+}
+
+fn bracket_chain_has_secret_name(
+    outer: &str,
+    brackets: &str,
+    is_secret_name: &impl Fn(&str) -> bool,
+) -> bool {
+    if is_secret_name(outer) {
+        return true;
+    }
+    let bytes = brackets.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let start = i + 1;
+            if let Some(rel_end) = brackets[start..].find(']') {
+                let mut seg = brackets[start..start + rel_end].trim_matches([' ', '\t']);
+                if seg.len() >= 4
+                    && ((seg.starts_with("\\\"") && seg.ends_with("\\\""))
+                        || (seg.starts_with("\\'") && seg.ends_with("\\'")))
+                {
+                    seg = &seg[2..seg.len() - 2];
+                } else if seg.len() >= 2
+                    && ((seg.starts_with('"') && seg.ends_with('"'))
+                        || (seg.starts_with('\'') && seg.ends_with('\'')))
+                {
+                    seg = &seg[1..seg.len() - 1];
+                }
+                let seg = seg.trim_matches([' ', '\t']);
+                if !seg.is_empty() && is_secret_name(seg) {
+                    return true;
+                }
+                i = start + rel_end + 1;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn mask_bracketed_key_containers(
+    text: &str,
+    mask: &str,
+    policy: UnclosedPolicy,
+    is_secret_name: &impl Fn(&str) -> bool,
+    mask_value: &impl Fn(&str) -> Option<String>,
+) -> String {
+    if !text.contains('[') || !text.contains(']') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while search < text.len()
+        && let Some(found) = BRACKETED_CONTAINER_FIELD.captures_at(text, search)
+    {
+        let open = found.get(3).expect("bracketed container open").start();
+        if !bracket_chain_has_secret_name(&found[1], &found[2], is_secret_name) {
+            search = open + 1;
+            continue;
+        }
+        let end = container_end(text.as_bytes(), open, 0, policy);
+        if text[open..end].eq_ignore_ascii_case("[REDACTED]") {
+            search = end;
+            continue;
+        }
+        if policy == UnclosedPolicy::SingleLine
+            && text.as_bytes().get(open) == Some(&b'[')
+            && text[end..].starts_with(['+', '*', '?', '{'])
+            && crate::secret_corpus::is_judge_regex_value_fragment(
+                &text[open..end],
+                false,
+                &text[end..],
+            )
+        {
+            search = end;
+            continue;
+        }
+        out.push_str(&text[cursor..open]);
+        out.push_str(&mask_values(&text[open..end], 0, mask, policy, mask_value));
+        cursor = end;
+        search = end.max(open + 1);
+    }
+    if cursor == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 fn mask_bracketed(
@@ -260,6 +362,18 @@ fn mask_bracketed(
         let end = container_end(text.as_bytes(), open, quote_k, policy);
         if text[open..end].eq_ignore_ascii_case("[REDACTED]") {
             // An earlier redactor's marker, not a list.
+            search = end;
+            continue;
+        }
+        if policy == UnclosedPolicy::SingleLine
+            && text.as_bytes().get(open) == Some(&b'[')
+            && text[end..].starts_with(['+', '*', '?', '{'])
+            && crate::secret_corpus::is_judge_regex_value_fragment(
+                &text[open..end],
+                false,
+                &text[end..],
+            )
+        {
             search = end;
             continue;
         }
@@ -1032,26 +1146,48 @@ pub(crate) fn mask_comma_runs(
     if !text.contains(',') || !text.contains('=') {
         return text.to_owned();
     }
-    COMMA_RUN
-        .replace_all(text, |captures: &Captures<'_>| {
-            let run = &captures[4];
-            let value = run.trim_end_matches('\\');
-            if is_secret_name(&captures[2])
-                && !crate::secret_corpus::is_redaction_marker(value)
-                && let Some(replacement) = mask_value(value)
-            {
-                format!(
-                    "{}{}{}{replacement}{}",
-                    &captures[1],
-                    &captures[2],
-                    &captures[3],
-                    &run[value.len()..]
-                )
-            } else {
-                captures[0].to_owned()
-            }
-        })
-        .into_owned()
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+    while pos < text.len()
+        && let Some(captures) = COMMA_RUN.captures_at(text, pos)
+    {
+        let whole = captures.get(0).expect("comma run match");
+        let run_m = captures.get(4).expect("comma run value");
+        let run = run_m.as_str();
+        if crate::scan_view::is_comparison_assignment(&captures[3], run) {
+            // FB-R2: advance only past the leading `=` run of `==` / `===` so
+            // chained assignments like `API_KEYS==x,api_key=a,b` are still
+            // reached and masked instead of skipped to `whole.end()`.
+            let eq_len = run.bytes().take_while(|&b| b == b'=').count().max(1);
+            pos = text.ceil_char_boundary((run_m.start() + eq_len).max(pos + 1).min(text.len()));
+            continue;
+        }
+        let value = run.trim_end_matches('\\');
+        if is_secret_name(&captures[2])
+            && !crate::secret_corpus::is_redaction_marker(value)
+            && let Some(replacement) = mask_value(value)
+        {
+            out.push_str(&text[copied..whole.start()]);
+            out.push_str(&captures[1]);
+            out.push_str(&captures[2]);
+            out.push_str(&captures[3]);
+            out.push_str(&replacement);
+            out.push_str(&run[value.len()..]);
+            copied = whole.end();
+            pos = whole.end();
+        } else {
+            // Advance past the key/separator so nested assignments inside an
+            // unmasked non-secret comma run (e.g. `FOO=x,api_key=a,b`) are
+            // still discovered.
+            pos = text.ceil_char_boundary(run_m.start().max(pos + 1).min(text.len()));
+        }
+    }
+    if copied == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 #[cfg(test)]
@@ -1638,5 +1774,67 @@ mod tests {
         let masked_scalar = mask_all(scalar);
         assert_eq!(masked_scalar, "p\u{0430}ssword: |\n  <redacted>\n");
         assert_eq!(mask_all(&masked_scalar), masked_scalar, "not idempotent");
+    }
+
+    #[test]
+    fn b870_03_compound_assignment_operators_mask_containers_without_matching_comparisons() {
+        for op in [":=", "=>", "+=", "||=", "??=", "=", ":"] {
+            let obj = format!(r#"auth_token {op} {{"k": "{A}"}}"#);
+            let masked_obj = mask_secret_containers(
+                &obj,
+                M,
+                crate::secret_corpus::is_built_in_sensitive_key,
+                |_| Some(M.to_owned()),
+            );
+            assert!(
+                !masked_obj.contains(A) && masked_obj.contains(M),
+                "op={op} leaked in {obj} -> {masked_obj}"
+            );
+            let arr = format!(r#"secret_key {op} ["{A}", "{B}"]"#);
+            let masked_arr = mask_secret_containers(
+                &arr,
+                M,
+                crate::secret_corpus::is_built_in_sensitive_key,
+                |_| Some(M.to_owned()),
+            );
+            assert_clean(&masked_arr);
+            assert!(masked_arr.contains(M), "op={op}: {masked_arr}");
+        }
+
+        for cmp in ["==", "!=", "<=", ">=", "===", "!=="] {
+            let obj_cmp = format!(r#"password {cmp} {{"k": "{A}"}}"#);
+            assert_eq!(mask_all(&obj_cmp), obj_cmp, "comparison mutated: {obj_cmp}");
+            let arr_cmp = format!(r#"api_keys {cmp} ["{A}"]"#);
+            assert_eq!(mask_all(&arr_cmp), arr_cmp, "comparison mutated: {arr_cmp}");
+            let comma_cmp = format!("API_KEYS {cmp} {A},{B}");
+            assert_eq!(
+                mask_all(&comma_cmp),
+                comma_cmp,
+                "comma comparison mutated: {comma_cmp}"
+            );
+        }
+        let tight_cmp = format!("API_KEYS=={A},{B}");
+        assert_eq!(mask_all(&tight_cmp), tight_cmp);
+    }
+
+    #[test]
+    fn fb_r2_chained_assignment_after_comparison_comma_run_and_bracketed_containers_mask() {
+        let chained = format!("API_KEYS==x,api_key={A},{B}");
+        let masked = mask_all(&chained);
+        assert_eq!(masked, format!("API_KEYS==x,api_key={M}"));
+
+        for op in ["=", ":=", "=>", "+=", "||=", "??="] {
+            let bracketed = format!(r#"headers["x-api-key"] {op} {{"k": "{A}"}}"#);
+            let out = mask_secret_containers(
+                &bracketed,
+                M,
+                crate::secret_corpus::is_built_in_sensitive_key,
+                |_| Some(M.to_owned()),
+            );
+            assert!(
+                !out.contains(A) && out.contains(M),
+                "op={op} leaked bracketed container: {bracketed} -> {out}"
+            );
+        }
     }
 }

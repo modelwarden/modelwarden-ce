@@ -500,7 +500,12 @@ async fn forward_protocol_request_shaped(
     // Flip eligibility, hoisted (F2): one definition for the lazy clone
     // and the detection block so the conditions cannot drift.
     let flip_eligible = transport_flip_allowed(allow_transport_flip, entry, client_protocol, &body);
-    let original_body = flip_eligible.then(|| body.clone());
+    let tool_scope = if allow_transport_flip {
+        crate::handlers::function_transport::scope(entry, client_protocol, &body)
+    } else {
+        None
+    };
+    let mut original_body = (flip_eligible || tool_scope.is_some()).then(|| body.clone());
     let prepared = prepare_request(client_protocol, entry, body)?;
     let prepared_entry = entry_for_wire_protocol(entry, prepared.protocol);
     let encoded = serde_json::to_vec(&prepared.body).map_err(|error| {
@@ -551,12 +556,107 @@ async fn forward_protocol_request_shaped(
         }
     };
 
+    // A provider can support functions and reasoning separately while
+    // rejecting their combination on this API. A mismatch of operations
+    // takes precedence over the generic effort-parameter retry below.
+    let tool_correction = match &response.body {
+        crate::forward::ForwardedBody::Bytes(error) => {
+            crate::handlers::function_transport::correction(
+                response.status,
+                prepared.protocol,
+                client_protocol,
+                error,
+            )
+            .or_else(|| {
+                tool_scope.as_ref()?;
+                crate::handlers::function_transport::effort_correction(
+                    response.status,
+                    prepared.protocol,
+                    &prepared.body,
+                    error,
+                )
+            })
+        }
+        _ => None,
+    };
+    if let Some((learn, target)) = tool_correction
+        && let Some(scope) = tool_scope.as_ref()
+        && let Some(original) = original_body.take()
+    {
+        let store = crate::learned_transports::global_learned_transports();
+        let rejected = match prepared.protocol {
+            WireProtocol::ChatCompletions => crate::learned_transports::ToolWire::Chat,
+            WireProtocol::Responses => crate::learned_transports::ToolWire::Responses,
+            WireProtocol::Messages => unreachable!("no Chat/Responses correction for Messages"),
+        };
+        store.forget_tool_wire(scope, rejected);
+        let target_entry = entry_for_wire_protocol(entry, target);
+        // Conversion failure leaves the original rejection in force. A
+        // strict schema or unrepresentable payload is never retried as text.
+        if let Ok(alternate) =
+            prepare_request_for_protocol(client_protocol, target, &target_entry, original)
+        {
+            let bytes = serde_json::to_vec(&alternate.body).map_err(|error| {
+                BridgeError::Upstream(
+                    format!("failed to encode alternate tool API request: {error}").into(),
+                )
+            })?;
+            tracing::info!(entry=%entry.name,from=?prepared.protocol,to=?target,
+                "provider rejected the tool API, retrying once on the same binding");
+            crate::request_shape::set_dispatch(alternate.bridged.then_some(alternate.protocol));
+            let retried = Box::pin(
+                crate::forward::forward_response_with_timeouts_on_dispatch_with_settings(
+                    client,
+                    Some(error_store),
+                    &target_entry,
+                    settings,
+                    &Method::POST,
+                    alternate.path,
+                    headers,
+                    bytes,
+                    timeouts,
+                    &mut || {},
+                ),
+            )
+            .await
+            .map_err(BridgeError::from)?;
+            if crate::handlers::function_transport::accepted(learn, &retried) {
+                store.set_tool_wire(scope.clone(), learn);
+                tracing::info!(provider=%entry.name,protocol=?target,"confirmed API for this tool request");
+            } else if (200..300).contains(&retried.status)
+                && matches!(retried.body, crate::forward::ForwardedBody::Bytes(_))
+            {
+                // A gateway HTML page or an error wrapped in status 200 is
+                // not a successful correction. Preserve the actionable error.
+                return Ok(ForwardedProtocolResponse {
+                    response,
+                    request_body: prepared.body,
+                    protocol: prepared.protocol,
+                    bridged: prepared.bridged,
+                    context_fit: prepared.context_fit,
+                    thinking_strip_retry: None,
+                    transport_flip: None,
+                });
+            }
+            return Ok(ForwardedProtocolResponse {
+                response: retried,
+                request_body: alternate.body,
+                protocol: alternate.protocol,
+                bridged: alternate.bridged,
+                context_fit: alternate.context_fit,
+                thinking_strip_retry: None,
+                transport_flip: None,
+            });
+        }
+    }
+
     // Try-strip-retry: a 400 whose body provably names a thinking parameter
     // gets exactly one retry with the effort fields removed. ChatGPT
     // subscription entries are excluded — their normalizer would re-inject
     // the field, so the identical body would just fail again. Transparent-
     // forward bindings (disabled proxy) are byte-pipes and never retry.
     if response.status == 400
+        && tool_correction.is_none()
         && !entry.chatgpt_subscription
         && !entry.transparent_forward
         && let crate::forward::ForwardedBody::Bytes(error_body) = &response.body
@@ -1380,6 +1480,31 @@ fn prepare_request_for_protocol(
     // Before anything sizes a thinking budget from it.
     let mut body = body;
     let client_supplied = snapshot_client_parameters(&body);
+    // Catalog metadata exposes both spellings for different SDKs. Some
+    // clients copy the whole variant object into the request. Sending the
+    // extra field can cause a retry without the requested effort. Normalize
+    // once, before choosing the target representation. The native Chat key
+    // takes priority, as it does in requested_level and the audit trace.
+    if client_protocol == WireProtocol::ChatCompletions
+        && !entry.transparent_forward
+        && let Some(object) = body.as_object_mut()
+        && let Some(alias) = object.remove("reasoningEffort")
+    {
+        object.entry("reasoning_effort").or_insert(alias);
+    }
+    // Messages-only fields are removed by the Chat converter. Stage an
+    // explicit level on the common path before conversion and provider
+    // rounding. Native codecs and Messages passthrough keep their own rules.
+    if client_protocol == WireProtocol::Messages
+        && protocol != WireProtocol::Messages
+        && !entry.transparent_forward
+        && let Some(level) = crate::thinking_wire::bridged_messages_effort(&body)
+        && let Some(object) = body.as_object_mut()
+    {
+        object
+            .entry("reasoning_effort")
+            .or_insert_with(|| json!(level));
+    }
     let pre_overrides = apply_pre_conversion_parameter_overrides(
         client_protocol,
         protocol,
@@ -2030,21 +2155,37 @@ fn validate_responses_images(body: &Value) -> Result<(), BridgeError> {
                 })?;
             validate_image_url(url)?;
         }
-        if let Some(content) = item.get("content").and_then(Value::as_array) {
-            for part in content {
-                if part.get("type").and_then(Value::as_str) != Some("input_image") {
-                    continue;
-                }
-                let url = part
-                    .get("image_url")
-                    .and_then(Value::as_str)
-                    .filter(|u| !u.is_empty())
-                    .ok_or_else(|| {
-                        BridgeError::InvalidRequest(
-                            "Responses input_image requires non-empty string image_url".to_string(),
-                        )
-                    })?;
+        for (part, in_output) in item
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|p| (p, false))
+            .chain(
+                crate::request_analysis::response_tool_output_parts(item)
+                    .iter()
+                    .map(|p| (p, true)),
+            )
+        {
+            if part.get("type").and_then(Value::as_str) != Some("input_image") {
+                continue;
+            }
+            if let Some(url) = part
+                .get("image_url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())
+            {
                 validate_image_url(url)?;
+            } else if !(in_output
+                && part.get("image_url").is_none()
+                && part
+                    .get("file_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty()))
+            {
+                return Err(BridgeError::InvalidRequest(
+                    "Responses input_image requires non-empty string image_url".to_string(),
+                ));
             }
         }
     }
@@ -2466,7 +2607,7 @@ fn responses_input_to_chat_messages(
                         messages.push(json!({
                             "role": "tool",
                             "tool_call_id": item.get("call_id").cloned().unwrap_or_else(|| json!("")),
-                            "content": content_as_text(item.get("output").unwrap_or(&Value::Null)),
+                            "content": tool_result_to_chat(item.get("output"), WireProtocol::Responses)?,
                         }));
                     }
                     Some(kind) if responses_builtin_call_payload(kind).is_some() => {
@@ -2957,7 +3098,7 @@ fn message_request_to_chat(message: &Value) -> Result<Vec<Value>, BridgeError> {
             Some("tool_result") => tool_results.push(json!({
                 "role": "tool",
                 "tool_call_id": block.get("tool_use_id").cloned().unwrap_or_else(|| json!("")),
-                "content": content_as_text(block.get("content").unwrap_or(&Value::Null)),
+                "content": tool_result_to_chat(block.get("content"), WireProtocol::Messages)?,
             })),
             Some("video") => {
                 if let Some(video_url) = messages_video_block_to_data_url(block) {
@@ -3160,7 +3301,7 @@ fn chat_messages_to_responses_input(messages: Value) -> Result<Value, BridgeErro
             input.push(json!({
                 "type": "function_call_output",
                 "call_id": message.get("tool_call_id").and_then(Value::as_str).unwrap_or(""),
-                "output": content_as_text(message.get("content").unwrap_or(&Value::Null)),
+                "output": tool_result_from_chat(message.get("content"), WireProtocol::Responses)?,
             }));
             continue;
         }
@@ -3322,7 +3463,7 @@ fn chat_request_to_messages(mut body: Value) -> Result<Value, BridgeError> {
                 let block = json!({
                     "type": "tool_result",
                     "tool_use_id": message.get("tool_call_id").cloned().unwrap_or_else(|| json!("")),
-                    "content": content_as_text(message.get("content").unwrap_or(&Value::Null)),
+                    "content": tool_result_from_chat(message.get("content"), WireProtocol::Messages)?,
                 });
                 push_messages_turn(&mut messages, "user", vec![block]);
                 continue;
@@ -5306,6 +5447,55 @@ fn tool_calls_is_present(message: &Value) -> bool {
         .is_some_and(|calls| !calls.is_empty())
 }
 
+/// Keep image-bearing results on the tool turn and preserve their call ID.
+/// Plain results retain the existing string form on every wire.
+fn tool_result_to_chat(content: Option<&Value>, from: WireProtocol) -> Result<Value, BridgeError> {
+    let value = content.unwrap_or(&Value::Null);
+    let image_type = if from == WireProtocol::Responses {
+        "input_image"
+    } else {
+        "image"
+    };
+    let Some(parts) = value
+        .as_array()
+        .filter(|parts| parts.iter().any(|part| part["type"] == image_type))
+    else {
+        return Ok(Value::String(content_as_text(value)));
+    };
+    if from == WireProtocol::Responses {
+        return responses_content_to_chat(value);
+    }
+    let mut result = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part["type"] == "image" {
+            let url = messages_image_block_to_chat_url(part)?;
+            result.push(json!({"type":"image_url", "image_url":{"url":url}}));
+        } else if let Some(text) = part
+            .get("text")
+            .or_else(|| part.get("content"))
+            .and_then(Value::as_str)
+        {
+            result.push(json!({"type":"text", "text":text}));
+        }
+    }
+    Ok(Value::Array(result))
+}
+
+fn tool_result_from_chat(content: Option<&Value>, to: WireProtocol) -> Result<Value, BridgeError> {
+    let value = content.unwrap_or(&Value::Null);
+    if !value
+        .as_array()
+        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))
+    {
+        return Ok(Value::String(content_as_text(value)));
+    }
+    if to == WireProtocol::Responses {
+        chat_content_to_responses(value)
+    } else {
+        chat_content_to_messages(Some(value))
+    }
+}
+
 fn content_as_text(value: &Value) -> String {
     match value {
         Value::String(value) => value.clone(),
@@ -6338,6 +6528,99 @@ mod tests {
                 validate_request_images(protocol, &invalid),
                 Err(BridgeError::InvalidRequest(_))
             ));
+        }
+    }
+
+    #[test]
+    fn image_tool_results_keep_their_call_id_order_and_pixels_on_each_bridge() {
+        use WireProtocol::{ChatCompletions, Messages, Responses};
+        for data in ["aGVsbG8=", "cGl4ZWxz"] {
+            let url = format!("data:image/png;base64,{data}");
+            for kind in [0, 1, 2] {
+                let mut blocks = vec![json!({"type": "image_url", "image_url": {"url": url}})];
+                if kind > 0 {
+                    blocks.insert(0, json!({"type":"text", "text":"before"}));
+                    blocks.push(json!({"type":"text", "text":"after"}));
+                }
+                if kind > 1 {
+                    blocks.push(json!({"type":"image_url", "image_url":{"url":"https://example.test/second.png"}}));
+                }
+                let chat = json!({"model":"route","messages":[
+                    {"role":"assistant","content":null,"tool_calls":[
+                        {"id":"call_shot","type":"function","function":{"name":"read","arguments":"{}"}}
+                    ]},
+                    {"role":"tool","tool_call_id":"call_shot","content":blocks},
+                ]});
+                for first in [Messages, Responses] {
+                    let second = if first == Messages {
+                        Responses
+                    } else {
+                        Messages
+                    };
+                    let a = convert_request(ChatCompletions, first, chat.clone()).unwrap();
+                    let b = convert_request(first, second, a.clone()).unwrap();
+                    for (wire, value) in [(first, &a), (second, &b)] {
+                        assert!(
+                            crate::request_analysis::request_has_images(wire, value),
+                            "{wire:?} {kind}"
+                        );
+                        assert!(!crate::request_analysis::body_has_current_message_image(
+                            wire, value
+                        ));
+                        validate_request_images(wire, value).unwrap();
+                        let back = convert_request(wire, ChatCompletions, value.clone()).unwrap();
+                        let result = back["messages"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|m| m["role"] == "tool")
+                            .unwrap();
+                        assert_eq!(result["tool_call_id"], "call_shot");
+                        assert_eq!(result["content"], json!(blocks), "{wire:?} {kind}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn response_tool_images_are_validated_and_stripped_only_with_historical_media() {
+        let protocol = WireProtocol::Responses;
+        let block = json!({"type":"input_image", "image_url":"data:image/png;base64,cGl4ZWxz"});
+        let text = json!({"type":"input_text","text":"read ok"});
+        let mut body = json!({"input":[
+            {"role":"user","content":"read"},
+            {"type":"function_call_output","call_id":"c","output":[block, text]},
+            {"type":"function_call_output","call_id":"d","output":[block]}
+        ]});
+        assert!(crate::request_analysis::request_has_images(protocol, &body));
+        assert!(!crate::request_analysis::body_has_current_message_image(
+            protocol, &body
+        ));
+        validate_request_images(protocol, &body).unwrap();
+        let stripped = crate::request_analysis::strip_historical_images(protocol, &body);
+        assert!(!crate::request_analysis::request_has_images(
+            protocol, &stripped
+        ));
+        assert_eq!(stripped["input"][1]["output"], json!([text]));
+        assert_eq!(stripped["input"][2]["output"], "");
+        assert_eq!(stripped["input"][2]["call_id"], "d");
+        assert_eq!(body["input"][1]["output"][0], block);
+        body["input"][1]["output"][0]["image_url"] = json!("invalid");
+        assert!(validate_request_images(protocol, &body).is_err());
+        assert!(convert_request(protocol, WireProtocol::ChatCompletions, body).is_err());
+    }
+
+    #[test]
+    fn text_only_tool_results_keep_the_existing_string_shape() {
+        let chat = json!({"messages":[{"role":"tool","tool_call_id":"c","content":[
+            {"type":"text","text":"first"},{"type":"text","text":"second"}
+        ]}]});
+        for other in [WireProtocol::Messages, WireProtocol::Responses] {
+            let translated =
+                convert_request(WireProtocol::ChatCompletions, other, chat.clone()).unwrap();
+            let back = convert_request(other, WireProtocol::ChatCompletions, translated).unwrap();
+            assert_eq!(back["messages"][0]["content"], "firstsecond");
         }
     }
 

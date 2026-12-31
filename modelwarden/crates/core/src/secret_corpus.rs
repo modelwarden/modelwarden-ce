@@ -606,6 +606,186 @@ pub fn is_python_raw_regex_literal(raw: &str) -> bool {
     is_regex_pattern_literal(&rest[1..rest.len() - 1])
 }
 
+fn has_credential_alnum_run(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut run = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            run = 0;
+            i += 1;
+            if i < bytes.len() {
+                let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        if bytes[i] == b'{'
+            && let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'}')
+            && (1..=8).contains(&rel_end)
+            && bytes[i + 1..i + 1 + rel_end]
+                .iter()
+                .all(|&b| b.is_ascii_digit() || b == b',')
+        {
+            run = 0;
+            i += rel_end + 2;
+            continue;
+        }
+        if bytes[i].is_ascii_alphanumeric() {
+            run += 1;
+            if run >= 3 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether a matched value right after a secret-named key/flag/query-param on
+/// Judge surfaces (`judge_mask.rs` and `redaction.rs` `Operators::Keep`) is a
+/// regular-expression pattern fragment rather than a real credential — e.g.,
+/// `sed -E "s/(Bearer |key=|token=|api-key=)[^ \"]+/\\1REDACTED/gi"` where
+/// `api-key=` is followed by `)[^`, or `rg 'token=\S+'`, `--api-key=[^ ]+`,
+/// `?api_key=[^&]+`, and `sed -E 's/api-key="[^"]+"/api-key="[REDACTED]"/g'`.
+///
+/// Never spares canonical secrets (`contains_canonical_secret`), ordinary
+/// quoted literals, or credentials like `api_key=)Hunter2Secret99`,
+/// `api_key=[^Hunter2Secret99]`, `api_key=\Secret123`, `My$ecret(1)&2`, or
+/// `p4ssw0rd()`.
+pub fn is_judge_regex_value_fragment(inner: &str, quoted: bool, trailing: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() || contains_canonical_secret(trimmed) {
+        return false;
+    }
+    let trailing_line = &trailing[..trailing.find(['\n', '\r']).unwrap_or(trailing.len())];
+
+    if quoted {
+        // Split negated character class interrupted by the outer quote delimiter
+        // inside a sed/grep/regex substitution: `api-key="[^"]+"` parses the
+        // first `"[^"` as a quoted literal immediately followed by `]+` / `]*`.
+        let is_split_negated_class = inner == "[^"
+            || inner == r"[^\"
+            || (inner.starts_with("[^") && !inner[2..].chars().any(|c| c.is_ascii_alphanumeric()));
+        return is_split_negated_class
+            && trailing_line
+                .strip_prefix(']')
+                .is_some_and(|rest| rest.starts_with(['+', '*', '?', '{', '/']));
+    }
+
+    let (lhs, rhs_opt) = match trimmed.split_once('/') {
+        Some((l, r)) => (l, Some(r)),
+        None => (trimmed, None),
+    };
+    if let Some(rhs) = rhs_opt {
+        let sed_marker = lhs.trim_matches(['"', '\'']);
+        let rhs_flags = rhs.trim_end_matches(['\'', '"']);
+        if is_redaction_marker(sed_marker)
+            && rhs_flags.len() <= 2
+            && rhs_flags.bytes().all(|b| matches!(b, b'g' | b'i' | b'p'))
+        {
+            return true;
+        }
+    }
+    if lhs.is_empty() || has_credential_alnum_run(lhs) {
+        return false;
+    }
+    if let Some(rhs) = rhs_opt {
+        let cleaned_rhs = rhs
+            .to_ascii_uppercase()
+            .replace("REDACTED", "_")
+            .replace("MASKED", "_")
+            .replace("XXX", "_");
+        if has_credential_alnum_run(&cleaned_rhs) {
+            return false;
+        }
+    }
+    let trimmed = lhs;
+
+    const GROUP_PREFIXES: &[&str] = &[
+        "(?:", "(?", "([^", "(.+", "(.*", r"(\S", r"(\s", r"(\w", r"(\d", "([A-Z", "([a-z", "([0-9",
+    ];
+    const SHORTHAND_PREFIXES: &[&str] = &[r"\S", r"\s", r"\w", r"\W", r"\d", r"\D"];
+    const SHORTHAND_WITH_BOUNDARY: &[&str] =
+        &[r"\S", r"\s", r"\w", r"\W", r"\d", r"\D", r"\b", r"\B"];
+    const CLASS_RANGE_PREFIXES: &[&str] = &[
+        "[A-Z", "[a-z", "[0-9", r"[\s", r"[\S", r"[\w", r"[\d", "[[:",
+    ];
+
+    let after_close = trimmed.trim_start_matches(')');
+    if after_close.len() < trimmed.len() {
+        let rest = after_close
+            .strip_prefix(['?', '*', '+'])
+            .unwrap_or(after_close);
+        if rest.is_empty() {
+            let next_tok = trailing_line
+                .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '/'))
+                .next()
+                .unwrap_or("");
+            return !next_tok.is_empty()
+                && !has_credential_alnum_run(next_tok)
+                && trailing_line.starts_with(['[', '\\', '(', '.']);
+        }
+        return rest.starts_with('[')
+            || rest.starts_with(".+")
+            || rest.starts_with(".*")
+            || GROUP_PREFIXES.iter().any(|p| rest.starts_with(p))
+            || (SHORTHAND_WITH_BOUNDARY.iter().any(|p| rest.starts_with(p))
+                && (rest.len() == 2
+                    || matches!(
+                        rest.as_bytes()[2],
+                        b'+' | b'*' | b'?' | b'{' | b'[' | b'(' | b')' | b'|' | b'$'
+                    )));
+    }
+
+    if trimmed == "(" {
+        let next_tok = trailing_line
+            .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '/'))
+            .next()
+            .unwrap_or("");
+        if !next_tok.is_empty()
+            && !has_credential_alnum_run(next_tok)
+            && (next_tok.starts_with("[^")
+                || (CLASS_RANGE_PREFIXES.iter().any(|p| next_tok.starts_with(p))
+                    && trailing_line.contains(']')))
+        {
+            return true;
+        }
+    }
+    if trimmed.starts_with("[^")
+        || (CLASS_RANGE_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+            && (trimmed.contains(']') || trailing_line.contains(']')))
+    {
+        return true;
+    }
+    if GROUP_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    if trimmed.len() == 2
+        && SHORTHAND_PREFIXES.contains(&trimmed)
+        && let Some(after_brace) = trailing_line.strip_prefix('{')
+        && let Some(close_idx) = after_brace.find('}')
+        && (1..=8).contains(&close_idx)
+        && after_brace.as_bytes()[..close_idx]
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b',')
+    {
+        return true;
+    }
+    if trimmed.len() >= 3
+        && SHORTHAND_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+        && matches!(
+            trimmed.as_bytes()[2],
+            b'+' | b'*' | b'?' | b'{' | b'[' | b'(' | b')' | b'|' | b'$'
+        )
+    {
+        return true;
+    }
+    trimmed.starts_with(".+") || trimmed.starts_with(".*")
+}
+
 /// Known Unix top-level filesystem directories used to distinguish genuine
 /// absolute paths (`/etc/shadow`, `/var/tmp/x`, `/home/u/.ssh/id_rsa`) from
 /// leading-`/` base64 tokens (`/9j/4AAQ...`) or slash-prefixed secrets

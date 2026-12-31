@@ -3402,7 +3402,17 @@ fn step(spec: &WrapperSpec, words: &[WordView], at: usize) -> Step {
             None => done(Payload::NoExecution),
             Some(_) => incomplete(start),
         },
-        Rule::Interpreter => done(Payload::InterpreterSource),
+        Rule::Interpreter => {
+            if matches!(spec.name, "pwsh" | "powershell")
+                && let Some(at) = powershell_encoded_command_index(words, start)
+            {
+                return done(Payload::Incomplete {
+                    at,
+                    kind: GapKind::UnresolvedCommandString,
+                });
+            }
+            done(Payload::InterpreterSource)
+        }
         Rule::Informational | Rule::NoExecution => done(Payload::NoExecution),
         Rule::Repeat => {
             // review #17520, review #17522: exactly one count word, whatever
@@ -3444,4 +3454,192 @@ fn command_option_index(words: &[WordView], start: usize, end: usize) -> Option<
         .find(|index| words[*index].literal && matches!(words[*index].value, "-c" | "--command"))
         .map(|index| index + 1)
         .filter(|index| *index < words.len())
+}
+
+/// Detect PowerShell `-EncodedCommand` (and unambiguous prefixes `-e`, `-ec`,
+/// `-en`, `-enc`, ..., `--encodedcommand`, `/enc`, or `:`/`=` attached forms)
+/// with an argument before `-Command`/`-File`/`--`/positional operand (`V11 A-1`).
+///
+/// Returns the word index of the encoded payload (or the flag word itself when
+/// the payload is attached via `:`/`=`) so `walk.rs` records a
+/// [`GapKind::UnresolvedCommandString`] gap instead of silently marking the
+/// command `Completeness::Complete`.
+fn powershell_encoded_command_index(words: &[WordView], start: usize) -> Option<usize> {
+    let mut index = start;
+    while let Some(word) = words.get(index) {
+        if !word.literal {
+            index += 1;
+            continue;
+        }
+        let value = word.value;
+        if value == "--" || value.len() <= 1 || !value.starts_with(['-', '/']) {
+            break;
+        }
+        let stripped = value
+            .strip_prefix("--")
+            .or_else(|| value.strip_prefix('-'))
+            .or_else(|| value.strip_prefix('/'))
+            .unwrap_or(value);
+        let (flag_name, attached) = match stripped.split_once([':', '=']) {
+            Some((k, v)) => (k, Some(v)),
+            None => (stripped, None),
+        };
+        let lower = flag_name.to_ascii_lowercase();
+        let is_encoded =
+            lower == "ec" || (!lower.is_empty() && "encodedcommand".starts_with(&lower));
+        if is_encoded {
+            if attached.is_some_and(|v| !v.is_empty()) {
+                return Some(index);
+            }
+            if index + 1 < words.len() {
+                return Some(index + 1);
+            }
+            return None;
+        }
+        if matches!(
+            lower.as_str(),
+            "wd" | "workingdirectory"
+                | "ep"
+                | "ex"
+                | "executionpolicy"
+                | "w"
+                | "windowstyle"
+                | "i"
+                | "if"
+                | "inp"
+                | "inputformat"
+                | "o"
+                | "of"
+                | "out"
+                | "outputformat"
+                | "v"
+                | "ver"
+                | "version"
+                | "conf"
+                | "configurationname"
+                | "configurationfile"
+                | "settings"
+                | "settingsfile"
+                | "custompipename"
+                | "ea"
+                | "encodedarguments"
+        ) {
+            index += if attached.is_some() { 1 } else { 2 };
+            continue;
+        }
+        if !lower.is_empty() && ("command".starts_with(&lower) || "file".starts_with(&lower)) {
+            break;
+        }
+        index += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn views<'a>(words: &[&'a str]) -> Vec<WordView<'a>> {
+        words
+            .iter()
+            .map(|&value| WordView {
+                value,
+                literal: true,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn v11_a1_pwsh_encoded_command_flags_resolve_as_incomplete() {
+        for cmd in [
+            &["pwsh", "-EncodedCommand", "SQBFAFgA"][..],
+            &["pwsh", "-enc", "SQBFAFgA"][..],
+            &["pwsh", "-en", "SQBFAFgA"][..],
+            &["pwsh", "-e", "SQBFAFgA"][..],
+            &["pwsh", "-ec", "SQBFAFgA"][..],
+            &["pwsh", "--encodedcommand", "SQBFAFgA"][..],
+            &[
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-ENC",
+                "SQBFAFgA",
+            ][..],
+            &["powershell.exe", "/enc", "SQBFAFgA"][..],
+            &["pwsh", "-en:SQBFAFgA"][..],
+            &["pwsh", "-EncodedCommand=SQBFAFgA"][..],
+            &["env", "pwsh", "-NoLogo", "-e", "SQBFAFgA"][..],
+        ] {
+            let res = resolve(&views(cmd));
+            assert!(
+                matches!(
+                    res.payload,
+                    Payload::Incomplete {
+                        kind: GapKind::UnresolvedCommandString,
+                        ..
+                    }
+                ),
+                "V11 A-1 expected Incomplete(UnresolvedCommandString) for {cmd:?}, got {res:?}"
+            );
+        }
+
+        // Plain `-Command`/`-c`/`-File` and flag-less invocations stay InterpreterSource.
+        for benign in [
+            &["pwsh", "-c", "print(1)"][..],
+            &["powershell", "-Command", "echo -e hi"][..],
+            &["pwsh", "-File", "script.ps1", "-e", "arg"][..],
+            &["pwsh", "-ep", "Bypass", "-c", "Get-Process"][..],
+            &["pwsh", "-e"][..],
+        ] {
+            let res = resolve(&views(benign));
+            assert_eq!(
+                res.payload,
+                Payload::InterpreterSource,
+                "V11 A-1 expected InterpreterSource for {benign:?}"
+            );
+        }
+
+        // Seeded sweep over case permutations of PowerShell encoded-command prefixes.
+        let progs = ["pwsh", "powershell", "powershell.exe"];
+        let flags = ["-e", "-ec", "-en", "-enc", "-encoded", "-encodedcommand"];
+        let mut state: u64 = 0x5EED_0B01_0000_0001;
+        for case in 0..48u32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let prog = progs[(state as usize) % progs.len()];
+            let base = flags[((state >> 8) as usize) % flags.len()];
+            let mut flag = String::with_capacity(base.len());
+            for (bit, ch) in base.chars().enumerate() {
+                if ((state >> (16 + (bit % 16))) & 1) == 1 {
+                    flag.push(ch.to_ascii_uppercase());
+                } else {
+                    flag.push(ch);
+                }
+            }
+            let payload = format!("BASE64PAYLOAD{case}");
+            let words_vec = if ((state >> 40) & 1) == 1 {
+                vec![prog.to_string(), format!("{flag}:{payload}")]
+            } else {
+                vec![prog.to_string(), "-NoProfile".to_string(), flag, payload]
+            };
+            let word_views: Vec<WordView<'_>> = words_vec
+                .iter()
+                .map(|s| WordView {
+                    value: s.as_str(),
+                    literal: true,
+                })
+                .collect();
+            let res = resolve(&word_views);
+            assert!(
+                matches!(
+                    res.payload,
+                    Payload::Incomplete {
+                        kind: GapKind::UnresolvedCommandString,
+                        ..
+                    }
+                ),
+                "case={case} expected UnresolvedCommandString for {words_vec:?}, got {res:?}"
+            );
+        }
+    }
 }

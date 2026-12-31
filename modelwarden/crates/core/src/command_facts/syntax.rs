@@ -143,6 +143,56 @@ pub struct FactsList {
     pub trailing_operator: Option<FactsListOp>,
 }
 
+/// Last byte (exclusive) up to which an assignment-only pipeline is
+/// guaranteed to have run if we reach a use. A background marker applies
+/// to the whole AND/OR list. A conditional assignment reaches only the
+/// remaining uninterrupted AND links. Scan each chain just once.
+pub(crate) fn assignment_reach(
+    list: &FactsList,
+) -> impl Iterator<Item = (&FactsPipeline, Option<usize>)> {
+    let mut start = 0;
+    let mut end = 0;
+    let mut and_end = 0;
+    let mut background = false;
+    list.pipelines
+        .iter()
+        .enumerate()
+        .map(move |(index, pipeline)| {
+            if index == 0 || index > end {
+                start = index;
+                end = start;
+                while end + 1 < list.pipelines.len()
+                    && matches!(
+                        list.operators.get(end),
+                        Some(FactsListOp::And | FactsListOp::Or)
+                    )
+                {
+                    end += 1;
+                }
+                and_end = (start..end)
+                    .find(|at| list.operators.get(*at) == Some(&FactsListOp::Or))
+                    .unwrap_or(end);
+                background = list.operators.get(end).copied().or(list.trailing_operator)
+                    == Some(FactsListOp::Background);
+            }
+            let reach = if background || pipeline.negated || pipeline.commands.len() != 1 {
+                None
+            } else if index == start {
+                (index == 0 || list.operators.get(index - 1) == Some(&FactsListOp::Sequence))
+                    .then_some(usize::MAX)
+            } else if index <= and_end {
+                Some(
+                    list.pipelines
+                        .get(and_end + 1)
+                        .map_or(usize::MAX, |next| next.span.start),
+                )
+            } else {
+                None
+            };
+            (pipeline, reach)
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FactsPipeline {
     pub span: Span,

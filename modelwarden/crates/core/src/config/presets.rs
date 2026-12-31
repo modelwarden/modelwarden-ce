@@ -67,7 +67,7 @@ impl PresetId {
                 "Low-friction daily driver: redacted file contents shared with Judge, silent fail-open secret redaction without Codex hard-blocks, session judge instructions unlocked without API key (7d TTL), unjudged flags ask, file leases warn, and Judge learning/self-consistency pre-tuned (clamped gracefully on Free/Pro)."
             }
             Self::Relaxed => {
-                "Low-friction workflow: redacted file contents shared with Judge, post-tool secret redaction off, credential reads judged, unjudged flags allow, file leases off, 7d TTL."
+                "Low-friction workflow: redacted file contents shared with Judge, post-tool secret redaction on (fail-open), credential reads judged, unjudged flags allow, file leases off, 7d TTL."
             }
             Self::Paranoid => {
                 "Strictest enforcement: file contents never shared with Judge, credential reads hard-blocked, unjudged flags deny, completion guard on, file leases deny conflicts, post-tool redaction fail-closed, 8h TTL."
@@ -144,7 +144,7 @@ impl PresetValues {
                 share_file_contents: true,
                 log_prompts: false,
                 always_ask_credential_egress: false,
-                output_redaction: HookOutputRedactionMode::Off,
+                output_redaction: HookOutputRedactionMode::Redact,
                 output_redaction_fail_policy: HookOutputRedactionFailPolicy::FailOpen,
                 codex_block_on_secret_leak: false,
                 file_read_credential: PatternTier::Judge,
@@ -546,7 +546,7 @@ mod tests {
         assert_eq!(rec.unjudged_flag_action, UnjudgedFlagAction::Ask);
 
         let rel = PresetValues::for_preset(PresetId::Relaxed);
-        assert_eq!(rel.output_redaction, HookOutputRedactionMode::Off);
+        assert_eq!(rel.output_redaction, HookOutputRedactionMode::Redact);
         assert!(!rel.codex_block_on_secret_leak);
         assert_eq!(rel.unjudged_flag_action, UnjudgedFlagAction::Allow);
 

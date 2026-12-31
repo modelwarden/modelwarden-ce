@@ -19,6 +19,9 @@
 //! remain outside that partial mechanism. Windows assigns the child to a secured
 //! kill-on-close Job Object before execution so cancellation contains descendants.
 
+mod broker;
+mod container;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -36,7 +39,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::framing::{
-    BoundedLine, BoundedLineBuffer, MAX_MCP_LINE_BYTES, method_not_found_response, ping_response,
+    BoundedLine, BoundedLineBuffer, max_mcp_line_bytes, method_not_found_response, ping_response,
     read_bounded_line_buffered,
 };
 
@@ -274,8 +277,30 @@ impl McpChild {
     pub(super) fn spawn_configured(
         command: &[String],
         env_allowlist: &BTreeMap<String, String>,
-        isolated_files: Option<&BTreeMap<String, String>>,
+        isolated: Option<&mw_core::config::McpServerConfig>,
     ) -> std::io::Result<Self> {
+        use mw_core::config::McpServerTransport;
+        if isolated.is_some_and(|s| !s.validate_launch().is_empty()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let container = isolated
+            .filter(|s| s.transport == McpServerTransport::ContainerStdio)
+            .map(|s| container::Launch::prepare(s, command, env_allowlist))
+            .transpose()?;
+        let isolated_files = isolated
+            .filter(|s| s.transport == McpServerTransport::IsolatedStdio)
+            .map(|s| &s.read_only_files);
+        if isolated.is_some() && isolated_files.is_none() && container.is_none() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut broker = isolated
+            .filter(|s| !s.https_origins.is_empty())
+            .map(|s| broker::Broker::new(&s.https_origins));
+        let empty_environment = BTreeMap::new();
+        let (command, env_allowlist) = match container.as_ref() {
+            Some(guest) => (guest.args.as_slice(), &empty_environment),
+            None => (command, env_allowlist),
+        };
         let Some(program) = command.first() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -369,6 +394,26 @@ impl McpChild {
             .ok_or_else(|| std::io::Error::other("child stdout unavailable"))?;
 
         let stdin = Arc::new(Mutex::new(stdin));
+        if let Some(guest) = container {
+            // Reserve stdin before publishing McpChild. Do not interleave any
+            // protocol packet with the guest's private setup frame.
+            let mut writer = stdin
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| io::ErrorKind::WouldBlock)?;
+            tokio::spawn(async move {
+                if !matches!(
+                    tokio::time::timeout(
+                        SERVER_REPLY_WRITE_TIMEOUT,
+                        writer.write_all(&guest.frame)
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    let _ = writer.shutdown().await;
+                }
+            });
+        }
         let pending: Arc<std::sync::Mutex<HashMap<Value, oneshot::Sender<Value>>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let tools_list_generation = Arc::new(AtomicU64::new(0));
@@ -417,15 +462,15 @@ impl McpChild {
             let mut reader = BufReader::new(stdout);
             let mut line_buf = BoundedLineBuffer::new();
             loop {
-                match read_bounded_line_buffered(&mut reader, &mut line_buf, MAX_MCP_LINE_BYTES)
+                match read_bounded_line_buffered(&mut reader, &mut line_buf, max_mcp_line_bytes())
                     .await
                 {
                     Ok(BoundedLine::Eof) => break,
                     Ok(BoundedLine::TooLong { discarded_bytes }) => {
                         tracing::warn!(
-                            limit = MAX_MCP_LINE_BYTES,
+                            limit = max_mcp_line_bytes(),
                             discarded_bytes,
-                            "MCP child emitted oversized line (> MAX_MCP_LINE_BYTES); skipped"
+                            "MCP child emitted oversized line (> max_mcp_line_bytes); skipped"
                         );
                         continue;
                     }
@@ -457,6 +502,12 @@ impl McpChild {
                                     }
                                 }
                                 ChildInboundMessage::ServerRequest { id, method } => {
+                                    if method == broker::METHOD
+                                        && let Some(broker) = broker.as_mut()
+                                    {
+                                        broker.submit(id, &value["params"], &reply_tx);
+                                        continue;
+                                    }
                                     tracing::debug!(
                                         ?id,
                                         %method,

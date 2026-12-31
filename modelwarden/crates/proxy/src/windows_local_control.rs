@@ -40,6 +40,7 @@ use windows_sys::Win32::{
     },
 };
 
+#[cfg(test)]
 const MAX_FRAME_BYTES: usize = 10 * 1024 * 1024;
 const MAX_PIPE_INSTANCES: usize = 8;
 const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -252,15 +253,13 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
     let mut header = [0_u8; 4];
     reader.read_exact(&mut header).await?;
     let length = u32::from_be_bytes(header) as usize;
-    if length == 0 || length > limit || length > MAX_FRAME_BYTES {
+    if length == 0 || length > limit || length > crate::input_budget::frame_bytes() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Windows local IPC frame size rejected",
         ));
     }
-    let mut bytes = vec![0_u8; length];
-    reader.read_exact(&mut bytes).await?;
-    Ok(bytes)
+    crate::input_budget::read_payload(reader, length).await
 }
 
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
@@ -268,7 +267,7 @@ pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
     bytes: &[u8],
     limit: usize,
 ) -> io::Result<()> {
-    if bytes.is_empty() || bytes.len() > limit || bytes.len() > MAX_FRAME_BYTES {
+    if bytes.is_empty() || bytes.len() > limit || bytes.len() > crate::input_budget::frame_bytes() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Windows local IPC frame size rejected",

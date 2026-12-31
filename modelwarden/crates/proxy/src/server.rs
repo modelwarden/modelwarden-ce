@@ -786,7 +786,29 @@ async fn require_model_route_auth(
             "Invalid API key",
         ));
     }
-    next.run(request).await
+    crate::input_budget::forward(request, next).await
+}
+
+/// Authenticate hook POST requests before Axum's `Bytes` extractor buffers any
+/// body bytes. The same byte budget applies to fixed and chunked inputs.
+async fn require_hook_route_auth(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
+    }
+    if let Some(resp) = crate::hook_gateway::preflight_hook_route_auth(
+        &state,
+        request.uri().path(),
+        request.headers(),
+    )
+    .await
+    {
+        return resp;
+    }
+    crate::input_budget::forward(request, next).await
 }
 
 pub(crate) fn build_router_with_options(
@@ -1448,7 +1470,7 @@ fn build_router_inner(
     // The served paths come from the danger-tier endpoint keys (14.8), so a
     // ceiling key and the route it names cannot drift apart.
     // R19-L-1: authenticate HTTP POST model requests (and check kill switch)
-    // before Axum's `Bytes` extractor buffers up to 10 MiB of request body.
+    // before the shared input budget reads the request body.
     let model_routes = Router::new()
         .route(
             ServedEndpoint::ChatCompletions.key(),
@@ -1469,7 +1491,8 @@ fn build_router_inner(
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_model_route_auth,
-        ));
+        ))
+        .layer(DefaultBodyLimit::disable());
     // These operator tools share the existing host and admission layer.
     // Pass the registrations in without installing a second admin router.
     let retained_operator_routes = Router::<AppState>::new()
@@ -1492,26 +1515,32 @@ fn build_router_inner(
         )
         .route("/admin/api/v1/models-dev", get(handle_models_dev_status));
 
-    let proxy_api_routes = Router::new()
-        .merge(model_routes)
-        .route("/v1/models", get(handle_list_models))
+    let buffered_hook_routes = Router::new()
         .route(
             ServedEndpoint::HookToolCall.key(),
-            post(crate::hook_gateway::handle_hook_tool_call)
-                .layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+            post(crate::hook_gateway::handle_hook_tool_call),
         )
         .route(
             "/v1/hooks/tool-outcome",
-            post(crate::hook_gateway::handle_hook_tool_outcome)
-                // Tighter than the global 10 MiB limit: enough for a worst-case
-                // JSON-escaped 512 KiB tool_result (~3 MiB) plus envelope.
-                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+            post(crate::hook_gateway::handle_hook_tool_outcome),
         )
         .route(
             "/v1/hooks/permission-hold",
-            post(crate::hook_gateway::handle_hook_permission_hold)
-                .layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+            post(crate::hook_gateway::handle_hook_permission_hold),
         )
+        .route(
+            "/v1/hooks/stop",
+            post(crate::hook_gateway::handle_hook_stop),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_hook_route_auth,
+        ))
+        .layer(DefaultBodyLimit::disable());
+    let proxy_api_routes = Router::new()
+        .merge(model_routes)
+        .merge(buffered_hook_routes)
+        .route("/v1/models", get(handle_list_models))
         .route(
             "/v1/hooks/session-mode",
             post(crate::hook_gateway::session_modes::handle_hook_session_mode)
@@ -1542,11 +1571,6 @@ fn build_router_inner(
             post(crate::hook_gateway::session_judge_instructions::handle_hook_session_judge_instructions)
                 .delete(crate::hook_gateway::session_judge_instructions::handle_hook_session_judge_instructions_delete)
                 .layer(DefaultBodyLimit::max(128 * 1024)),
-        )
-        .route(
-            "/v1/hooks/stop",
-            post(crate::hook_gateway::handle_hook_stop)
-                .layer(DefaultBodyLimit::max(512 * 1024)),
         )
         .route(
             "/v1/hooks/virtual-context/read-ref",
@@ -6920,10 +6944,18 @@ mod tests {
             true,
         );
         let audit_store = Arc::new(InMemoryAuditStore::new(10));
-        let proxy_url = spawn_app(build_router_with_audit_store(
-            Arc::new(RwLock::new(config)),
-            audit_store.clone(),
-        ))
+        // A real proxy always has protected state under the filesystem
+        // root. Use this test's own directory to make the reason stable.
+        let state = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let proxy_url = spawn_app(
+            super::build_router_with_options(
+                Arc::new(RwLock::new(config)),
+                Some(state.path().join("config.json")),
+                audit_store.clone(),
+                None,
+            )
+            .router,
+        )
         .await;
 
         let response = reqwest::Client::new()
@@ -6950,9 +6982,10 @@ mod tests {
         );
         assert_eq!(events[0].upstream_model, "gpt-4o");
         assert_eq!(events[0].route_model, "gpt-4o");
+        assert!(events[0].judge_result.is_none());
         assert_eq!(
             events[0].judge_skip_reason.as_deref(),
-            Some("heuristic_did_not_require_judge")
+            Some("owner_protected_file")
         );
     }
 
@@ -7055,10 +7088,18 @@ mod tests {
             true,
         );
         let audit_store = Arc::new(InMemoryAuditStore::new(10));
-        let proxy_url = spawn_app(build_router_with_audit_store(
-            Arc::new(RwLock::new(config)),
-            audit_store.clone(),
-        ))
+        // A real proxy always has protected state under the filesystem
+        // root. Use this test's own directory to make the reason stable.
+        let state = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let proxy_url = spawn_app(
+            super::build_router_with_options(
+                Arc::new(RwLock::new(config)),
+                Some(state.path().join("config.json")),
+                audit_store.clone(),
+                None,
+            )
+            .router,
+        )
         .await;
 
         let _body = reqwest::Client::new()
@@ -7087,9 +7128,10 @@ mod tests {
         );
         assert_eq!(events[0].upstream_model, "gpt-4o");
         assert_eq!(events[0].route_model, "gpt-4o");
+        assert!(events[0].judge_result.is_none());
         assert_eq!(
             events[0].judge_skip_reason.as_deref(),
-            Some("heuristic_did_not_require_judge")
+            Some("owner_protected_file")
         );
     }
 

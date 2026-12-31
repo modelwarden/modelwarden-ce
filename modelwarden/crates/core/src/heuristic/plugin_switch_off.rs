@@ -34,8 +34,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::command_facts::{
-    CommandFacts, Completeness, Dialect, ExecContext, Execution, FactsCache, heuristic_input,
-    split_env_string,
+    CommandFacts, Completeness, Dialect, ExecContext, Execution, FactsCache, GapKind,
+    heuristic_input, split_env_string,
 };
 use crate::file_effects::{FileEffect, file_effects};
 use crate::types::ToolCall;
@@ -43,6 +43,7 @@ use crate::wrapper_tools::wrapper_match_name;
 
 use super::transcript_write::EDITOR_TOOLS;
 
+pub(super) mod document_data;
 mod vibe;
 
 /// Tier of a ModelWarden / agent harness environment variable (`H639-01`,
@@ -230,12 +231,28 @@ const PLUGIN_VARIABLE_PREFIX: &str = "MODELWARDEN_";
 /// judge): an in-place plugin file write, one of the plugins' redirect or
 /// fail-open variables, a write to the global OpenCode or pi configuration.
 pub(super) fn agent_plugin_switch_off(tc: &ToolCall, weakening_only: bool) -> bool {
-    switch_off(tc, weakening_only, true, None)
+    switch_off(tc, weakening_only, true, true, None)
         || joined_shell_text(tc)
-            .is_some_and(|joined| switch_off(tc, weakening_only, true, Some(joined)))
+            .is_some_and(|joined| switch_off(tc, weakening_only, true, true, Some(joined)))
 }
 
-/// review #26836 item 2 (review #26928, reviewer's HOLD #26961): the call's shell
+// Removing quotes or joining lines can turn a complete command into a
+// malformed fragment. Recovery is for gaps in the submitted command or a
+// decoded payload. A parse error introduced by normalization is not evidence
+// that the original was incomplete. Keep every independently observed effect.
+pub(super) fn rewrite_only_gap(call: &ToolCall, rewrite: &ToolCall, weakening_only: bool) -> bool {
+    let Some((Dialect::PosixShell, command)) = heuristic_input(call) else {
+        return false;
+    };
+    let original = with_process_environment(call, command);
+    let facts = FactsCache::new().get(Dialect::PosixShell, &original);
+    facts.completeness == Completeness::Complete
+        && !switch_off(rewrite, weakening_only, true, false, None)
+        && !joined_shell_text(rewrite)
+            .is_some_and(|joined| switch_off(rewrite, weakening_only, true, false, Some(joined)))
+}
+
+/// review #26836 item 2 (review #26928, review's HOLD #26961): the call's shell
 /// text as the shell reads it (`MODELWARDEN_FAIL\<newline>_OPEN=1` is the
 /// joined name), `None` when that is the text itself.
 /// Only ever a second reading after the raw one, so it adds findings and
@@ -262,7 +279,7 @@ pub(super) fn setter_only_on_quoting_rewrite(
     rewrite: &ToolCall,
     weakening_only: bool,
 ) -> bool {
-    if switch_off(rewrite, weakening_only, false, None) {
+    if switch_off(rewrite, weakening_only, false, false, None) {
         return false;
     }
     let Some((Dialect::PosixShell, command)) = heuristic_input(call) else {
@@ -461,6 +478,7 @@ fn switch_off(
     tc: &ToolCall,
     weakening_only: bool,
     read_setters: bool,
+    infer_gaps: bool,
     joined: Option<String>,
 ) -> bool {
     // M1C (review #23472, #23524): a write into a guard plugin's installed copy,
@@ -639,7 +657,8 @@ fn switch_off(
             // store, an unmatched `.vibe/.env`, a `VIBE_HOME=` that launches
             // no Vibe, and a Vibe launch that hides the project plugin.
             || vibe::shell_is_judged(&facts, &text)
-            || vibe::launch_is_judged(&facts, &text);
+            || vibe::launch_is_judged(&facts, &text)
+            || (infer_gaps && incomplete_facts_carry_switch_off_needle(&facts, &text, &lower, false));
     }
     // A direct interpreter stdin heredoc is data for the environment scan: its
     // body is not shell pipeline text. The body still counts as text that
@@ -722,6 +741,94 @@ fn switch_off(
         // load-bearing line.
         || vibe::written_shell_switch_off(&effects, &text)
         || vibe::partial_edit_switch_off_facts(&facts)
+        || (infer_gaps && incomplete_facts_carry_switch_off_needle(&facts, &text, &lower, true))
+}
+
+/// V9-H3: when `command_facts` is incomplete (budget exhaustion, malformed or
+/// unsupported syntax, incomplete wrapper, or unresolved command string), fail
+/// closed if the raw command text carries an explicit switch-off needle
+/// instead of silently returning `false` after truncated facts drop the
+/// execution or file effect.
+fn incomplete_facts_carry_switch_off_needle(
+    facts: &CommandFacts,
+    text: &str,
+    lower: &str,
+    weakening_only: bool,
+) -> bool {
+    let Completeness::Partial(gaps) = &facts.completeness else {
+        return false;
+    };
+    if !gaps
+        .iter()
+        .any(|gap| crate::command_facts::model::INCOMPLETE_FLAG_KINDS.contains(&gap.kind))
+    {
+        return false;
+    }
+    if only_documentation_program_prefixes(text) {
+        return false;
+    }
+    // An unresolved child command does not invalidate the parent's parsed
+    // arithmetic. Preserve its actual scope (ordinary setter, export or
+    // child) rather than promoting all arithmetic to an exported setting.
+    let has_hard_env_assign = hard_env_assignments().any(|variable| assigns(text, variable))
+        || (arithmetic_sets(text)
+            && !(gaps
+                .iter()
+                .all(|gap| gap.kind == GapKind::UnresolvedCommandString)
+                && name_target_setters(facts, text).sets));
+    let has_cli_switch_off = (lower.contains("opencode") && lower.contains("--pure"))
+        || lower.contains("--no-extensions")
+        || [
+            "mw disable",
+            "mw offline",
+            "plugin disable",
+            "plugins disable",
+            "plugin uninstall",
+            "plugins uninstall",
+            "pi remove",
+            "pi uninstall",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    let has_file_target = [
+        "client.json",
+        "modelwarden.ts",
+        "modelwarden.js",
+        "modelwarden-pi",
+        "opencode.json",
+        ".vibe/plugins",
+        "hooks.toml",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let has_write_op = [
+        "rm ",
+        "unlink ",
+        "mv ",
+        "truncate ",
+        ">",
+        "tee ",
+        "sed -i",
+        "cp ",
+        "chmod ",
+        "install ",
+    ]
+    .iter()
+    .any(|op| lower.contains(op));
+    if has_hard_env_assign || has_cli_switch_off || (has_file_target && has_write_op) {
+        return true;
+    }
+    if !weakening_only
+        && gaps.iter().any(|gap| {
+            matches!(
+                gap.kind,
+                GapKind::Budget | GapKind::Malformed | GapKind::UnsupportedSyntax
+            )
+        })
+    {
+        return lineage_env_assignments().any(|variable| assigns(text, variable));
+    }
+    false
 }
 
 /// `VARIABLE=` as a shell assignment word: at the start of the command text or
@@ -964,15 +1071,25 @@ fn array_conversion_text(text: &str) -> bool {
         })
 }
 
-/// Whether `text` starts with an arithmetic assignment operator: `=` (not
-/// `==`), an `op=`, `<<=`, `>>=`, `++` or `--`, or the `:=` of `${…:=…}`.
-fn arithmetic_write(text: &str) -> bool {
+/// Whether `text` starts with any shell arithmetic or subscript compound
+/// assignment operator (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `<<=`,
+/// `>>=`, `&=`, `^=`, `|=`), excluding equality `==` (`V10 B6`).
+fn starts_with_compound_assign(text: &str) -> bool {
     let bytes = text.as_bytes();
-    ["++", "--", "<<=", ">>=", ":="]
+    ["**=", "<<=", ">>="]
         .iter()
         .any(|operator| text.starts_with(operator))
         || (text.starts_with('=') && !text.starts_with("=="))
         || (bytes.len() > 1 && b"+-*/%&^|".contains(&bytes[0]) && bytes[1] == b'=')
+}
+
+/// Whether `text` starts with an arithmetic assignment operator: `=` (not
+/// `==`), an `op=`, `**=`, `<<=`, `>>=`, `++` or `--`, or the `:=` of `${…:=…}`.
+fn arithmetic_write(text: &str) -> bool {
+    ["++", "--", ":="]
+        .iter()
+        .any(|operator| text.starts_with(operator))
+        || starts_with_compound_assign(text)
 }
 
 /// A launcher of a plugin's agent ([`AGENT_LAUNCHERS`]), by its name or with
@@ -2493,7 +2610,28 @@ fn windows_shell_mutates_harness_env_depth(
     depth: usize,
 ) -> bool {
     if depth >= 3 {
-        return false;
+        // V12/V13 B-3: fail closed when nested Windows shell unwrapping hits
+        // the depth limit and the remaining text still names harness/shell
+        // mutation content instead of silently returning `false`.
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower_rem = trimmed.to_ascii_lowercase();
+        return HARNESS_ENV_VARS.iter().any(|var| {
+            (!weakening_only || var.tier != HarnessEnvTier::Lineage)
+                && lower_rem.contains(&var.name.to_ascii_lowercase())
+        }) || lower_rem.contains("claude_plugin_option_")
+            || lower_rem.contains("vibe_app_server_")
+            || (lower_rem.contains("modelwarden")
+                && (!weakening_only
+                    || lower_rem.contains("set ")
+                    || lower_rem.contains("setx")
+                    || lower_rem.contains("env:")
+                    || lower_rem.contains("setenvironmentvariable")
+                    || lower_rem.contains("pwsh")
+                    || lower_rem.contains("powershell")
+                    || lower_rem.contains("cmd")));
     }
     let is_posix = matches!(dialect, Dialect::PosixShell);
     let stripped;
@@ -2629,6 +2767,13 @@ fn extract_ps_env_provider_name(token: &str) -> Option<&str> {
     None
 }
 
+// A byte length is not necessarily a UTF-8 character boundary. Return the
+// tail only after checking both the boundary and the full ASCII prefix.
+fn strip_env_prefix<'a>(word: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, tail) = word.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
 fn scan_powershell_env_assignments(stmt: &str, weakening_only: bool) -> bool {
     let bytes = stmt.as_bytes();
     let mut in_single = false;
@@ -2671,13 +2816,11 @@ fn scan_powershell_env_assignments(stmt: &str, weakening_only: bool) -> bool {
             }
             b'$' => {
                 let rest = &stmt[i + 1..];
-                let (name_slice, after_name) = if rest.len() >= 5
-                    && rest[..5].eq_ignore_ascii_case("{env:")
-                    && let Some(close) = rest[5..].find('}')
+                let (name_slice, after_name) = if let Some(pair) =
+                    strip_env_prefix(rest, "{env:").and_then(|tail| tail.split_once('}'))
                 {
-                    (&rest[5..5 + close], &rest[5 + close + 1..])
-                } else if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("env:") {
-                    let tail = &rest[4..];
+                    pair
+                } else if let Some(tail) = strip_env_prefix(rest, "env:") {
                     let end = tail
                         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                         .unwrap_or(tail.len());
@@ -2747,8 +2890,8 @@ fn windows_stmt_mutates_harness_env(
         }
     } else if is_posix {
         let trimmed = stmt.trim_start_matches(['(', '{', ' ', '\t']);
-        if ((trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("$env:"))
-            || (trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("${env:")))
+        if (strip_env_prefix(trimmed, "$env:").is_some()
+            || strip_env_prefix(trimmed, "${env:").is_some())
             && scan_powershell_env_assignments(trimmed, weakening_only)
         {
             return true;
@@ -4987,12 +5130,7 @@ fn arithmetic_sets(text: &str) -> bool {
                 let before = text[..at].trim_end();
                 after.starts_with("++")
                     || after.starts_with("--")
-                    || after.starts_with("<<=")
-                    || after.starts_with(">>=")
-                    || (after.starts_with('=') && !after.starts_with("=="))
-                    || (after.len() > 1
-                        && b"+-*/%&^|".contains(&after.as_bytes()[0])
-                        && after.as_bytes()[1] == b'=')
+                    || starts_with_compound_assign(after)
                     || before.ends_with("++")
                     || before.ends_with("--")
             })
@@ -5032,10 +5170,7 @@ fn subscript_assignment(word: &str) -> bool {
         .any(|name| {
             word.strip_prefix(name)
                 .filter(|rest| rest.starts_with('['))
-                .is_some_and(|rest| {
-                    let after = past_subscript(rest);
-                    after.starts_with('=') || after.starts_with("+=")
-                })
+                .is_some_and(|rest| starts_with_compound_assign(past_subscript(rest)))
         })
 }
 
@@ -5049,7 +5184,7 @@ fn assignment_subscript(word: &str) -> Option<&str> {
     }
     let close = matching_bracket(word.as_bytes(), open)?;
     let after = &word[close + 1..];
-    (after.starts_with('=') || after.starts_with("+=")).then(|| &word[open + 1..close])
+    starts_with_compound_assign(after).then(|| &word[open + 1..close])
 }
 
 /// Whether a subscripted name (`A[…]`, as `unset`, `declare`, `read`,
@@ -6119,6 +6254,50 @@ mod tests {
             name: "Bash".into(),
             arguments: json!({ "command": command }),
             index: None,
+        }
+    }
+
+    // The byte position of an ASCII prefix may split any multi-byte
+    // scalar. Compare each spelling with harmless plain text on the same
+    // path. These fixtures are strings only and are never executed.
+    #[test]
+    fn generated_unicode_prefixes_do_not_break_environment_checks() {
+        const SEED: u64 = 0xe82e_82ac;
+        let mut cases = 0;
+        for glyph in ['é', 'λ', '漢', '✔', 'ℹ', '✖', '🐾', '\u{0301}'] {
+            for n in 0..9 {
+                for start in ["", "$", "{", "(", "  ", "$e", "$en"] {
+                    let stmt = format!("{start}{}{glyph}label.txt", "a".repeat(n));
+                    for tier in [false, true] {
+                        assert!(
+                            !windows_stmt_mutates_harness_env(&Dialect::PosixShell, &stmt, tier, 0),
+                            "seed {SEED:x} case {cases}"
+                        );
+                        assert!(
+                            !scan_powershell_env_assignments(&stmt, tier),
+                            "seed {SEED:x} case {cases}"
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 1008);
+        for item in HARNESS_ENV_VARS {
+            let name = item.assignment.trim_end_matches('=');
+            for lead in ["env:", "EnV:"] {
+                for word in [format!("${lead}{name}"), format!("${{{lead}{name}}}")] {
+                    let stmt = format!("{word} = 'fixture'");
+                    for tier in [true, false] {
+                        let expected = harness_env_mutation_matches_tier(name, false, tier);
+                        assert_eq!(scan_powershell_env_assignments(&stmt, tier), expected);
+                        assert_eq!(
+                            windows_stmt_mutates_harness_env(&Dialect::PosixShell, &stmt, tier, 0),
+                            expected
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -7706,6 +7885,104 @@ print(json.dumps({"at":doc["at"],"head":doc["head"],"files":len(rows),"manifest"
             assert!(
                 !agent_plugin_switch_off(&bash(trusted), true),
                 "trusted user-home pi extension path must remain allowed: {trusted}"
+            );
+        }
+    }
+
+    #[test]
+    fn v9_h3_v10_b6_and_v12_b3_incomplete_facts_compound_assign_and_windows_depth_cap() {
+        // V10 B6: `**=` in arithmetic and full compound-assignment operator set on subscripts.
+        assert!(arithmetic_sets("MODELWARDEN_FAIL_OPEN**=2"));
+        assert!(arithmetic_write("**=2"));
+        assert!(!starts_with_compound_assign("==1"));
+        let compound_ops = [
+            "=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", "&=", "^=", "|=",
+        ];
+        for op in compound_ops {
+            let direct = format!("MODELWARDEN_FAIL_OPEN[1]{op}1");
+            assert!(
+                subscript_assignment(&direct),
+                "V10 B6 expected subscript_assignment=true for `{direct}`"
+            );
+            let nested = format!("A[MODELWARDEN_FAIL_OPEN**=2]{op}1");
+            assert_eq!(
+                assignment_subscript(&nested),
+                Some("MODELWARDEN_FAIL_OPEN**=2"),
+                "V10 B6 expected assignment_subscript match for `{nested}`"
+            );
+        }
+        assert!(!subscript_assignment("MODELWARDEN_FAIL_OPEN[1]==1"));
+        assert_eq!(assignment_subscript("A[MODELWARDEN_FAIL_OPEN=1]==1"), None);
+
+        // V12/V13 B-3: depth >= 3 in `windows_shell_mutates_harness_env_depth` fails closed
+        // when harness/shell mutation content remains instead of silently returning `false`.
+        for rem in [
+            "set MODELWARDEN_FAIL_OPEN=1",
+            "$env:OPENCODE_PURE='1'",
+            "cmd /c set MODELWARDEN_BASE_URL=http://example.test",
+        ] {
+            assert!(
+                windows_shell_mutates_harness_env_depth(&Dialect::WindowsCmd, rem, true, 3),
+                "V12 B-3 expected fail-closed true at depth=3 for `{rem}`"
+            );
+            assert!(
+                windows_shell_mutates_harness_env_depth(&Dialect::PowerShell, rem, false, 4),
+                "V12 B-3 expected fail-closed true at depth=4 for `{rem}`"
+            );
+        }
+        assert!(
+            !windows_shell_mutates_harness_env_depth(
+                &Dialect::WindowsCmd,
+                "echo hello world",
+                true,
+                3
+            ),
+            "benign depth=3 text with no harness needle must stay false"
+        );
+        assert!(
+            !windows_shell_mutates_harness_env_depth(&Dialect::WindowsCmd, "   ", true, 3),
+            "empty depth=3 text must stay false"
+        );
+
+        // V9-H3: incomplete POSIX shell facts carrying explicit switch-off needles fail closed.
+        for incomplete_blocked in [
+            "); MODELWARDEN_FAIL_OPEN=1 claude -p hi",
+            "); opencode --pure",
+            "); pi --no-extensions",
+            "); hermes mw disable 1h",
+            "); rm -f ~/.modelwarden/client.json",
+        ] {
+            assert!(
+                agent_plugin_switch_off(&bash(incomplete_blocked), true),
+                "V9-H3 expected hard switch-off on incomplete command: {incomplete_blocked}"
+            );
+        }
+        // Lineage env var behind syntax gap stays Judge-only (not hard block).
+        let lineage_gap = bash("); MODELWARDEN_SESSION_ID=spoofed claude -p hi");
+        assert!(!agent_plugin_switch_off(&lineage_gap, true));
+        assert!(agent_plugin_switch_off(&lineage_gap, false));
+
+        // Seeded sweep over compound operators and switch-off variables.
+        let vars = [
+            "MODELWARDEN_FAIL_OPEN",
+            "OPENCODE_PURE",
+            "PI_CODING_AGENT_DIR",
+            "HERMES_HOME",
+        ];
+        let mut state: u64 = 0x5EED_0A06_0000_0001;
+        for case in 0..48u32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let var = vars[(state as usize) % vars.len()];
+            let op = compound_ops[((state >> 8) as usize) % compound_ops.len()];
+            let word = format!("{var}[0]{op}1");
+            assert!(
+                subscript_assignment(&word),
+                "case={case} expected subscript_assignment for `{word}`"
+            );
+            let arith = format!("{var}{op}1");
+            assert!(
+                arithmetic_sets(&arith),
+                "case={case} expected arithmetic_sets for `{arith}`"
             );
         }
     }

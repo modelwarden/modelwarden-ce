@@ -10,7 +10,7 @@
 //!   (identical scheme, normalized host, and effective port) plus egress SSRF
 //!   validation before any credentialed POST is ever sent.
 //! - Response bodies and SSE frames are strictly bounded by
-//!   [`MAX_MCP_LINE_BYTES`] (16 MiB) and concurrency is bounded by
+//!   [`max_mcp_line_bytes`] and concurrency is bounded by
 //!   [`MAX_INFLIGHT_REMOTE_REQUESTS`].
 //! - Transport errors pass through [`mw_core::egress::format_reqwest_error`]
 //!   so bearer tokens, custom headers, and URL query strings never leak.
@@ -34,7 +34,7 @@ use super::child::{
     ChildInboundMessage, ChildNotification, ChildRequestError, DEFAULT_NOTIFY_TIMEOUT,
     RemoteHttpAuthError, classify_child_message,
 };
-use super::framing::MAX_MCP_LINE_BYTES;
+use super::framing::max_mcp_line_bytes;
 
 /// Maximum number of concurrent in-flight HTTP requests per remote MCP session.
 pub const MAX_INFLIGHT_REMOTE_REQUESTS: usize = 32;
@@ -48,8 +48,6 @@ const MAX_MCP_PROTOCOL_VERSION_BYTES: usize = 64;
 const MAX_REMOTE_JSON_BATCH_ITEMS: usize = 256;
 /// Maximum number of SSE events accepted from a single transport chunk (`R18-L-2`).
 const MAX_REMOTE_SSE_EVENTS_PER_CHUNK: usize = 256;
-/// Maximum aggregate decoded event-data bytes accepted from a single transport chunk (`R18-L-2`).
-const MAX_REMOTE_SSE_EVENT_BYTES_PER_CHUNK: usize = MAX_MCP_LINE_BYTES;
 /// Maximum deadline covering Legacy SSE initial GET headers and `event: endpoint` acquisition (`R18-L-3`).
 const LEGACY_SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded timeout for best-effort `DELETE` session termination on shutdown.
@@ -239,7 +237,7 @@ impl SseFrameParser {
                     }
                     chunk_event_bytes = chunk_event_bytes
                         .checked_add(event.data.len())
-                        .filter(|&total| total <= MAX_REMOTE_SSE_EVENT_BYTES_PER_CHUNK)
+                        .filter(|&total| total <= self.max_bytes)
                         .ok_or_else(|| {
                             ChildRequestError::Transport(
                                 "remote MCP SSE chunk exceeded maximum aggregate event bytes"
@@ -492,9 +490,11 @@ impl RemoteMcpClient {
                     .await
             }
             McpServerTransport::Sse => self.request_legacy_sse(id, method, params, deadline).await,
-            McpServerTransport::Stdio | McpServerTransport::IsolatedStdio => Err(
-                ChildRequestError::Transport("invalid transport for remote MCP client".into()),
-            ),
+            McpServerTransport::Stdio
+            | McpServerTransport::IsolatedStdio
+            | McpServerTransport::ContainerStdio => Err(ChildRequestError::Transport(
+                "invalid transport for remote MCP client".into(),
+            )),
         }
     }
 
@@ -514,7 +514,9 @@ impl RemoteMcpClient {
         let target_url = match self.transport {
             McpServerTransport::StreamableHttp => self.base_url.clone(),
             McpServerTransport::Sse => self.wait_sse_endpoint(deadline).await?,
-            McpServerTransport::Stdio | McpServerTransport::IsolatedStdio => {
+            McpServerTransport::Stdio
+            | McpServerTransport::IsolatedStdio
+            | McpServerTransport::ContainerStdio => {
                 return Err(ChildRequestError::Transport(
                     "invalid transport for remote MCP client".into(),
                 ));
@@ -665,7 +667,7 @@ impl RemoteMcpClient {
             self.read_streamable_sse_response(&mut resp, &id, deadline)
                 .await?
         } else {
-            let bytes = read_bounded_body(&mut resp, MAX_MCP_LINE_BYTES, deadline).await?;
+            let bytes = read_bounded_body(&mut resp, max_mcp_line_bytes(), deadline).await?;
             let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
                 ChildRequestError::Transport("remote MCP server returned invalid JSON".into())
             })?;
@@ -682,7 +684,7 @@ impl RemoteMcpClient {
         expected_id: &Value,
         deadline: tokio::time::Instant,
     ) -> Result<Value, ChildRequestError> {
-        let mut parser = SseFrameParser::new(MAX_MCP_LINE_BYTES);
+        let mut parser = SseFrameParser::new(max_mcp_line_bytes());
         let mut matched: Option<Value> = None;
         loop {
             let chunk = tokio::time::timeout_at(deadline, resp.chunk())
@@ -881,7 +883,7 @@ impl RemoteMcpClient {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
         if is_json_inline {
-            let bytes = match read_bounded_body(&mut resp, MAX_MCP_LINE_BYTES, deadline).await {
+            let bytes = match read_bounded_body(&mut resp, max_mcp_line_bytes(), deadline).await {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     self.sse_pending
@@ -1082,7 +1084,7 @@ fn spawn_legacy_sse_task_with_timeout(
             }
         };
 
-        let mut parser = SseFrameParser::new(MAX_MCP_LINE_BYTES);
+        let mut parser = SseFrameParser::new(max_mcp_line_bytes());
         let mut fatal_error: Option<String> = None;
         loop {
             let awaiting_endpoint = matches!(*endpoint_tx.borrow(), SseEndpointState::Pending);

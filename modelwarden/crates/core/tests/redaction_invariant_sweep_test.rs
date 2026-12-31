@@ -3261,3 +3261,172 @@ fn sweep_bug2_code_expressions_telemetry_and_real_secrets() {
         );
     }
 }
+
+/// Deterministic seeded property/invariant sweep for Judge-surface regex
+/// preservation (2026-12-30 incident: `sed -E "s/(Bearer |key=|token=|api-key=)[^ \"]+/\\1REDACTED/gi"`).
+///
+/// Proves two simultaneous invariants:
+/// 1. Secret-redaction / search regexes over secret-named keys, flags, and
+///    query parameters stay byte-for-byte intact on Judge surfaces
+///    (`mask_judged_text` and `redact_file_text_with_keys`).
+/// 2. Real and adversarial credentials shaped near regex syntax (`)Secret`,
+///    `"[^"Secret"`, `\SSecret`, `My$ecret(1)&2`, canonical tokens) NEVER
+///    survive `mask_judged_text`, `redact_file_text_with_keys`, or
+///    `redact_text_with_keys`.
+#[test]
+fn sweep_judge_preserves_secret_redaction_regexes_while_masking_real_secrets() {
+    let seed = sweep_setting("MW_SWEEP_SEED", 2026_1230);
+    let cases = sweep_setting("MW_SWEEP_CASES", 200);
+    let mut rng = SplitMix64(seed);
+    let default_keys = vec![
+        "api_key".to_owned(),
+        "token".to_owned(),
+        "secret".to_owned(),
+        "password".to_owned(),
+        "authorization".to_owned(),
+    ];
+    let dlp = judge_dlp();
+
+    // Exact incident pins.
+    let exact_regex_pins = [
+        r#"sudo journalctl -u basalt-judge.service -n 20 --no-pager | sed -E "s/(Bearer |key=|token=|api-key=)[^ \"]+/\\1REDACTED/gi""#,
+        r#"sed -E 's/api-key="[^"]+"/api-key="[REDACTED]"/g'"#,
+        r#"sed -E 's/(api-key=)"[^"]+"/\1"REDACTED"/g'"#,
+        r#"sed -E "s/(Bearer|key=|token=|api-key=)[A-Za-z0-9_-]+/\\1REDACTED/gi""#,
+        r#"rg --no-heading 'token=\S+'"#,
+        r#"sed -E 's/password=([^" ]+)/password=[REDACTED]/g'"#,
+        r#"grep -E '(--api-key=|--token=)[^ ]+'"#,
+        r#"rg '\?api_key=[^&]+'"#,
+        r#"sed -E 's/(Authorization:|api-key=)[^ \"]+/\\1REDACTED/gi'"#,
+    ];
+    for pin in exact_regex_pins {
+        for (surface, out) in [
+            (
+                "mask_judged_text",
+                mask_judged_text(pin, &default_keys, &dlp),
+            ),
+            (
+                "redact_file_text_with_keys",
+                redact_file_text_with_keys(pin, &default_keys),
+            ),
+        ] {
+            assert_eq!(
+                out, pin,
+                "seed={seed}: {surface} mangled regex pin {pin:?} -> {out:?}"
+            );
+        }
+    }
+
+    let key_names = [
+        "api-key",
+        "api_key",
+        "token",
+        "access_token",
+        "password",
+        "secret",
+    ];
+    let regex_rhs = [
+        r#")[^ \"]+"#,
+        r")[A-Za-z0-9_-]+",
+        r")\S+",
+        r"([^&\s]+)",
+        r"(?:[0-9a-f]{32})",
+        r"\S+",
+        r"\w{16,}",
+        r".*",
+        r".+?",
+        r#""[^"]+""#,
+    ];
+
+    for case in 0..cases {
+        let key = rng.pick(&key_names);
+        let rhs = rng.pick(&regex_rhs);
+        let pattern_cmd = if rhs.starts_with(')') {
+            format!(r#"sed -E "s/(Bearer |key=|{key}={rhs}/\\1REDACTED/gi""#)
+        } else {
+            format!(r#"rg -n '{key}={rhs}' app.log"#)
+        };
+        for (surface, out) in [
+            (
+                "mask_judged_text",
+                mask_judged_text(&pattern_cmd, &default_keys, &dlp),
+            ),
+            (
+                "redact_file_text_with_keys",
+                redact_file_text_with_keys(&pattern_cmd, &default_keys),
+            ),
+        ] {
+            assert_eq!(
+                out, pattern_cmd,
+                "seed={seed} case={case}: {surface} mangled regex {pattern_cmd:?} -> {out:?}"
+            );
+        }
+
+        // Adversarial secrets shaped right next to regex characters MUST NEVER leak.
+        let rand_secret = format!("Zx9{}", rng.word(ALNUM, 12, 16));
+        let sk = format!("sk-proj-{}", rng.word(ALNUM, 20, 24));
+        let akia = format!(
+            "AKIA{}",
+            rng.word("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 16, 16)
+        );
+        let adversarial_cases = [
+            (format!("{key}=){rand_secret}"), rand_secret.clone()),
+            (
+                format!(r#"{key}="[^\"]{rand_secret}""#),
+                rand_secret.clone(),
+            ),
+            (format!("{key}=[^{rand_secret}]"), rand_secret.clone()),
+            (format!("{key}=).*{rand_secret}"), rand_secret.clone()),
+            (format!("{key}=.*{rand_secret}"), rand_secret.clone()),
+            (format!("{key}=)/{rand_secret}"), rand_secret.clone()),
+            (format!(r"{key}=\S{rand_secret}"), rand_secret.clone()),
+            (
+                format!("{key}=My$ecret({rand_secret})&2"),
+                rand_secret.clone(),
+            ),
+            (format!("Bearer {sk}"), sk.clone()),
+            (format!("?{key}={akia}"), akia.clone()),
+        ];
+        for (input, needle) in adversarial_cases {
+            for (surface, out) in [
+                (
+                    "mask_judged_text",
+                    mask_judged_text(&input, &default_keys, &dlp),
+                ),
+                (
+                    "redact_file_text_with_keys",
+                    redact_file_text_with_keys(&input, &default_keys),
+                ),
+                (
+                    "redact_text_with_keys",
+                    redact_text_with_keys(&input, &default_keys),
+                ),
+            ] {
+                assert!(
+                    !out.contains(&needle),
+                    "seed={seed} case={case}: {surface} LEAKED {needle:?} in {input:?} -> {out:?}"
+                );
+            }
+        }
+        for bracket_input in [
+            format!("{key}=)[{rand_secret}]"),
+            format!(r"{key}=)\S+/{rand_secret}"),
+        ] {
+            for (surface, out) in [
+                (
+                    "mask_judged_text",
+                    mask_judged_text(&bracket_input, &default_keys, &dlp),
+                ),
+                (
+                    "redact_text_with_keys",
+                    redact_text_with_keys(&bracket_input, &default_keys),
+                ),
+            ] {
+                assert!(
+                    !out.contains(&rand_secret),
+                    "seed={seed} case={case}: {surface} LEAKED {rand_secret:?} in {bracket_input:?} -> {out:?}"
+                );
+            }
+        }
+    }
+}

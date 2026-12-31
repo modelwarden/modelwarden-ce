@@ -1305,8 +1305,7 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
     //    scheme credentials (guarded against prose, paths, and non-folded headers).
     let text = SCHEME_RULE
         .replace_all(&text, |caps: &regex::Captures<'_>| {
-            let (Some(whole), Some(prefix_m), Some(scheme_m), Some(val_m)) = (
-                caps.get(0),
+            let (Some(prefix_m), Some(scheme_m), Some(val_m)) = (
                 caps.get(1),
                 caps.get(2).or_else(|| caps.get(3)),
                 caps.get(4),
@@ -1315,7 +1314,13 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
             };
             let scheme = scheme_m.as_str();
             let value = val_m.as_str();
-            if !is_valid_scheme_obs_fold(&text, whole.start(), prefix_m.end(), val_m.end()) {
+            if !is_valid_scheme_obs_fold(
+                &text,
+                scheme_m.start(),
+                scheme_m.end(),
+                prefix_m.end(),
+                val_m.end(),
+            ) {
                 return caps[0].to_owned();
             }
             if !crate::secret_corpus::is_credential_like_scheme_value_for(scheme, value) {
@@ -1396,9 +1401,11 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
         SECRET_FLAG_RULE
             .replace_all(&text, |caps: &regex::Captures<'_>| {
                 let prefix = &caps[1];
-                let raw_val = &caps[2];
+                let val_m = caps.get(2).expect("group 2");
+                let raw_val = val_m.as_str();
+                let trailing = &text[val_m.end()..];
                 let core_val = strip_leading_bs_continuations(raw_val);
-                let (_, inner, _, single_quoted) = split_value_quotes(core_val);
+                let (open, inner, _, single_quoted) = split_value_quotes(core_val);
                 if crate::secret_corpus::is_redaction_marker(inner) {
                     return caps[0].to_owned();
                 }
@@ -1408,6 +1415,11 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
                         if blank_quoted(core_val)
                             || crate::secret_corpus::looks_like_path_or_url(inner)
                             || crate::judge_mask::contains_shell_expression(inner, single_quoted)
+                            || crate::secret_corpus::is_judge_regex_value_fragment(
+                                inner,
+                                !open.is_empty(),
+                                trailing,
+                            )
                         {
                             return caps[0].to_owned();
                         }
@@ -1496,7 +1508,9 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
         .replace_all(&text, |caps: &regex::Captures<'_>| {
             let prefix = &caps[1];
             let param_name = &caps[2];
-            let val = &caps[3];
+            let val_m = caps.get(3).expect("group 3");
+            let val = val_m.as_str();
+            let trailing = &text[val_m.end()..];
             if crate::secret_corpus::is_redaction_marker(val) {
                 return caps[0].to_owned();
             }
@@ -1508,7 +1522,8 @@ fn redact_text_inner(input: &str, operators: Operators) -> String {
             }
             if operators == Operators::Keep
                 && (param_name.contains(['(', ')', '|', '\\', '*'])
-                    || crate::judge_mask::contains_shell_expression(val, false))
+                    || crate::judge_mask::contains_shell_expression(val, false)
+                    || crate::secret_corpus::is_judge_regex_value_fragment(val, false, trailing))
             {
                 return caps[0].to_owned();
             }
@@ -1697,15 +1712,16 @@ fn trim_invalid_auth_obs_fold(
 /// HTTP header like `  X-Api-Version: 2`).
 fn is_valid_scheme_obs_fold(
     text: &str,
-    match_start: usize,
+    scheme_start: usize,
+    scheme_end: usize,
     prefix_end: usize,
     val_end: usize,
 ) -> bool {
-    let prefix = &text[match_start..prefix_end];
-    if !prefix.contains(['\r', '\n']) && !prefix.contains("\\n") && !prefix.contains("\\r") {
+    let sep = &text[scheme_end..prefix_end];
+    if !sep.contains(['\r', '\n']) && !sep.contains("\\n") && !sep.contains("\\r") {
         return true;
     }
-    trim_invalid_auth_obs_fold(text, match_start, match_start, val_end) == val_end
+    trim_invalid_auth_obs_fold(text, scheme_start, scheme_end, val_end) == val_end
 }
 
 /// Strip leading horizontal whitespace, raw obs-fold line breaks, or JSON
@@ -2064,7 +2080,12 @@ fn mask_auth_headers_resumable(text: &str, operators: Operators) -> String {
         }
         if operators == Operators::Keep
             && (blank_quoted(core_val)
-                || crate::judge_mask::contains_shell_expression(inner, single_quoted))
+                || crate::judge_mask::contains_shell_expression(inner, single_quoted)
+                || crate::secret_corpus::is_judge_regex_value_fragment(
+                    inner,
+                    !open.is_empty(),
+                    &text[eff_val_end..],
+                ))
         {
             pos = advance_pos_boundary(text, pos, val_m.start());
             continue;
@@ -2194,6 +2215,11 @@ fn mask_secret_fields_resumable(text: &str, operators: Operators) -> String {
                     || crate::secret_corpus::looks_like_path_or_url(effective_inner)
                     || crate::judge_mask::contains_shell_expression(effective_inner, single_quoted)
                     || crate::judge_mask::is_benign_python_prefixed_literal(effective_raw)
+                    || crate::secret_corpus::is_judge_regex_value_fragment(
+                        effective_inner,
+                        quoted,
+                        trailing,
+                    )
                     || (!quoted
                         && crate::judge_mask::is_code_expression_rhs(effective_inner, trailing))
                 {
@@ -2263,7 +2289,12 @@ fn mask_line_start_signatures(text: &str, operators: Operators) -> String {
         }
         if operators == Operators::Keep
             && (blank_quoted(core_val)
-                || crate::judge_mask::contains_shell_expression(inner, single_quoted))
+                || crate::judge_mask::contains_shell_expression(inner, single_quoted)
+                || crate::secret_corpus::is_judge_regex_value_fragment(
+                    inner,
+                    !open.is_empty(),
+                    &text[val_m.end()..],
+                ))
         {
             pos = advance_pos_boundary(text, pos, val_m.start());
             continue;
@@ -3157,7 +3188,13 @@ fn collect_obfuscated_spans(
         ) else {
             continue;
         };
-        if !is_valid_scheme_obs_fold(clean, whole.start(), prefix_m.end(), val_m.end()) {
+        if !is_valid_scheme_obs_fold(
+            clean,
+            scheme_m.start(),
+            scheme_m.end(),
+            prefix_m.end(),
+            val_m.end(),
+        ) {
             continue;
         }
         if skip_unobfuscated_keep(whole.start(), whole.end()) {
@@ -3994,6 +4031,11 @@ fn mask_bracketed_assignment_with_rule(
                     || crate::secret_corpus::looks_like_path_or_url(effective_inner)
                     || crate::judge_mask::contains_shell_expression(effective_inner, single_quoted)
                     || crate::judge_mask::is_benign_python_prefixed_literal(effective_raw)
+                    || crate::secret_corpus::is_judge_regex_value_fragment(
+                        effective_inner,
+                        quoted,
+                        trailing,
+                    )
                     || (!quoted
                         && crate::judge_mask::is_code_expression_rhs(effective_inner, trailing))
                 {
@@ -6535,6 +6577,11 @@ fn apply_field_rules(text: String, context: &RedactionContext, operators: Operat
                             single_quoted,
                         )
                         && !crate::judge_mask::is_benign_python_prefixed_literal(effective_value)
+                        && !crate::secret_corpus::is_judge_regex_value_fragment(
+                            effective_inner,
+                            quoted,
+                            trailing,
+                        )
                         && (quoted
                             || !crate::judge_mask::is_code_expression_rhs(
                                 effective_inner,
@@ -8062,7 +8109,10 @@ fn redact_node(
                 };
             let trimmed = pre_masked.trim();
             if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"') {
-                match crate::scan_view::parse_json_no_duplicates(trimmed) {
+                match crate::scan_view::parse_json_no_duplicates_with_depth(
+                    trimmed,
+                    crate::scan_view::MAX_EMBEDDED_JSON_PARSE_DEPTH,
+                ) {
                     Ok(parsed) => {
                         #[cfg(test)]
                         EMBEDDED_JSON_STEPS.with(|count| count.set(count.get() + 1));
@@ -8417,6 +8467,16 @@ mod incident_3983_tests;
 #[path = "redaction_nested_overlay_tests.rs"]
 mod nested_overlay_tests;
 
+/// Synthetic test data with an explicit example label and a fixed-width case
+/// number. No credential is read or needed to exercise the format matchers.
+#[cfg(test)]
+pub(crate) fn example_cloud_id(kind: &str, case: u16) -> String {
+    assert!(matches!(kind, "AKIA" | "ASIA"));
+    let value = format!("{kind}EXAMPLE{case:09}");
+    assert_eq!(value.len(), 20);
+    value
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8696,12 +8756,17 @@ mod tests {
             redact_file_text_with_keys("curl -H 'Cookie: a=v' -H 'Cookie: b=w' > out", &[]),
             "curl -H 'Cookie: <redacted>' -H 'Cookie: <redacted>' > out"
         );
-        // BUG-014-07: per-pair Cookie masking keeps the trailing regex tail `]*`
-        // visible instead of swallowing to EOL.
-        assert_eq!(
-            redact_file_text_with_keys("grep -o '^Set-Cookie: [^;]*' h.txt", &keys),
-            "grep -o '^Set-Cookie: <redacted>\"<redacted>;\"]*' h.txt"
-        );
+        // Preserve the actual regex tail and shell operators without
+        // inventing a second quoted value around the separator.
+        for tail in ["", " | wc -l", " && echo done", " > out"] {
+            let line = format!("grep -o '^Set-Cookie: [^;]*' h.txt{tail}");
+            let masked = redact_file_text_with_keys(&line, &keys);
+            assert_eq!(
+                masked,
+                format!("grep -o '^Set-Cookie: <redacted>;]*' h.txt{tail}")
+            );
+            assert_eq!(redact_file_text_with_keys(&masked, &keys), masked);
+        }
         // The conversation side keeps the rest of the line masked.
         assert_eq!(
             redact_text_with_keys("Cookie: sessionid=fixture; other=x", &keys),
@@ -9230,7 +9295,7 @@ mod tests {
             judge_result: Some("github_pat_abcdefghijklmnop".into()),
             chain_result: Some("glpat-abcdefghijklmnop".into()),
             final_action: "xoxb-abcdefghijklmnop".into(),
-            wire_format: "AKIAABCDEFGHIJKLMNOP".into(),
+            wire_format: super::example_cloud_id("AKIA", 3),
             upstream_provider_name: "eyJabcdefghijk.abcdefghijklmnop.qrstuvwxyz".into(),
             upstream_provider_endpoint: "$argon2id$v=19$m=19456,t=2,p=1$QUJDREVG$YWJjZGVm".into(),
             upstream_model: "-----BEGIN PRIVATE KEY-----synthetic-----END PRIVATE KEY-----".into(),
@@ -9284,6 +9349,7 @@ mod tests {
                 request_measurements: Vec::new(),
                 provider_failures: Vec::new(),
                 providers_in_play: None,
+                verification: None,
             }),
             // Owner request 3: the failure record's free texts are masked too.
             judge_provider_failures: vec![crate::judge_observation::JudgeProviderFailure {
@@ -9790,6 +9856,11 @@ mod tests {
 
     #[test]
     fn text_fast_path_preserves_ordered_rule_output() {
+        let mixed_formats = format!(
+            "glpat-abcdefghijklmnop xoxb-abcdefghijklmnop xoxe-abcdefghijklmnop {} {}",
+            super::example_cloud_id("AKIA", 4),
+            super::example_cloud_id("ASIA", 5),
+        );
         let cases = [
             "",
             "ordinary diagnostic text",
@@ -9801,7 +9872,7 @@ mod tests {
             "-----BEGIN RSA PRIVATE KEY-----unterminated synthetic data",
             "-----BEGIN RSA PRIVATE KEY-----\nunterminatedsyntheticdata\nnext line",
             "sk-proj-abcdefghijklmnop ghp_abcdefghijklmnop github_pat_abcdefghijklmnop",
-            "glpat-abcdefghijklmnop xoxb-abcdefghijklmnop xoxe-abcdefghijklmnop AKIAABCDEFGHIJKLMNOP ASIAABCDEFGHIJKLMNOP",
+            mixed_formats.as_str(),
             "mwlp_0123456789abcdef.sig hf_0123456789abcdefghijklmnop npm_0123456789abcdefghijklmnop pypi-0123456789abcdefghijklmnop",
             "eyJabcdefghijk.abcdefghijklmnop.qrstuvwxyz",
             "$argon2id$v=19$m=19456,t=2,p=1$QUJDREVG$YWJjZGVm",

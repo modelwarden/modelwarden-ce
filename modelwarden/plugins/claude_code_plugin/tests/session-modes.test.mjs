@@ -19,7 +19,7 @@ const PACKAGE = process.env.MODELWARDEN_TEST_PACKAGE_ROOT
   ? path.resolve(process.env.MODELWARDEN_TEST_PACKAGE_ROOT)
   : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOKS = path.join(PACKAGE, "modelwarden-cc", "hooks");
-const { offlineMode } = await import(pathToFileURL(path.join(HOOKS, "common.mjs")).href);
+const { offlineMode, PLUGIN_VERSION } = await import(pathToFileURL(path.join(HOOKS, "common.mjs")).href);
 const { parseDuration, parseJudgeDirective, sessionModeCommand } = await import(
   pathToFileURL(path.join(HOOKS, "prompt-expansion.mjs")).href
 );
@@ -398,7 +398,7 @@ describe("mode commands", () => {
     const answer = JSON.parse(result.stdout.trim());
     assert.equal(answer.decision, "block");
     assert.match(answer.reason, /ModelWarden status/);
-    assert.match(answer.reason, /plugin: modelwarden-cc 0\.3\.32/);
+    assert.ok(answer.reason.includes(`plugin: modelwarden-cc ${PLUGIN_VERSION}`));
     assert.match(answer.reason, /proxy: answers/);
     assert.match(answer.reason, /\/admin\/judge/);
     assert.match(answer.reason, /\/modelwarden-cc:append-extra-judge-instructions/);

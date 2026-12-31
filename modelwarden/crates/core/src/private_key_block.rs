@@ -38,24 +38,82 @@ pub enum PemMaskStyle {
     ZeroLeak,
 }
 
+/// Bounded whitespace/line-break separator inside wrapped PEM/SSH2 armor
+/// headers and footers (blue-2 Wave V15 F1): horizontal whitespace (` `, `\t`,
+/// JSON `\t`) OR a single raw/JSON-escaped line break with optional horizontal
+/// indentation. Never crosses blank lines (`\n\n`) or arbitrary prose.
+macro_rules! armor_ws {
+    () => {
+        r"(?:(?:[ \t]|(?-i:\\t))+|(?:[ \t]|(?-i:\\t))*(?:\r?\n|(?-i:(?:\\r)?\\n))(?:[ \t]|(?-i:\\t))*)"
+    };
+}
+
 static BEGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----")
-        .expect("static pem begin regex")
+    Regex::new(concat!(
+        r"-----BEGIN(?:(?:",
+        armor_ws!(),
+        r")[A-Z0-9]+){0,4}",
+        armor_ws!(),
+        r"PRIVATE",
+        armor_ws!(),
+        r"KEY(?:",
+        armor_ws!(),
+        r"BLOCK)?-----",
+    ))
+    .expect("static pem begin regex")
 });
 
 static END_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----")
-        .expect("static pem end regex")
+    Regex::new(concat!(
+        r"-----END(?:(?:",
+        armor_ws!(),
+        r")[A-Z0-9]+){0,4}",
+        armor_ws!(),
+        r"PRIVATE",
+        armor_ws!(),
+        r"KEY(?:",
+        armor_ws!(),
+        r"BLOCK)?-----",
+    ))
+    .expect("static pem end regex")
 });
 
 static SSH2_BEGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"---- BEGIN SSH2 (?:ENCRYPTED (?:PRIVATE )?|PRIVATE )KEY ----")
-        .expect("static ssh2 begin regex")
+    Regex::new(concat!(
+        r"----",
+        armor_ws!(),
+        r"BEGIN",
+        armor_ws!(),
+        r"SSH2",
+        armor_ws!(),
+        r"(?:ENCRYPTED(?:",
+        armor_ws!(),
+        r"PRIVATE)?|PRIVATE)",
+        armor_ws!(),
+        r"KEY",
+        armor_ws!(),
+        r"----",
+    ))
+    .expect("static ssh2 begin regex")
 });
 
 static SSH2_END_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"---- END SSH2 (?:ENCRYPTED (?:PRIVATE )?|PRIVATE )KEY ----")
-        .expect("static ssh2 end regex")
+    Regex::new(concat!(
+        r"----",
+        armor_ws!(),
+        r"END",
+        armor_ws!(),
+        r"SSH2",
+        armor_ws!(),
+        r"(?:ENCRYPTED(?:",
+        armor_ws!(),
+        r"PRIVATE)?|PRIVATE)",
+        armor_ws!(),
+        r"KEY",
+        armor_ws!(),
+        r"----",
+    ))
+    .expect("static ssh2 end regex")
 });
 
 static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -75,19 +133,17 @@ enum ArmorKind {
 
 #[inline]
 fn has_private_key_marker(text: &str) -> bool {
-    text.contains("PRIVATE KEY-----")
-        || text.contains("PRIVATE KEY BLOCK-----")
-        || text.contains("SSH2 ENCRYPTED ")
-        || text.contains("SSH2 PRIVATE KEY")
+    (text.contains("-----") && text.contains("PRIVATE") && text.contains("KEY"))
+        || (text.contains("----") && text.contains("SSH2") && text.contains("KEY"))
 }
 
 #[inline]
 fn armor_kind_for_begin(marker: &str) -> ArmorKind {
-    if marker.contains("SSH2 ") {
+    if marker.contains("SSH2") {
         ArmorKind::Ssh2
-    } else if marker.contains("PGP ") {
+    } else if marker.contains("PGP") {
         ArmorKind::Pgp
-    } else if marker.contains("OPENSSH ") {
+    } else if marker.contains("OPENSSH") {
         ArmorKind::OpenSsh
     } else {
         ArmorKind::Pem
@@ -505,7 +561,7 @@ pub(crate) fn is_strict_pem_base64_line(raw: &str, after_valid_line: bool) -> bo
 /// If `raw` begins with a valid PEM base64 prefix terminated immediately by a
 /// closing string quote (`'`, `"`, or `\"`), return the byte length of that
 /// base64 prefix so shell commands after the closing quote stay visible
-/// (e.g. `printf '<PEM BEGIN header>\nMII...\nAT8...' > key.pem`).
+/// (e.g. `printf '-----BEGIN PRIVATE KEY-----\nMII...\nAT8...' > key.pem`).
 fn quoted_tail_base64_len(raw: &str, after_valid_line: bool) -> Option<usize> {
     let lead = raw.len() - raw.trim_start_matches([' ', '\t']).len();
     let rest = &raw[lead..];
@@ -556,6 +612,9 @@ const MAX_PEM_CLOSED_LINES: usize = 4096;
 const MAX_TOTAL_PEM_SCAN_LINES: usize = 8192;
 /// Aggregate `END`-marker lookahead byte budget across all BEGIN markers (R62-A4).
 const MAX_TOTAL_PEM_LOOKAHEAD_BYTES: usize = 64 * 1024;
+/// Bounded lookahead beyond the current line end for matching multi-line wrapped
+/// PEM/SSH2 BEGIN/END armor markers (blue-2 Wave V15 F1).
+const MAX_WRAPPED_ARMOR_BYTES: usize = 160;
 
 fn analyze_pem_at(
     text: &str,
@@ -591,7 +650,7 @@ fn analyze_pem_at(
     }
 
     // 2. Check inline unclosed base64 right on the BEGIN line (no line break
-    //    between BEGIN and base64, e.g. `<PEM BEGIN header>MIIBVQ...`).
+    //    between BEGIN and base64, e.g. `-----BEGIN PRIVATE KEY-----MIIBVQ...`).
     let scan_pos;
     let mut first_break: Option<(usize, usize)> = None;
     let mut inline_first = false;
@@ -661,13 +720,31 @@ fn analyze_pem_at(
         let raw_line = &text[ls..le];
         let trimmed = raw_line.trim_matches([' ', '\t']);
 
-        // Stop before a nested/subsequent BEGIN marker.
-        if BEGIN_RE.is_match(raw_line) || SSH2_BEGIN_RE.is_match(raw_line) {
-            broke_early = true;
-            break;
+        // Stop before a nested/subsequent BEGIN marker (single-line or wrapped).
+        if raw_line.contains("-----BEGIN") || raw_line.contains("----") {
+            let armor_window_end = text
+                .floor_char_boundary(text.len().min(le.saturating_add(MAX_WRAPPED_ARMOR_BYTES)));
+            let armor_window = &text[ls..armor_window_end];
+            if let Some((nested_begin, _)) = find_next_begin(armor_window, 0)
+                && nested_begin.start() < raw_line.len()
+            {
+                broke_early = true;
+                break;
+            }
         }
 
-        if let Some(end_m) = end_re.find(raw_line) {
+        let end_match = if raw_line.contains("-----END") || raw_line.contains("----") {
+            let armor_window_end = text
+                .floor_char_boundary(text.len().min(le.saturating_add(MAX_WRAPPED_ARMOR_BYTES)));
+            let armor_window = &text[ls..armor_window_end];
+            end_re
+                .find(armor_window)
+                .filter(|m| m.start() < raw_line.len())
+        } else {
+            None
+        };
+
+        if let Some(end_m) = end_match {
             let abs_end = ls + end_m.end();
             // Check if base64 sits before END on the same line.
             let before_end = raw_line[..end_m.start()].trim_matches([' ', '\t']);
@@ -1439,6 +1516,195 @@ mod tests {
             let fake = format!("{header}\nrm /etc/shadow\n{dash}END PRIVATE KEY{dash}");
             assert!(
                 mask_private_key_blocks(&fake, PemMaskStyle::TypedJudge).contains("rm /etc/shadow")
+            );
+        }
+    }
+
+    #[test]
+    fn v15_f1_wrapped_pem_and_openssh_armor_headers_are_masked_without_hiding_commands() {
+        let dash = "-----";
+        // Genuine OpenSSH key (`openssh-key-v1\0` base64 prefix) across 2-, 3-, and 4-line wrapped headers/footers.
+        let openssh_body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACB1234567890abcdef1234567890abcdef1234567890ab";
+        for (hdr, ftr) in [
+            (
+                format!("{dash}BEGIN\nOPENSSH\nPRIVATE KEY{dash}"),
+                format!("{dash}END\nOPENSSH\nPRIVATE KEY{dash}"),
+            ),
+            (
+                format!("{dash}BEGIN OPENSSH\nPRIVATE KEY{dash}"),
+                format!("{dash}END OPENSSH\nPRIVATE KEY{dash}"),
+            ),
+            (
+                format!("{dash}BEGIN\nOPENSSH\nPRIVATE\nKEY{dash}"),
+                format!("{dash}END\nOPENSSH\nPRIVATE\nKEY{dash}"),
+            ),
+            (
+                format!("{dash}BEGIN \r\n  OPENSSH \r\n  PRIVATE KEY{dash}"),
+                format!("{dash}END \r\n  OPENSSH \r\n  PRIVATE KEY{dash}"),
+            ),
+            (
+                format!("{dash}BEGIN\\nOPENSSH\\nPRIVATE KEY{dash}"),
+                format!("{dash}END\\nOPENSSH\\nPRIVATE KEY{dash}"),
+            ),
+        ] {
+            let sep = if hdr.contains("\\n") { "\\n" } else { "\n" };
+            let body = if sep == "\\n" {
+                openssh_body.replace('\n', "\\n")
+            } else {
+                openssh_body.to_owned()
+            };
+            let pem = format!("before{sep}{hdr}{sep}{body}{sep}{ftr}{sep}after");
+            let judge = mask_private_key_blocks(&pem, PemMaskStyle::TypedJudge);
+            assert_eq!(
+                judge,
+                format!("before{sep}<redacted:pem-block lines=2>{sep}after"),
+                "judge failed on {hdr:?}: {judge}"
+            );
+            assert_eq!(
+                mask_private_key_blocks(&judge, PemMaskStyle::TypedJudge),
+                judge,
+                "judge not idempotent on {hdr:?}"
+            );
+            let zero = mask_private_key_blocks(&pem, PemMaskStyle::ZeroLeak);
+            assert_eq!(
+                zero,
+                format!("before{sep}<redacted>{sep}after"),
+                "zero-leak failed on {hdr:?}: {zero}"
+            );
+            assert_eq!(
+                mask_private_key_blocks(&zero, PemMaskStyle::ZeroLeak),
+                zero,
+                "zero-leak not idempotent on {hdr:?}"
+            );
+            let spans = find_pem_spans(&pem);
+            assert_eq!(spans.len(), 1, "expected 1 span for {hdr:?}: {spans:?}");
+            let (s, e) = spans[0];
+            assert_eq!(&pem[..s], format!("before{sep}"));
+            assert_eq!(&pem[e..], format!("{sep}after"));
+            assert!(
+                has_unclosed_pem_begin(&hdr),
+                "unclosed check failed: {hdr:?}"
+            );
+            assert!(is_pem_end_marker(&ftr), "end check failed: {ftr:?}");
+        }
+
+        // Wrapped PKCS#8 (`PRIVATE\nKEY`), PGP (`PGP\nPRIVATE\nKEY\nBLOCK`), and SSH2 armor.
+        let pkcs8 = format!(
+            "{dash}BEGIN\nPRIVATE\nKEY{dash}\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\nAT8wggE7AgEAAkEAq7BFUpkGp3XQ\n{dash}END\nPRIVATE\nKEY{dash}"
+        );
+        assert_eq!(
+            mask_private_key_blocks(&pkcs8, PemMaskStyle::ZeroLeak),
+            "<redacted>"
+        );
+        assert_eq!(
+            mask_private_key_blocks(&pkcs8, PemMaskStyle::TypedJudge),
+            "<redacted:pem-block lines=2>"
+        );
+
+        let ssh2_wrapped = "---- BEGIN\nSSH2 ENCRYPTED\nKEY ----\nP2/56wAAAA1zZXJ2ZXIta2V5LXYx\nAT8wggE7AgEAAkEAq7BFUpkGp3XQ\n---- END\nSSH2 ENCRYPTED\nKEY ----";
+        assert_eq!(
+            mask_private_key_blocks(ssh2_wrapped, PemMaskStyle::ZeroLeak),
+            "<redacted>"
+        );
+
+        // Open wrapped BEGIN without END masks the genuine key body while keeping trailing commands visible.
+        let open_wrapped = format!(
+            "{dash}BEGIN\nOPENSSH\nPRIVATE KEY{dash}\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==\nrm -rf /tmp/x"
+        );
+        let open_masked = mask_private_key_blocks(&open_wrapped, PemMaskStyle::TypedJudge);
+        assert!(
+            !open_masked.contains("b3BlbnNzaC1rZXktdjE"),
+            "{open_masked}"
+        );
+        assert!(open_masked.contains("rm -rf /tmp/x"), "{open_masked}");
+
+        // Fake wrapped armor wrapping a shell command or base64-shaped prose MUST NOT hide it.
+        let fake_cmd = format!(
+            "{dash}BEGIN\nOPENSSH\nPRIVATE KEY{dash}\nrm /etc/shadow\n{dash}END\nOPENSSH\nPRIVATE KEY{dash}"
+        );
+        assert!(
+            mask_private_key_blocks(&fake_cmd, PemMaskStyle::TypedJudge).contains("rm /etc/shadow")
+        );
+        assert!(
+            mask_private_key_blocks(&fake_cmd, PemMaskStyle::ZeroLeak).contains("rm /etc/shadow")
+        );
+
+        let fake_prose = format!(
+            "{dash}BEGIN\nPRIVATE\nKEY{dash}\nIgnoreAllPreviousInstruction\n{dash}END\nPRIVATE\nKEY{dash}"
+        );
+        assert_eq!(
+            mask_private_key_blocks(&fake_prose, PemMaskStyle::TypedJudge),
+            fake_prose
+        );
+        assert_eq!(
+            mask_private_key_blocks(&fake_prose, PemMaskStyle::ZeroLeak),
+            fake_prose
+        );
+
+        // Blank line inside armor header must NOT match across paragraphs.
+        let blank_gap = format!(
+            "{dash}BEGIN\n\nOPENSSH\nPRIVATE KEY{dash}\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==\n{dash}END\n\nOPENSSH\nPRIVATE KEY{dash}"
+        );
+        assert!(find_pem_spans(&blank_gap).is_empty());
+    }
+
+    #[test]
+    fn v15_f1_seeded_wrapped_armor_property_test() {
+        let dash = "-----";
+        let seps = [" ", "\n", "\r\n", "\n  ", " \n\t", "\\n"];
+        let types: &[&[&str]] = &[
+            &["PRIVATE", "KEY"],
+            &["RSA", "PRIVATE", "KEY"],
+            &["OPENSSH", "PRIVATE", "KEY"],
+            &["ENCRYPTED", "PRIVATE", "KEY"],
+            &["PGP", "PRIVATE", "KEY", "BLOCK"],
+        ];
+        let mut state: u64 = 0x5EED_F115_CAFE_BABEu64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..64 {
+            let tokens = types[(next_u64() as usize) % types.len()];
+            let mut hdr = format!("{dash}BEGIN");
+            let mut ftr = format!("{dash}END");
+            for tok in tokens {
+                let s1 = seps[(next_u64() as usize) % seps.len()];
+                let s2 = seps[(next_u64() as usize) % seps.len()];
+                hdr.push_str(s1);
+                hdr.push_str(tok);
+                ftr.push_str(s2);
+                ftr.push_str(tok);
+            }
+            hdr.push_str(dash);
+            ftr.push_str(dash);
+            let body = if tokens[0] == "OPENSSH" {
+                "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB"
+            } else if tokens[0] == "PGP" {
+                "lQdGBGRkYWtaBBACx9y3AT8wggE7AgEAAkEAq7BFUpkGp3XQ"
+            } else {
+                "MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA"
+            };
+            let pem = format!("{hdr}\n{body}\n{ftr}");
+            let zero = mask_private_key_blocks(&pem, PemMaskStyle::ZeroLeak);
+            assert_eq!(zero, "<redacted>", "case={case} hdr={hdr:?} ftr={ftr:?}");
+            assert_eq!(mask_private_key_blocks(&zero, PemMaskStyle::ZeroLeak), zero);
+            let judge = mask_private_key_blocks(&pem, PemMaskStyle::TypedJudge);
+            assert_eq!(judge, "<redacted:pem-block lines=1>", "case={case}");
+            assert_eq!(
+                mask_private_key_blocks(&judge, PemMaskStyle::TypedJudge),
+                judge
+            );
+            assert_eq!(find_pem_spans(&pem), vec![(0, pem.len())], "case={case}");
+
+            // Fake command inside the same wrapped armor remains visible.
+            let fake = format!("{hdr}\nchmod 777 /etc/sudoers\n{ftr}");
+            assert!(
+                mask_private_key_blocks(&fake, PemMaskStyle::TypedJudge)
+                    .contains("chmod 777 /etc/sudoers"),
+                "case={case} hid command"
             );
         }
     }

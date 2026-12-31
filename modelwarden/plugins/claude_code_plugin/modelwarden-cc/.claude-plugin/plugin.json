@@ -1,7 +1,7 @@
 {
   "name": "modelwarden-cc",
   "displayName": "ModelWarden",
-  "version": "0.3.32",
+  "version": "0.3.33",
   "description": "Checks every Claude Code tool call with your local ModelWarden proxy before it runs. Claude Code's own model traffic and sign-in are not touched.",
   "author": {
     "name": "ModelWarden"

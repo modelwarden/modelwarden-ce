@@ -47,7 +47,7 @@ SUPPORTED_PROTOCOL_VERSIONS = (
     "2024-10-07",
 )
 SERVER_NAME = "modelwarden-codex"
-SERVER_VERSION = "0.4.24"
+SERVER_VERSION = "0.4.25"
 MCP_HARNESS_HEADER = "X-ModelWarden-Mcp-Harness"
 DEFAULT_HARNESS = "codex"
 HARNESS_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")

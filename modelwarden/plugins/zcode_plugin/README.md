@@ -12,6 +12,17 @@ A ZCode plugin with two jobs:
   it does not change your selected model or send requests from another
   provider through ModelWarden.
 
+On current ZCode versions, the plugin looks for the personal provider
+named `ModelWarden` in `provider_config.json`. It refreshes the available
+models, input formats, tools, token limits and reasoning choices. It keeps
+your order, manually configured entries and changes to individual fields.
+The menu shows the route default last. The plugin backs up the previous
+file to `provider_config.json.bak-modelwarden` before updating it.
+
+Run `/modelwarden-zcode:sync-models` to refresh now. A sync never changes the
+active model. Older desktop installations still use the legacy provider
+store in `config.json`.
+
 Each hook carries a `statusMessage`, so ZCode shows it by name
 ("ModelWarden: syncing your ModelWarden models", "ModelWarden: reading your
 request for the safety check", "ModelWarden: checking this tool call"), except

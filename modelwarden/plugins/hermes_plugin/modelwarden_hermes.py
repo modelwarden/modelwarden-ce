@@ -38,7 +38,7 @@ from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
 HOOK_CLIENT = "hermes"
 DEFAULT_BASE_URL = "http://127.0.0.1:3758"
 DEFAULT_TIMEOUT_SECONDS = 600.0
@@ -74,7 +74,7 @@ MAX_RESPONSE_BYTES = 64 * 1024
 MAX_OUTCOME_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024
 OUTPUT_REDACTION_MAX_BYTES = 512 * 1024
-MAX_STDIN_BYTES = 8 * 1024 * 1024
+STDIN_CHUNK_BYTES = 64 * 1024
 MAX_REASON_CHARS = 600
 MAX_PENDING_NOTICES_PER_SESSION = 16
 MAX_CONTEXT_MESSAGES = 16
@@ -3806,6 +3806,52 @@ def handle_shell_hook_payload(
     )
 
 
+def _hook_stdin_budget(env: Mapping[str, str]) -> int:
+    """Budget for input, JSON decoding and the outgoing request."""
+    try:
+        available = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        if available < 0:
+            raise ValueError
+    except (AttributeError, OSError, ValueError):
+        available = 512 * 1024 * 1024
+    if sys.platform == "linux":
+        try:
+            # MemAvailable also includes readily reclaimable cache.
+            with open("/proc/meminfo", encoding="ascii") as info:
+                for line in info:
+                    if line.startswith("MemAvailable:"):
+                        available = int(line.split()[1]) * 1024
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            group = Path("/sys/fs/cgroup")
+            maximum = int((group / "memory.max").read_text(encoding="ascii"))
+            current = int((group / "memory.current").read_text(encoding="ascii"))
+            available = min(available, max(0, maximum - current))
+        except (OSError, ValueError):
+            pass
+    budget = max(1, available // 8)
+    try:
+        requested = int(env.get("MODELWARDEN_MAX_STDIN_BYTES", "0"))
+    except ValueError:
+        requested = 0
+    return min(budget, requested) if requested > 0 else budget
+
+
+def _read_hook_stdin(stream: Any, budget: int) -> str | None:
+    parts: list[str] = []
+    remaining = budget
+    while True:
+        chunk = stream.read(min(STDIN_CHUNK_BYTES, remaining + 1))
+        if not chunk:
+            return "".join(parts)
+        remaining -= len(chunk.encode("utf-8", errors="surrogatepass"))
+        if remaining < 0:
+            return None
+        parts.append(chunk)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args:
@@ -3845,8 +3891,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(msg + "\n")
             return 0 if ok else 1
 
-    raw = sys.stdin.read(MAX_STDIN_BYTES + 1)
-    if len(raw.encode("utf-8", errors="ignore")) > MAX_STDIN_BYTES:
+    raw = _read_hook_stdin(sys.stdin, _hook_stdin_budget(os.environ))
+    if raw is None:
         if not _env_truthy(os.environ, "MODELWARDEN_FAIL_OPEN"):
             sys.stdout.write(
                 json.dumps(

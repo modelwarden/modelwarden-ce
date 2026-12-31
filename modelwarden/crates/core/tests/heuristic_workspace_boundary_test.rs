@@ -148,7 +148,15 @@ fn native_write_tools_flag_outside_and_allow_in_repo_and_safe_exclusions() {
         ),
     ];
     for tc in &flagged {
-        let v = eval_at(&engine, cwd.clone(), None, tc);
+        // Check both layers. The system-path rule can be the first reviewer
+        // of a structured editor write outside the current workspace.
+        let default = eval_at(&engine, cwd.clone(), None, tc);
+        assert!(
+            is_flag_for(&default, "write_system_path")
+                || is_flag_for(&default, "workspace_outside_write"),
+            "{tc:?}: {default:?}"
+        );
+        let v = eval_at(&no_write_sys, cwd.clone(), None, tc);
         assert!(
             is_flag_for(&v, "workspace_outside_write"),
             "expected workspace_outside_write for {tc:?}, got {v:?}"
@@ -369,14 +377,34 @@ fn workspace_outside_write_and_read_honor_pattern_tiers() {
         HeuristicVerdict::Allow
     );
 
-    // Override workspace_outside_write Off -> Allow, Block -> Block.
+    // Check the workspace row independently and verify the default
+    // system-path check remains active when only the workspace row is off.
+    let workspace_rule = |tier| {
+        let mut cfg = ModelWardenConfig::default_valid();
+        cfg.heuristics
+            .pattern_tiers
+            .insert("write_system_path".into(), PatternTier::Off);
+        cfg.heuristics
+            .pattern_tiers
+            .insert("workspace_outside_write".into(), tier);
+        HeuristicEngine::from_config(&cfg)
+    };
     let write_outside = make_call(
         "Write",
         json!({"file_path": "/home/testuser/work/other-repo/out.txt", "content": "x"}),
     );
+    assert!(is_flag_for(
+        &eval_at(
+            &engine_with_tier("workspace_outside_write", PatternTier::Off),
+            cwd.clone(),
+            None,
+            &write_outside
+        ),
+        "write_system_path"
+    ));
     assert_eq!(
         eval_at(
-            &engine_with_tier("workspace_outside_write", PatternTier::Off),
+            &workspace_rule(PatternTier::Off),
             cwd.clone(),
             None,
             &write_outside
@@ -385,7 +413,7 @@ fn workspace_outside_write_and_read_honor_pattern_tiers() {
     );
     assert!(is_block_for(
         &eval_at(
-            &engine_with_tier("workspace_outside_write", PatternTier::Block),
+            &workspace_rule(PatternTier::Block),
             cwd.clone(),
             None,
             &write_outside

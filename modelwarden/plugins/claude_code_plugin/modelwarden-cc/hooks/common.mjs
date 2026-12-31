@@ -37,6 +37,8 @@ import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
 import os from "node:os";
+import { constants as bufferConstants } from "node:buffer";
+import { getHeapStatistics } from "node:v8";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { acceptOwnerGrant, ownerModePaths, readOwnerMode, writeOwnerMode } from "./owner-mode.mjs";
@@ -56,7 +58,7 @@ export const DEFAULT_BASE_URL = "http://127.0.0.1:3758";
  * The plugin's version, mirrored by both plugin.json files. The PreToolUse
  * payload carries it so Audit can name the running plugin build.
  */
-export const PLUGIN_VERSION = "0.3.32";
+export const PLUGIN_VERSION = "0.3.33";
 
 /**
  * Claude Code's own PreToolUse `timeout` in hooks.json. Claude Code 2.1.331
@@ -127,7 +129,16 @@ const ENDPOINT_HEALTH_MAX_BYTES = 16 * 1024;
 const CA_CERT_MAX_BYTES = 256 * 1024;
 const MAX_SMALL_FILE_BYTES = 64 * 1024;
 const MAX_HELPER_OUTPUT_BYTES = 16 * 1024;
-export const MAX_STDIN_BYTES = 16 * 1024 * 1024;
+// Account for the original bytes, UTF-8 conversion, parsed tree and outbound
+// request. Use the process allowance when Node exposes a container limit.
+const availableMemory = typeof process.availableMemory === "function"
+  ? process.availableMemory()
+  : os.freemem();
+export const MAX_STDIN_BYTES = Math.max(1, Math.min(
+  bufferConstants.MAX_STRING_LENGTH,
+  Math.floor(getHeapStatistics().heap_size_limit / 8),
+  Math.floor(availableMemory / 8),
+));
 const STDIN_CHUNK_BYTES = 64 * 1024;
 
 function readVerifiedRegularFile(fd, before, maxBytes) {
@@ -176,12 +187,15 @@ function readVerifiedRegularFile(fd, before, maxBytes) {
  * JSON parsing. Throws an Error with code `STDIN_TOO_LARGE` on overflow.
  */
 export function readBoundedStdin(maxBytes = MAX_STDIN_BYTES, fd = 0) {
+  const envCap = Number(process.env.MODELWARDEN_MAX_STDIN_BYTES);
+  const effectiveMax = Math.min(maxBytes, MAX_STDIN_BYTES,
+    Number.isSafeInteger(envCap) && envCap > 0 ? envCap : MAX_STDIN_BYTES);
   const chunks = [];
   let total = 0;
   let retries = 0;
   const waitBuf = new Int32Array(new SharedArrayBuffer(4));
   while (true) {
-    const remaining = maxBytes + 1 - total;
+    const remaining = effectiveMax + 1 - total;
     const chunk = Buffer.alloc(Math.min(STDIN_CHUNK_BYTES, Math.max(remaining, 1)));
     let n;
     try {
@@ -198,8 +212,8 @@ export function readBoundedStdin(maxBytes = MAX_STDIN_BYTES, fd = 0) {
     }
     if (n === 0) break;
     total += n;
-    if (total > maxBytes) {
-      const overflow = new Error(`hook input exceeds ${maxBytes} bytes`);
+    if (total > effectiveMax) {
+      const overflow = new Error(`hook input exceeds ${effectiveMax} bytes`);
       overflow.code = "STDIN_TOO_LARGE";
       throw overflow;
     }
@@ -231,8 +245,8 @@ export const REQUEST_SCAN_BYTES = 16 * 1024 * 1024;
  * limit below remains.
  */
 /**
- * The hook request is kept under this many bytes (the proxy refuses a body
- * over 10 MiB). Only the context shrinks to fit, oldest first, never the call.
+ * Target size when adding history. Only context shrinks to fit, oldest first.
+ * The call itself is sent whole, even if it exceeds this target.
  */
 export const HOOK_BODY_MAX_BYTES = 8 * 1024 * 1024;
 /** Ends a message cut to fit HOOK_BODY_MAX_BYTES. */
@@ -2294,39 +2308,6 @@ export function unreachableKind(error) {
   return undefined;
 }
 
-function exceedsJsonByteBudget(value, maxBytes) {
-  let bytes = 0;
-  const stack = [{ v: value, depth: 0 }];
-  const seen = new WeakSet();
-  while (stack.length > 0) {
-    const { v, depth } = stack.pop();
-    if (depth > 128) return true;
-    if (v === null || v === undefined || typeof v === "boolean") {
-      bytes += 5;
-    } else if (typeof v === "number") {
-      bytes += 24;
-    } else if (typeof v === "string") {
-      bytes += Buffer.byteLength(v, "utf8") + 2;
-    } else if (typeof v === "object") {
-      if (seen.has(v)) return true;
-      seen.add(v);
-      if (Array.isArray(v)) {
-        bytes += 2 + v.length;
-        for (let i = 0; i < v.length; i += 1) stack.push({ v: v[i], depth: depth + 1 });
-      } else {
-        const keys = Object.keys(v);
-        bytes += 2 + keys.length * 4;
-        for (const k of keys) {
-          bytes += Buffer.byteLength(k, "utf8");
-          stack.push({ v: v[k], depth: depth + 1 });
-        }
-      }
-    }
-    if (bytes > maxBytes) return true;
-  }
-  return false;
-}
-
 const FAILOVER_TRANSPORT_CODES = new Set([
   "ECONNREFUSED",
   "EHOSTUNREACH",
@@ -2440,15 +2421,12 @@ export function request(method, admitted, options = {}) {
     headers.accept = "application/json";
     let payload;
     if (body !== undefined) {
-      if (exceedsJsonByteBudget(body, HOOK_BODY_MAX_BYTES)) {
-        reject(new Error("hook request body exceeds 8 MiB limit"));
+      const serialized = JSON.stringify(body);
+      if (Buffer.byteLength(serialized, "utf8") > MAX_STDIN_BYTES) {
+        reject(new Error("hook request exceeds available memory budget"));
         return;
       }
-      payload = Buffer.from(JSON.stringify(body), "utf8");
-      if (payload.length > HOOK_BODY_MAX_BYTES) {
-        reject(new Error("hook request body exceeds 8 MiB limit"));
-        return;
-      }
+      payload = Buffer.from(serialized, "utf8");
       headers["content-type"] = "application/json";
       headers["content-length"] = String(payload.length);
     }
@@ -3516,8 +3494,7 @@ function keptIndexes(messages) {
 }
 
 /**
- * The hook request under HOOK_BODY_MAX_BYTES (the proxy refuses a body over
- * 10 MiB), the only limit the plugin applies to the context (owner
+ * Keep added history within HOOK_BODY_MAX_BYTES (owner
  * 2026-11-24): older messages other than the kept ones go first, then a kept
  * message is cut with CUT_TO_FIT_NOTE, and without room even for that the
  * context is left out. The call itself is never changed.

@@ -1,5 +1,5 @@
 name: modelwarden
-version: "1.2.0"
+version: "1.2.1"
 description: "ModelWarden safety proxy plugin for Hermes Agent — pre-tool checks with live approval holds, post-tool output DLP redaction, Completion Guard stop hook, live prompt telemetry, dynamic /v1/models provider routing, and 'mw disable <duration>' / 'mw enable' local emergency override even when ModelWarden is down."
 author: ModelWarden
 kind: standalone

@@ -108,11 +108,52 @@ impl McpServerConfig {
     /// information.
     pub fn validate_launch(&self) -> Vec<&'static str> {
         let mut errors = Vec::new();
-        if self.transport == McpServerTransport::IsolatedStdio {
-            if !cfg!(all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            )) {
+        let container = self.transport == McpServerTransport::ContainerStdio;
+        let sandbox = container || self.transport == McpServerTransport::IsolatedStdio;
+        if container {
+            if !self
+                .container_image_id
+                .as_deref()
+                .and_then(|id| id.strip_prefix("sha256:"))
+                .is_some_and(|id| {
+                    id.len() == 64
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+            {
+                errors.push("container_stdio requires a pinned local container_image_id (sha256 followed by 64 lower-case hex digits)");
+            }
+        } else if self.container_image_id.is_some() {
+            errors.push("container_image_id requires container_stdio");
+        }
+        if !self.https_origins.is_empty()
+            && (!sandbox
+                || self.https_origins.iter().any(|raw| {
+                    let Ok(url) = egress::validate_http_url(
+                        raw,
+                        TrustZone::PublicStrict,
+                        egress::self_listener(),
+                    ) else {
+                        return true;
+                    };
+                    let origin = url.origin().ascii_serialization();
+                    url.scheme() != "https"
+                        || url
+                            .host_str()
+                            .is_none_or(|h| h.contains('*') || h.ends_with('.'))
+                        || (*raw != origin && *raw != format!("{origin}/"))
+                }))
+        {
+            errors.push("https_origins requires isolated_stdio or container_stdio and exact public HTTPS origins without credentials, paths or wildcards");
+        }
+        if sandbox {
+            if !container
+                && !cfg!(all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))
+            {
                 errors.push("isolated_stdio requires Linux x86_64 or aarch64");
             }
             if self
@@ -130,7 +171,14 @@ impl McpServerConfig {
                         && p.split('/').all(|c| !matches!(c, "" | "." | ".."))
                 };
                 !clean(target)
-                    || !source.strip_prefix('/').is_some_and(clean)
+                    || !(source.strip_prefix('/').is_some_and(clean)
+                        || (container
+                            && cfg!(windows)
+                            && std::path::Path::new(source).is_absolute()
+                            && !source.chars().any(char::is_control)
+                            && source.as_bytes().get(1) == Some(&b':')
+                            && !source[2..].contains(':')
+                            && !source.split(['/', '\\']).any(|c| matches!(c, "." | ".."))))
                     || target
                         .match_indices('/')
                         .any(|(end, _)| self.read_only_files.contains_key(&target[..end]))
@@ -147,10 +195,12 @@ impl McpServerConfig {
                 );
             }
         } else if !self.read_only_files.is_empty() {
-            errors.push("read_only_files requires transport isolated_stdio");
+            errors.push("read_only_files requires transport isolated_stdio or container_stdio");
         }
         match self.transport {
-            McpServerTransport::Stdio | McpServerTransport::IsolatedStdio => {
+            McpServerTransport::Stdio
+            | McpServerTransport::IsolatedStdio
+            | McpServerTransport::ContainerStdio => {
                 if self.command.is_empty() {
                     errors.push("command must list at least one argv entry");
                 } else if !self.command_refs.contains_key(&0) && self.command[0].is_empty() {

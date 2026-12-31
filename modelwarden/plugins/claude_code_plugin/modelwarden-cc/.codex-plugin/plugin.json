@@ -1,6 +1,6 @@
 {
   "name": "modelwarden-cc",
-  "version": "0.3.32",
+  "version": "0.3.33",
   "description": "Claude Code safety hooks. Imported into Codex without hooks or MCP servers. Install modelwarden-codex for Codex integration.",
   "hooks": "./hooks/codex-hooks.json",
   "mcpServers": "./.codex-plugin/empty-mcp.json"

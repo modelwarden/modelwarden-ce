@@ -20,10 +20,10 @@ pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INTERNAL_ERROR: i64 = -32603;
 
-/// Maximum byte length of a single newline-delimited JSON-RPC frame on either
-/// client stdin or child stdout (16 MiB). Accommodates multi-thousand-tool
-/// catalogs while bounding memory against OOM DoS lines without newlines.
-pub const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Bound a complete newline-delimited message before JSON decoding.
+pub fn max_mcp_line_bytes() -> usize {
+    crate::input_budget::frame_bytes()
+}
 
 /// Maximum number of entries allowed in a single JSON-RPC batch array (`M-5`).
 /// Bounds per-batch fan-out memory/CPU amplification on large lines.

@@ -42,7 +42,14 @@ fn launcher(chmod_mode: &str, checked: &str) -> String {
 
 #[test]
 fn the_launcher_shape_has_partial_facts() {
-    let command = launcher("700", "launch.sh");
+    let original = launcher("700", "launch.sh");
+    assert_eq!(
+        analyze(Dialect::PosixShell, &original).completeness,
+        Completeness::Complete
+    );
+    // The dependency chain is now resolvable. Keep a second control
+    // whose script operand really is unknown.
+    let command = original.replace("bash -n $R/", "bash -n $UNBOUND/");
     assert!(
         matches!(
             analyze(Dialect::PosixShell, &command).completeness,
@@ -159,6 +166,7 @@ fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
         Some("/a/x.sh"),
         "the control"
     );
+    let mut stale = Vec::new();
     for text in [
         "W=/a/x.sh; V=$(printf '\\127'); unset \"$V\"; $W arg",
         "W=/a/x.sh; V=$(printf '\\127'); sleep 0 & wait -p \"$V\" -n; $W arg",
@@ -279,8 +287,14 @@ fn a_setter_with_a_run_time_name_ends_the_literal_scope() {
         "W=/a/x.sh; N=W; printf -[v] \"$N\" 7; $W arg",
         "W=/a/x.sh; N='*'; sleep 0 & wait -p $N -n; $W arg",
     ] {
-        assert_eq!(resolve(text), None, "{text}");
+        if let Some(value) = resolve(text) {
+            stale.push((text, value));
+        }
     }
+    assert!(
+        stale.is_empty(),
+        "unexpected path after an indirect write: {stale:?}"
+    );
     // review #15522, review #15523, the call-level pins. Quote removal makes
     // `W""W` and `W\W` the name `WW` (all four shells unset it), and a
     // single-quoted `$WW/x.sh` names a file literally called `$WW/x.sh`.
@@ -702,21 +716,29 @@ fn a_backslash_newline_inside_a_setter_still_ends_the_scope() {
 /// position (a prefix, either part of a pipeline, the same value again), and
 /// so does `unset`. Another name's prefix is the control.
 #[test]
-fn a_second_assignment_anywhere_ends_the_binding_at_the_top_level() {
+fn only_a_proven_second_assignment_replaces_the_path_at_the_top_level() {
     let resolve = |text: &str| {
         let facts = analyze(Dialect::PosixShell, text);
         let at = text.rfind("$W arg").expect("the program word");
         mw_core::heuristic::resolve_literal_scope_path(text, &facts, "$W", at)
     };
+    assert_eq!(
+        resolve("W=/a/x.sh; W=/b/x.sh; $W arg").as_deref(),
+        Some("/b/x.sh")
+    );
+    assert_eq!(
+        resolve("W=/a/x.sh; W=/a/x.sh; $W arg").as_deref(),
+        Some("/a/x.sh")
+    );
     for text in [
-        "W=/a/x.sh; W=/b/x.sh; $W arg",
+        "W=/a/x.sh; test -d . && W=/b/x.sh; $W arg",
         "W=/a/x.sh; W=/b/x.sh true; $W arg",
         "W=/a/x.sh; W=/b/x.sh :; $W arg",
         "W=/a/x.sh; W=/b/x.sh | true; $W arg",
         "W=/a/x.sh; true | W=/b/x.sh; $W arg",
         "W=/a/x.sh; W=/b/x.sh echo; $W arg",
         "W=/a/x.sh; unset W; $W arg",
-        "W=/a/x.sh; W=/a/x.sh; $W arg",
+        "W=/a/x.sh; W=$UNKNOWN; $W arg",
     ] {
         assert_eq!(resolve(text), None, "{text}");
     }

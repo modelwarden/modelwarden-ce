@@ -289,6 +289,45 @@ fn filter() -> AuditIndexFilter {
 }
 
 #[test]
+fn sparse_display_matches_do_not_count_as_index_contradictions() {
+    // The SQL projection is a safe superset. A narrower predicate on the
+    // re-read event can legitimately skip entire batches of candidates.
+    const SEED: usize = 0x061d_15a7;
+    let fixture = Fixture::new(701);
+    let mut newest: Vec<_> = fixture.rows.iter().collect();
+    newest.sort_by_key(|r| std::cmp::Reverse(r.key()));
+    for (i, stride) in [65, 143, 257, 331].into_iter().enumerate() {
+        let start = stride + SEED % (i + 11);
+        let wanted = [
+            newest[start].event.event_id,
+            newest[start + stride].event.event_id,
+        ];
+        let request = AuditIndexRequest {
+            log_dir: fixture.path(),
+            retention_days: RETENTION,
+            before: None,
+            floor: None,
+            limit: 1,
+            filter: &filter(),
+            redact_keys: &[],
+            skip_ids: &HashSet::new(),
+        };
+        let page = read_audit_page(true, &request, &mut budget(), &|e| {
+            wanted.contains(&e.event_id)
+        })
+        .unwrap_or_else(|reason| panic!("seed {SEED:x} stride {stride}: {reason:?}"));
+        let got = page
+            .rows
+            .iter()
+            .map(|row| row.event.event_id)
+            .collect::<Vec<_>>();
+        assert_eq!(got, wanted, "seed {SEED:x} stride {stride}");
+        assert_eq!(page.rows_read, start + stride + 1);
+        assert!(!page.complete);
+    }
+}
+
+#[test]
 fn keyset_pages_equal_the_full_file_reference_for_each_filter() {
     let fixture = Fixture::new(1500);
     let date = today() - ChronoDuration::days(3);

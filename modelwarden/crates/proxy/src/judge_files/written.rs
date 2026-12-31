@@ -340,14 +340,37 @@ pub(crate) fn split_replaced_on_disk(shown: &str) -> Option<(&str, &str)> {
     Some((old_text, new_text))
 }
 
+/// Strip one trusted [`WRITTEN_FROM_COMMAND`] header line (after any `cd`
+/// label lines, and never when [`FILE_TEXT_MARKER`] marks spoofed on-disk file
+/// text) so nested script discovery parses the command's raw heredoc body
+/// without losing any literal [`FILE_TEXT_MARKER`] inside that body.
+fn split_written_from_command(shown: &str) -> Option<&str> {
+    let mut rest = shown;
+    loop {
+        if rest.starts_with(FILE_TEXT_MARKER) {
+            return None;
+        }
+        if rest.starts_with(CD_LABEL_PREFIX) {
+            let (_, after) = rest.split_once('\n')?;
+            rest = after;
+            continue;
+        }
+        break;
+    }
+    rest.strip_prefix(WRITTEN_FROM_COMMAND)?.strip_prefix('\n')
+}
+
 /// Each independent script body to parse during nested discovery (Vellum
 /// #25431): for [`replaced_on_disk_note`] returns `[old, new]` separately so
 /// an unclosed quote, heredoc, or trailing backslash in the old file can never
-/// swallow the divider or hide child scripts in the new body; for every other
+/// swallow the divider or hide child scripts in the new body; for
+/// [`WRITTEN_FROM_COMMAND`] strips the single trusted header; for every other
 /// snippet returns `[file_text(shown)]`.
 pub(super) fn file_texts(shown: &str) -> Vec<&str> {
     if let Some((old_text, new_text)) = split_replaced_on_disk(shown) {
         vec![old_text, new_text]
+    } else if let Some(cmd_body) = split_written_from_command(shown) {
+        vec![cmd_body]
     } else {
         vec![file_text(shown)]
     }
@@ -517,6 +540,11 @@ struct Walk<'a, 'b> {
     text: &'a str,
     facts: &'a CommandFacts,
     bases: &'a Bases<'b>,
+    /// Top-level command list for checking gating between a heredoc write and
+    /// an in-place literal patcher (`None` inside compounds).
+    list: Option<&'a FactsList>,
+    /// Recorded uses seen before the current pipeline (empty inside compounds).
+    uses: &'a [MentionUse],
     /// The folder a relative target resolves against: from the command's
     /// `CdBase` (§0a step 9), else the cwd while no `cd`-like or compound
     /// command came before. None when it isn't known for sure.
@@ -551,7 +579,7 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
     let mut uses: Vec<MentionUse> = Vec::new();
     let mut use_folders: Vec<Option<PathBuf>> = Vec::new();
     let mut var_bindings: Vec<VarBinding> = Vec::new();
-    let mut pre_checks: Vec<(usize, usize)> = Vec::new();
+    let mut prior = PriorUses::default();
     let mut post_cleanup: Vec<((usize, usize), usize)> = Vec::new();
     let mut word_mentions: Vec<WordMention> = Vec::new();
     record_list_word_mentions(text, facts, list, false, &mut word_mentions);
@@ -566,6 +594,7 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
         .root
         .is_some_and(|root| super::cd_base::stays_in_start(facts.only_cd_targets.as_deref(), root));
     for (index, pipeline) in list.pipelines.iter().enumerate() {
+        prior.record(text, facts, pipeline);
         let ordered = pipeline.commands.len() == 1 && in_order(list, index);
         let pipeline_index = (ordered && !pipeline.negated).then_some(index);
         for command in &pipeline.commands {
@@ -606,25 +635,34 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
                     }
                 }
             };
+            let walk_folder = folder.clone();
             let walk = Walk {
                 text,
                 facts,
                 bases,
+                list: Some(list),
+                uses: &uses,
                 folder,
                 ordered,
                 pipeline_index,
                 errexit,
                 from_proved_scope_cd,
             };
-            collect_simple(&walk, simple, &mut written);
+            if pipeline_index.is_some()
+                && let Some((target, selection)) = inline_selection(simple)
+                && let Some(path) = resolve_named(&walk, target).map(|p| p.0)
+                && let Some(file) = written.iter_mut().find(|f| f.path == path)
+                && fold_inline_selection(file, target, selection, list, index, errexit)
+            {
+                // This edit is already part of the one proven writer.
+            } else {
+                collect_simple(&walk, simple, &mut written);
+            }
             record_uses(text, facts, simple, index, &mut uses);
-            use_folders.resize(uses.len(), walk.folder.clone());
+            use_folders.resize(uses.len(), walk_folder);
             record_var_bindings(simple, &mut var_bindings);
-            if pipeline.commands.len() == 1 {
-                record_pre_checks(simple, &mut pre_checks);
-                if !pipeline.negated {
-                    record_post_cleanup(simple, index, &mut post_cleanup);
-                }
+            if pipeline.commands.len() == 1 && !pipeline.negated {
+                record_post_cleanup(simple, index, &mut post_cleanup);
             }
             if ordered && !pipeline.negated {
                 update_errexit(simple, &mut errexit);
@@ -684,7 +722,7 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
                 file,
                 &uses,
                 &var_bindings,
-                &pre_checks,
+                prior.before(list, file, &uses),
                 &post_cleanup,
                 &word_mentions,
             ) || !last_later_use_pipeline(file, &uses)
@@ -740,7 +778,7 @@ pub(super) fn collect(text: &str, facts: &CommandFacts, bases: &Bases<'_>) -> Ve
                     file,
                     &uses,
                     &var_bindings,
-                    &pre_checks,
+                    prior.before(list, file, &uses),
                     &post_cleanup,
                     &word_mentions,
                 )
@@ -873,6 +911,8 @@ fn collect_compound(
         text,
         facts,
         bases,
+        list: None,
+        uses: &[],
         folder: settled.then(|| bases.root.map(Path::to_path_buf)).flatten(),
         ordered: false,
         pipeline_index: None,
@@ -1411,14 +1451,186 @@ fn is_benign_pre_check_simple(simple: &FactsSimple) -> bool {
     }
 }
 
-fn record_pre_checks(simple: &FactsSimple, pre_checks: &mut Vec<(usize, usize)>) {
-    if !is_benign_pre_check_simple(simple) {
-        return;
+/// A mention has a position and a role. A read of the previous version
+/// cannot invalidate a *later* successful replacement. It cannot certify
+/// appends, copies from a file, or any use after that replacement.
+#[derive(Default)]
+struct PriorUses {
+    checks: Vec<(usize, usize)>,
+    inputs: Vec<(usize, usize)>,
+}
+
+/// Operand spans are useful only if we can account for the whole pipeline.
+/// File *inputs* can refer to an older version. A program, a copy target,
+/// an option value or an unrecognised stage never gets that credit.
+fn prior_data_operands<'a>(
+    text: &str,
+    facts: &CommandFacts,
+    simple: &'a FactsSimple,
+    single: bool,
+) -> Option<&'a [FactsWord]> {
+    let program = simple
+        .program
+        .as_ref()
+        .filter(|w| w.literal && w.expansions.is_empty())?;
+    if !simple.assignments.is_empty() {
+        return None;
     }
-    for arg in &simple.args {
-        if arg.expansions.is_empty() {
-            pre_checks.push((arg.span.start, arg.span.end));
+    let name = program
+        .value
+        .strip_prefix("/usr/bin/")
+        .or_else(|| program.value.strip_prefix("/bin/"))
+        .unwrap_or(&program.value);
+    let operand = |word: &FactsWord| {
+        word.expansions.is_empty()
+            && if word.literal {
+                !word.value.is_empty() && !word.value.starts_with('-')
+            } else {
+                names_one_known_word(text, facts, word)
+            }
+    };
+    if !simple
+        .redirections
+        .iter()
+        .all(|r| r.kind == RedirectionKind::Input && operand(&r.target))
+    {
+        return None;
+    }
+
+    // Only model ordinary readers. An option consumes zero or one literal
+    // values. Treat count and format values as configuration, never paths.
+    let mut args = simple.args.as_slice();
+    match name {
+        "cp" if single && simple.redirections.is_empty() => {}
+        "wc" | "stat" | "head" | "tail" | "sha256sum" | "md5sum" | "cmp" | "cat" => {}
+        _ => return None,
+    }
+    while let Some((flag, rest)) = args.split_first() {
+        if !flag.literal || !flag.value.starts_with('-') {
+            break;
         }
+        args = rest;
+        let option = flag.value.as_str();
+        if option == "--" {
+            break;
+        }
+        let (key, attached) = option
+            .split_once('=')
+            .map_or((option, None), |(key, value)| (key, Some(value)));
+        let takes_count = match (name, key) {
+            ("cp", _) if PLAIN_COPY_FLAGS.contains(&option) => continue,
+            ("wc", "--bytes" | "--chars" | "--words" | "--lines" | "--max-line-length")
+                if attached.is_none() =>
+            {
+                continue;
+            }
+            ("wc", _) if option.len() > 1 && option[1..].bytes().all(|c| b"cmlwL".contains(&c)) => {
+                continue;
+            }
+            ("head" | "tail", "-n" | "-c" | "--lines" | "--bytes") => true,
+            ("stat", "-c" | "--format" | "--printf") => false,
+            _ => return None,
+        };
+        let value = match attached {
+            Some(value) if key.starts_with("--") => value,
+            Some(_) => return None,
+            None => {
+                let (word, rest) = args.split_first()?;
+                if !word.literal || !word.expansions.is_empty() {
+                    return None;
+                }
+                args = rest;
+                word.value.as_str()
+            }
+        };
+        if value.is_empty() || (takes_count && !value.bytes().all(|c| c.is_ascii_digit())) {
+            return None;
+        }
+    }
+    if !args.iter().all(operand) {
+        return None;
+    }
+    if name == "cp" {
+        // Copying is permitted here only as an independent step. Record its
+        // source operands. The write collector still owns the destination.
+        let (_, sources) = args.split_last()?;
+        return (!sources.is_empty()).then_some(sources);
+    }
+    Some(args)
+}
+
+impl PriorUses {
+    fn record(&mut self, text: &str, facts: &CommandFacts, pipeline: &FactsPipeline) {
+        let span = |word: &FactsWord| (word.span.start, word.span.end);
+        if let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice()
+            && is_benign_pre_check_simple(simple)
+        {
+            self.checks.extend(simple.args.iter().map(span));
+            return;
+        }
+        if pipeline.negated
+            || pipeline
+                .operators
+                .iter()
+                .any(|op| !matches!(op, mw_core::command_facts::syntax::FactsPipeOp::Stdout))
+        {
+            return;
+        }
+        let start = self.inputs.len();
+        for stage in &pipeline.commands {
+            if let FactsCommand::Simple(simple) = stage
+                && let Some(data) =
+                    prior_data_operands(text, facts, simple, pipeline.commands.len() == 1)
+            {
+                self.inputs.extend(data.iter().map(span));
+                self.inputs
+                    .extend(simple.redirections.iter().map(|r| span(&r.target)));
+            } else {
+                // A consumer that executes stdin, writes output, or cannot
+                // be classified invalidates every earlier stage in this pipe.
+                self.inputs.truncate(start);
+                return;
+            }
+        }
+    }
+
+    fn before<'a>(
+        &'a self,
+        list: &FactsList,
+        file: &WrittenFile,
+        uses: &[MentionUse],
+    ) -> PriorVersion<'a> {
+        // Only a proved full replacement establishes a new version. An
+        // earlier input of a derived copy/append can still affect its bytes.
+        let replaced = !self.inputs.is_empty()
+            && file.replaces_existing
+            && file.content.is_some()
+            && file.derived_source.is_none()
+            && existing_replace_is_gated(list, file, uses);
+        PriorVersion {
+            before: file.writer_start,
+            checks: &self.checks,
+            inputs: if replaced { &self.inputs } else { &[] },
+        }
+    }
+}
+
+/// One answer for literal occurrences, resolved variable mentions and
+/// read/run records. An earlier execution is never an input-only span.
+struct PriorVersion<'a> {
+    before: usize,
+    checks: &'a [(usize, usize)],
+    inputs: &'a [(usize, usize)],
+}
+
+impl PriorVersion<'_> {
+    fn covers(&self, start: usize, end: usize) -> bool {
+        end <= self.before
+            && self
+                .checks
+                .iter()
+                .chain(self.inputs)
+                .any(|&(from, to)| from <= start && end <= to)
     }
 }
 
@@ -1747,7 +1959,7 @@ fn is_filename_word_byte(b: u8) -> bool {
 /// (`test ! -e "$E/script.py"`, `[ ! -e ... ]`, `rm -f ...`), a later read or
 /// run of it, or a benign post-execution cleanup/status command strictly after
 /// the last use (`&& rm -f script.py`, `; rm -f script.py`, `&& echo done`).
-/// Any pre-write use (`python3 "$SCRIPT"; cat > "$SCRIPT"`), untracked mutator
+/// Any pre-write execution or ambiguous use (`python3 "$SCRIPT"; cat > "$SCRIPT"`), untracked mutator
 /// (`curl -o "$SCRIPT"`), compound mention, or variable alias (`OTHER="$SCRIPT"`)
 /// wipes `file.content` so `PriorWriter` fails closed.
 fn mentioned_only_as_uses(
@@ -1755,7 +1967,7 @@ fn mentioned_only_as_uses(
     file: &WrittenFile,
     uses: &[MentionUse],
     var_bindings: &[VarBinding],
-    pre_checks: &[(usize, usize)],
+    prior: PriorVersion<'_>,
     post_cleanup: &[((usize, usize), usize)],
     word_mentions: &[WordMention],
 ) -> bool {
@@ -1780,7 +1992,7 @@ fn mentioned_only_as_uses(
         let inside = |&(from, to): &(usize, usize)| from <= start && end <= to;
         file.own.iter().any(inside)
             || var_bindings.iter().any(|b| inside(&b.span))
-            || (end <= file.writer_start && pre_checks.iter().any(inside))
+            || prior.covers(start, end)
             || (start > file.writer_start
                 && uses.iter().any(|(span, raw, resolved_name, _)| {
                     inside(span) && use_matches_name(raw, resolved_name.as_deref(), name)
@@ -1794,9 +2006,11 @@ fn mentioned_only_as_uses(
     if !literals_ok {
         return false;
     }
-    // 2. Reject any pre-write read/run of `name` (literal OR resolved `$VAR`).
+    // 2. A read of an earlier version does not run the script. Unclassified uses still count.
     if uses.iter().any(|(span, raw, resolved_name, _)| {
-        span.0 <= file.writer_start && use_matches_name(raw, resolved_name.as_deref(), name)
+        span.0 <= file.writer_start
+            && !prior.covers(span.0, span.1)
+            && use_matches_name(raw, resolved_name.as_deref(), name)
     }) {
         return false;
     }
@@ -1824,7 +2038,7 @@ fn mentioned_only_as_uses(
         let (start, end) = mention.span;
         let inside = |&(from, to): &(usize, usize)| from <= start && end <= to;
         file.own.iter().any(inside)
-            || (end <= file.writer_start && pre_checks.iter().any(inside))
+            || prior.covers(start, end)
             || (start > file.writer_start
                 && uses.iter().any(|(span, raw, resolved_name, _)| {
                     inside(span) && use_matches_name(raw, resolved_name.as_deref(), name)
@@ -2137,25 +2351,33 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
                 .iter()
                 .filter(|word| !PLAIN_COPY_FLAGS.contains(&word.value.as_str()))
                 .collect();
-            if !plain || files.len() < 2 {
+            // A structured copy binding is stronger than the general flag
+            // scan. Only use it when the command facts independently bind
+            // both operands to the executed program. Keep the conservative
+            // unnamed-write result for unbound copies (including pin checks).
+            let destination = if plain && files.len() >= 2 {
+                files.last().copied()
+            } else {
+                bound_copy_destination(walk, simple)
+            };
+            let Some(word) = destination else {
                 walk.bases.unnamed.set(true);
                 return;
-            }
+            };
             // The boundary runs before the folder probe (Quill #22963); a
             // refused or folder destination writes a file not named here.
             // Off Unix `is_dir` follows a link before its target can be
             // checked (Quill #22979), so the destination is recorded
             // unprobed and may also be a folder.
-            if let Some(word) = files.last()
-                && let Some((path, from_scope_cd)) =
-                    resolve_with_origin(walk, word).filter(|(path, _)| {
-                        let named = !(walk.bases.refused)(path)
-                            && !super::pinned_fs::is_existing_dir_no_follow(path);
-                        if !named {
-                            walk.bases.unnamed.set(true);
-                        }
-                        named
-                    })
+            if let Some((path, from_scope_cd)) =
+                resolve_with_origin(walk, word).filter(|(path, _)| {
+                    let named = !(walk.bases.refused)(path)
+                        && !super::pinned_fs::is_existing_dir_no_follow(path);
+                    if !named {
+                        walk.bases.unnamed.set(true);
+                    }
+                    named
+                })
             {
                 let fresh = !out.iter().any(|file| file.path == path);
                 let destination = path.clone();
@@ -2210,8 +2432,191 @@ fn collect_simple(walk: &Walk<'_, '_>, simple: &FactsSimple, out: &mut Vec<Writt
                 }
             }
         }
+        Some(py)
+            if matches!(py, "python" | "python3")
+                || mw_core::command_facts::is_python_interpreter(py) =>
+        {
+            if let Some((target, code, spans)) = inline_python_literal_patch(simple)
+                && let Some((path, from_scope_cd)) = resolve_with_origin(walk, target)
+                && !try_fold_in_place_patch(
+                    out,
+                    &path,
+                    walk.pipeline_index,
+                    walk.errexit,
+                    walk.list,
+                    walk.uses,
+                    &spans,
+                    |base| apply_inline_python_literal_replace(base, &code),
+                )
+            {
+                push(
+                    out,
+                    path,
+                    None,
+                    simple.span.start,
+                    walk.pipeline_index,
+                    false,
+                    false,
+                    false,
+                    from_scope_cd,
+                    spans,
+                );
+            }
+        }
         _ => {}
     }
+}
+
+/// A deletion keeps whole input lines. Accept only addresses whose exact
+/// result can be computed without evaluating shell text, running sed, or
+/// interpreting a general regular expression. Unsupported edits keep the
+/// ordinary multiple-writer result.
+enum LineSelection<'a> {
+    Range(usize, usize),
+    Literal {
+        text: &'a str,
+        start: bool,
+        end: bool,
+    },
+}
+
+impl<'a> LineSelection<'a> {
+    fn parse(expression: &'a str) -> Option<Self> {
+        if !mw_core::command_facts::sed_program_is_self_contained(expression) {
+            return None;
+        }
+        let address = expression.strip_suffix('d')?;
+        if let Some(pattern) = address.strip_prefix('/').and_then(|s| s.strip_suffix('/')) {
+            let start = pattern.starts_with('^');
+            let end = pattern.ends_with('$');
+            let text = pattern.strip_prefix('^').unwrap_or(pattern);
+            let text = text.strip_suffix('$').unwrap_or(text);
+            if text.is_empty()
+                || !text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" _=:#{}-".contains(&b))
+            {
+                return None;
+            }
+            return Some(Self::Literal { text, start, end });
+        }
+        let number = |s: &str| {
+            if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse::<u32>().ok().map(|n| n as usize)
+        };
+        let (lo, hi) = address.split_once(',').unwrap_or((address, address));
+        let (lo, hi) = (number(lo)?, number(hi)?);
+        (lo <= hi).then_some(Self::Range(lo, hi))
+    }
+
+    fn deletes(&self, n: usize, line: &str) -> bool {
+        match *self {
+            Self::Range(lo, hi) => (lo..=hi).contains(&n),
+            Self::Literal { text, start, end } => match (start, end) {
+                (true, true) => line == text,
+                (true, false) => line.starts_with(text),
+                (false, true) => line.ends_with(text),
+                (false, false) => line.contains(text),
+            },
+        }
+    }
+
+    fn apply(&self, input: &str) -> Option<String> {
+        if input.contains(['\0', '\r']) {
+            return None;
+        }
+        let mut output = String::with_capacity(input.len());
+        for (i, line) in input.split_inclusive('\n').enumerate() {
+            if !self.deletes(i + 1, line.strip_suffix('\n').unwrap_or(line)) {
+                output.push_str(line);
+            }
+        }
+        Some(output)
+    }
+}
+
+/// A single literal edit directly following a complete inline write. No
+/// alternate inputs, side outputs, backup suffix, shell expansion or extra
+/// operands. Path binding happens in the caller's own directory frame.
+fn inline_selection(simple: &FactsSimple) -> Option<(&FactsWord, LineSelection<'_>)> {
+    if !word_is(simple.program.as_ref()?, "sed")
+        || !simple.assignments.is_empty()
+        || !simple.redirections.is_empty()
+        || !simple
+            .args
+            .iter()
+            .all(|w| w.literal && w.expansions.is_empty())
+    {
+        return None;
+    }
+    let (first, rest) = simple.args.split_first()?;
+    if !matches!(first.value.as_str(), "-i" | "--in-place") {
+        return None;
+    }
+    let (expr, target) = match rest {
+        [e, t] => (e, t),
+        [opt, e, t] if word_is(opt, "-e") => (e, t),
+        _ => return None,
+    };
+    if target.value.is_empty() || target.value.starts_with('-') || expr.value.starts_with('-') {
+        return None;
+    }
+    Some((target, LineSelection::parse(&expr.value)?))
+}
+
+fn fold_inline_selection(
+    file: &mut WrittenFile,
+    target: &FactsWord,
+    selection: LineSelection<'_>,
+    list: &FactsList,
+    index: usize,
+    errexit: bool,
+) -> bool {
+    let Some(prior) = index.checked_sub(1) else {
+        return false;
+    };
+    let [FactsCommand::Simple(writer)] = list.pipelines[prior].commands.as_slice() else {
+        return false;
+    };
+    // Only the literal producer and this edit may supply bytes. In particular
+    // this rejects a chain of independent edits, append writes and cat flags
+    // which change its output. Neither step can fail through to the run.
+    let gated = |index, exit_on_error| match list.operators.get(index) {
+        Some(FactsListOp::Sequence) => exit_on_error,
+        Some(FactsListOp::And) => list.operators[index..]
+            .iter()
+            .all(|op| *op == FactsListOp::And),
+        _ => false,
+    };
+    if file.writer_pipeline != Some(prior)
+        || !file.replaces_existing
+        || !writer.program.as_ref().is_some_and(|p| word_is(p, "cat"))
+        || !writer.args.is_empty()
+        || !writer.assignments.is_empty()
+        || writer.redirections.len() != 2
+        || list.pipelines[..=index]
+            .iter()
+            .flat_map(|p| &p.commands)
+            .any(command_has_shell_mutator)
+        || !gated(prior, file.writer_errexit)
+        || !gated(index, errexit)
+    {
+        return false;
+    }
+    let Some(projected) = file
+        .content
+        .as_deref()
+        .and_then(|text| selection.apply(text))
+    else {
+        return false;
+    };
+    file.content = Some(projected);
+    file.own.push((target.span.start, target.span.end));
+    file.writer_pipeline = Some(index);
+    file.writer_errexit = errexit;
+    true
 }
 
 /// The file operands of a `sed` that edits in place (`-i`, `-i.bak`, a
@@ -2479,6 +2884,34 @@ fn plain_spelled_path(word: &FactsWord, resolved_path: &Path) -> Option<String> 
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_./,+=:@-".contains(&byte)))
     .then_some(spelled)
+}
+
+fn bound_copy_destination<'a>(
+    walk: &Walk<'_, '_>,
+    simple: &'a FactsSimple,
+) -> Option<&'a FactsWord> {
+    let (source, _, _) = plain_copy_derived_source(walk, simple)?;
+    let word = simple.args.last()?;
+    let destination = resolve(walk, word)?;
+    let base = walk.bases.root?;
+    let absolute = |name: &str| normal(&base.join(name));
+    walk.facts
+        .unplaced_runs()
+        .iter()
+        .any(|run| {
+            run.prior_writer.as_ref().is_some_and(|writer| {
+                writer.match_kind == mw_core::command_facts::PriorWriterMatch::ExactPath
+                    && writer
+                        .writer_path
+                        .as_deref()
+                        .is_some_and(|path| absolute(path) == destination)
+                    && writer
+                        .writer_source
+                        .as_deref()
+                        .is_some_and(|path| absolute(path) == source)
+            })
+        })
+        .then_some(word)
 }
 
 fn plain_copy_derived_source(
@@ -2916,7 +3349,798 @@ fn is_intervening_content_safe(simple: &FactsSimple) -> bool {
         return simple.redirections.iter().all(harmless_cleanup_redirection)
             || stdin_body(&simple.redirections).is_some();
     }
+    if inline_python_literal_patch(simple).is_some() {
+        return true;
+    }
     false
+}
+
+fn split_python_statements(code: &str) -> Option<Vec<String>> {
+    if code.len() > 8192 || code.contains('\0') {
+        return None;
+    }
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut quote: Option<(u8, bool)> = None; // (quote byte, is_triple)
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if b == b'\\' {
+                cur.push('\\');
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                let ch = code[i..].chars().next()?;
+                cur.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if triple
+                && i + 2 < bytes.len()
+                && bytes[i] == q
+                && bytes[i + 1] == q
+                && bytes[i + 2] == q
+            {
+                cur.push(q as char);
+                cur.push(q as char);
+                cur.push(q as char);
+                i += 3;
+                quote = None;
+                continue;
+            }
+            if !triple && b == q {
+                cur.push(q as char);
+                i += 1;
+                quote = None;
+                continue;
+            }
+            let ch = code[i..].chars().next()?;
+            cur.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                    cur.push(b as char);
+                    cur.push(b as char);
+                    cur.push(b as char);
+                    i += 3;
+                    quote = Some((b, true));
+                } else {
+                    cur.push(b as char);
+                    i += 1;
+                    quote = Some((b, false));
+                }
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                paren_depth += 1;
+                cur.push('(');
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.checked_sub(1)?;
+                cur.push(')');
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                cur.push('[');
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.checked_sub(1)?;
+                cur.push(']');
+                i += 1;
+            }
+            b'{' | b'}' | b'`' => return None,
+            b'\n' | b';' if paren_depth == 0 && bracket_depth == 0 => {
+                let stmt = cur.trim();
+                if !stmt.is_empty() {
+                    out.push(stmt.to_string());
+                }
+                cur.clear();
+                i += 1;
+            }
+            _ => {
+                let ch = code[i..].chars().next()?;
+                cur.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    if quote.is_some() || paren_depth != 0 || bracket_depth != 0 {
+        return None;
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    Some(out)
+}
+
+fn parse_py_string_literal(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    let (raw, rest) = if let Some(after) = s.strip_prefix(['r', 'R'])
+        && after.starts_with(['\'', '"'])
+    {
+        (true, after)
+    } else if s.starts_with(['\'', '"']) {
+        (false, s)
+    } else {
+        return None;
+    };
+    let bytes = rest.as_bytes();
+    let q = bytes[0];
+    let (triple, mut i) = if bytes.len() >= 3 && bytes[1] == q && bytes[2] == q {
+        (true, 3)
+    } else {
+        (false, 1)
+    };
+    let mut out = String::new();
+    while i < bytes.len() {
+        if triple && i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q
+        {
+            return Some((out, &rest[i + 3..]));
+        }
+        if !triple && bytes[i] == q {
+            return Some((out, &rest[i + 1..]));
+        }
+        if bytes[i] == b'\\' {
+            if raw {
+                if i + 1 >= bytes.len() || bytes[i + 1] == q {
+                    return None;
+                }
+                out.push('\\');
+                i += 1;
+                let ch = rest[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            i += 1;
+            if i >= bytes.len() {
+                return None;
+            }
+            match bytes[i] {
+                b'\\' => {
+                    out.push('\\');
+                    i += 1;
+                }
+                b'\'' => {
+                    out.push('\'');
+                    i += 1;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 1;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 1;
+                }
+                b'0' => {
+                    out.push('\0');
+                    i += 1;
+                }
+                b'x' => {
+                    let hex = rest.get(i + 1..i + 3)?;
+                    let val = u8::from_str_radix(hex, 16).ok()?;
+                    if !val.is_ascii() {
+                        return None;
+                    }
+                    out.push(val as char);
+                    i += 3;
+                }
+                _ => return None,
+            }
+            continue;
+        }
+        if !triple && matches!(bytes[i], b'\n' | b'\r') {
+            return None;
+        }
+        let ch = rest[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn parse_py_str_concat(s: &str) -> Option<(String, &str)> {
+    let (mut acc, mut rest) = parse_py_string_literal(s)?;
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(after_plus) = trimmed.strip_prefix('+') {
+            let (part, next) = parse_py_string_literal(after_plus)?;
+            acc.push_str(&part);
+            rest = next;
+        } else if trimmed.starts_with(['\'', '"'])
+            || (trimmed.starts_with(['r', 'R'])
+                && trimmed
+                    .as_bytes()
+                    .get(1)
+                    .is_some_and(|b| matches!(b, b'\'' | b'"')))
+        {
+            let (part, next) = parse_py_string_literal(trimmed)?;
+            acc.push_str(&part);
+            rest = next;
+        } else {
+            break;
+        }
+    }
+    Some((acc, rest))
+}
+
+fn is_safe_py_ident(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains("__")
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !matches!(
+            s,
+            "import"
+                | "from"
+                | "as"
+                | "if"
+                | "else"
+                | "elif"
+                | "for"
+                | "while"
+                | "def"
+                | "class"
+                | "lambda"
+                | "return"
+                | "with"
+                | "try"
+                | "except"
+                | "exec"
+                | "eval"
+                | "open"
+                | "compile"
+                | "getattr"
+                | "setattr"
+        )
+}
+
+fn split_balanced_call_args(s: &str) -> Option<(&str, &str)> {
+    let rest = s.trim_start().strip_prefix('(')?;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut depth = 1usize;
+    let mut quote: Option<(u8, bool)> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if b == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    i += rest[i..].chars().next()?.len_utf8();
+                }
+                continue;
+            }
+            if triple
+                && i + 2 < bytes.len()
+                && bytes[i] == q
+                && bytes[i + 1] == q
+                && bytes[i + 2] == q
+            {
+                i += 3;
+                quote = None;
+                continue;
+            }
+            if !triple && b == q {
+                i += 1;
+                quote = None;
+                continue;
+            }
+            i += rest[i..].chars().next()?.len_utf8();
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                    i += 3;
+                    quote = Some((b, true));
+                } else {
+                    i += 1;
+                    quote = Some((b, false));
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&rest[..i], &rest[i + 1..]));
+                }
+                i += 1;
+            }
+            _ => i += rest[i..].chars().next()?.len_utf8(),
+        }
+    }
+    None
+}
+
+fn strip_path_argv1_ctor(
+    s: &str,
+    has_path_ctor: bool,
+    has_pathlib_mod: bool,
+    has_sys_mod: bool,
+) -> Option<&str> {
+    if !has_sys_mod {
+        return None;
+    }
+    let s = s.trim_start();
+    let after_name = if has_path_ctor && let Some(r) = s.strip_prefix("Path") {
+        r
+    } else if has_pathlib_mod && let Some(r) = s.strip_prefix("pathlib.Path") {
+        r
+    } else {
+        return None;
+    };
+    if !after_name.trim_start().starts_with('(') {
+        return None;
+    }
+    let (inner, rest) = split_balanced_call_args(after_name)?;
+    let compact: String = inner.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    (compact == "sys.argv[1]").then_some(rest)
+}
+
+fn is_empty_or_utf8_encoding(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Some((lhs, rhs)) = trimmed.split_once('=') else {
+        return false;
+    };
+    if lhs.trim() != "encoding" {
+        return false;
+    }
+    parse_py_string_literal(rhs).is_some_and(|(enc, tail)| {
+        tail.trim().is_empty() && matches!(enc.to_ascii_lowercase().as_str(), "utf-8" | "utf8")
+    })
+}
+
+fn strip_path_receiver<'a>(
+    s: &'a str,
+    path_vars: &std::collections::BTreeSet<String>,
+    has_path_ctor: bool,
+    has_pathlib_mod: bool,
+    has_sys_mod: bool,
+) -> Option<&'a str> {
+    if let Some(after_ctor) = strip_path_argv1_ctor(s, has_path_ctor, has_pathlib_mod, has_sys_mod)
+    {
+        return Some(after_ctor);
+    }
+    let s = s.trim_start();
+    let ident_len = s
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    let ident = &s[..ident_len];
+    if path_vars.contains(ident) {
+        Some(&s[ident_len..])
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_py_str_expr<'a>(
+    expr: &'a str,
+    base_content: &str,
+    path_vars: &std::collections::BTreeSet<String>,
+    str_vars: &std::collections::BTreeMap<String, String>,
+    has_path_ctor: bool,
+    has_pathlib_mod: bool,
+    has_sys_mod: bool,
+    saw_read: &mut bool,
+) -> Option<(String, &'a str)> {
+    let expr = expr.trim_start();
+    let (mut current, mut rest) = if let Some(after_recv) =
+        strip_path_receiver(expr, path_vars, has_path_ctor, has_pathlib_mod, has_sys_mod)
+        && let Some(after_dot) = after_recv.trim_start().strip_prefix(".read_text")
+        && after_dot.trim_start().starts_with('(')
+    {
+        let (inner, after_call) = split_balanced_call_args(after_dot)?;
+        if !is_empty_or_utf8_encoding(inner) {
+            return None;
+        }
+        *saw_read = true;
+        (base_content.to_string(), after_call)
+    } else {
+        let ident_len = expr
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        let ident = &expr[..ident_len];
+        let val = str_vars.get(ident)?.clone();
+        (val, &expr[ident_len..])
+    };
+
+    loop {
+        let trimmed = rest.trim_start();
+        let Some(after_rep) = trimmed.strip_prefix(".replace") else {
+            break;
+        };
+        if !after_rep.trim_start().starts_with('(') {
+            return None;
+        }
+        let (args_str, after_call) = split_balanced_call_args(after_rep)?;
+        let (old, after_old) = parse_py_str_concat(args_str)?;
+        let after_comma = after_old.trim_start().strip_prefix(',')?;
+        let (new, after_new) = parse_py_str_concat(after_comma)?;
+        let tail = after_new.trim();
+        if tail.is_empty() {
+            current = current.replace(&old, &new);
+        } else if let Some(count_str) = tail.strip_prefix(',') {
+            let count: usize = count_str.trim().parse().ok()?;
+            current = current.replacen(&old, &new, count);
+        } else {
+            return None;
+        }
+        rest = after_call;
+    }
+    Some((current, rest))
+}
+
+fn find_top_level_assignment(stmt: &str) -> Option<(&str, &str)> {
+    let bytes = stmt.as_bytes();
+    let mut i = 0;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut quote: Option<(u8, bool)> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((q, triple)) = quote {
+            if b == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    i += stmt[i..].chars().next()?.len_utf8();
+                }
+                continue;
+            }
+            if triple
+                && i + 2 < bytes.len()
+                && bytes[i] == q
+                && bytes[i + 1] == q
+                && bytes[i + 2] == q
+            {
+                i += 3;
+                quote = None;
+                continue;
+            }
+            if !triple && b == q {
+                i += 1;
+                quote = None;
+                continue;
+            }
+            i += stmt[i..].chars().next()?.len_utf8();
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b && bytes[i + 2] == b {
+                    i += 3;
+                    quote = Some((b, true));
+                } else {
+                    i += 1;
+                    quote = Some((b, false));
+                }
+            }
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.checked_sub(1)?;
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket = bracket.checked_sub(1)?;
+                i += 1;
+            }
+            b'=' if paren == 0 && bracket == 0 => {
+                let prev = i.checked_sub(1).and_then(|p| bytes.get(p)).copied();
+                let next = bytes.get(i + 1).copied();
+                if matches!(
+                    prev,
+                    Some(b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/')
+                ) || next == Some(b'=')
+                {
+                    return None;
+                }
+                return Some((stmt[..i].trim(), stmt[i + 1..].trim()));
+            }
+            _ => i += stmt[i..].chars().next()?.len_utf8(),
+        }
+    }
+    None
+}
+
+/// Deterministically evaluate a self-contained pure-string inline Python
+/// in-place patcher (`Path(sys.argv[1]).read_text()` -> literal `.replace(...)`
+/// chain -> `.write_text(...)`). Fails closed (`None`) on any other import,
+/// external file read, non-literal expression, or unsupported statement.
+fn apply_inline_python_literal_replace(base_content: &str, code: &str) -> Option<String> {
+    let stmts = split_python_statements(code)?;
+    if stmts.is_empty() || stmts.len() > 32 {
+        return None;
+    }
+    let mut has_path_ctor = false;
+    let mut has_pathlib_mod = false;
+    let mut has_sys_mod = false;
+    let mut path_vars = std::collections::BTreeSet::<String>::new();
+    let mut str_vars = std::collections::BTreeMap::<String, String>::new();
+    let mut saw_read = false;
+    let mut written_out: Option<String> = None;
+
+    for stmt in stmts {
+        if written_out.is_some() {
+            return None;
+        }
+        let words: Vec<&str> = stmt.split_whitespace().collect();
+        if words == ["from", "pathlib", "import", "Path"] {
+            has_path_ctor = true;
+            continue;
+        }
+        if let Some(after_import) = stmt
+            .strip_prefix("import")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            let mods: Vec<&str> = after_import.split(',').map(str::trim).collect();
+            if mods.is_empty() {
+                return None;
+            }
+            for m in mods {
+                match m {
+                    "sys" => has_sys_mod = true,
+                    "pathlib" => has_pathlib_mod = true,
+                    _ => return None,
+                }
+            }
+            continue;
+        }
+        if let Some((lhs, rhs)) = find_top_level_assignment(&stmt) {
+            if !is_safe_py_ident(lhs) {
+                return None;
+            }
+            if let Some(after_ctor) =
+                strip_path_argv1_ctor(rhs, has_path_ctor, has_pathlib_mod, has_sys_mod)
+                && after_ctor.trim().is_empty()
+            {
+                str_vars.remove(lhs);
+                path_vars.insert(lhs.to_string());
+                continue;
+            }
+            let (val, rest) = eval_py_str_expr(
+                rhs,
+                base_content,
+                &path_vars,
+                &str_vars,
+                has_path_ctor,
+                has_pathlib_mod,
+                has_sys_mod,
+                &mut saw_read,
+            )?;
+            if !rest.trim().is_empty() {
+                return None;
+            }
+            path_vars.remove(lhs);
+            str_vars.insert(lhs.to_string(), val);
+            continue;
+        }
+        if let Some(after_recv) = strip_path_receiver(
+            &stmt,
+            &path_vars,
+            has_path_ctor,
+            has_pathlib_mod,
+            has_sys_mod,
+        ) && let Some(after_dot) = after_recv.trim_start().strip_prefix(".write_text")
+            && after_dot.trim_start().starts_with('(')
+        {
+            let (inner, after_call) = split_balanced_call_args(after_dot)?;
+            if !after_call.trim().is_empty() {
+                return None;
+            }
+            let (val, rest) = eval_py_str_expr(
+                inner,
+                base_content,
+                &path_vars,
+                &str_vars,
+                has_path_ctor,
+                has_pathlib_mod,
+                has_sys_mod,
+                &mut saw_read,
+            )?;
+            let tail = rest.trim();
+            if !tail.is_empty()
+                && !tail
+                    .strip_prefix(',')
+                    .is_some_and(is_empty_or_utf8_encoding)
+            {
+                return None;
+            }
+            written_out = Some(val);
+            continue;
+        }
+        return None;
+    }
+
+    written_out.filter(|_| saw_read)
+}
+
+type OwnSpans = Vec<(usize, usize)>;
+
+fn inline_python_literal_patch(simple: &FactsSimple) -> Option<(&FactsWord, String, OwnSpans)> {
+    let program = simple.program.as_ref().and_then(base_name)?;
+    if !matches!(program, "python" | "python3")
+        && !mw_core::command_facts::is_python_interpreter(program)
+    {
+        return None;
+    }
+    if !simple.assignments.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    while let Some(word) = simple.args.get(i) {
+        if word.literal
+            && word.value.len() > 1
+            && word.value.starts_with('-')
+            && !word.value.starts_with("--")
+            && word.value[1..].chars().all(|flag| {
+                matches!(
+                    flag,
+                    'u' | 'B' | 'O' | 'I' | 'E' | 'P' | 'b' | 'd' | 's' | 'S' | 'q'
+                )
+            })
+        {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let rest = &simple.args[i..];
+    let (target, code, spans) = match rest {
+        [dash, target]
+            if dash.literal
+                && dash.value == "-"
+                && !target.raw.starts_with('-')
+                && target.expansions.is_empty() =>
+        {
+            let (body, body_span) = stdin_body(&simple.redirections)?;
+            let non_stdin_ok = simple.redirections.iter().all(|r| {
+                matches!(
+                    r.kind,
+                    RedirectionKind::Heredoc | RedirectionKind::Herestring
+                ) || harmless_cleanup_redirection(r)
+            });
+            if !non_stdin_ok {
+                return None;
+            }
+            (
+                target,
+                body,
+                vec![(target.span.start, target.span.end), body_span],
+            )
+        }
+        [c_flag, code_word, target]
+            if c_flag.literal
+                && c_flag.value == "-c"
+                && code_word.literal
+                && code_word.expansions.is_empty()
+                && !target.raw.starts_with('-')
+                && target.expansions.is_empty()
+                && simple.redirections.iter().all(harmless_cleanup_redirection) =>
+        {
+            (
+                target,
+                code_word.value.clone(),
+                vec![
+                    (target.span.start, target.span.end),
+                    (code_word.span.start, code_word.span.end),
+                ],
+            )
+        }
+        _ => return None,
+    };
+    apply_inline_python_literal_replace("", &code)?;
+    Some((target, code, spans))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fold_in_place_patch(
+    out: &mut [WrittenFile],
+    path: &Path,
+    curr_idx: Option<usize>,
+    curr_errexit: bool,
+    list: Option<&FactsList>,
+    uses: &[MentionUse],
+    own_spans: &[(usize, usize)],
+    apply: impl FnOnce(&str) -> Option<String>,
+) -> bool {
+    let (Some(curr_idx), Some(list)) = (curr_idx, list) else {
+        return false;
+    };
+    let Some(existing) = out.iter_mut().find(|f| f.path == path) else {
+        return false;
+    };
+    if !existing.replaces_existing || existing.derived_source.is_some() {
+        return false;
+    }
+    let Some(prev_idx) = existing.writer_pipeline else {
+        return false;
+    };
+    if curr_idx <= prev_idx {
+        return false;
+    }
+    let Some(base_body) = existing.content.as_deref() else {
+        return false;
+    };
+    let file_name = existing.path.file_name().and_then(|n| n.to_str());
+    let had_prior_use = uses.iter().any(|(_, raw, res, _)| {
+        file_name.is_some_and(|n| use_matches_name(raw, res.as_deref(), n))
+    });
+    if had_prior_use {
+        return false;
+    }
+    let ops = match list.operators.get(prev_idx..curr_idx) {
+        Some(ops) if !ops.is_empty() => ops,
+        _ => return false,
+    };
+    let gated = ops.iter().all(|op| *op == FactsListOp::And)
+        || (existing.writer_errexit
+            && curr_errexit
+            && ops
+                .iter()
+                .all(|op| matches!(op, FactsListOp::And | FactsListOp::Sequence)));
+    if !gated {
+        return false;
+    }
+    let intervening_safe = list.pipelines[(prev_idx + 1)..curr_idx].iter().all(|p| {
+        !p.negated
+            && matches!(
+                p.commands.as_slice(),
+                [FactsCommand::Simple(s)] if is_intervening_content_safe(s) && !changes_folder(s)
+            )
+    });
+    if !intervening_safe {
+        return false;
+    }
+    let Some(patched) = apply(base_body) else {
+        return false;
+    };
+    existing.content = Some(patched);
+    existing.writer_pipeline = Some(curr_idx);
+    existing.writer_errexit = curr_errexit;
+    existing.own.extend_from_slice(own_spans);
+    true
 }
 
 /// Collect gated, single-writer truncating literal heredoc/here-string scripts
@@ -2951,7 +4175,7 @@ pub(super) fn collect_same_cwd_heredocs(
     let mut raw_uses: Vec<MentionUse> = Vec::new();
     let mut use_epochs: Vec<usize> = Vec::new();
     let mut var_bindings: Vec<VarBinding> = Vec::new();
-    let mut pre_checks: Vec<(usize, usize)> = Vec::new();
+    let mut prior = PriorUses::default();
     let mut post_cleanup: Vec<((usize, usize), usize)> = Vec::new();
     let mut pipeline_meta: Vec<(usize, bool)> = Vec::with_capacity(list.pipelines.len());
 
@@ -2962,6 +4186,7 @@ pub(super) fn collect_same_cwd_heredocs(
         root.is_some_and(|r| super::cd_base::stays_in_start(facts.only_cd_targets.as_deref(), r));
 
     for (index, pipeline) in list.pipelines.iter().enumerate() {
+        prior.record(text, facts, pipeline);
         let ordered = pipeline.commands.len() == 1 && in_order(list, index);
         let pipeline_index = (ordered && !pipeline.negated).then_some(index);
         let start_epoch = cwd_epoch;
@@ -3061,16 +4286,61 @@ pub(super) fn collect_same_cwd_heredocs(
                         }
                     }
                 }
+            } else if known_folder.is_none() && pipeline_index.is_some() {
+                fn bare_target(word: &FactsWord) -> Option<&str> {
+                    if !word.literal || !word.expansions.is_empty() {
+                        return None;
+                    }
+                    let bare = word.value.strip_prefix("./").unwrap_or(&word.value);
+                    (!bare.is_empty()
+                        && bare != "."
+                        && bare != ".."
+                        && !bare.contains(['/', '\\', '\0']))
+                    .then_some(bare)
+                }
+                if let Some((target, code, spans)) = inline_python_literal_patch(simple)
+                    && let Some(bare) = bare_target(target)
+                    && let Some((wf, wf_epoch, dup)) = candidates
+                        .iter_mut()
+                        .find(|(wf, _, _)| wf.path == Path::new(bare))
+                {
+                    let folded = !*dup
+                        && *wf_epoch == cwd_epoch
+                        && try_fold_in_place_patch(
+                            std::slice::from_mut(wf),
+                            Path::new(bare),
+                            pipeline_index,
+                            errexit,
+                            Some(list),
+                            &raw_uses,
+                            &spans,
+                            |base| apply_inline_python_literal_replace(base, &code),
+                        );
+                    if !folded {
+                        *dup = true;
+                        wf.own.extend(spans);
+                    }
+                }
             }
 
+            if known_folder.is_none()
+                && pipeline_index.is_some()
+                && let Some((target, selection)) = inline_selection(simple)
+                && let Some((file, epoch, duplicate)) =
+                    candidates.iter_mut().find(|(file, _, _)| {
+                        file.path
+                            == Path::new(target.value.strip_prefix("./").unwrap_or(&target.value))
+                    })
+                && (*epoch != cwd_epoch
+                    || !fold_inline_selection(file, target, selection, list, index, errexit))
+            {
+                *duplicate = true;
+            }
             record_uses(text, facts, simple, index, &mut raw_uses);
             use_epochs.resize(raw_uses.len(), cwd_epoch);
             record_var_bindings(simple, &mut var_bindings);
-            if pipeline.commands.len() == 1 {
-                record_pre_checks(simple, &mut pre_checks);
-                if !pipeline.negated {
-                    record_post_cleanup(simple, index, &mut post_cleanup);
-                }
+            if pipeline.commands.len() == 1 && !pipeline.negated {
+                record_post_cleanup(simple, index, &mut post_cleanup);
             }
             if ordered && !pipeline.negated {
                 update_errexit(simple, &mut errexit);
@@ -3104,7 +4374,7 @@ pub(super) fn collect_same_cwd_heredocs(
             &wf,
             &raw_uses,
             &var_bindings,
-            &pre_checks,
+            prior.before(list, &wf, &raw_uses),
             &post_cleanup,
             &word_mentions,
         ) {
@@ -3282,3 +4552,57 @@ fn runner_pipeline_stages_safe(
 #[cfg(test)]
 #[path = "written_inline_tests.rs"]
 mod inline_tests;
+
+#[cfg(test)]
+mod prior_stage_tests {
+    use super::*;
+    use mw_core::command_facts::{Dialect, analyze};
+
+    fn recorded(text: &str) -> Vec<String> {
+        let parsed = parse_tolerant(text, &mut Budget::for_input(text.len()));
+        assert!(parsed.gaps.is_empty() && !parsed.budget_exhausted);
+        assert_eq!(parsed.list.pipelines.len(), 1);
+        let facts = analyze(Dialect::PosixShell, text);
+        let mut uses = PriorUses::default();
+        uses.record(text, &facts, &parsed.list.pipelines[0]);
+        uses.inputs
+            .into_iter()
+            .map(|(a, b)| text[a..b].to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn only_source_operands_receive_credit() {
+        for (command, expected) in [
+            ("stat --format=%s book.py", vec!["book.py"]),
+            ("stat -c %s book.py", vec!["book.py"]),
+            ("wc --lines < book.py", vec!["book.py"]),
+            (
+                "head --lines=2 book.py | tail -n 1 | wc --bytes",
+                vec!["book.py"],
+            ),
+            ("cp -p source.py backup.py", vec!["source.py"]),
+            ("cat a.py b.py | wc -mc", vec!["a.py", "b.py"]),
+        ] {
+            assert_eq!(recorded(command), expected, "{command}");
+        }
+    }
+
+    #[test]
+    fn unproved_stages_and_destinations_never_get_input_credit() {
+        for text in [
+            "cat source.py | sh",
+            "cat source.py | wc -l > report",
+            "cat source.py | unknown | wc -l",
+            "cat source.py | cp -p a b",
+            "cat source.py | head -n value",
+            "wc --unrecognized source.py",
+            "head -n source.py",
+            "stat --format=%s source.py | tee copy",
+            "cat source.py |& wc -l",
+            "head -n 1 source.py | tail -c 5 | sh",
+        ] {
+            assert!(recorded(text).is_empty(), "{text}");
+        }
+    }
+}

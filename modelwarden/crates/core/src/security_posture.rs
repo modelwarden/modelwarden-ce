@@ -292,10 +292,11 @@ fn check_file_permissions(
     config_path: Option<&Path>,
 ) -> SecurityPostureCheck {
     let candidates = collect_sensitive_candidates(config, config_path);
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut findings = Vec::new();
-    #[cfg_attr(not(unix), allow(unused_mut))]
+    #[cfg(unix)]
     let mut status = PostureStatus::Pass;
+    #[cfg(not(unix))]
+    let status = PostureStatus::Warn;
     let mut checked_count = 0usize;
     let mut missing_count = 0usize;
     let mut missing_labels: Vec<String> = Vec::new();
@@ -386,7 +387,6 @@ fn check_file_permissions(
                 }
             }
         }
-        status = PostureStatus::Warn;
         if checked_count > 0 {
             findings.push(format!(
                 "Owner/ACL verification is not evaluated on this platform; could not verify owner-only ACLs for {checked_count} existing path(s)."

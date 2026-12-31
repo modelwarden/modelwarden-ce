@@ -2586,7 +2586,8 @@ pub(crate) fn reasoning_effort_resolution(
 ) -> Option<mw_core::observability::ReasoningEffortResolution> {
     use mw_core::observability::ReasoningEffortResolution as Resolution;
 
-    let object = client_body?.as_object()?;
+    let body = client_body?;
+    let object = body.as_object()?;
     let raw = object
         .get("reasoning")
         .and_then(serde_json::Value::as_object)
@@ -2597,7 +2598,17 @@ pub(crate) fn reasoning_effort_resolution(
                 .iter()
                 .filter_map(|key| object.get(*key)),
         )
-        .find_map(serde_json::Value::as_str)?;
+        .find_map(serde_json::Value::as_str)
+        .or_else(|| {
+            if entry.transparent_forward
+                || entry.format == mw_core::types::ProviderFormat::Anthropic
+            {
+                return body
+                    .pointer("/output_config/effort")
+                    .and_then(serde_json::Value::as_str);
+            }
+            crate::thinking_wire::bridged_messages_effort(body)
+        })?;
     let requested = Resolution::recorded_effort(raw);
     let outcome = if entry.transparent_forward {
         None

@@ -10,7 +10,7 @@
 //!
 //! Every file answer the judge is given, from the collection and from its own
 //! tool reads, also leaves a SHA-256 that [`ReadCache::stop`] keeps.
-//! [`ReadCache::first_changed_since_read`] reads each of those files again,
+//! [`ReadCache::recheck`] reads each of those files again,
 //! just before the verdict is used, so an Allow on bytes another writer has
 //! since changed is not used as given.
 
@@ -175,6 +175,14 @@ fn fingerprint_local_path(path: &Path) -> Option<Seen> {
 /// How long the re-read before the verdict may take. A hung mount must not
 /// stall the call; running out of time counts as changed.
 const RECHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The label is used for the existing approval note. Only the typed cause
+/// goes into the verification record.
+#[derive(Clone, Debug)]
+pub(crate) struct ChangedInput {
+    pub path: String,
+    pub cause: mw_core::judge_verification::RecheckCause,
+}
 
 /// Which read a cached answer belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -347,7 +355,12 @@ impl<'a> ReadCache<'a> {
     /// on a fresh read: changed, cut differently, deleted, or created where
     /// it was missing. `None` when every one still matches. A re-read that
     /// does not finish within [`RECHECK_TIMEOUT`] names the file it was on.
-    pub(crate) async fn first_changed_since_read(&self) -> Option<String> {
+    pub(crate) async fn recheck(&self) -> Option<ChangedInput> {
+        self.recheck_with_timeout(RECHECK_TIMEOUT).await
+    }
+
+    async fn recheck_with_timeout(&self, budget: std::time::Duration) -> Option<ChangedInput> {
+        use mw_core::judge_verification::RecheckCause;
         let mut reads: Vec<(Key, Seen)> = self
             .seen_reads
             .lock()
@@ -389,28 +402,49 @@ impl<'a> ReadCache<'a> {
                     *current.lock().unwrap_or_else(|error| error.into_inner()) =
                         Some(cand_str.clone());
                     let cand_clone = candidate.clone();
-                    let expected_clone = expected_canonical.clone();
-                    let matches = tokio::task::spawn_blocking(move || {
-                        std::fs::canonicalize(&cand_clone).ok().as_deref()
-                            == Some(expected_clone.as_path())
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if !matches {
-                        return Some(cand_str);
+                    let actual =
+                        tokio::task::spawn_blocking(move || std::fs::canonicalize(cand_clone))
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                    if actual.as_deref() != Some(expected_canonical.as_path()) {
+                        return Some(ChangedInput {
+                            path: cand_str,
+                            cause: if actual.is_some() {
+                                RecheckCause::PathTarget
+                            } else {
+                                RecheckCause::Unavailable
+                            },
+                        });
                     }
                 }
             }
             for (key, seen) in &reads {
                 *current.lock().unwrap_or_else(|error| error.into_inner()) = key.file_path();
-                if seen_read(&self.read_again(key).await) != *seen {
-                    return key.file_path();
+                let answer = self.read_again(key).await;
+                if seen_read(&answer) != *seen {
+                    return key.file_path().map(|path| ChangedInput {
+                        path,
+                        cause: if answer.is_ok() {
+                            RecheckCause::ReadResult
+                        } else {
+                            RecheckCause::Unavailable
+                        },
+                    });
                 }
             }
             for (path, seen) in &facts {
                 *current.lock().unwrap_or_else(|error| error.into_inner()) = Some(path.clone());
-                if seen_facts(&self.inner.file_facts_canonical(path).await) != *seen {
-                    return Some(path.clone());
+                let answer = self.inner.file_facts_canonical(path).await;
+                if seen_facts(&answer) != *seen {
+                    return Some(ChangedInput {
+                        path: path.clone(),
+                        cause: if answer.is_ok() {
+                            RecheckCause::FileFacts
+                        } else {
+                            RecheckCause::Unavailable
+                        },
+                    });
                 }
             }
             if self.tracks_local_disk() {
@@ -419,25 +453,40 @@ impl<'a> ReadCache<'a> {
                     *current.lock().unwrap_or_else(|error| error.into_inner()) =
                         Some(path_str.clone());
                     let path_clone = path.clone();
-                    let expected = *expected_digest;
-                    let matches = tokio::task::spawn_blocking(move || {
-                        fingerprint_local_path(&path_clone) == Some(expected)
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if !matches {
-                        return Some(path_str);
+                    let actual =
+                        tokio::task::spawn_blocking(move || fingerprint_local_path(&path_clone))
+                            .await
+                            .ok()
+                            .flatten();
+                    if actual != Some(*expected_digest) {
+                        return Some(ChangedInput {
+                            path: path_str,
+                            cause: if actual.is_some() {
+                                RecheckCause::Fingerprint
+                            } else {
+                                RecheckCause::Unavailable
+                            },
+                        });
                     }
                 }
             }
             None
         };
-        match tokio::time::timeout(RECHECK_TIMEOUT, recheck).await {
+        match tokio::time::timeout(budget, recheck).await {
             Ok(changed) => changed,
             Err(_) => current
                 .into_inner()
-                .unwrap_or_else(|error| error.into_inner()),
+                .unwrap_or_else(|error| error.into_inner())
+                .map(|path| ChangedInput {
+                    path,
+                    cause: RecheckCause::Timeout,
+                }),
         }
+    }
+
+    #[cfg(test)]
+    async fn first_changed_since_read(&self) -> Option<String> {
+        self.recheck().await.map(|input| input.path)
     }
 
     async fn read(&self, key: Key, fetch: impl std::future::Future<Output = Read>) -> Read {
@@ -725,12 +774,16 @@ mod tests {
     #[derive(Default)]
     struct Counting {
         reads: AtomicUsize,
+        stall_after_first: bool,
     }
 
     #[async_trait]
     impl WrapperClient for Counting {
         async fn read_file(&self, path: &str) -> Read {
             let n = self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.stall_after_first && n > 0 {
+                return std::future::pending().await;
+            }
             Ok(JudgeToolResponse {
                 content: format!("{path} read {n}"),
                 truncated: Some(false),
@@ -1131,6 +1184,10 @@ mod tests {
         std::fs::remove_file(&file_link).unwrap();
         std::os::unix::fs::symlink(&evil, &file_link).unwrap();
         assert_eq!(
+            cache.recheck().await.unwrap().cause,
+            mw_core::judge_verification::RecheckCause::PathTarget
+        );
+        assert_eq!(
             cache.first_changed_since_read().await.as_deref(),
             Some(file_link.to_string_lossy().as_ref())
         );
@@ -1296,5 +1353,32 @@ mod tests {
             cache.first_changed_since_read().await.as_deref(),
             Some("/w/s.sh")
         );
+        assert_eq!(
+            cache.recheck().await.unwrap().cause,
+            mw_core::judge_verification::RecheckCause::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_file_recheck_is_reported_without_claiming_a_change() {
+        use mw_core::judge_verification::RecheckCause;
+        let wrapper = Counting {
+            stall_after_first: true,
+            ..Counting::default()
+        };
+        let cache = ReadCache::new(&wrapper);
+        cache.read_file("fixture.log").await.unwrap();
+        let change = cache
+            .recheck_with_timeout(std::time::Duration::from_millis(5))
+            .await
+            .unwrap();
+        assert_eq!(change.cause, RecheckCause::Timeout);
+        assert_eq!(change.path, "fixture.log");
+        let text = crate::judge_context::changed_since_read_note(
+            &change,
+            crate::judge_context::ChangedFileStop::NoTimeLeft,
+        );
+        assert!(text.contains("timed out") && text.contains("no time left"));
+        assert!(!text.contains("changed after"));
     }
 }

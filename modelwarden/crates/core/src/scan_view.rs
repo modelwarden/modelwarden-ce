@@ -18,6 +18,12 @@ use crate::secret_corpus::{
 /// these limits must fail closed; it must not silently return a partial scan.
 pub const MAX_JSON_SCAN_DEPTH: usize = 64;
 pub const MAX_JSON_SCAN_NODES: usize = 4096;
+/// Maximum recursion depth for embedded JSON strings decoded inside
+/// `redaction::redact_node`, matching `serde_json`'s recursion bound so
+/// F1-A depth-bound subtree masking (`depth > 64`) can preserve valid outer
+/// JSON while still rejecting duplicate keys, wide node bombs, and >128-deep
+/// nesting.
+pub const MAX_EMBEDDED_JSON_PARSE_DEPTH: usize = 128;
 
 /// Non-capturing assignment-operator fragment shared by redaction regexes.
 /// Longest operators come first. Capture closures reject a single `=` when
@@ -804,12 +810,22 @@ pub enum JsonParseError {
 /// node counts, which is unsafe when the original raw span is subsequently
 /// emitted or scanned.
 pub fn parse_json_no_duplicates(input: &str) -> Result<serde_json::Value, JsonParseError> {
+    parse_json_no_duplicates_with_depth(input, MAX_JSON_SCAN_DEPTH)
+}
+
+/// Variant of [`parse_json_no_duplicates`] with an explicit recursion-depth
+/// ceiling while retaining duplicate-key rejection and [`MAX_JSON_SCAN_NODES`].
+pub fn parse_json_no_duplicates_with_depth(
+    input: &str,
+    max_depth: usize,
+) -> Result<serde_json::Value, JsonParseError> {
     use serde::de::DeserializeSeed;
 
     let mut deserializer = serde_json::Deserializer::from_str(input);
     let mut nodes = 0usize;
     let parsed = BoundedNoDuplicateSeed {
         depth: 0,
+        max_depth,
         nodes: &mut nodes,
     }
     .deserialize(&mut deserializer)
@@ -829,6 +845,7 @@ pub fn parse_json_no_duplicates(input: &str) -> Result<serde_json::Value, JsonPa
 
 struct BoundedNoDuplicateSeed<'a> {
     depth: usize,
+    max_depth: usize,
     nodes: &'a mut usize,
 }
 
@@ -840,12 +857,13 @@ impl<'de> serde::de::DeserializeSeed<'de> for BoundedNoDuplicateSeed<'_> {
         D: serde::Deserializer<'de>,
     {
         *self.nodes = self.nodes.saturating_add(1);
-        if self.depth > MAX_JSON_SCAN_DEPTH || *self.nodes > MAX_JSON_SCAN_NODES {
+        if self.depth > self.max_depth || *self.nodes > MAX_JSON_SCAN_NODES {
             return Err(serde::de::Error::custom("JSON scan bounds exceeded"));
         }
 
         struct Visitor<'a> {
             depth: usize,
+            max_depth: usize,
             nodes: &'a mut usize,
         }
 
@@ -870,6 +888,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for BoundedNoDuplicateSeed<'_> {
             {
                 BoundedNoDuplicateSeed {
                     depth: self.depth,
+                    max_depth: self.max_depth,
                     nodes: self.nodes,
                 }
                 .deserialize(deserializer)
@@ -908,12 +927,13 @@ impl<'de> serde::de::DeserializeSeed<'de> for BoundedNoDuplicateSeed<'_> {
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                if self.depth >= MAX_JSON_SCAN_DEPTH {
+                if self.depth >= self.max_depth {
                     return Err(serde::de::Error::custom("JSON scan bounds exceeded"));
                 }
                 let mut values = Vec::new();
                 while let Some(value) = sequence.next_element_seed(BoundedNoDuplicateSeed {
                     depth: self.depth + 1,
+                    max_depth: self.max_depth,
                     nodes: &mut *self.nodes,
                 })? {
                     values.push(value);
@@ -925,7 +945,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for BoundedNoDuplicateSeed<'_> {
             where
                 A: serde::de::MapAccess<'de>,
             {
-                if self.depth >= MAX_JSON_SCAN_DEPTH {
+                if self.depth >= self.max_depth {
                     return Err(serde::de::Error::custom("JSON scan bounds exceeded"));
                 }
                 let mut object = serde_json::Map::new();
@@ -935,6 +955,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for BoundedNoDuplicateSeed<'_> {
                     }
                     let value = map.next_value_seed(BoundedNoDuplicateSeed {
                         depth: self.depth + 1,
+                        max_depth: self.max_depth,
                         nodes: &mut *self.nodes,
                     })?;
                     object.insert(key, value);
@@ -945,6 +966,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for BoundedNoDuplicateSeed<'_> {
 
         deserializer.deserialize_any(Visitor {
             depth: self.depth,
+            max_depth: self.max_depth,
             nodes: self.nodes,
         })
     }

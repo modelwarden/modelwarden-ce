@@ -2141,9 +2141,8 @@ const MAX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HYDRATE_BYTES: u64 = 64 * 1024 * 1024;
 /// Candidate rows fetched per SQL query and stream.
 const CANDIDATE_BATCH: usize = 256;
-/// Re-read rows the caller's filter may reject. The SQL filter and the
-/// verified projection make a rejection a contradiction; past this bound the
-/// index is not answering the view and the request falls back.
+/// Re-read rows that contradict the SQL selection. A narrower display
+/// predicate (for example text in a redacted prompt) is not a contradiction.
 const MAX_REJECTED_ROWS: usize = 64;
 /// Longest accepted page cursor text.
 const MAX_KEYSET_TEXT: usize = 128;
@@ -3155,11 +3154,17 @@ fn read_snapshot(
         hydrated = hydrated.saturating_add(candidate.byte_len);
         rows_read += 1;
         READER_ROWS.fetch_add(1, Ordering::Relaxed);
-        if !accept(&event) {
+        if !request.filter.matches(&AuditProjection::of(&event)) {
             rejected += 1;
             if rejected > MAX_REJECTED_ROWS {
                 return Err(Fallback::Unhealthy);
             }
+            continue;
+        }
+        // A caller can filter on fields that are deliberately absent from
+        // the index. Ordinary misses count toward the byte budget above,
+        // but neither fill the page nor indicate inconsistent index data.
+        if !accept(&event) {
             continue;
         }
         let daily = crate::audit::observe_daily_row(

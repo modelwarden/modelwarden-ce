@@ -812,6 +812,7 @@ impl ConfigManager {
         config.dlp.actions.secrets = crate::config::DlpAction::Flag;
         config.dlp.actions.prompt_injection = crate::config::DlpAction::Flag;
         config.dlp.actions.pii = crate::config::DlpAction::Off;
+        config.hooks.output_redaction = crate::config::HookOutputRedactionMode::Redact;
         config
     }
 
@@ -3356,6 +3357,10 @@ mod tests {
         );
         assert_eq!(starter.dlp.actions.pii, crate::config::DlpAction::Off);
         assert_eq!(
+            starter.hooks.output_redaction,
+            crate::config::HookOutputRedactionMode::Redact
+        );
+        assert_eq!(
             starter.heuristics.unjudged_flag_action,
             heuristics::UnjudgedFlagAction::Allow
         );
@@ -3380,6 +3385,10 @@ mod tests {
             crate::config::DlpAction::Flag
         );
         assert_eq!(loaded.dlp.actions.pii, crate::config::DlpAction::Off);
+        assert_eq!(
+            loaded.hooks.output_redaction,
+            crate::config::HookOutputRedactionMode::Redact
+        );
         assert_eq!(
             loaded.heuristics.unjudged_flag_action,
             heuristics::UnjudgedFlagAction::Allow

@@ -175,6 +175,44 @@ Replace `https://api.example.test/v1` and `https://judge.example.test/v1` with y
 
 ---
 
+## Automatic API selection for tool requests
+
+A successful connection check only shows that the account can reach the
+provider. A model can support tools and reasoning separately while rejecting
+their combination on a particular API. Setting a route's default effort
+changes the model listing and the requested effort. It cannot change which
+API accepts the call.
+
+For an OpenAI-compatible base URL, ModelWarden tries the configured operation
+first. When the provider explicitly rejects a function-tool request with
+HTTP 400 or 422 and directs the caller to the other supported operation,
+ModelWarden can make one corrected request on the same binding. This works
+with Chat Completions and Responses on compatible providers. Model and route
+names do not decide whether a retry is allowed. The proxy uses its own paths
+on the configured base, never a new address from an error message. It
+preserves the tool definitions, output identifiers and requested effort when
+translating the request.
+
+A valid reply or recognized opening stream teaches the proxy which operation
+worked. The next matching tool request can go straight there. Learning is
+scoped to the endpoint, account, provider entry, upstream model, effort and
+streaming mode. A normal text call keeps its configured operation. The
+existing model-wide transport hints and reasoning-level mappings are separate.
+
+A full operation URL pins that resource. Transparent forwarding, subscription
+backends, native adapters and strict structured-output contracts do not use
+this correction. ModelWarden also keeps stateful Responses inputs off the
+Chat path. Authentication, schema, credit and network failures provide no
+evidence of a tool API mismatch. An ambiguous refusal does not trigger a
+search through every possible parameter combination.
+
+The existing `learned-transports.json` store keeps a bounded set of opaque
+scope identifiers and the successful operations. It contains no prompts,
+tool arguments or credentials from this negotiation. An explicit opposite
+rejection withdraws the previous preference. Administrators can read the
+`learned_tool_routes` count with `GET /admin/api/v1/learned-transports`.
+The corresponding `DELETE` clears the tool preferences and family hints.
+
 ## Judge Prompt Customization & Session Hook Auth (`judge`)
 
 - `judge.system_prompt` (default `""`, max `65_536` characters, no NUL or disallowed control characters): optional full Judge system prompt replacing the built-in safety constitution and few-shot examples when non-empty. ModelWarden always attaches `### OUTPUT CONTRACT` automatically if your custom prompt omits it, and still appends `judge.custom_instructions`, `judge.always_ask_credential_egress` (when enabled and not already present), and wrapper blocked-prefix notices. Leave empty to use the built-in default constitution. Available in Community Edition and all tiers.
@@ -196,6 +234,56 @@ Replace `https://api.example.test/v1` and `https://judge.example.test/v1` with y
   }
 }
 ```
+
+### Large tool calls and document writes
+
+Model and hook requests share a memory budget. ModelWarden checks the
+client key before buffering a protected POST. It counts bytes as they
+arrive, including when a client streams a request without a length.
+On Linux the budget accounts for the host and the service's cgroup v2
+limits. On Windows it uses available physical memory. If no reading is
+available the fallback is 64 MiB per request. A request over the per-call
+budget returns HTTP 413. If concurrent calls fill the shared budget, the
+proxy returns HTTP 503.
+
+A command name in a document can be ordinary prose. When ModelWarden can
+prove that a quoted here-document only writes literal documentation, a
+mention of an owner command goes to review. An actual owner command still
+requires the owner. Protected file checks apply separately.
+
+### When verification changes a judge verdict
+
+A judge can return `Allow` and ModelWarden can still ask for approval. For
+example, a command might create and run a program whose complete contents
+were unavailable during review. A successful judge tool call alone cannot
+establish that the judge saw that program.
+
+When present, the audit event's `judge_verification` object records one
+step between arbitration and later policy checks.
+
+- `before` and `after` each contain the judge verdict and policy decision.
+  In audit mode the recorded verdict can change while the policy decision
+  stays the same.
+- `scripts` counts programs, records whether the full arguments were shown,
+  and summarizes each check. The optional `prepared` counts describe what
+  the initial prompt showed, even when the judge made no read requests.
+  A complete read of a source file covers a
+  derived program only if the verifier established the source relationship
+  and the judge also received the full transformation. `writers` describes
+  how paths matched. `read_issues` uses fixed reason codes.
+- `rescue_gap` records missing context after a forced final response.
+  `batch_changed` records a possible earlier write in the same tool batch.
+- `retries` lists the reasons for additional judge attempts in order.
+  `change` records a remaining recheck issue and why retries stopped.
+  A timeout or unavailable file leaves the evidence unconfirmed.
+  A different read result can reflect different text, size or truncation.
+
+Version 1 can reproduce this verification step from those facts without
+reading the current filesystem. It contains no command text, paths, file
+contents or credentials. It cannot reconstruct an old filesystem, predict
+a new judge response, authorize a call or establish what the client ran.
+Later policy rules and operator answers are separate. Older events may have
+only a verdict source and total read counts. Missing evidence remains unknown.
 
 ### Per-Route Judge Actions (`route_judge_policies`)
 
@@ -238,6 +326,7 @@ Run `mw-proxy init --preset battle-tested` (or choose `recommended`, `battle-tes
 - `approvals.held_call` (default `"end_turn"`): ends the model turn cleanly when a held call waits for human confirmation so coding agents pause visibly instead of spinning silently.
 - `approvals.buffered_hold_enabled` (default `false`): opt-in synchronous holds for non-streaming (buffered) LLM responses when `approvals.mode` is `"hold"` and `approvals.held_call` is `"continue"`.
 - `approvals.buffered_hold_max_secs` (default `30`, range `1..=300` and `<= hold_ttl_secs`): maximum seconds a buffered response parks waiting for an operator decision before expiring fail-closed.
+- `approvals.desktop_screen` (default `"active"`): monitor placement preference (`"active"`, `"primary"`, `"left"`, or `"right"`) accepted in the shared config schema and applied by commercial builds with desktop approval overlay cards.
 
 Resolve pending calls locally with:
 
@@ -246,6 +335,31 @@ mw-proxy approvals list
 mw-proxy approve <token>
 mw-proxy deny <token>
 ```
+
+### Agent-Invisible Operator Session Control
+
+Operators can inspect live sessions, toggle temporary modes (`audit`, `heuristics-only`, `on`), manage global overrides, and set session goals from a separate terminal **outside** the agent's transcript so running agents never see mode changes in their context window:
+
+```sh
+# Launch the interactive 3-tab terminal picker (Local Folder | All Sessions | Global & Settings)
+mw-proxy sessions
+
+# Inspect active modes or set a global timed mode across all sessions
+mw-proxy status
+mw-proxy global audit 30m
+mw-proxy global heuristics-only 30m
+mw-proxy global on
+mw-proxy global end-all
+
+# Manage per-session goals or hide in-chat slash-command stealth reminders
+mw-proxy goal set "Only touch crates/core"
+mw-proxy goal show
+mw-proxy goal clear
+mw-proxy tips off
+mw-proxy tips on
+```
+
+*(If `mw` is symlinked to `mw-proxy`, every subcommand above also works via `mw ...`. Agent-spawned shells are blocked from invoking operator mode-control commands by the `owner_mode_state_tamper` guard.)*
 
 ---
 
@@ -340,6 +454,71 @@ Use the named form above to make the choice unambiguous.
   Disabling inspection leaves the selected child isolation in place.
   This mode covers local stdio children only. Remote servers and the calling
   agent are outside this boundary.
+
+### Local Linux container option for other desktop hosts
+
+Choose `container_stdio` to run a Linux server in a pinned local Docker
+image. This also works as a development option on Linux. Native macOS
+and Windows host qualification is pending. Keep the existing Linux
+`isolated_stdio` option for hosts using Bubblewrap.
+
+```json
+{
+  "name": "local-docs",
+  "transport": "container_stdio",
+  "container_image_id": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "command": ["/usr/bin/python3", "-I", "/work/server.py"],
+  "read_only_files": {"server.py": "/srv/docs/server.py"}
+}
+```
+
+Replace the example ID with the complete ID of an operator-reviewed
+local Linux image. Install dependencies before launch. The gateway
+uses the local Docker socket or Windows named pipe, never pulls images
+and passes no host bind mounts or daemon socket to the guest. The
+pinned image must supply a trusted `/usr/bin/python3` runtime. Use an
+image without volumes or baked secrets. On Windows specify absolute
+local file paths using JSON escaping. Targets below `/work` always use
+forward slashes.
+
+The fixed setup program creates read-only copies of explicitly mapped
+files in a 64 MiB guest filesystem and drops its guest setup identity
+before starting the server as UID and GID 65534. The private temporary
+filesystem is also 64 MiB. The root filesystem is read-only. Only the
+container's own loopback network remains. The guest monitor exits on
+stdin hangup or server exit. The Docker daemon, the image and the host
+operator remain trusted. A missing runtime or invalid setup stops
+initialization. There is no retry as an ordinary local child.
+
+### Optional host HTTPS requests
+
+For one `isolated_stdio` or `container_stdio` server add a server property
+such as `"https_origins": ["https://docs.example.test"]`. Omit the
+property or leave the list empty for offline operation. Existing server
+configurations retain their behavior. A grant belongs to one child for
+its lifetime. End the gateway session to revoke its running grant.
+Start a new session to pick up configuration changes.
+
+A participating server can send the following JSON-RPC request on its
+own stdio channel. The gateway handles this method locally and returns
+the result to the server. It never forwards the request to the MCP client.
+
+```json
+{"jsonrpc":"2.0","id":"docs-1","method":"modelwarden/https/get","params":{"url":"https://docs.example.test/guide"}}
+```
+
+Only GET is supported. There is no general proxy, additional header,
+cookie, client credential or automatic redirect support. Check the
+returned HTTP `status` and decode `body_base64`. A refusal returns
+JSON-RPC error `-32003`. Each child has one transfer at a time, at most
+one new transfer per second, a 15-second deadline including DNS and a
+1 MiB response limit checked while reading. Larger responses fail
+without a partial result. The host checks every address, rejects
+non-public or mixed answers and uses the selected addresses with the
+original TLS name. The component log records the decision without the
+request path, query string or body. A grant still lets the child transmit
+information through a URL to that origin. Grant only the origins needed
+by that server.
 
 ## DLP Escalation, Per-Binding Controls & Completion Guard
 

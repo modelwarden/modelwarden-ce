@@ -638,6 +638,11 @@ pub struct AuditEvent {
     pub allocation_observation_status: Option<crate::allocations::AllocationObservationStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_observation: Option<crate::judge_observation::JudgeObservation>,
+    /// Content-free facts for checking the post-judge decision offline.
+    /// A sibling of the closed JudgeObservation so older proxies can
+    /// continue to deserialize the full audit event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_verification: Option<Box<crate::judge_verification::JudgeVerification>>,
     /// One measurement per judge POST in `judge_observation.requests`, joined
     /// by `sequence` (judge PLAN r4.7 step 11 / U26 T4). A top-level field so
     /// a binary from before it reads the whole row and ignores only this

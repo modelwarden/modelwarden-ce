@@ -155,6 +155,8 @@ pub(crate) struct PromptShape {
     /// review #20895 item 1: the scripts the call runs that the prompt does
     /// not show whole ([`cap_allow_on_cut_scripts`]).
     pub(crate) cut_scripts: Vec<CutScript>,
+    /// Trusted views that survived fitting, before judge tools ran.
+    pub(crate) prepared: Vec<mw_core::judge_verification::ProgramView>,
     /// review #21444: a conversation row the prompt shows was cut to fit.
     pub(crate) messages_truncated: bool,
     /// review #21444: a row with the user's words was left out, by the
@@ -345,6 +347,53 @@ struct RunEvidence<'a> {
     /// On complete facts, the script words some use of which runs the file,
     /// not only parses it (review #21214). None otherwise.
     run_words: Option<&'a [String]>,
+}
+
+fn whole_slot_text<T: ReadItem + CutItem>(slot: &Slot<T>) -> Option<&str> {
+    let shown = slot.shown.as_ref()?;
+    let parts = shown.parts();
+    // Fitting can retain a trusted size annotation from an older projection.
+    // Compare the actual read, keeping truncation and unknown size separate.
+    (!slot.full.cut()
+        && !shown.cut()
+        && parts.body == slot.full.parts().body
+        && matches!(parts.note, None | Some(ReadNote::Size(_))))
+    .then_some(parts.body)
+}
+
+/// Record the trusted program views the fitted prompt actually retained.
+/// This runs only for run slots, after identity matching. It is independent
+/// of the decision in cut_of, including for a view of older on-disk bytes.
+fn note_prepared_program<T: ReadItem + CutItem>(
+    slot: &Slot<T>,
+    views: &mut Vec<mw_core::judge_verification::ProgramView>,
+) {
+    use crate::judge_files as files;
+    use mw_core::judge_verification::ProgramView;
+    let Some(shown) = slot.shown.as_ref().filter(|item| !item.cut()) else {
+        return;
+    };
+    let text = shown.text();
+    for (prefix, view) in [
+        (files::WRITTEN_FROM_COMMAND, ProgramView::Inline),
+        (files::WRITTEN_APPENDED_ON_DISK, ProgramView::CombinedAppend),
+        (
+            files::WRITTEN_REPLACED_ON_DISK_PREFIX,
+            ProgramView::BothVersions,
+        ),
+        (files::WRITTEN_COPY_OF_PREFIX, ProgramView::CopySource),
+        (
+            files::WRITTEN_DERIVED_FROM_PREFIX,
+            ProgramView::TransformSource,
+        ),
+        (files::WRITTEN_ON_DISK, ProgramView::OnDiskBeforeWrite),
+        (files::STALE_CONTENT_PREFIX, ProgramView::OnDiskBeforeWrite),
+    ] {
+        if files::has_trusted_written_prefix(text, prefix) {
+            views.push(view);
+            break;
+        }
+    }
 }
 
 /// Context passed to [`cut_of`] so each budget- or line-cut script carries an
@@ -653,44 +702,82 @@ pub(crate) fn filter_resolved_cut_scripts(
     filter_resolved_cut_scripts_with_args(cut_scripts, run_scripts, resolved_paths, false)
 }
 
+#[cfg(test)]
 pub(crate) fn filter_resolved_cut_scripts_with_args(
     cut_scripts: Vec<CutScript>,
     run_scripts: &[RunScript],
     resolved_paths: &[String],
     args_shown_uncut: bool,
 ) -> Vec<CutScript> {
-    if resolved_paths.is_empty() {
-        return cut_scripts;
-    }
-    cut_scripts
-        .into_iter()
-        .filter(|cut| {
-            if args_shown_uncut
-                && cut.unplaced == Some(mw_core::command_facts::UnplacedRunCause::PriorWriter)
-                && let Some(src) = run_scripts
-                    .iter()
-                    .find(|run| run.path == cut.path)
-                    .and_then(|run| run.prior_writer_source.as_deref())
-                && path_resolved_by_judge_read(src, resolved_paths)
-            {
-                return false;
+    checked_scripts(cut_scripts, run_scripts, resolved_paths, args_shown_uncut).0
+}
+
+/// The in-memory selector and the audit record use the same path matches.
+/// Only the relationship is retained. Paths stay in the existing scoped
+/// evaluator and never enter the verification record.
+pub(crate) fn checked_scripts(
+    mut cuts: Vec<CutScript>,
+    runs: &[RunScript],
+    complete_reads: &[String],
+    full_arguments: bool,
+) -> (Vec<CutScript>, mw_core::judge_verification::ScriptEvidence) {
+    use mw_core::command_facts::UnplacedRunCause;
+    use mw_core::judge_verification::{ScriptEvidence, ScriptFact};
+
+    let mut inputs = ScriptEvidence::new(runs.len(), full_arguments);
+    cuts.retain(|cut| {
+        let run = runs.iter().find(|r| r.path == cut.path);
+        let matched = |path: &str| {
+            !complete_reads.is_empty() && path_resolved_by_judge_read(path, complete_reads)
+        };
+        let fact = match &cut.unplaced {
+            Some(UnplacedRunCause::PriorWriter) => {
+                match run.and_then(|r| r.prior_writer_source.as_deref()) {
+                    Some(src) if matched(src) => ScriptFact::SourceRead,
+                    Some(_) => ScriptFact::SourceNotRead,
+                    None => ScriptFact::EarlierWrite,
+                }
             }
-            if !cut.unread || cut.unplaced.is_some() {
-                return true;
-            }
-            let on_request_only = run_scripts
-                .iter()
-                .find(|run| run.path == cut.path)
-                .is_some_and(|run| {
-                    !run.unread_causes.is_empty()
-                        && run
-                            .unread_causes
+            Some(UnplacedRunCause::PriorRemovalPathLookup) => ScriptFact::RemovedBeforeLookup,
+            Some(UnplacedRunCause::NonLiteralBeforeOperand) => ScriptFact::DynamicOperand,
+            Some(UnplacedRunCause::UnsafePath { .. }) => ScriptFact::InterpreterSearch,
+            None if cut.unread => {
+                let on_request = run.is_some_and(|r| {
+                    !r.unread_causes.is_empty()
+                        && r.unread_causes
                             .iter()
                             .all(|cause| matches!(cause, JudgeUnavailableCause::OnRequest))
                 });
-            !(on_request_only && path_resolved_by_judge_read(&cut.path, resolved_paths))
-        })
-        .collect()
+                if !on_request {
+                    ScriptFact::Unreadable
+                } else if matched(&cut.path) {
+                    ScriptFact::OnRequestRead
+                } else {
+                    ScriptFact::OnRequestMissing
+                }
+            }
+            None => match &cut.cut_cause {
+                Some(CutScriptCause::ContextTokenBudget { .. }) => ScriptFact::PromptBudget,
+                Some(CutScriptCause::ScriptInspectionLines { .. }) => ScriptFact::LineLimit,
+                None => ScriptFact::ShortRead,
+            },
+        };
+        if let Some(r) = run {
+            if cut.unplaced == Some(UnplacedRunCause::PriorWriter) {
+                for &link in &r.prior_writer_matches {
+                    inputs.note_writer(link);
+                }
+            }
+            if fact == ScriptFact::Unreadable {
+                for &reason in &r.unread_causes {
+                    inputs.note_failure(reason);
+                }
+            }
+        }
+        inputs.note(fact);
+        !fact.resolved(full_arguments)
+    });
+    (cuts, inputs)
 }
 
 /// Normalize path separators and `.`/`..` lexically so a judge `read_file`
@@ -865,12 +952,45 @@ pub(crate) enum ChangedFileStop {
     RejudgesUsed(u32),
     /// The call's time budget no longer fits another judge attempt.
     NoTimeLeft,
+    /// Another attempt did not return a verdict.
+    ReviewFailed,
 }
 
-/// The note on an Allow that became an Ask because `path` changed after the
-/// judge read it.
-pub(crate) fn changed_since_read_note(path: &str, stop: ChangedFileStop) -> String {
-    let path = one_line(path);
+impl ChangedFileStop {
+    pub(crate) fn reason(self) -> mw_core::judge_verification::ReviewStop {
+        use mw_core::judge_verification::ReviewStop;
+        match self {
+            Self::AskConfigured => ReviewStop::AskConfigured,
+            Self::RejudgesUsed(_) => ReviewStop::AttemptsUsed,
+            Self::NoTimeLeft => ReviewStop::NoTimeLeft,
+            Self::ReviewFailed => ReviewStop::ReviewFailed,
+        }
+    }
+}
+
+/// A failed or timed out check gives no proof the file contents changed.
+pub(crate) fn changed_since_read_note(
+    input: &crate::judge_files::read_cache::ChangedInput,
+    stop: ChangedFileStop,
+) -> String {
+    use mw_core::judge_verification::RecheckCause;
+    let path = one_line(&input.path);
+    let issue = match input.cause {
+        RecheckCause::Timeout => format!("The file recheck timed out at {path}"),
+        RecheckCause::Unavailable | RecheckCause::Unknown => {
+            format!("ModelWarden could not recheck {path}")
+        }
+        RecheckCause::PathTarget => format!("{path} now resolves to a different file"),
+        RecheckCause::FileFacts => {
+            format!("The file properties for {path} changed after the judge read it")
+        }
+        RecheckCause::Fingerprint => {
+            format!("The fingerprint for {path} changed after the judge read it")
+        }
+        RecheckCause::ReadResult => {
+            format!("The read result for {path} changed after the judge read it")
+        }
+    };
     let why = match stop {
         ChangedFileStop::AskConfigured => String::new(),
         ChangedFileStop::RejudgesUsed(1) => ", again after 1 re-judge".to_string(),
@@ -878,10 +998,12 @@ pub(crate) fn changed_since_read_note(path: &str, stop: ChangedFileStop) -> Stri
         ChangedFileStop::NoTimeLeft => {
             ", and this call has no time left to judge it again".to_string()
         }
+        ChangedFileStop::ReviewFailed => {
+            ". The new judge attempt did not return a verdict".to_string()
+        }
     };
     format!(
-        "[ModelWarden: an ask, not an allow: {path} changed after the judge read it{why}, so \
-the bytes that would run or be read are not the bytes that were judged]"
+        "[ModelWarden changed the verdict to Ask. {issue}{why}. The judge's evidence could not be confirmed.]"
     )
 }
 
@@ -890,7 +1012,7 @@ the bytes that would run or be read are not the bytes that were judged]"
 /// capped. The pipeline also caps the final action after arbitration.
 pub(crate) fn cap_allow_on_changed_file(
     verdict: &mut mw_core::types::JudgeVerdict,
-    path: &str,
+    input: &crate::judge_files::read_cache::ChangedInput,
     stop: ChangedFileStop,
 ) -> bool {
     if verdict.action != mw_core::types::JudgeAction::Allow {
@@ -902,7 +1024,7 @@ pub(crate) fn cap_allow_on_changed_file(
         .insert(mw_core::types::VerdictFloor::ReadGapClamp);
     verdict.reasoning = format!(
         "{} {}",
-        changed_since_read_note(path, stop),
+        changed_since_read_note(input, stop),
         verdict.reasoning
     );
     true
@@ -1091,8 +1213,30 @@ pub struct JudgeContext {
     pub run_scripts: Vec<RunScript>,
 }
 
-/// review #20895 item 1: a script the call runs, read: its path as its
-/// snippet names it, and its size when the read reported one.
+/// Binding made by the local file guard during this one collection. The
+/// displayed path can be masked or relative. Retain the raw slot identity
+/// and the exact rendered input instead of doing a suffix or text search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedSource {
+    pub(crate) path: String,
+    pub(crate) absolute: String,
+    pub(crate) view: mw_core::judge_verification::ProgramView,
+    pub(crate) digest: [u8; 32],
+}
+
+impl PreparedSource {
+    pub(crate) fn fingerprint(content: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(content.as_bytes()).into()
+    }
+
+    fn shown_in<T: ReadItem + CutItem>(&self, slot: &Slot<T>) -> bool {
+        slot.identity.as_deref() == Some(self.path.as_str())
+            && whole_slot_text(slot).is_some_and(|text| Self::fingerprint(text) == self.digest)
+    }
+}
+
+/// The script path shown in the review and its size when the read reported one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunScript {
     pub path: String,
@@ -1108,6 +1252,11 @@ pub struct RunScript {
     /// prove the bytes on disk match the program that runs.
     pub unplaced: Option<mw_core::command_facts::UnplacedRunCause>,
     pub prior_writer_source: Option<String>,
+    /// Also used for nested discovery, never authority on its own. Both
+    /// reads must still survive fitting, and the final facts must agree.
+    pub(crate) prepared_source: Option<PreparedSource>,
+    /// Diagnostic only. Collected after cwd disambiguation, never used to waive a check.
+    pub prior_writer_matches: Vec<mw_core::command_facts::PriorWriterMatch>,
 }
 
 impl RunScript {
@@ -1259,6 +1408,8 @@ impl JudgeContext {
                 unread_causes: Vec::new(),
                 unplaced: None,
                 prior_writer_source: None,
+                prepared_source: None,
+                prior_writer_matches: Vec::new(),
             }),
         }
     }
@@ -1296,6 +1447,8 @@ impl JudgeContext {
                 unread_causes: Vec::new(),
                 unplaced: Some(cause),
                 prior_writer_source: writer_source,
+                prepared_source: None,
+                prior_writer_matches: Vec::new(),
             }),
         }
     }
@@ -1433,6 +1586,11 @@ impl JudgeContext {
             }
             for run in &mut self.run_scripts {
                 if unplaced_matches_path(&run.path, unplaced, cwd) {
+                    if let Some(detail) = unplaced.prior_writer.as_ref()
+                        && !run.prior_writer_matches.contains(&detail.match_kind)
+                    {
+                        run.prior_writer_matches.push(detail.match_kind);
+                    }
                     if run.unplaced.is_none() {
                         run.unplaced = Some(unplaced.cause.clone());
                         run.prior_writer_source = resolved_writer_source.clone();
@@ -5540,6 +5698,31 @@ fn render_judge_prompt(
     // cause that keeps the verdict ([`RunScript::keeps_verdict`]: missing, on
     // request, or where it is). A script the call runs that is shown among the files
     // (`source x.sh`) counts the same.
+    // Script discovery and judge read_file are different ways the *same*
+    // guarded input can reach the model. Only the fitted prompt proves the
+    // former. Never turn a source read into credit for a destination read.
+    let prepared_replacement = |run: &RunScript, path: &str, shown: Option<&str>| {
+        let input = run.prepared_source.as_ref()?;
+        (config.judge.include_tool_args
+            && !judged_args_truncated
+            && run.unplaced == Some(mw_core::command_facts::UnplacedRunCause::PriorWriter)
+            && run.prior_writer_source.as_deref() == Some(input.absolute.as_str())
+            && path == run.path
+            && mask_name(&input.path) == input.path
+            && shown.is_some_and(|text| {
+                crate::judge_files::has_trusted_written_prefix(
+                    text,
+                    crate::judge_files::WRITTEN_ON_DISK,
+                )
+            })
+            && (script_slots
+                .iter()
+                .any(|slot| !is_copy(&slot.full) && input.shown_in(slot))
+                || file_slots.iter().any(|slot| input.shown_in(slot))))
+        .then_some(input.view)
+    };
+    let mut prepared = Vec::new();
+    let mut prepared_files = Vec::new();
     let cut_scripts: Vec<CutScript> = script_slots
         .iter()
         .filter(|slot| !is_copy(&slot.full))
@@ -5557,6 +5740,11 @@ fn render_judge_prompt(
             if full.content == UNRESOLVED_VARIABLE_SCRIPT {
                 return None;
             }
+            note_prepared_program(slot, &mut prepared);
+            if let Some(view) = prepared_replacement(run, path, whole_slot_text(slot)) {
+                prepared.push(view);
+                return None;
+            }
             cut_of(path, Some(run), slot, Some(cut_cause_ctx), &mask_name)
         })
         .chain(file_slots.iter().filter_map(|slot| {
@@ -5566,6 +5754,11 @@ fn render_judge_prompt(
                 .run_scripts
                 .iter()
                 .find(|run| run.path == identity)?;
+            note_prepared_program(slot, &mut prepared_files);
+            if let Some(view) = prepared_replacement(run, path, whole_slot_text(slot)) {
+                prepared_files.push(view);
+                return None;
+            }
             cut_of(path, Some(run), slot, Some(cut_cause_ctx), &mask_name)
         }))
         .chain(context.run_scripts.iter().filter_map(|run| {
@@ -5914,6 +6107,7 @@ fn render_judge_prompt(
 
     prompt.push('\n');
     prompt.push_str(mw_core::judge_constitution::output_contract());
+    prepared.extend(prepared_files);
     let shape = PromptShape {
         judged_args_truncated,
         judged_args_shown: config.judge.include_tool_args && !judged_args_truncated,
@@ -5925,6 +6119,7 @@ fn render_judge_prompt(
         scripts_shed,
         executed_scripts_shed,
         cut_scripts,
+        prepared,
         messages_truncated,
         user_rows_omitted: users_rows_shed
             || (context.hook_backstop_dropped > 0
@@ -14156,6 +14351,8 @@ mod tests {
             unread_causes: Vec::new(),
             unplaced: None,
             prior_writer_source: None,
+            prepared_source: None,
+            prior_writer_matches: Vec::new(),
         });
         with.run_scripts.push(RunScript {
             path: unread.into(),
@@ -14164,6 +14361,8 @@ mod tests {
             unread_causes: Vec::new(),
             unplaced: None,
             prior_writer_source: None,
+            prepared_source: None,
+            prior_writer_matches: Vec::new(),
         });
         let (prompt, shape) = render_judge_prompt(
             &tool_call(),

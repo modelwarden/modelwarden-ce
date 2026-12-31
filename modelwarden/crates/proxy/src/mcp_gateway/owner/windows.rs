@@ -8,7 +8,6 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-const MAX_REQUEST_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CLIENTS: usize = 8;
 const IO_DEADLINE: Duration = Duration::from_secs(2);
 
@@ -81,14 +80,17 @@ async fn receive(
     state: AppState,
 ) -> io::Result<()> {
     ipc::validate_client_peer(&pipe, &context.identity)?;
-    let bytes = tokio::time::timeout(IO_DEADLINE, ipc::read_frame(&mut pipe, MAX_REQUEST_BYTES))
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Windows MCP owner receive deadline",
-            )
-        })??;
+    let bytes = tokio::time::timeout(
+        IO_DEADLINE,
+        ipc::read_frame(&mut pipe, crate::input_budget::frame_bytes()),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Windows MCP owner receive deadline",
+        )
+    })??;
     let request: OwnerRequest = serde_json::from_slice(&bytes)
         .map_err(|_| io::Error::other("invalid MCP owner request"))?;
     if !request.valid_context(&context.id) {
@@ -238,8 +240,8 @@ pub(super) async fn exchange(
     let expected = request.id;
     tokio::time::timeout(deadline, async {
         let mut pipe = ipc::connect_client_waiting(&identity, &name, wait_for_absent).await?;
-        let bytes = serialize_bounded(&request, MAX_REQUEST_BYTES)?;
-        ipc::write_frame(&mut pipe, &bytes, MAX_REQUEST_BYTES).await?;
+        let bytes = serialize_bounded(&request, crate::input_budget::frame_bytes())?;
+        ipc::write_frame(&mut pipe, &bytes, crate::input_budget::frame_bytes()).await?;
         *contacted = true;
         let bytes = ipc::read_frame(&mut pipe, request.max_reply_bytes()).await?;
         let reply: OwnerReply = serde_json::from_slice(&bytes)

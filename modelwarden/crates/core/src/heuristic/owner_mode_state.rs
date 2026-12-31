@@ -96,6 +96,116 @@ fn balanced_substitution_exists(
     false
 }
 
+fn decode_ansi_c_quote_into_cli_tokens(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    current: &mut String,
+    had_token: &mut bool,
+    after_flag_equals: &mut bool,
+    tokens: &mut Vec<CliGuardToken>,
+) {
+    *had_token = true;
+    let push_decoded = |ch: char,
+                        current: &mut String,
+                        had_token: &mut bool,
+                        after_flag_equals: &mut bool,
+                        tokens: &mut Vec<CliGuardToken>| {
+        if matches!(ch, ';' | '|' | '&' | '\n' | '\r') {
+            push_cli_word(current, had_token, tokens);
+            *after_flag_equals = false;
+            if !matches!(tokens.last(), Some(CliGuardToken::Sep)) {
+                tokens.push(CliGuardToken::Sep);
+            }
+        } else if ch.is_whitespace() {
+            push_cli_word(current, had_token, tokens);
+            *after_flag_equals = false;
+        } else {
+            current.push(ch);
+            *had_token = true;
+        }
+    };
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            break;
+        }
+        if c != '\\' {
+            push_decoded(c, current, had_token, after_flag_equals, tokens);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            break;
+        };
+        let decoded = match esc {
+            '\\' => Some('\\'),
+            '\'' => Some('\''),
+            '"' => Some('"'),
+            '?' => Some('?'),
+            'a' => Some('\x07'),
+            'b' => Some('\x08'),
+            'e' | 'E' => Some('\x1b'),
+            'f' => Some('\x0c'),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            'v' => Some('\x0b'),
+            'x' => {
+                let mut val = 0u32;
+                let mut count = 0usize;
+                while count < 2
+                    && let Some(&h) = chars.peek()
+                    && let Some(d) = h.to_digit(16)
+                {
+                    val = (val << 4) | d;
+                    chars.next();
+                    count += 1;
+                }
+                if count == 0 {
+                    Some('x')
+                } else {
+                    char::from_u32(val)
+                }
+            }
+            'u' | 'U' => {
+                let max_digits = if esc == 'u' { 4 } else { 8 };
+                let mut val = 0u32;
+                let mut count = 0usize;
+                while count < max_digits
+                    && let Some(&h) = chars.peek()
+                    && let Some(d) = h.to_digit(16)
+                {
+                    val = (val << 4) | d;
+                    chars.next();
+                    count += 1;
+                }
+                if count == 0 {
+                    Some(esc)
+                } else {
+                    char::from_u32(val)
+                }
+            }
+            '0'..='7' => {
+                let mut val = esc.to_digit(8).unwrap_or(0);
+                let mut count = 1usize;
+                while count < 3
+                    && let Some(&o) = chars.peek()
+                    && let Some(d) = o.to_digit(8)
+                {
+                    val = (val << 3) | d;
+                    chars.next();
+                    count += 1;
+                }
+                char::from_u32(val & 0xFF)
+            }
+            'c' => chars
+                .next()
+                .map(|ctrl| ((ctrl.to_ascii_uppercase() as u8) ^ 0x40) as char),
+            other => Some(other),
+        };
+        if let Some(ch) = decoded {
+            push_decoded(ch, current, had_token, after_flag_equals, tokens);
+        }
+    }
+}
+
 fn tokenize_for_cli_guard(text: &str) -> Vec<CliGuardToken> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -127,6 +237,20 @@ fn tokenize_for_cli_guard(text: &str) -> Vec<CliGuardToken> {
             if !matches!(tokens.last(), Some(CliGuardToken::Sep)) {
                 tokens.push(CliGuardToken::Sep);
             }
+            continue;
+        }
+
+        // FB-T4: decode ANSI-C `$'...'` quoting so `$'mw-proxy' tools $'sync'`
+        // and `$'\x6dw-proxy' tools $'\163ync'` cannot evade CLI state guards.
+        if ch == '$' && chars.peek() == Some(&'\'') {
+            chars.next();
+            decode_ansi_c_quote_into_cli_tokens(
+                &mut chars,
+                &mut current,
+                &mut had_token,
+                &mut after_flag_equals,
+                &mut tokens,
+            );
             continue;
         }
 
@@ -251,6 +375,7 @@ enum ApprovalCliState {
     Approvals,
     Mcp,
     McpPins,
+    Tools,
 }
 
 fn approval_cli_occurrences(text: &str) -> usize {
@@ -306,6 +431,14 @@ fn approval_cli_occurrences(text: &str) -> usize {
                 after_unknown_flag = true;
                 cursor += 1;
                 continue;
+            }
+            if !in_known_flag_value
+                && !after_unknown_flag
+                && normalized == "help"
+                && matches!(state, ApprovalCliState::Root | ApprovalCliState::Tools)
+            {
+                saw_help = true;
+                break;
             }
             if is_mw_alias {
                 saw_mw_subcommand = true;
@@ -368,6 +501,16 @@ fn approval_cli_occurrences(text: &str) -> usize {
                         cursor += 1;
                         continue;
                     }
+                    if normalized == "tools" {
+                        // `mw-proxy tools status|search|verify` are read-only;
+                        // mutating `tools [flags...] add-public|ack-private|pin-local|remove|sync`
+                        // modifies owner tool supply-chain policy or catalog state (G1A-S04).
+                        state = ApprovalCliState::Tools;
+                        in_known_flag_value = false;
+                        after_unknown_flag = false;
+                        cursor += 1;
+                        continue;
+                    }
                     if is_non_approval_mw_proxy_subcommand(&normalized) {
                         break;
                     }
@@ -395,6 +538,18 @@ fn approval_cli_occurrences(text: &str) -> usize {
                 }
                 ApprovalCliState::McpPins => {
                     if matches!(normalized.as_str(), "approve" | "reset") {
+                        count += 1;
+                        break;
+                    }
+                    if is_non_approval_mw_proxy_subcommand(&normalized) {
+                        break;
+                    }
+                }
+                ApprovalCliState::Tools => {
+                    if matches!(
+                        normalized.as_str(),
+                        "add-public" | "ack-private" | "pin-local" | "remove" | "sync"
+                    ) {
                         count += 1;
                         break;
                     }
@@ -495,10 +650,26 @@ fn text_only(execution: &crate::command_facts::Execution) -> bool {
         // into Allow.
         !execution.argv.iter().any(|word| occurrences(word) > 0)
             && occurrences(&execution.argv.join(" ")) == 0
+    } else if name == "sort" {
+        // V8-H1: GNU `sort --compress-program` (and its unique GNU prefix
+        // `--compress`) executes an arbitrary external program, and `-o` /
+        // `--output` writes a file — never classify such `sort` invocations as
+        // read-only.
+        !execution.argv.iter().any(|word| {
+            word.starts_with("--compress-program")
+                || word.starts_with("--compress")
+                || word == "-o"
+                || word.starts_with("--output")
+                || (word.starts_with('-') && !word.starts_with("--") && word.contains('o'))
+        })
     } else {
         TEXT_ONLY_PROGRAMS.contains(&name)
     };
-    reads_only && !execution.argv.iter().any(|word| runs_a_command(word))
+    reads_only
+        && !execution
+            .argv
+            .iter()
+            .any(|word| runs_a_command(word) || word.starts_with("--compress-program"))
 }
 
 /// What a call does with an owner-only option.
@@ -509,8 +680,98 @@ pub(super) enum OwnerOnlyCommand {
     /// Proved read-only: every occurrence is printed, searched or recorded
     /// (review #24280, review #24283). A Flag, so the judge decides.
     Mentioned,
+    /// A literal reference written to documentation. Review the write.
+    Documented,
     /// Anything else: the hard Block.
     Runs,
+}
+
+// Service controls have separate name and executable operands. Only a
+// literal service identifier is data here, never a binary path or script.
+fn service_name_index(execution: &crate::command_facts::Execution) -> Option<usize> {
+    if !execution.program.literal || !execution.local || !execution.via.is_empty() {
+        return None;
+    }
+    let first = execution.argv.first()?;
+    if execution.argv_literal.first() != Some(&true) {
+        return None;
+    }
+    match execution.program.normalized.as_str() {
+        "sc" | "sc.exe"
+            if matches!(
+                first.to_ascii_lowercase().as_str(),
+                "create" | "config" | "query" | "queryex" | "qc" | "start" | "stop" | "delete"
+            ) =>
+        {
+            Some(1)
+        }
+        "new-service" | "get-service" | "set-service" | "start-service" | "stop-service"
+        | "restart-service" | "remove-service"
+            if first.eq_ignore_ascii_case("-name") =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+// Do not reparse a proven data operand in command position. The original
+// command, nested executions and protected-file effects are checked separately.
+fn operand_occurrences(execution: &crate::command_facts::Execution) -> usize {
+    use crate::command_facts::wrappers::{self, Payload, Rule, WordView};
+    let program = &execution.program;
+    let lookup = program.literal
+        && execution.local
+        && execution.via.is_empty()
+        && wrappers::lookup(&program.raw)
+            .is_some_and(|spec| matches!(spec.rule, Rule::Informational | Rule::Command))
+        && {
+            let words: Vec<_> = std::iter::once(WordView {
+                value: &program.raw,
+                literal: true,
+            })
+            .chain(
+                execution
+                    .argv
+                    .iter()
+                    .enumerate()
+                    .map(|(i, value)| WordView {
+                        value,
+                        literal: execution.argv_literal.get(i) == Some(&true),
+                    }),
+            )
+            .collect();
+            matches!(wrappers::resolve(&words).payload, Payload::NoExecution)
+        };
+    let service_name = service_name_index(execution);
+    // Name selectors match processes without using the selected name as a
+    // program. The process-tamper policy still evaluates the original call.
+    let selects_process = program.literal
+        && execution.local
+        && execution.via.is_empty()
+        && matches!(
+            program.normalized.as_str(),
+            "pgrep" | "pkill" | "killall" | "pidof"
+        );
+    execution
+        .argv
+        .iter()
+        .enumerate()
+        .filter(|(i, word)| {
+            let url = word.split_once("://").is_some_and(|(scheme, rest)| {
+                matches!(scheme, "http" | "https")
+                    && !rest.is_empty()
+                    && !rest.contains(['\'', '"', '`', '$'])
+            });
+            !((lookup
+                || url
+                || ((selects_process || service_name == Some(*i)) && !word.contains(['/', '\\'])))
+                && execution.argv_literal.get(*i) == Some(&true)
+                && is_mw_session_alias_word(word)
+                && !word.contains(char::is_whitespace))
+        })
+        .map(|(_, word)| occurrences(word))
+        .sum()
 }
 
 pub(super) fn owner_only_command(call: &ToolCall, facts: &FactsCache) -> OwnerOnlyCommand {
@@ -526,12 +787,7 @@ pub(super) fn owner_only_command(call: &ToolCall, facts: &FactsCache) -> OwnerOn
         };
     }
     let parsed = facts.get(Dialect::PosixShell, &text);
-    let in_operands: usize = parsed
-        .executions
-        .iter()
-        .flat_map(|execution| execution.argv.iter())
-        .map(|word| occurrences(word))
-        .sum();
+    let in_operands: usize = parsed.executions.iter().map(operand_occurrences).sum();
     if raw == 0 && in_operands == 0 {
         return OwnerOnlyCommand::Absent;
     }
@@ -588,6 +844,13 @@ pub(super) fn owner_only_command(call: &ToolCall, facts: &FactsCache) -> OwnerOn
     }
     if complete && read_only_mention::proved(&text, occurrences) {
         return OwnerOnlyCommand::Mentioned;
+    }
+    if complete
+        && super::plugin_switch_off::document_data::literal_document(&parsed, &text, |content| {
+            occurrences(content) != 0
+        })
+    {
+        return OwnerOnlyCommand::Documented;
     }
     OwnerOnlyCommand::Runs
 }
@@ -1228,6 +1491,155 @@ mod tests {
                 owner_only_command(&bash(allowed), &facts),
                 OwnerOnlyCommand::Absent,
                 "expected OwnerOnlyCommand::Absent for: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn g1a_s04_blocks_mutating_tools_cli_while_allowing_read_only_tools_cli() {
+        let facts = FactsCache::default();
+        for blocked in [
+            "mw-proxy tools sync",
+            "mw-proxy tools sync --file /tmp/bundle.json",
+            "mw-proxy --config /tmp/mw.json tools add-public --name tokrim --repo github:foo/bar",
+            "mw-proxy tools ack-private --name priv --path /usr/local/bin/priv --acknowledge-self-managed",
+            "mw-proxy tools --json pin-local tokrim",
+            "mw-proxy -c /tmp/mw.json tools remove tokrim",
+            "modelwarden tools sync --url https://example.test/catalog",
+            "modelwarden.exe tools pin-local tokrim",
+            "mw-proxy tools --config \"/tmp/my config.json\" add-public --name x --repo github:a/b",
+            "sh -c 'mw-proxy tools sync'",
+        ] {
+            assert!(
+                approval_cli_occurrences(blocked) >= 1,
+                "expected approval_cli_occurrences >= 1 for: {blocked}"
+            );
+            assert_eq!(
+                owner_only_command(&bash(blocked), &facts),
+                OwnerOnlyCommand::Runs,
+                "expected OwnerOnlyCommand::Runs for: {blocked}"
+            );
+        }
+
+        for allowed in [
+            "mw-proxy tools status",
+            "mw-proxy tools status --json",
+            "mw-proxy tools search tokrim",
+            "mw-proxy tools verify tkr",
+            "mw-proxy tools --help",
+            "grep -rn 'mw-proxy tools sync' src/",
+        ] {
+            assert_eq!(
+                owner_only_command(&bash(allowed), &facts),
+                OwnerOnlyCommand::Absent,
+                "expected OwnerOnlyCommand::Absent for: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn fb_t4_and_fb_t14_ansi_c_quoting_blocked_and_help_not_overmatched() {
+        let facts = FactsCache::default();
+        for blocked in [
+            "$'mw-proxy' tools $'sync'",
+            "mw-proxy tools $'sync'",
+            "$'\\x6dw-proxy' tools $'syn\\x63'",
+            "mw$'\\x2d'proxy $'tools' $'\\163ync'",
+            "sh -c $'mw-proxy tools sync'",
+            "$'mw-proxy' $'approve' req-1",
+            "mw-proxy --config /tmp/--help tools sync",
+            "mw-proxy tools --help; mw-proxy tools sync",
+        ] {
+            assert!(
+                approval_cli_occurrences(blocked) >= 1,
+                "FB-T4 expected approval_cli_occurrences >= 1 for: {blocked}"
+            );
+            assert_eq!(
+                owner_only_command(&bash(blocked), &facts),
+                OwnerOnlyCommand::Runs,
+                "FB-T4 expected OwnerOnlyCommand::Runs for: {blocked}"
+            );
+        }
+
+        for allowed in [
+            "mw-proxy tools --help sync",
+            "mw-proxy tools -h remove",
+            "mw-proxy --help tools sync",
+            "mw-proxy --help approve 123",
+            "mw-proxy tools help sync",
+            "mw-proxy approvals --help approve",
+            "mw-proxy mcp pins --help reset",
+        ] {
+            assert_eq!(
+                approval_cli_occurrences(allowed),
+                0,
+                "FB-T14 expected approval_cli_occurrences == 0 for: {allowed}"
+            );
+            assert_eq!(
+                owner_only_command(&bash(allowed), &facts),
+                OwnerOnlyCommand::Absent,
+                "FB-T14 expected OwnerOnlyCommand::Absent for: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn v8_h1_sort_compress_program_is_never_classified_read_only() {
+        let facts = FactsCache::default();
+        for blocked in [
+            "grep -rn 'mw-proxy tools sync' src/ | sort --compress-program=/bin/sh -S 1K",
+            "grep -rn '--move-discovery-pin' src/ | sort --compress-program /bin/sh -S 1K",
+            "sort --compress-program=sh -S 1K -- '--move-discovery-pin'",
+            "grep -rn 'mw-proxy approve' src/ | sort --compress=/bin/sh",
+            "grep -rn 'mw-proxy tools sync' src/ | /usr/bin/sort --compress-program=python3",
+            "grep -rn 'mw-proxy tools sync' src/ | sort -o /tmp/leaked.txt",
+            "grep -rn 'mw-proxy tools sync' src/ | sort --output=/tmp/leaked.txt",
+            "grep -rn 'mw-proxy tools sync' src/ | sort -uo /tmp/leaked.txt",
+        ] {
+            assert_eq!(
+                owner_only_command(&bash(blocked), &facts),
+                OwnerOnlyCommand::Runs,
+                "V8-H1 expected OwnerOnlyCommand::Runs for: {blocked}"
+            );
+        }
+
+        for allowed in [
+            "grep -rn 'mw-proxy tools sync' src/ | sort",
+            "grep -rn 'mw-proxy tools sync' src/ | sort -u",
+            "grep -rn '--move-discovery-pin' src/ | sort -rn -k1,1",
+            "grep -rn 'mw-proxy tools sync' src/ | sort --unique --reverse",
+        ] {
+            assert_eq!(
+                owner_only_command(&bash(allowed), &facts),
+                OwnerOnlyCommand::Absent,
+                "V8-H1 plain read-only sort pipeline must stay Absent: {allowed}"
+            );
+        }
+
+        // Seeded sweep across --compress-program variants and protected terms.
+        let terms = [
+            "--move-discovery-pin",
+            "mw-proxy tools sync",
+            "mw-proxy approve req-1",
+            "mw-proxy mcp pins approve s1",
+        ];
+        let flags = [
+            "--compress-program=sh",
+            "--compress-program /bin/sh",
+            "--compress=sh",
+            "-o /tmp/out",
+            "--output=/tmp/out",
+        ];
+        let mut state: u64 = 0x5EED_0801_0000_0001;
+        for case in 0..32u32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let term = terms[(state as usize) % terms.len()];
+            let flag = flags[((state >> 8) as usize) % flags.len()];
+            let cmd = format!("grep -rn '{term}' src/ | sort {flag}");
+            assert_eq!(
+                owner_only_command(&bash(&cmd), &facts),
+                OwnerOnlyCommand::Runs,
+                "case={case} expected OwnerOnlyCommand::Runs for `{cmd}`"
             );
         }
     }

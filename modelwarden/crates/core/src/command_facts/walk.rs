@@ -585,13 +585,43 @@ impl Walker {
         // and the state the arm started in.
         type CwdState = (Option<String>, Option<String>);
         let mut after_arm: Option<(CwdState, CwdState)> = None;
-        for (index, pipeline) in list.pipelines.iter().enumerate() {
+        // A conditional assignment is known inside its successful chain.
+        // Once paths rejoin, only the affected names lose their provenance.
+        let mut conditional_names: Vec<&str> = Vec::new();
+        let mut until = usize::MAX;
+        for (index, (pipeline, reach)) in super::syntax::assignment_reach(list).enumerate() {
+            if (self.nesting, self.list_depth) == self.track_vars_scope {
+                if pipeline.span.start >= until {
+                    if let Some(vars) = self.path_vars.as_mut() {
+                        for name in conditional_names.drain(..) {
+                            vars.remove(name);
+                        }
+                    }
+                    until = usize::MAX;
+                }
+                if let Some(end) = reach.filter(|end| *end != usize::MAX)
+                    && let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice()
+                {
+                    until = end;
+                    conditional_names.extend(simple.assignments.iter().map(|a| a.name.as_str()));
+                    if simple
+                        .program
+                        .as_ref()
+                        .is_some_and(|p| literal(p) && p.value == "export")
+                    {
+                        conditional_names.extend(simple.args.iter().filter_map(|arg| {
+                            let (name, _) = arg.raw.split_once('=')?;
+                            Some(name.trim_start_matches(['"', '\'']))
+                        }));
+                    }
+                }
+            }
             // R2-5: keep `path_vars` alive while walking a plain `eval` so its
             // payload resolves enclosing variables, then run `track_path_vars`
             // immediately after so subsequent pipelines lose provenance.
             let defer_eval_vars = self.path_vars.is_some() && is_eval_pipeline(pipeline);
             if !defer_eval_vars {
-                self.track_path_vars(list, index, pipeline);
+                self.track_path_vars(pipeline, reach.is_some());
             }
             let op_before = index.checked_sub(1).and_then(|at| list.operators.get(at));
             if op_before != Some(&FactsListOp::Or)
@@ -649,7 +679,7 @@ impl Walker {
             self.background_lists -= u32::from(backgrounded);
             self.cd_gated -= u32::from(gated);
             if defer_eval_vars {
-                self.track_path_vars(list, index, pipeline);
+                self.track_path_vars(pipeline, reach.is_some());
             }
             // Track top-level unconditional `set -e` / `set -o errexit` so
             // `set -euo pipefail; ...; cd "$t"; cmd` proves the folder when
@@ -673,6 +703,14 @@ impl Walker {
                 }
             } else if matches!(pipeline.commands.as_slice(), [FactsCommand::Compound(_)]) {
                 errexit_active = false;
+            } else if !backgrounded
+                && let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice()
+            {
+                // A gated 'set +e' can disable errexit. A gated 'set -e'
+                // cannot prove it was enabled on the other branch.
+                let mut after = errexit_active;
+                update_walker_errexit(simple, &mut after);
+                errexit_active &= after;
             }
             // Only an unconditional literal/resolved cd whose success gates the
             // next command (`&&`, or top-level `set -e` before `;`/newline)
@@ -2898,7 +2936,7 @@ impl Walker {
     /// paths & arrays (`V2-H2`/`V2-H3`), and short suffix fragments (`Y09b`)
     /// are recorded; any later statement that could set a variable drops
     /// provenance for affected names.
-    fn track_path_vars(&mut self, list: &FactsList, index: usize, pipeline: &FactsPipeline) {
+    fn track_path_vars(&mut self, pipeline: &FactsPipeline, can_bind: bool) {
         if self.path_vars.is_none() {
             return;
         }
@@ -2907,13 +2945,7 @@ impl Walker {
             // already judged; their own assignments made it drop provenance.
             return;
         }
-        let after_sequence = index == 0
-            || matches!(
-                list.operators.get(index - 1),
-                Some(FactsListOp::Sequence | FactsListOp::And)
-            );
-        if after_sequence
-            && !pipeline.negated
+        if can_bind
             && let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice()
             && simple.program.is_none()
             && !simple.assignments.is_empty()
@@ -2925,13 +2957,11 @@ impl Walker {
             // unquoted `$D/…` into other words), a subscript assignment (zsh's
             // `D[1]=x` changes a scalar) and a value that may itself assign
             // (`T=$((D=7))`, `T=${ D=…; }`) leave nothing resolvable.
-            if list.operators.get(index) == Some(&FactsListOp::Background)
-                || simple.assignments.iter().any(|assignment| {
-                    assignment.name == "IFS"
-                        || assignment.name.contains('[')
-                        || may_assign_in_word(&assignment.value, assignment.array)
-                })
-            {
+            if simple.assignments.iter().any(|assignment| {
+                assignment.name == "IFS"
+                    || assignment.name.contains('[')
+                    || may_assign_in_word(&assignment.value, assignment.array)
+            }) {
                 self.path_vars = None;
                 return;
             }
@@ -3011,10 +3041,8 @@ impl Walker {
         }
         // Plain top-level `export NAME=VALUE ...` statements (optional `--`,
         // no redirections, no prefix assignments, no options like `-n`/`-f`/`-p`):
-        // track each `NAME=RHS` sequentially without poisoning other tracked vars.
-        if after_sequence
-            && !pipeline.negated
-            && list.operators.get(index) != Some(&FactsListOp::Background)
+        // all RHS values expand before the builtin applies any assignments.
+        if can_bind
             && let [FactsCommand::Simple(simple)] = pipeline.commands.as_slice()
             && simple
                 .program
@@ -3047,6 +3075,7 @@ impl Walker {
             if all_plain_exports {
                 let mut home_unknown = self.home_unknown;
                 if let Some(vars) = self.path_vars.as_mut() {
+                    let before = (export_args.len() > 1).then(|| vars.clone());
                     for arg in export_args {
                         let Some((raw_lhs, raw_rhs)) = arg.raw.split_once('=') else {
                             continue;
@@ -3089,15 +3118,21 @@ impl Walker {
                             && let Ok(idx) = rhs_word.value.parse::<usize>()
                         {
                             vars.insert_int(name.to_string(), idx);
-                        } else if let Some(path) = Self::resolve_with(vars, &rhs_word) {
+                        } else if let Some(path) =
+                            Self::resolve_with(before.as_ref().unwrap_or(vars), &rhs_word)
+                        {
                             vars.insert_path(name.to_string(), path);
                         } else if !home_unknown
                             && let Some(home_path) = Self::extract_home_assignment_path(&rhs_word)
                         {
                             vars.insert_home_path(name.to_string(), home_path);
                         } else if !home_unknown
-                            && let Some(home_path) =
-                                Self::resolve_read_word(vars, &rhs_word, true, true)
+                            && let Some(home_path) = Self::resolve_read_word(
+                                before.as_ref().unwrap_or(vars),
+                                &rhs_word,
+                                true,
+                                true,
+                            )
                         {
                             if home_path.starts_with('/') && derived::literal_path(&home_path) {
                                 vars.insert_path(name.to_string(), home_path);
@@ -3706,12 +3741,36 @@ impl Walker {
         (!tail.is_empty()).then_some(tail)
     }
 
+    /// Whether `word` is a single-word home-directory path (`~/.ssh/id_ed25519`
+    /// or `"$HOME/.ssh/id_ed25519"`) with zero command substitutions, globs, or
+    /// word-splitting that is safe to pass through a `HopKind::Remote` wrapper's
+    /// option scanner (such as `ssh -i ~/.ssh/...`) without degrading the remote
+    /// command into `Payload::Incomplete`.
+    fn remote_hop_home_option_arg(&self, word: &FactsWord, context: &[ExecContext]) -> bool {
+        if !word.expansions.is_empty() {
+            return false;
+        }
+        if self.home_program(word, context)
+            && let Some(tail) = word.value.strip_prefix("~/")
+            && derived::literal_path(tail)
+        {
+            return true;
+        }
+        home_of_this_shell(context)
+            && !self.home_unknown
+            && word.raw.starts_with('"')
+            && word.raw.ends_with('"')
+            && Self::home_env_redirect_tail(word).is_some_and(derived::literal_path)
+    }
+
     /// Resolves one simple command's wrapper chain. Round 3 (C1): a `~/`
     /// program word of this shell is read as the path it names, so its
     /// wrapper rows apply (`~/bin/lock-ctl lock n -- bash -c …`). Only
     /// a word the registry then reads as a program or a wrapper hop is read
     /// so; a `~/` operand or option value (`env -C ~/x make`) stays
-    /// non-literal, as before.
+    /// non-literal, as before (except single-word home paths consumed strictly
+    /// as option arguments before the remote payload of a `HopKind::Remote`
+    /// wrapper like `ssh -i ~/.ssh/...`).
     fn resolve_programs<'a>(
         &self,
         words: &[&FactsWord],
@@ -3727,15 +3786,31 @@ impl Walker {
                 Payload::Program(at) | Payload::Incomplete { at, .. } => at,
                 _ => return resolution,
             };
-            match (views.get(at), words.get(at)) {
-                (Some(view), Some(word)) if !view.literal && self.home_program(word, context) => {}
+            let is_remote_hop = matches!(resolution.payload, Payload::Incomplete { .. })
+                && resolution
+                    .hops
+                    .last()
+                    .is_some_and(|hop| hop.kind == HopKind::Remote);
+            let (allow_home_program, allow_remote_option) = match (views.get(at), words.get(at)) {
+                (Some(view), Some(word)) if !view.literal => (
+                    self.home_program(word, context),
+                    is_remote_hop && self.remote_hop_home_option_arg(word, context),
+                ),
                 _ => return resolution,
+            };
+            if !allow_home_program && !allow_remote_option {
+                return resolution;
             }
             views[at].literal = true;
             let next = wrappers::resolve(&views);
-            let program_word =
-                next.payload == Payload::Program(at) || next.hops.iter().any(|hop| hop.index == at);
-            if !program_word {
+            let program_word = allow_home_program
+                && (next.payload == Payload::Program(at)
+                    || next.hops.iter().any(|hop| hop.index == at));
+            let remote_option_advanced = allow_remote_option
+                && (matches!(next.payload, Payload::Remote { index, .. } if index > at)
+                    || matches!(next.payload, Payload::NoExecution)
+                    || matches!(next.payload, Payload::Incomplete { at: next_at, .. } if next_at > at));
+            if !program_word && !remote_option_advanced {
                 return resolution;
             }
             resolution = next;
@@ -8882,6 +8957,7 @@ fn arithmetic_word_may_assign(word: &FactsWord) -> bool {
 /// `*` width or precision reads those arguments as arithmetic in zsh
 /// (`printf '%d' S=5`); the format is reused for extra arguments, so every
 /// argument counts.
+/// The %n conversion also writes a variable by name.
 fn printf_numbers_may_assign(args: &[FactsWord]) -> bool {
     let args = match args.first() {
         Some(word) if literal(word) && word.value == "--" => &args[1..],
@@ -8918,7 +8994,7 @@ fn printf_numbers_may_assign(args: &[FactsWord]) -> bool {
                 | 'z'
                 | 't' => {}
                 'd' | 'i' | 'o' | 'u' | 'x' | 'X' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a'
-                | 'A' => {
+                | 'A' | 'n' => {
                     numeric = true;
                     break;
                 }

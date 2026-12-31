@@ -373,6 +373,13 @@ proxy. Missing or different data markers retain Claude's fail-closed policy.
 Claude Code keeps its normal enforcement when launched from a Codex terminal,
 including when both applications load the same plugin code directory.
 
+## Shell hook input size
+
+The hook estimates how much input it can safely parse from available memory.
+Set `MODELWARDEN_MAX_STDIN_BYTES` to a positive integer to use a smaller
+limit. The hook counts UTF-8 bytes. Exceeding the limit invokes the configured
+failure policy. It never sends a truncated command for approval.
+
 ## Settings
 
 On the computer that runs ModelWarden, the plugin needs no settings. The

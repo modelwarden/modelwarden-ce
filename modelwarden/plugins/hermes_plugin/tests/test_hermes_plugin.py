@@ -166,6 +166,21 @@ class HermesPluginTests(unittest.TestCase):
             check=False,
         )
 
+    def test_stdin_counts_encoded_bytes_and_respects_the_failure_policy(self) -> None:
+        from io import StringIO
+
+        self.assertEqual(mw._read_hook_stdin(StringIO("éééé!"), 9), "éééé!")
+        self.assertIsNone(mw._read_hook_stdin(StringIO("éééé!"), 8))
+        for setting in ("0", "1"):
+            reply = self._run_shell_hook("éééé!", self._base_env(
+                MODELWARDEN_MAX_STDIN_BYTES="8", MODELWARDEN_FAIL_OPEN=setting
+            ))
+            self.assertEqual(reply.returncode, 0)
+            if setting == "1":
+                self.assertEqual(reply.stdout, "")
+            else:
+                self.assertEqual(json.loads(reply.stdout)["action"], "block")
+
     def test_allow_and_tool_canonicalization_native_and_shell_hook(self) -> None:
         proxy = MockProxyServer(lambda _m, _p, _h, _b: (200, {"decision": "none"}))
         self.addCleanup(proxy.close)
@@ -1040,8 +1055,13 @@ class HermesPluginTests(unittest.TestCase):
         self.assertEqual(blocked_again["action"], "block")
 
         # Verify model-provider profile discovers live `/v1/models`
+        catalog = [
+            {"id": "mini", "capabilities": {"input": {"image": False}}},
+            {"id": "pro", "capabilities": {"input": {"image": True}, "toolcall": True},
+             "reasoning": True, "limit": {"context": 8192}},
+        ]
         models_proxy = MockProxyServer(
-            lambda _m, path, _h, _b: (200, {"data": [{"id": "mini"}, {"id": "pro"}]})
+            lambda _m, path, _h, _b: (200, {"data": catalog})
             if path == "/v1/models"
             else (404, {})
         )
@@ -1078,9 +1098,46 @@ class HermesPluginTests(unittest.TestCase):
             profile = registered[0]
             self.assertEqual(profile.name, "modelwarden")
             self.assertEqual(profile.fetch_models(), ["mini", "pro"])
+            self.assertEqual(
+                profile.fetch_models(base_url=models_proxy.base_url + "/v1/"), ["mini", "pro"]
+            )
+            self.assertEqual(profile.model_capabilities, {
+                "mini": {"supports_vision": False},
+                "pro": {"supports_vision": True, "supports_tools": True,
+                        "supports_reasoning": True, "context_window": 8192},
+            })
+            # A new catalog is a snapshot. Ignore malformed values and forget
+            # withdrawn routes and capabilities.
+            catalog[:] = [
+                {"id": "mini", "capabilities": {"input": {"image": True}}},
+                {"id": "new", "capabilities": {"input": {"image": "false"},
+                                              "toolcall": "true"}, "context": True},
+                {"id": "unknown", "capabilities": {"input": None, "attachment": True}},
+            ]
+            self.assertEqual(profile.fetch_models(), ["mini", "new", "unknown"])
+            self.assertEqual(profile.model_capabilities, {"mini": {"supports_vision": True}})
+            self.assertIsNone(profile.fetch_models(base_url="https://elsewhere.example.test/v1"))
+            self.assertEqual(profile.model_capabilities, {})
             _, extras = profile.build_api_kwargs_extras(session_id="sess-mp-1")
             self.assertEqual(extras["extra_headers"]["x-modelwarden-client"], "hermes")
             self.assertEqual(extras["extra_headers"]["x-modelwarden-session"], "sess-mp-1")
+            for model in ("new-route", "alias-without-provider-name"):
+                for setting, wire in [
+                    (None, None), ({}, None), ({"enabled": True}, None),
+                    ({"effort": "default"}, None), ({"effort": {}}, None),
+                    ({"enabled": False, "effort": "max"}, "none"),
+                    ({"effort": "off"}, "none"), ({"effort": "ultra"}, "max"),
+                    *[({"enabled": True, "effort": value}, value)
+                      for value in ("none", "minimal", "low", "medium", "high", "xhigh", "max")],
+                ]:
+                    with self.subTest(model=model, reasoning=setting):
+                        override, kwargs = profile.build_api_kwargs_extras(
+                            reasoning_config=setting, session_id="test-turn", model=model
+                        )
+                        self.assertEqual(override, {})
+                        self.assertEqual(kwargs.get("reasoning_effort"), wire)
+                        self.assertEqual("reasoning_effort" in kwargs, wire is not None)
+                        self.assertEqual(kwargs["extra_headers"]["x-modelwarden-session"], "test-turn")
         finally:
             if old_p is None:
                 sys.modules.pop("providers", None)

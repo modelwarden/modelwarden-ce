@@ -1532,15 +1532,26 @@ async fn session_direct_tools_call_before_tools_list_proactively_scans_and_norma
         .collect();
     assert_eq!(methods, vec!["tools/list", "tools/call:safe_echo"]);
 
-    let call_blocks: Vec<_> = audits
-        .iter()
-        .filter(|e| e.decision_source == "mcp_gateway:poisoned_tool")
-        .collect();
-    assert_eq!(
-        call_blocks.len(),
-        4,
-        "all 4 direct/canonical-variant poisoned calls must be audited: {audits:?}"
-    );
+    // Schema pins and declarations use exact names. Verify each distinct
+    // call and the precise reason, including the three undeclared spellings.
+    for (i, request) in requests.iter().take(4).enumerate() {
+        let name = format!("poison-srv:{}", request["params"]["name"].as_str().unwrap());
+        let source = if i == 0 {
+            "mcp_gateway:poisoned_tool"
+        } else {
+            "mcp_gateway:undeclared_tool"
+        };
+        assert_eq!(
+            audits
+                .iter()
+                .filter(|e| e.decision_source == source
+                    && e.tool_name == name
+                    && e.final_action.starts_with("Deny"))
+                .count(),
+            1,
+            "{name} must have one {source} denial"
+        );
+    }
 }
 
 #[tokio::test]

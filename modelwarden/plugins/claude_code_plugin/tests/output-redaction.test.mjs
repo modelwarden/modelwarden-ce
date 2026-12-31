@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import http from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { openSync, closeSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
@@ -309,9 +309,9 @@ describe("claude-code PostToolUse output redaction (#29869)", () => {
       codex_block_on_secret_leak: true,
     }, env), true);
 
-    const runRaw = (rawStdin) => new Promise((resolve, reject) => {
+    const runRaw = (rawStdin, extraEnv = {}) => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [OUTCOME_SCRIPT], {
-        env: { ...process.env, ...env },
+        env: { ...process.env, ...env, ...extraEnv },
         stdio: ["pipe", "pipe", "pipe"],
       });
       let stdout = "";
@@ -329,8 +329,29 @@ describe("claude-code PostToolUse output redaction (#29869)", () => {
     assert.equal(badJson.status, 0);
     assert.equal(JSON.parse(badJson.stdout).decision, "block");
 
-    const oversize = await runRaw(Buffer.alloc(common.MAX_STDIN_BYTES + 128, 0x61));
+    const oversize = await runRaw(Buffer.alloc(5000, 0x61), { MODELWARDEN_MAX_STDIN_BYTES: "4096" });
     assert.equal(oversize.status, 0);
     assert.equal(JSON.parse(oversize.stdout).decision, "block");
   });
+});
+
+test("stdin accounts in bytes and a configured maximum cannot raise a caller limit", () => {
+  const prior = process.env.MODELWARDEN_MAX_STDIN_BYTES;
+  const file = path.join(TMP, "unicode-input");
+  const read = (text, cap) => {
+    writeFileSync(file, text, "utf8");
+    const fd = openSync(file, "r");
+    try { return common.readBoundedStdin(cap, fd); } finally { closeSync(fd); }
+  };
+  try {
+    process.env.MODELWARDEN_MAX_STDIN_BYTES = "9";
+    assert.equal(read("éééé!", 9), "éééé!");
+    assert.throws(() => read("éééé!", 8), { code: "STDIN_TOO_LARGE" });
+    assert.throws(() => read("ééééé", 20), { code: "STDIN_TOO_LARGE" });
+    process.env.MODELWARDEN_MAX_STDIN_BYTES = "invalid";
+    assert.throws(() => read("éééé!", 8), { code: "STDIN_TOO_LARGE" });
+  } finally {
+    if (prior === undefined) delete process.env.MODELWARDEN_MAX_STDIN_BYTES;
+    else process.env.MODELWARDEN_MAX_STDIN_BYTES = prior;
+  }
 });

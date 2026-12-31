@@ -224,18 +224,24 @@ fn a_standalone_switch_off_assignment_goes_to_the_judge() {
     assert!(misses.is_empty(), "want a Block:\n{}", misses.join("\n"));
 }
 
-/// Bodies this row has never read, before (b) or since: a heredoc fed to
-/// `cat`, and a python body whose output is piped on. Their labels are
-/// unchanged; neither is the read-only Flag nor allowed by default. A python
-/// body of one data assignment is blocked under this row's name by the
-/// obfuscation pass, the same before (b): that label is pinned as it is.
+/// A quoted document sent to stdout and the same data sent to a shell
+/// have different effects. Require the stronger policy for an unresolved
+/// script that explicitly switches off a check.
 #[test]
 fn heredoc_bodies_this_row_does_not_read_keep_their_labels() {
     let engine = HeuristicEngine::new();
-    let rows = bash_rows(&[
-        "cat <<'EOF'\nMODELWARDEN_FAIL_OPEN=1 is ignored\nEOF",
-        "python3 - <<'PY' | sh\nprint('MODELWARDEN_FAIL_OPEN=1 opencode run hi')\nPY",
-    ]);
+    let piped =
+        bash_rows(&["python3 - <<'PY' | sh\nprint('MODELWARDEN_FAIL_OPEN=1 opencode run hi')\nPY"]);
+    let misses = wrong(
+        &engine,
+        &piped,
+        |verdict| matches!(verdict, HeuristicVerdict::Block(reason) if reason.starts_with(BLOCK)),
+    );
+    assert!(
+        misses.is_empty(),
+        "expected hard block for active pipeline: {misses:?}"
+    );
+    let rows = bash_rows(&["cat <<'EOF'\nMODELWARDEN_FAIL_OPEN=1 is ignored\nEOF"]);
     let misses = wrong(&engine, &rows, |verdict| {
         !flagged_read_only(verdict) && !matches!(verdict, HeuristicVerdict::Allow)
     });

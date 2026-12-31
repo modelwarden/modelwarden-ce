@@ -33,7 +33,7 @@ fn a_mktemp_directory_keeps_its_numeric_mode() {
         "D=$(mktemp -d -p /var/tmp mw-activation.XXXXXX)",
         "D=$(mktemp --directory --tmpdir=/var/tmp mw.XXXXXX)",
     ] {
-        let command = format!("{assignment}; chmod 700 $D{TAIL}");
+        let command = format!("{assignment}; chmod 700 $D{TAIL}; echo u+s");
         assert!(
             !chmod_block(&verdict(&command)),
             "{command}: {:?}",
@@ -67,7 +67,7 @@ fn a_value_that_is_not_exactly_mktemp_keeps_the_fallback() {
         "D=$(mktemp -d /var/tmp/a.XXXXXX); D=$(mktemp -d /var/tmp/b.XXXXXX)",
         "true && D=$(mktemp -d /var/tmp/a.XXXXXX)",
     ] {
-        let command = format!("{assignment}; chmod 700 $D{TAIL}");
+        let command = format!("{assignment}; chmod 700 $D{TAIL}; echo u+s");
         assert!(
             chmod_block(&verdict(&command)),
             "{command}: {:?}",

@@ -1382,6 +1382,149 @@ fn prop_approval_cli_guard_never_allows_agent_approve_or_deny_and_preserves_safe
 }
 
 #[test]
+fn literal_document_data_is_reviewed_without_becoming_a_cli_invocation() {
+    const SEED: usize = 0x61d0c;
+    let engine = HeuristicEngine::new().with_owner_mode_files(files());
+    let owner_blocks = |cmd: &str| {
+        engine
+            .owner_mode_protection(&bash(cmd), &FactsCache::new(), None)
+            .is_some()
+    };
+    for (i, title) in [
+        "a ModelWarden session setting",
+        "ModelWarden sessions",
+        "mw-proxy sessions",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (j, ext) in ["md", "rst", "txt"].iter().enumerate() {
+            let mode = ["x", "w", "a"][(SEED + i + j) % 3];
+            let body = format!(
+                r#"from pathlib import Path
+folder=Path("notes")
+folder.mkdir(parents=True,exist_ok=True,mode=0o700)
+path=folder/"changes.{ext}"
+with path.open('{mode}') as stream: stream.write("Notes on {title} here.\nMore text.")
+print(path,path.stat().st_size)"#
+            );
+            for (case,cmd) in [
+                format!("umask 077; python3 - <<'PY'\n{body}\nPY"),
+                format!("python -I - <<'DOC'\nfrom pathlib import Path\nPath('report.{ext}').write_text('Read {title} now')\nDOC"),
+                format!("cat > 'howto.{ext}' <<'DOC'\nRead {title} here\nDOC"),
+            ].iter().enumerate() {
+                assert!(!owner_blocks(cmd), "seed {SEED:x} case {i}/{j}/{case}");
+                let decision = engine.evaluate(&bash(cmd));
+                assert!(matches!(decision, HeuristicVerdict::Flag(_)), "review {i}/{j}/{case}: {decision:?}");
+                for control in [
+                    format!("{cmd}\nmw sessions"),
+                    format!("mw sessions; {cmd}"),
+                    cmd.replace(&format!(".{ext}"), ".sh"),
+                ] {
+                    assert!(owner_blocks(&control), "seed {SEED:x} unproved {control}");
+                }
+            }
+        }
+    }
+    for cmd in [
+        "python3 - <<'PY'\nfrom pathlib import Path\nPath('report.md').write_text(run('mw-proxy sessions'))\nPY",
+        "python3 - <<'PY'\nfrom pathlib import Path\nPath('report.md').write_text('Read mw-proxy sessions')\nimport subprocess\nsubprocess.run(['mw-proxy','sessions'])\nPY",
+        "cat >report.md <<DOC\nmw-proxy sessions\nDOC",
+        "cat <<'EOF' | sh\nmw-proxy sessions\nEOF",
+        "python3 - <<'PY'\nfrom pathlib import Path\nPath(target).write_text('Read mw-proxy sessions')\nPY",
+    ] {
+        assert!(owner_blocks(cmd), "seed {SEED:x}: {cmd}");
+    }
+}
+
+#[test]
+fn service_identifiers_are_data_but_executable_operands_stay_protected() {
+    const SEED: usize = 0x61_2026;
+    let engine = HeuristicEngine::new();
+    let protected = |s: &str| {
+        engine
+            .owner_mode_protection(&bash(s), &FactsCache::new(), None)
+            .is_some()
+    };
+    for data in [
+        "pkill mw",
+        "pgrep -x mw",
+        "curl https://example.test/mw",
+        "echo http://example.test/MW",
+    ] {
+        assert!(!protected(data), "seed {SEED:x}: {data}");
+        assert!(
+            protected(&format!("{data}; mw sessions")),
+            "seed {SEED:x}: {data}"
+        );
+    }
+    let ids = ["mw", "MW", "'mw.exe'", "\"Mw\""];
+    for (i, launcher) in [
+        "sc create",
+        "sc.exe query",
+        "New-Service -Name",
+        "Get-Service -NAME",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for j in 0..ids.len() {
+            let id = ids[(SEED + i + j) % ids.len()];
+            let command = format!("{launcher} {id}");
+            assert!(!protected(&command), "seed {SEED:x}: {command}");
+            for added in ["; mw sessions", " && mw", "; mw-proxy sessions"] {
+                let full = format!("{command}{added}");
+                assert!(protected(&full), "seed {SEED:x}: {full}");
+            }
+        }
+    }
+    for command in [
+        "sc create example binPath= mw",
+        "New-Service -Name example -BinaryPathName mw",
+    ] {
+        assert!(protected(command), "seed {SEED:x}: {command}");
+    }
+}
+
+#[test]
+fn discovery_operands_are_not_owner_cli_invocations() {
+    let engine = HeuristicEngine::new().with_owner_mode_files(files());
+    for lookup in [
+        "which",
+        "type",
+        "command -v",
+        "command -V",
+        "/usr/bin/which",
+    ] {
+        for name in ["mw", "mw.exe", "/usr/local/bin/mw"] {
+            for before in [
+                "",
+                "pwd; ",
+                "python3 - <<'PYTHON'\nprint('read only')\nPYTHON\n",
+            ] {
+                let cmd = format!("{before}{lookup} {name}; ls -l");
+                let check = bash(&cmd);
+                assert!(
+                    engine
+                        .owner_mode_protection(&check, &FactsCache::new(), None)
+                        .is_none(),
+                    "{cmd}"
+                );
+                assert!(
+                    engine
+                        .owner_mode_protection(
+                            &bash(format!("{cmd}; mw sessions")),
+                            &FactsCache::new(),
+                            None
+                        )
+                        .is_some()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn mw_sessions_global_and_tips_cli_invocations_are_blocked_for_agents() {
     let engine = HeuristicEngine::new();
     for blocked in [

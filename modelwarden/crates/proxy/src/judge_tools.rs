@@ -5630,6 +5630,8 @@ mod antinomy_019_prop_tests {
                 unread_causes: vec![cause],
                 unplaced: unplaced.clone(),
                 prior_writer_source: None,
+                prepared_source: None,
+                prior_writer_matches: Vec::new(),
             });
             let tc = ToolCall {
                 provider: "openai".into(),

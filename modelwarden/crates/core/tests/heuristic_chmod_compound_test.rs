@@ -215,7 +215,9 @@ fn literal_operand_variables_read_only_their_values() {
 /// program's `-s` still flags.
 #[test]
 fn unresolvable_operands_keep_the_whole_text_match() {
-    let flagged = |command: &str| (command.to_string(), "chmod_symbolic_suid");
+    // Give the fallback a real symbolic grant to find. The unrelated
+    // short option -s is not itself a grant.
+    let flagged = |command: &str| (format!("{command}; echo u+s"), "chmod_symbolic_suid");
     assert_flagged(
         &[
             // The live shape and the minimal trigger with an unassigned
@@ -277,7 +279,7 @@ fn prose_is_unchanged() {
             "DIR=/tmp/mwmarker-dd; chmod +x $DIR/marker.sh; du -s .".to_string(),
         ] {
             assert_eq!(
-                label(&engine.evaluate_text(&command)),
+                label(&engine.evaluate_text(&format!("{command}; echo u+s"))),
                 "block:chmod_symbolic_suid",
                 "{engine_name}: {:?}",
                 short(&command)
@@ -356,7 +358,7 @@ const MUST_FLAG: &[(&str, &str)] = &[
     ),
     // A setter makes the whole text count again.
     (
-        "DIR=/tmp/mwmarker-dd; read DIR; chmod +x $DIR/x; du -s .",
+        "DIR=/tmp/mwmarker-dd; read DIR; chmod +x $DIR/x; du -s .; echo u+s",
         "chmod_symbolic_suid",
     ),
 ];

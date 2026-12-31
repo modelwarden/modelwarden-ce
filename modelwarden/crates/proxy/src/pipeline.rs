@@ -1829,6 +1829,7 @@ struct JudgeStage {
     /// an Allow on them is capped to an Ask after the observation records
     /// the judge's own action.
     cut_scripts: Vec<crate::judge_context::CutScript>,
+    script_evidence: mw_core::judge_verification::ScriptEvidence,
     /// A verdict came from a verdict-now turn while content was missing (a
     /// read gap, or the emitted prompt's own gap); an Allow is capped to an
     /// Ask on the final action, after arbitration.
@@ -1837,8 +1838,8 @@ struct JudgeStage {
     /// call in the same response batch without provable clean full inspection.
     batch_toctou_dirty: bool,
     /// A file the judge was shown whose bytes differed on the re-read just
-    /// after the judge answered (`ReadCache::first_changed_since_read`).
-    changed_since_read: Option<String>,
+    /// after the judge answered (`ReadCache::recheck`).
+    changed_since_read: Option<crate::judge_files::read_cache::ChangedInput>,
 }
 
 // References and plain values only, so a re-judge reuses the same inputs.
@@ -1858,6 +1859,7 @@ impl JudgeStage {
             prompt_digest: None,
             capacity,
             cut_scripts: Vec::new(),
+            script_evidence: Default::default(),
             rescue_gap: false,
             batch_toctou_dirty: false,
             changed_since_read: None,
@@ -5960,7 +5962,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         // engine-shared state that a concurrent evaluation could overwrite.
         let mut changed_file_rejudges: u32 = 0;
         let mut changed_file_stop = crate::judge_context::ChangedFileStop::AskConfigured;
-        let mut last_changed_file: Option<String> = None;
+        let mut retries = Vec::new();
         let stage = if judge_selected {
             let input = JudgeStageInput {
                 session_id,
@@ -5992,7 +5994,10 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     changed_file_stop = crate::judge_context::ChangedFileStop::NoTimeLeft;
                     break;
                 }
-                last_changed_file = stage.changed_since_read.clone();
+                let last_changed_file = stage.changed_since_read.take();
+                if let Some(input) = &last_changed_file {
+                    retries.push(input.cause);
+                }
                 changed_file_rejudges += 1;
                 changed_file_stop =
                     crate::judge_context::ChangedFileStop::RejudgesUsed(changed_file_rejudges);
@@ -6003,12 +6008,11 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     .and_then(|outcome| outcome.verdict.as_ref())
                     .is_none()
                 {
-                    stage.changed_since_read = last_changed_file.clone();
-                    changed_file_stop = crate::judge_context::ChangedFileStop::AskConfigured;
+                    stage.changed_since_read = last_changed_file;
+                    changed_file_stop = crate::judge_context::ChangedFileStop::ReviewFailed;
                     break;
                 }
             }
-            let _ = last_changed_file;
             stage
         } else {
             JudgeStage::not_selected(CapacityRecord::new(self.capacity_policy, start))
@@ -6020,6 +6024,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             prompt_digest: judge_prompt_digest,
             capacity,
             cut_scripts,
+            script_evidence,
             rescue_gap,
             batch_toctou_dirty,
             changed_since_read,
@@ -6237,6 +6242,8 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         // rewrite before arbitration would score the Ask's 0.5, which a valid
         // custom deny-above turns into a Deny the judge never gave.
         // The judge's own action, before either cap rewrites the verdict.
+        use mw_core::judge_verification::{DecisionPair, JudgeVerification, Recheck};
+        let before = DecisionPair::new(judge_verdict.as_ref().map(|j| &j.action), &final_action);
         let judge_allowed = judge_verdict
             .as_ref()
             .is_some_and(|verdict| verdict.action == mw_core::types::JudgeAction::Allow);
@@ -6303,13 +6310,37 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         let changed_since_read_capped = changed_since_read.is_some()
             && (judge_allowed
                 || (!config.audit_only && matches!(final_action, FinalAction::Allow)));
-        if changed_since_read_capped && let Some(path) = changed_since_read.as_deref() {
+        if changed_since_read_capped && let Some(change) = changed_since_read.as_ref() {
             if judge_allowed && let Some(verdict) = judge_verdict.as_mut() {
-                crate::judge_context::cap_allow_on_changed_file(verdict, path, changed_file_stop);
+                crate::judge_context::cap_allow_on_changed_file(verdict, change, changed_file_stop);
             }
             if !config.audit_only && matches!(final_action, FinalAction::Allow) {
                 final_action = FinalAction::Ask;
             }
+        }
+        // Save the inputs to this specific transition, before repeat protection
+        // or operator decisions. Never derive them from a final action label.
+        if judge_verdict.is_some()
+            || !cut_scripts.is_empty()
+            || changed_since_read.is_some()
+            || rescue_gap
+            || batch_toctou_dirty
+            || !retries.is_empty()
+        {
+            judge_observation.verification = Some(Box::new(JudgeVerification {
+                version: JudgeVerification::VERSION,
+                before,
+                scripts: script_evidence,
+                audit_only: config.audit_only,
+                rescue_gap,
+                batch_changed: batch_toctou_dirty,
+                retries,
+                change: changed_since_read.as_ref().map(|change| Recheck {
+                    cause: change.cause,
+                    stop: changed_file_stop.reason(),
+                }),
+                after: DecisionPair::new(judge_verdict.as_ref().map(|j| &j.action), &final_action),
+            }));
         }
         let arbitration_status = span_status_from_final_action(&format!("{final_action:?}"));
         self.trace_stages
@@ -6434,7 +6465,12 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
             },
             // Knob-owned Flag outcomes include attempted-but-unavailable judges
             // in smart mode; attempt observations retain the transport evidence.
-            judge_skip_reason: if allocation_resolved {
+            judge_skip_reason: if let Some(protection) = owner_mode_protection
+                .as_ref()
+                .filter(|_| !judge_verdict_present)
+            {
+                Some(protection.audit_cause().into())
+            } else if allocation_resolved {
                 Some("allocation".to_string())
             } else if let Some(skip) = capacity.skip {
                 Some(skip.label().to_string())
@@ -7106,6 +7142,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                     prompt_digest: None,
                     capacity,
                     cut_scripts: Vec::new(),
+                    script_evidence: Default::default(),
                     rescue_gap: false,
                     batch_toctou_dirty: false,
                     changed_since_read: None,
@@ -7654,15 +7691,16 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                         SpanStatus::Error
                     };
                     self.trace_stages.push(judge_timer.finish(judge_status));
-                    let cut_scripts = crate::judge_context::filter_resolved_cut_scripts_with_args(
+                    let (cut_scripts, mut script_evidence) = crate::judge_context::checked_scripts(
                         prompt_shape.cut_scripts.clone(),
                         &context.run_scripts,
                         &resolved_paths,
                         prompt_shape.judged_args_shown && !prompt_shape.judged_args_truncated,
                     );
+                    script_evidence.note_prepared(&prompt_shape.prepared);
                     let changed_since_read = match outcome.verdict.as_ref() {
                         Some(verdict) if verdict.action != mw_core::types::JudgeAction::Deny => {
-                            reads.first_changed_since_read().await
+                            reads.recheck().await
                         }
                         _ => None,
                     };
@@ -7673,6 +7711,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                         prompt_digest,
                         capacity,
                         cut_scripts,
+                        script_evidence,
                         rescue_gap,
                         batch_toctou_dirty,
                         changed_since_read,
@@ -7707,6 +7746,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                             prompt_digest,
                             capacity,
                             cut_scripts: Vec::new(),
+                            script_evidence: Default::default(),
                             rescue_gap: false,
                             batch_toctou_dirty: false,
                             changed_since_read: None,
@@ -7725,6 +7765,7 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                             prompt_digest,
                             capacity,
                             cut_scripts: Vec::new(),
+                            script_evidence: Default::default(),
                             rescue_gap: false,
                             batch_toctou_dirty: false,
                             changed_since_read: None,
@@ -8307,10 +8348,13 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
         }
         let audit_event_id = Uuid::new_v4();
         if let Some(ledger) = self.session_ledger.as_ref() {
-            let outcome = match &effective.final_action {
-                FinalAction::Allow => mw_core::session_ledger::LedgerOutcome::Allowed,
-                FinalAction::Ask => mw_core::session_ledger::LedgerOutcome::Asked,
-                FinalAction::Deny(_) => mw_core::session_ledger::LedgerOutcome::Denied,
+            let (outcome, block_reason) = match &effective.final_action {
+                FinalAction::Allow => (mw_core::session_ledger::LedgerOutcome::Allowed, None),
+                FinalAction::Ask => (mw_core::session_ledger::LedgerOutcome::Asked, None),
+                FinalAction::Deny(reason) => (
+                    mw_core::session_ledger::LedgerOutcome::Denied,
+                    Some(reason.as_str()),
+                ),
             };
             let client_label = self
                 .session_goal_client
@@ -8328,12 +8372,13 @@ impl<H: HeuristicEvaluator, J: JudgeEvaluator, A: ArbitrationEngine> SafetyPipel
                 &effective.wire_format,
             )
             .key;
-            ledger.record_tool_call(
+            ledger.record_tool_call_with_reason(
                 client_label,
                 session_id,
                 Some(&terminal_key),
                 &effective.tool_call,
                 outcome,
+                block_reason,
                 Some(&effective.tool_call.call_id),
                 Some(audit_event_id),
                 &config.redact_keys,
@@ -9297,6 +9342,12 @@ fn audit_event(
     let provider = context
         .audit_provider
         .unwrap_or(evaluation.tool_call.provider.as_str());
+    // Move the per-request record to its own compatible top-level audit
+    // field. The closed judge observation retains its existing wire format.
+    let mut judge_observation = evaluation.judge_observation.clone();
+    let judge_verification = judge_observation
+        .as_mut()
+        .and_then(|obs| obs.verification.take());
     AuditEvent {
         proof_of_work: None,
         route_canonical: String::new(),
@@ -9371,7 +9422,7 @@ fn audit_event(
             .as_ref()
             .and_then(|observation| observation.selected_provider.as_ref())
             .map(|provider| provider.endpoint_origin.clone()),
-        judge_observation: evaluation.judge_observation.clone(),
+        judge_observation,
         // Per-POST measurements beside the closed observation (Worker, U26 T4).
         judge_delegation: None,
         judge_request_measurements: evaluation
@@ -9386,6 +9437,7 @@ fn audit_event(
             .as_ref()
             .map(|observation| observation.provider_failures.clone())
             .unwrap_or_default(),
+        judge_verification,
         judge_providers_in_play: evaluation
             .judge_observation
             .as_ref()
@@ -10745,9 +10797,8 @@ mod tests {
 
     #[tokio::test]
     async fn denied_runtime_evaluations_are_written_to_audit_log() {
-        let log_dir =
-            std::env::temp_dir().join(format!("modelwarden-pipeline-audit-{}", std::process::id()));
-        let _ = tokio::fs::remove_dir_all(&log_dir).await;
+        let directory = mw_core::sensitive_file::private_test_tempdir().unwrap();
+        let log_dir = directory.path();
         let body = openai_tool_response("rm -rf /");
         let parsed = parse_provider_response(ProviderFormat::OpenAI, body);
         let config = config_from_json(json!({
@@ -10773,17 +10824,20 @@ mod tests {
         let mut entries = tokio::fs::read_dir(&config.audit.log_dir).await.unwrap();
         let mut logged = Vec::new();
         while let Some(entry) = entries.next_entry().await.unwrap() {
-            if entry.file_name().to_string_lossy().starts_with("audit-") {
+            // Only daily event records are JSON Lines. The same directory
+            // may also contain binary audit state with the same prefix.
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("audit-") && name.ends_with(".jsonl") {
                 logged.push(tokio::fs::read_to_string(entry.path()).await.unwrap());
             }
         }
+        assert_eq!(logged.len(), 1);
         let log = logged.join("\n");
         assert!(log.contains("sess-runtime-audit"));
         assert!(log.contains("rm_rf_root"));
         assert!(log.contains("<redacted>"));
         assert!(!log.contains("rm -rf /"));
-
-        let _ = tokio::fs::remove_dir_all(&config.audit.log_dir).await;
     }
 
     #[tokio::test]

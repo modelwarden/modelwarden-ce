@@ -2367,12 +2367,40 @@ def _assert_root_has_no_managed_provider(paths: Paths) -> None:
         )
 
 
+def _plugin_discovery(paths: Paths) -> dict[str, Any]:
+    """Report only explicit registration in this Codex home. Hook trust and
+    the optional routing profile have their own independent status."""
+    try:
+        _, _, config = _read_config(paths, paths.root_config)
+    except (OSError, ControllerError):
+        return {"plugin_registration": "unavailable"}
+    plugins = config.get("plugins")
+    if not isinstance(plugins, dict):
+        return {}
+    entry = plugins.get(HOOKS_PLUGIN_ID)
+    if not isinstance(entry, dict) or type(entry.get("enabled")) is not bool:
+        return {}
+    enabled = entry["enabled"]
+    return {
+        "plugin_registration": "enabled" if enabled else "disabled",
+        "plugin_help": (
+            "Open /skills or type $modelwarden in this Codex home. "
+            "The installed field describes the optional routing profile. Hook checks are separate."
+            if enabled else
+            "ModelWarden is disabled in this Codex home. Open /plugins here, "
+            "enable ModelWarden for Codex if wanted, then start a fresh CLI process. "
+            "This does not change model routing or grant hook trust."
+        ),
+    }
+
+
 def status(*, codex_home: str | Path | None = None, deadline: float | None = None) -> dict[str, Any]:
     _refuse_on_windows("status")
     paths = _paths(codex_home)
     _check_deadline(deadline)
+    discovery = _plugin_discovery(paths)
     if _regular_file(paths.state, missing_ok=True) is None:
-        return {"ok": True, "action": "status", "installed": False}
+        return {"ok": True, "action": "status", "installed": False, **discovery}
     with _locked(paths, deadline=deadline):
         _check_deadline(deadline)
         # Status is observational.  In particular, a schema-1 legacy state
@@ -2380,7 +2408,7 @@ def status(*, codex_home: str | Path | None = None, deadline: float | None = Non
         # setup/refresh retain the explicit migration path.
         state = _read_state(paths, required=False, migrate=False, deadline=deadline)
         if state is None:
-            return {"ok": True, "action": "status", "installed": False}
+            return {"ok": True, "action": "status", "installed": False, **discovery}
         legacy_global = state.get("schema_version") in {LEGACY_SCHEMA_VERSION, GLOBAL_SCHEMA_VERSION}
         if legacy_global:
             _legacy_global_state_valid(paths, state)
@@ -2437,6 +2465,7 @@ def status(*, codex_home: str | Path | None = None, deadline: float | None = Non
             "ok": True,
             "action": "status",
             "installed": True,
+            **discovery,
             "provider": PROVIDER_ID,
             "profile": str(paths.config),
             "active": True if legacy_global else bool(state.get("active", False)),

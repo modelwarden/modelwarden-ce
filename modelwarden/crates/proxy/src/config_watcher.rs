@@ -6015,6 +6015,8 @@ mod tests {
                 name: "srv".into(),
                 transport: mw_core::config::McpServerTransport::StreamableHttp,
                 read_only_files: Default::default(),
+                container_image_id: None,
+                https_origins: vec![],
                 command: Vec::new(),
                 command_refs: std::collections::BTreeMap::new(),
                 env: std::collections::BTreeMap::new(),

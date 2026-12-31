@@ -101,7 +101,7 @@ function combineAbortSignals(signals: AbortSignal[]): { signal: AbortSignal; cle
 	return { signal: controller.signal, cleanup };
 }
 
-const PLUGIN_VERSION = "1.7.7";
+const PLUGIN_VERSION = "1.7.8";
 const DEFAULT_BASE = "http://127.0.0.1:3758/v1";
 const PROVIDER = "modelwarden";
 const API_KEY_COMMAND = '!printf "%s" "${MODELWARDEN_API_KEY:-modelwarden-local}"';
@@ -167,6 +167,7 @@ interface ModelWardenModel {
 	context?: unknown;
 	limit?: unknown;
 	reasoning?: unknown;
+	options?: unknown;
 	capabilities?: unknown;
 	variants?: unknown;
 }
@@ -268,8 +269,10 @@ function mapModel(m: ModelWardenModel) {
 	const limit = objectValue(m.limit);
 	const input: ("text" | "image")[] = ["text"];
 	if (inputCapabilities?.image === true) input.push("image");
+	// Route-wide reasoning already accounts for the enabled bindings. A
+	// capability hint attached to the primary model can be older.
 	const reasoning =
-		typeof capabilities?.reasoning === "boolean" ? capabilities.reasoning : m.reasoning === true;
+		typeof m.reasoning === "boolean" ? m.reasoning : capabilities?.reasoning === true;
 	const levels = reasoning ? thinkingLevelMap(m.variants) : undefined;
 	const id = m.id.trim();
 	return {
@@ -292,14 +295,83 @@ function mapCatalog(catalog: unknown) {
 	const data = objectValue(catalog)?.data;
 	if (!Array.isArray(data)) return null;
 	if (data.length === 0) return null;
-	const mapped = data
+	const rows = data
 		.filter((m): m is ModelWardenModel => {
 			const item = objectValue(m);
 			return typeof item?.id === "string" && item.id.trim().length > 0;
-		})
-		.map(mapModel);
+		});
 	// A wholly malformed nonempty catalog is not an authoritative deletion.
-	return mapped.length > 0 ? mapped : null;
+	if (rows.length === 0) return null;
+	const companion = objectValue(catalog)?.models;
+	const advertised = new Map<string, unknown>();
+	if (Array.isArray(companion)) {
+		for (const item of companion) {
+			const model = objectValue(item);
+			if (typeof model?.slug === "string") advertised.set(model.slug, model.default_reasoning_level);
+		}
+	}
+	const defaults = new Map<string, ThinkingLevel>();
+	const models = rows.map((row) => {
+		const model = mapModel(row);
+		const options = objectValue(row.options);
+		const value = options?.reasoning_effort ?? options?.reasoningEffort ?? advertised.get(model.id);
+		const level = THINKING_LEVELS.find((candidate) => candidate === value);
+		if (level && model.thinkingLevelMap?.[level]) defaults.set(model.id, level);
+		return model;
+	});
+	return { models, defaults };
+}
+
+type ActiveModel = Parameters<ExtensionAPI["setModel"]>[0];
+type CatalogDefaults = ReadonlyMap<string, ThinkingLevel>;
+
+// Pi clamps non-reasoning models to off and carries that value across
+// switches. A forced value is not a user preference. Leave explicit choices,
+// active reasoning levels, and restored sessions alone.
+function applyRouteDefault(
+	pi: ExtensionAPI, model: ActiveModel, previous: ActiveModel | undefined,
+	source: string, defaults: CatalogDefaults,
+) {
+	if (source === "restore" || model?.provider !== PROVIDER || !model.reasoning ||
+		!previous || previous.reasoning || typeof pi.getThinkingLevel !== "function" ||
+		typeof pi.setThinkingLevel !== "function" || typeof pi.getSettings !== "function" ||
+		pi.getThinkingLevel() !== "off") return;
+	const level = defaults.get(model.id);
+	if (!level || !model.thinkingLevelMap?.[level]) return;
+	const settings = pi.getSettings();
+	if (settings.defaultThinkingLevel !== undefined ||
+		settings.modelThinkingLevels?.[PROVIDER + "/" + model.id] !== undefined) return;
+	pi.setThinkingLevel(level);
+}
+
+function modelSettings(model: ActiveModel) {
+	return JSON.stringify([
+		model.reasoning, ...THINKING_LEVELS.map((level) => model.thinkingLevelMap?.[level]),
+		model.contextWindow, model.maxTokens, model.input,
+	]);
+}
+
+// Pi replaces registry objects on refresh. The active session keeps its old
+// object until setModel is called. Update only the same route at the same
+// origin, without persisting a selection or resetting a valid session level.
+async function rebindSelectedModel(
+	pi: ExtensionAPI, ctx: import("@earendil-works/pi-coding-agent").ExtensionContext, defaults: CatalogDefaults,
+) {
+	const old = ctx.model;
+	if (!old || old.provider !== PROVIDER || typeof ctx.modelRegistry?.find !== "function" ||
+		typeof pi.setModel !== "function" || typeof pi.getThinkingLevel !== "function" ||
+		typeof pi.setThinkingLevel !== "function" || (ctx.isIdle && !ctx.isIdle())) return;
+	const next = ctx.modelRegistry.find(PROVIDER, old.id);
+	if (!next || next.provider !== PROVIDER || next.id !== old.id || next.baseUrl !== old.baseUrl ||
+		next.api !== old.api || modelSettings(old) === modelSettings(next)) return;
+	const before = pi.getThinkingLevel();
+	if (!await pi.setModel(next)) return;
+	if (ctx.model?.provider !== PROVIDER || ctx.model.id !== next.id) return;
+	if (old.reasoning && next.reasoning && next.thinkingLevelMap?.[before] !== null) {
+		if (pi.getThinkingLevel() !== before) pi.setThinkingLevel(before);
+	} else {
+		applyRouteDefault(pi, next, old, "refresh", defaults);
+	}
 }
 
 function storedModels(stored: unknown) {
@@ -4135,7 +4207,8 @@ export default async function (pi: ExtensionAPI) {
 	let models: ReturnType<typeof mapModel>[] = [];
 	// When this process last published a catalog, for /modelwarden-status.
 	let catalogPublishedAt: number | undefined;
-	let startupCatalog: ReturnType<typeof mapModel>[] | null = null;
+	let startupCatalog: ReturnType<typeof mapCatalog> = null;
+	let defaults: CatalogDefaults = new Map();
 	const offline = process.env.PI_OFFLINE !== undefined;
 
 	// Extension-defined providers are registered after pi constructs its model
@@ -4145,7 +4218,8 @@ export default async function (pi: ExtensionAPI) {
 		try {
 			startupCatalog = await fetchCatalog(AbortSignal.timeout(5000));
 			if (startupCatalog !== null) {
-				models = startupCatalog;
+				models = startupCatalog.models;
+				defaults = startupCatalog.defaults;
 			}
 		} catch {
 			// Proxy unreachable — retain the validated snapshot.
@@ -4159,6 +4233,7 @@ export default async function (pi: ExtensionAPI) {
 	let trackedIsModelwarden = false;
 	pi.on("model_select", (event) => {
 		trackedIsModelwarden = event.model?.provider === PROVIDER;
+		applyRouteDefault(pi, event.model, event.previousModel, event.source, defaults);
 	});
 
 	pi.registerProvider(PROVIDER, {
@@ -4171,12 +4246,12 @@ export default async function (pi: ExtensionAPI) {
 			const attempt = context.force ? commandAttempt : startupAttempt;
 			if (stored !== null && models.length === 0) models = stored;
 			if (!context.allowNetwork) {
-				if (startupCatalog !== null) models = startupCatalog;
+				if (startupCatalog !== null) models = startupCatalog.models;
 				else if (stored !== null) models = stored;
 				return models;
 			}
 			try {
-				const mapped = startupCatalog ?? await fetchCatalog(context.signal);
+				const mapped = (!context.force && startupCatalog) || await fetchCatalog(context.signal);
 				startupCatalog = null;
 				if (mapped === null) {
 					markCatalogFailure(attempt);
@@ -4186,12 +4261,13 @@ export default async function (pi: ExtensionAPI) {
 				// generation-checked, so a concurrent refresh cannot overwrite a
 				// newer catalog with this one.
 				const published = await context.publish({
-					persist: { models: persistedModels(mapped, resolveProxy().apiBase), checkedAt: Date.now() },
+					persist: { models: persistedModels(mapped.models, resolveProxy().apiBase), checkedAt: Date.now() },
 				});
 				if (!published) return models;
-				models = mapped;
+				models = mapped.models;
+				defaults = mapped.defaults;
 				catalogPublishedAt = Date.now();
-				return mapped;
+				return models;
 			} catch {
 				markCatalogFailure(attempt);
 				return models;
@@ -4220,6 +4296,8 @@ export default async function (pi: ExtensionAPI) {
 				result.errors.has(PROVIDER)
 			) {
 				startupRefreshStarted = false;
+			} else {
+				await rebindSelectedModel(pi, ctx, defaults);
 			}
 		} catch {
 			startupRefreshStarted = false;
@@ -4268,6 +4346,7 @@ export default async function (pi: ExtensionAPI) {
 					);
 					return;
 				}
+				await rebindSelectedModel(pi, ctx, defaults);
 				ctx.ui.notify(`ModelWarden catalog refreshed (${models.length} models).`, "info");
 			} finally {
 				if (commandAttempt === attempt) commandAttempt = undefined;
@@ -4370,6 +4449,9 @@ export const _contract = {
 	displayOrigin,
 	escapeRecords,
 	mapModel,
+	mapCatalog,
+	applyRouteDefault,
+	rebindSelectedModel,
 	storedModels,
 	readOwnedFile,
 	parseModeDuration,

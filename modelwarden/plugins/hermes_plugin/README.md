@@ -6,6 +6,13 @@ before execution, reports tool outcomes (`POST /v1/hooks/tool-outcome`), injects
 ModelWarden notices (such as JIT ADR briefings) via `pre_llm_call`, and supports
 `/modelwarden-*` session directives.
 
+## Shell hook input size
+
+The hook estimates how much input it can safely parse from available memory.
+Set `MODELWARDEN_MAX_STDIN_BYTES` to a positive integer to use a smaller
+limit. The hook counts UTF-8 bytes. Exceeding the limit invokes the configured
+failure policy. It never sends a truncated command for approval.
+
 ## Requirements
 
 - Hermes Agent v0.14.0 or newer
@@ -118,7 +125,13 @@ without getting locked out — via slash command, plain prompt, or shell CLI:
 `~/.hermes/plugins/model-providers/modelwarden/` without changing your active
 `model:` in `~/.hermes/config.yaml`. Run `/model` in Hermes and select
 **ModelWarden** to dynamically list and route through your configured ModelWarden
-`/v1/models` routes. If `/mw disable <duration>` is invoked while actively routed
+`/v1/models` routes. The profile forwards the reasoning effort Hermes supplies
+for the session, including an explicit request to turn reasoning off. With no
+choice from Hermes, the route keeps its own default. On refresh the picker
+also learns each route's image, tool and reasoning support and context size.
+If you set a base URL in Hermes, use the same proxy as the plugin.
+
+If `/mw disable <duration>` is invoked while actively routed
 through ModelWarden and `fallback_providers` is configured in `config.yaml`, the
 plugin automatically switches to the fallback provider for the session and restores
 ModelWarden on `/mw enable`.

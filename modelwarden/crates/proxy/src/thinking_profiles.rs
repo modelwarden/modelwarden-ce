@@ -74,6 +74,45 @@ fn profile_with_levels(levels: &[(&'static str, &'static str)]) -> ThinkingProfi
     )
 }
 
+/// Documented wire levels for named API models. Applies only to the official
+/// public endpoint when more specific configuration or discovery is absent.
+/// https://developers.openai.com/api/docs/guides/reasoning
+pub(crate) fn public_openai_profile(
+    provider: &mw_core::config::ProviderConfig,
+) -> Option<ResolvedThinking> {
+    use mw_core::types::ProviderFormat;
+    if !matches!(
+        provider.format,
+        ProviderFormat::OpenAI | ProviderFormat::OpenAIResponses
+    ) || !crate::handlers::function_transport::official_api_base(&provider.endpoint)
+    {
+        return None;
+    }
+    let base = crate::handlers::function_transport::openai_model_id(&provider.model);
+    let levels: &[(&str, &str)] = match base {
+        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.3-astra" => &[
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("max", "max"),
+        ],
+        "gpt-6-luna" | "gpt-6.1-terra" => &[
+            ("none", "none"),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("max", "max"),
+        ],
+        _ => return None,
+    };
+    Some(ResolvedThinking {
+        profile: profile_with_levels(levels),
+        source: ThinkingSource::Seed,
+    })
+}
+
 /// Built-in known-model table. `chatgpt_subscription` selects the
 /// subscription-backend row (wire vocabulary `none/low/medium/high/xhigh/max`)
 /// regardless of display slug.

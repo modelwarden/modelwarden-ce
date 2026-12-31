@@ -54,6 +54,7 @@ pub(crate) mod hook_deadline;
 mod hook_gateway;
 pub(crate) mod image_routing;
 pub mod init_wizard;
+mod input_budget;
 pub mod instance_manifest;
 pub mod intercept;
 pub mod judge;

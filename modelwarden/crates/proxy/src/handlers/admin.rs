@@ -121,6 +121,11 @@ pub(crate) async fn list_models(State(state): State<AppState>) -> Json<serde_jso
         .map(|d| d.clone())
         .unwrap_or_default();
 
+    let effective_efforts = crate::thinking_surface::snapshots_for_config(
+        &config,
+        &model_discovered,
+        &state.dashboard_catalogs,
+    );
     let data = models
         .iter()
         .map(|model| {
@@ -157,6 +162,23 @@ pub(crate) async fn list_models(State(state): State<AppState>) -> Json<serde_jso
                 config.proxy.thinking_vocabulary,
                 allow_subscription_fallback,
             );
+            inherit_route_efforts(
+                &mut entry,
+                &config,
+                lookup_key,
+                &scoped_metadata,
+                &effective_efforts,
+                &state.dashboard_catalogs,
+            );
+            // Both native and OpenAI-style catalogs must say the same thing.
+            if let Some(reasoning) = entry.get("reasoning").and_then(serde_json::Value::as_bool)
+                && let Some(cap) = entry
+                    .get_mut("capabilities")
+                    .and_then(serde_json::Value::as_object_mut)
+                && cap.contains_key("reasoning")
+            {
+                cap.insert("reasoning".into(), json!(reasoning));
+            }
             if lookup_key != model.as_str() {
                 entry["id"] = serde_json::json!(model);
                 entry["name"] = serde_json::json!(model);
@@ -578,58 +600,64 @@ fn resolve_model_limit_with_vocabulary_and_fallback(
                 ) != Some(true)
         });
         inherit_missing_metadata(&mut limit, route_source);
-        if limit.variants.is_none() && limit.reasoning != Some(false) {
-            // Resolve the lower tiers without the explicit entry itself so a
-            // route named like its upstream model cannot shadow the discovered
-            // metadata it is meant to inherit.
-            let lower_configured = configured
-                .iter()
-                .filter(|(candidate, _)| candidate.as_str() != key)
-                .map(|(candidate, value)| (candidate.clone(), value.clone()))
-                .collect::<HashMap<_, _>>();
-            if let Some(inherited) = resolve_lower_tier_limit(
-                model,
-                &lower_configured,
-                route_discovered,
-                model_discovered,
-                route,
-                provider_security,
-                vocabulary,
-                allow_subscription_fallback,
-            ) && inherited.variants.is_some()
+        // Resolve the lower tiers without the explicit entry itself so a
+        // route named like its upstream model cannot shadow the discovered
+        // metadata it is meant to inherit.
+        let lower_configured = configured
+            .iter()
+            .filter(|(candidate, _)| candidate.as_str() != key)
+            .map(|(candidate, value)| (candidate.clone(), value.clone()))
+            .collect::<HashMap<_, _>>();
+        if let Some(inherited) = resolve_lower_tier_limit(
+            model,
+            &lower_configured,
+            route_discovered,
+            model_discovered,
+            route,
+            provider_security,
+            vocabulary,
+            allow_subscription_fallback,
+        ) {
+            // Limits, named efforts and modalities are independent. Changing a
+            // route's effort set must not erase the provider's image or tool flags.
+            inherit_public_capabilities(&mut limit, inherited.capabilities.as_ref());
+            if limit.variants.is_some()
+                || limit.reasoning == Some(false)
+                || inherited.variants.is_none()
             {
-                if limit.reasoning.is_none() {
-                    limit.reasoning = inherited.reasoning;
-                }
-                // An explicit default effort that the inherited variants do
-                // not offer (hand-edited config) must not survive: fall back
-                // to the inherited default instead.
-                let stale_default = limit
-                    .options
-                    .as_ref()
-                    .and_then(|options| {
-                        options
-                            .get("reasoningEffort")
-                            .or_else(|| options.get("reasoning_effort"))
-                    })
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(mw_core::thinking::ThinkingLevel::parse)
-                    .is_some_and(|default| {
-                        !inherited
-                            .variants
-                            .as_ref()
-                            .and_then(serde_json::Value::as_object)
-                            .is_some_and(|variants| {
-                                variants.keys().any(|name| {
-                                    mw_core::thinking::ThinkingLevel::parse(name) == Some(default)
-                                })
-                            })
-                    });
-                if limit.options.is_none() || stale_default {
-                    limit.options = inherited.options;
-                }
-                limit.variants = inherited.variants;
+                return Some(limit);
             }
+            if limit.reasoning.is_none() {
+                limit.reasoning = inherited.reasoning;
+            }
+            // An explicit default effort that the inherited variants do
+            // not offer (hand-edited config) must not survive: fall back
+            // to the inherited default instead.
+            let stale_default = limit
+                .options
+                .as_ref()
+                .and_then(|options| {
+                    options
+                        .get("reasoningEffort")
+                        .or_else(|| options.get("reasoning_effort"))
+                })
+                .and_then(serde_json::Value::as_str)
+                .and_then(mw_core::thinking::ThinkingLevel::parse)
+                .is_some_and(|default| {
+                    !inherited
+                        .variants
+                        .as_ref()
+                        .and_then(serde_json::Value::as_object)
+                        .is_some_and(|variants| {
+                            variants.keys().any(|name| {
+                                mw_core::thinking::ThinkingLevel::parse(name) == Some(default)
+                            })
+                        })
+                });
+            if limit.options.is_none() || stale_default {
+                limit.options = inherited.options;
+            }
+            limit.variants = inherited.variants;
         }
         return Some(limit);
     }
@@ -745,10 +773,10 @@ fn resolve_lower_tier_limit(
         vocabulary,
         allow_subscription_fallback,
     )?;
-    if limit.capabilities.is_none()
-        && let Some(primary) = primary_route_provider(model, route)
+    if let Some(primary) = primary_route_provider(model, route)
+        && let Some(hints) = models_dev_catalog_capabilities(primary, &primary.model)
     {
-        limit.capabilities = models_dev_catalog_capabilities(primary, &primary.model);
+        inherit_public_capabilities(&mut limit, Some(&hints));
     }
     Some(limit)
 }
@@ -801,9 +829,11 @@ fn resolve_lower_tier_limit_inner(
             }
             // Authority revoked/removed: ignore cached synthetic fallback and
             // fall through to public model discovery / explicit overrides.
-        } else {
-            return normalize_route_discovered_limit(limit, vocabulary);
+        } else if let Some(normalized) = normalize_route_discovered_limit(limit, vocabulary) {
+            return Some(normalized);
         }
+        // An empty discovery result carries no metadata. Keep looking for
+        // binding declarations or catalog hints just as for an absent result.
     }
 
     let primary = primary_route_provider(model, route)?;
@@ -935,8 +965,8 @@ fn models_dev_provider_for_endpoint(endpoint: &str) -> Option<&'static str> {
     mw_core::models_dev::provider_for_endpoint(endpoint)
 }
 
-/// Build reasoning metadata only from an explicit canonical-to-wire profile
-/// on every binding. Learned and seed profiles are not provider-scoped proof.
+/// Require a profile for every participating binding. The official API
+/// contract is scoped to its exact origin. A model name alone is insufficient.
 fn explicit_route_thinking_limit(
     bindings: Option<&[ProviderConfig]>,
     vocabulary: mw_core::thinking::ThinkingVocabulary,
@@ -950,7 +980,10 @@ fn explicit_route_thinking_limit(
     }
     let mut common: Option<std::collections::BTreeSet<mw_core::thinking::ThinkingLevel>> = None;
     for provider in bindings {
-        let profile = provider.thinking.as_ref()?.to_profile().ok()?;
+        let profile = match provider.thinking.as_ref() {
+            Some(override_) => override_.to_profile().ok()?,
+            None => crate::thinking_profiles::public_openai_profile(provider)?.profile,
+        };
         if profile.is_empty() {
             return None;
         }
@@ -1066,6 +1099,8 @@ fn constrain_fallback_reasoning(
             } else {
                 None
             }
+        } else if let Some(api) = crate::thinking_profiles::public_openai_profile(provider) {
+            Some(api.profile.supported.keys().copied().collect())
         } else if chatgpt && allow_subscription_fallback {
             Some(mw_core::thinking::ThinkingLevel::ALL.into_iter().collect())
         } else {
@@ -1148,6 +1183,57 @@ fn disable_reasoning_advertisement(limit: &mut ModelLimitConfig) {
     limit.variants = None;
 }
 
+/// Fill missing public capability leaves only. Explicit false, unknown
+/// provider-specific sections and malformed shapes must never be overwritten.
+/// Do not propagate private catalog metadata or nested account attributes.
+fn inherit_public_capabilities(limit: &mut ModelLimitConfig, source: Option<&serde_json::Value>) {
+    use serde_json::Value;
+    let Some(source) = source.and_then(Value::as_object) else {
+        return;
+    };
+    let mut additions = serde_json::Map::new();
+    for field in ["attachment", "toolcall", "temperature"] {
+        if let Some(value) = source.get(field).and_then(Value::as_bool) {
+            additions.insert(field.to_owned(), Value::Bool(value));
+        }
+    }
+    for direction in ["input", "output"] {
+        let Some(values) = source.get(direction).and_then(Value::as_object) else {
+            continue;
+        };
+        let mut flags = serde_json::Map::new();
+        for field in ["text", "image", "audio", "video", "pdf"] {
+            if let Some(value) = values.get(field).and_then(Value::as_bool) {
+                flags.insert(field.to_owned(), Value::Bool(value));
+            }
+        }
+        if !flags.is_empty() {
+            additions.insert(direction.to_owned(), Value::Object(flags));
+        }
+    }
+    if additions.is_empty() {
+        return;
+    }
+    let Some(existing) = limit
+        .capabilities
+        .get_or_insert_with(|| json!({}))
+        .as_object_mut()
+    else {
+        return;
+    };
+    for (field, value) in additions {
+        if let Some(current) = existing.get_mut(&field) {
+            if let (Some(leaves), Value::Object(defaults)) = (current.as_object_mut(), value) {
+                for (key, supported) in defaults {
+                    leaves.entry(key).or_insert(supported);
+                }
+            }
+        } else {
+            existing.insert(field, value);
+        }
+    }
+}
+
 fn inherit_missing_metadata(limit: &mut ModelLimitConfig, source: Option<&ModelLimitConfig>) {
     let Some(source) = source else {
         return;
@@ -1157,6 +1243,8 @@ fn inherit_missing_metadata(limit: &mut ModelLimitConfig, source: Option<&ModelL
     }
     if limit.capabilities.is_none() && source.capabilities.is_some() {
         limit.capabilities = source.capabilities.clone();
+    } else {
+        inherit_public_capabilities(limit, source.capabilities.as_ref());
     }
 }
 
@@ -1209,6 +1297,127 @@ fn chatgpt_subscription_limit() -> ModelLimitConfig {
 // canonical level advertisement is derived solely from the ThinkingLevel set
 // (see codex_reasoning_levels), and per-model wire mapping lives in
 // crates/proxy/src/thinking_profiles.rs.
+
+/// Publish the same binding-scoped efforts used for dispatch and on the
+/// Routing page. A size-only response from /models is not an effort list.
+/// Operator choices and explicit negative capabilities still win. An
+/// unknown binding cannot borrow another endpoint's profile.
+fn inherit_route_efforts(
+    entry: &mut serde_json::Value,
+    config: &ModelWardenConfig,
+    key: &str,
+    limits: &HashMap<String, ModelLimitConfig>,
+    profiles: &[mw_core::types::RouteProviderThinkingSnapshot],
+    catalogs: &crate::dashboard_catalog::CatalogStore,
+) {
+    use crate::model_discovery::{ProviderObservation, aggregate_route_limits_with_diagnostics};
+    use mw_core::types::ThinkingSource;
+    let Some(bindings) = config.route.get(key) else {
+        return;
+    };
+    let explicit = find_limit_entry_for_model(key, &config.model_limits).map(|(_, limit)| limit);
+    if !config.enabled
+        || explicit.is_some_and(|l| {
+            l.reasoning == Some(false)
+                || l.variants.is_some()
+                || capability_bool(l.capabilities.as_ref(), &["reasoning"]) == Some(false)
+        })
+        || advertises_any_level(entry.get("variants"))
+    {
+        return;
+    }
+    let mut observed = Vec::new();
+    for (index, binding) in bindings.iter().enumerate().filter(|(_, b)| b.enabled) {
+        let Some(row) = profiles
+            .iter()
+            .find(|r| r.route_key == key && r.binding_index == index)
+        else {
+            return;
+        };
+        let Ok(resolved) = config.resolve_provider_metadata(binding) else {
+            return;
+        };
+        // The same account and generation must still authorize this
+        // provider. Missing or invalidated private evidence is not a
+        // license to borrow another account's advertised levels.
+        let subscription = is_chatgpt_subscription_provider(&resolved, &config.provider_security);
+        if subscription
+            && !catalogs.allows_subscription_fallback(&config.provider_security, &resolved)
+        {
+            return;
+        }
+        let declared = config
+            .provider_models
+            .get(&row.provider_ref)
+            .and_then(|m| m.capabilities.as_ref())
+            .and_then(|c| c.reasoning);
+        if declared == Some(false) {
+            return;
+        }
+        let discovered = find_limit_for_model(resolved.model.trim(), limits);
+        if binding.thinking.is_none()
+            && declared != Some(true)
+            && discovered.is_some_and(|l| {
+                l.reasoning == Some(false)
+                    || capability_bool(l.capabilities.as_ref(), &["reasoning"]) == Some(false)
+            })
+        {
+            return;
+        }
+        let reliable = match row.source {
+            Some(
+                ThinkingSource::Operator
+                | ThinkingSource::Stored
+                | ThinkingSource::Provider
+                | ThinkingSource::Catalog,
+            ) => true,
+            Some(ThinkingSource::Seed) => {
+                subscription || crate::thinking_profiles::public_openai_profile(&resolved).is_some()
+            }
+            Some(ThinkingSource::Kinds) => {
+                config.proxy.native_thinking_budgets
+                    && resolved.format == mw_core::types::ProviderFormat::Anthropic
+            }
+            _ => false,
+        };
+        if !reliable || row.levels.is_empty() {
+            return;
+        }
+        let variants = row
+            .levels
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    json!({
+                        "reasoningEffort": name, "reasoning_effort":name
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let limit = ModelLimitConfig {
+            reasoning: Some(true),
+            variants: Some(serde_json::Value::Object(variants)),
+            ..Default::default()
+        };
+        observed.push((
+            binding.priority,
+            ProviderObservation::Known(Box::new(limit)),
+        ));
+    }
+    if let Some(mut efforts) = aggregate_route_limits_with_diagnostics(
+        key,
+        &observed,
+        config.proxy.thinking_vocabulary,
+        false,
+    ) && advertises_any_level(efforts.variants.as_ref())
+    {
+        if let Some(options) = explicit.and_then(|l| l.options.as_ref()) {
+            efforts.options = Some(options.clone());
+        }
+        apply_limit(entry, &efforts);
+    }
+}
 
 fn apply_limit(entry: &mut serde_json::Value, limit: &ModelLimitConfig) {
     if let Some(description) = &limit.description {
@@ -1378,7 +1587,9 @@ pub async fn handle_list_learned_transports(
         .into_iter()
         .map(|(model, transport)| json!({ "model": model, "transport": transport.label() }))
         .collect();
-    Json(serde_json::json!({ "learned_transports": entries })).into_response()
+    Json(serde_json::json!({"learned_transports":entries,
+        "learned_tool_routes":crate::learned_transports::global_learned_transports().tool_route_count()
+    })).into_response()
 }
 
 /// GET /admin/api/v1/learned-thinking-profiles — learned effort-level
@@ -1874,6 +2085,52 @@ pub(crate) mod tests {
             model: model.into(),
             ..ProviderConfig::default()
         }
+    }
+
+    #[test]
+    fn public_openai_efforts_follow_the_model_and_the_endpoint() {
+        let config = HashMap::new();
+        let name = "any-public-alias";
+        let mk = |host: &str| {
+            provider(
+                "any-account",
+                "gpt-6.3-astra",
+                1,
+                host,
+                ProviderFormat::OpenAI,
+            )
+        };
+        let upstream = mk("https://api.openai.com/v1");
+        let relay = mk("https://provider.example.test/v1");
+        let read = |bindings| {
+            model_metadata_with_vocabulary(
+                name,
+                &config,
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::from([(name.to_owned(), bindings)]),
+                &default_security(),
+                mw_core::thinking::ThinkingVocabulary::Intersection,
+            )
+        };
+        let meta = read(vec![upstream.clone()]);
+        assert_eq!(meta["reasoning"], true);
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            assert!(meta["variants"].get(effort).is_some(), "{effort}");
+        }
+        assert!(meta["variants"].get("off").is_none());
+        assert_ne!(read(vec![relay.clone()])["reasoning"], true);
+        // A shared advertisement requires every participating binding to
+        // supply a contract. The Community resolver selects its primary only.
+        let both = vec![upstream, relay];
+        assert!(
+            explicit_route_thinking_limit(
+                Some(&both),
+                mw_core::thinking::ThinkingVocabulary::Intersection
+            )
+            .is_none()
+        );
+        assert_eq!(read(both)["reasoning"], true);
     }
 
     #[test]
@@ -3830,6 +4087,114 @@ pub(crate) mod tests {
         let mut entry = models_dev_entry(&[], &[], false, None, None);
         entry.capabilities = Some(capabilities);
         entry
+    }
+
+    // A named route may set its own limits and effort map while relying
+    // on an unrelated source for vision. Exercise both public catalogs.
+    #[test]
+    fn independent_route_settings_keep_input_modalities() {
+        let _guard = MODELS_DEV_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved = mw_core::models_dev::global_models_dev_catalog()
+            .read()
+            .unwrap()
+            .clone();
+        let hints = mw_core::models_dev::CapabilityHints {
+            toolcall: Some(true),
+            attachment: Some(true),
+            input: Some(
+                [("text".to_string(), true), ("image".to_string(), true)]
+                    .into_iter()
+                    .collect(),
+            ),
+            output: None,
+        };
+        seed_models_dev_catalog(
+            "deepseek",
+            "test-vision-2027",
+            models_dev_entry_with_capabilities(hints),
+        );
+        set_models_dev_fetched_at("2026-10-20T00:00:00Z");
+        let mut routes = single_binding_route("test-route", "test-vision-2027");
+        routes.get_mut("test-route").unwrap()[0].endpoint = "https://api.deepseek.com/v1".into();
+        let mut failures = Vec::new();
+        let mut cases = 0;
+        for key in ["test-route", "test-*"] {
+            for reasoning in [None, Some(true), Some(false)] {
+                for configured in [None, Some(true), Some(false)] {
+                    for discovered in [None, Some(true), Some(false)] {
+                        for partial in [true, false] {
+                            let caps = |image: Option<bool>| match image {
+                                Some(value) => Some(serde_json::json!({"input":{"image":value}})),
+                                None if partial => Some(
+                                    serde_json::json!({"input":{"audio":false},"temperature":false}),
+                                ),
+                                _ => None,
+                            };
+                            let own = ModelLimitConfig {
+                                context: 98765,
+                                output: 6554,
+                                reasoning,
+                                variants: (reasoning == Some(true))
+                                    .then(|| serde_json::json!({"max":{"reasoning_effort":"max"}})),
+                                capabilities: caps(configured),
+                                ..Default::default()
+                            };
+                            let upstream = ModelLimitConfig {
+                                capabilities: caps(discovered),
+                                ..Default::default()
+                            };
+                            let declared = HashMap::from([(key.to_owned(), own)]);
+                            let reports = HashMap::from([("test-route".to_owned(), upstream)]);
+                            let entry = model_metadata(
+                                "test-route",
+                                &declared,
+                                &reports,
+                                &HashMap::new(),
+                                &routes,
+                                &default_security(),
+                            );
+                            let cli = codex_model_metadata("test-route", &entry, 1);
+                            let expected = configured.or(discovered).unwrap_or(true);
+                            let has_image = cli["input_modalities"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|m| m == "image");
+                            if entry.pointer("/capabilities/input/image")
+                                != Some(&serde_json::json!(expected))
+                                || expected != has_image
+                            {
+                                failures.push((key, reasoning, configured, discovered, partial));
+                            }
+                            assert_eq!(entry["context"], 98765);
+                            assert_eq!(entry["output"], 6554);
+                            if partial && configured.is_none() {
+                                assert_eq!(entry["capabilities"]["input"]["audio"], false);
+                            }
+                            if reasoning == Some(false) {
+                                assert_eq!(entry["reasoning"], false);
+                            }
+                            if reasoning == Some(true) {
+                                assert_eq!(entry["variants"]["max"]["reasoning_effort"], "max");
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        *mw_core::models_dev::global_models_dev_catalog()
+            .write()
+            .unwrap() = saved;
+        assert_eq!(cases, 108);
+        assert!(
+            failures.is_empty(),
+            "{} image capability mismatches in {cases} cases, first {:?}",
+            failures.len(),
+            failures.first()
+        );
     }
 
     // ---- C8 (point 5): the catalog's capability hints are the LAST fallback ----
@@ -7041,6 +7406,154 @@ mod listed_routes_tests {
         };
         assert_eq!(ids("data", "id"), ["served", "to-served"]);
         assert_eq!(ids("models", "slug"), ["served", "to-served"]);
+    }
+
+    /// Valid subscription routes inherit their own effort scope. Removal
+    /// cannot reconstitute variants through the inherited profile.
+    #[test]
+    fn subscription_levels_require_a_current_account_even_on_a_mixed_route() {
+        use mw_core::types::{ProviderAuthConfig, ProviderFormat};
+        let mut cfg = ModelWardenConfig::default_valid();
+        let mut provider = ProviderConfig {
+            name: "scoped".into(),
+            enabled: true,
+            priority: 1,
+            endpoint: "https://chatgpt.com/backend-api".into(),
+            format: ProviderFormat::OpenAIResponses,
+            model: "fixture-subscription".into(),
+            auth: Some(ProviderAuthConfig::OpenAiOAuth {
+                credential_ref: "test-slot".into(),
+            }),
+            ..Default::default()
+        };
+        cfg.enabled = true;
+        cfg.route.clear();
+        cfg.model_limits.clear();
+        cfg.route.insert("one".into(), vec![provider.clone()]);
+        let mut mixed = vec![provider.clone()];
+        provider.auth = None;
+        provider.endpoint = "https://api.openai.com/v1".into();
+        provider.model = "gpt-6.3-astra".into();
+        provider.name = "other".into();
+        provider.priority = 2;
+        mixed.push(provider);
+        cfg.route.insert("both".into(), mixed);
+        let catalogs = crate::dashboard_catalog::CatalogStore::default();
+        let profiles =
+            crate::thinking_surface::snapshots_for_config(&cfg, &HashMap::new(), &catalogs);
+        for before in [true, false] {
+            if !before {
+                catalogs.remove_credential("test-slot");
+            }
+            for name in ["one", "both"] {
+                let mut entry = serde_json::json!({});
+                inherit_route_efforts(
+                    &mut entry,
+                    &cfg,
+                    name,
+                    &HashMap::new(),
+                    &profiles,
+                    &catalogs,
+                );
+                assert_eq!(
+                    entry.pointer("/variants/max/reasoning_effort").is_some(),
+                    before,
+                    "{name} {entry}"
+                );
+            }
+        }
+    }
+
+    /// Simulate startup with an ordinary provider listing which supplied
+    /// token limits but no named effort levels. Do not edit the route first.
+    #[tokio::test]
+    async fn clients_inherit_known_binding_efforts_without_a_route_override() {
+        let binding = |name: &str, model: &str, endpoint: &str| {
+            serde_json::json!({
+                "name":name, "endpoint":endpoint, "format":"openai", "priority":1, "model":model
+            })
+        };
+        let origin = "https://api.openai.com/v1";
+        let local = "https://adapter.example.test/v1";
+        let cfg:ModelWardenConfig=serde_json::from_value(serde_json::json!({
+            "version":"test", "enabled":true,
+            "route":{
+                "first":[binding("one","gpt-6.3-astra",origin)],
+                "limit-only":[binding("two","gpt-6.3-astra",origin)],
+                "custom":[binding("three","gpt-6.3-astra",origin)],
+                "disabled":[binding("four","gpt-6.3-astra",origin)],
+                "plain":[binding("five","gpt-6.3-astra",local)],
+                "mixed":[binding("six","gpt-6.3-astra",origin), binding("seven","unverified",local)],
+            },
+            "model_aliases":{"also-first":"first"},
+            "judge":{"provider_chain":[]}, "audit":{"log_dir":"/tmp","retention_days":7},
+            "model_limits":{
+                "limit-only":{"context":64000,"output":8192},
+                "custom":{"context":45000,"output":4096,"reasoning":true,"variants":{"high":{"reasoning_effort":"high"}}},
+                "disabled":{"context":45000,"output":4096,"reasoning":false}
+            }
+        })).unwrap();
+        let mut mixed = json!({});
+        let profiles = crate::thinking_surface::snapshots_for_config(
+            &cfg,
+            &HashMap::new(),
+            &crate::dashboard_catalog::CatalogStore::default(),
+        );
+        assert_eq!(cfg.route["mixed"].len(), 2);
+        inherit_route_efforts(
+            &mut mixed,
+            &cfg,
+            "mixed",
+            &HashMap::new(),
+            &profiles,
+            &crate::dashboard_catalog::CatalogStore::default(),
+        );
+        assert!(mixed.get("variants").is_none());
+        let state = crate::server::test_state(cfg);
+        state.model_discovered_limits.write().unwrap().insert(
+            "gpt-6.3-astra".to_owned(),
+            ModelLimitConfig {
+                context: 123000,
+                output: 8192,
+                ..Default::default()
+            },
+        );
+        // CE keeps one primary. Check the effective queue here, and
+        // exercise the mixed-binding calculation on unprojected inputs.
+        assert_eq!(state.config.read().await.route["mixed"].len(), 1);
+        let Json(catalog) = list_models(State(state)).await;
+        let row = |id: &str| {
+            catalog["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap()
+        };
+        for id in ["first", "also-first", "limit-only"] {
+            let r = row(id);
+            assert_eq!(r["reasoning"], true, "{id} {r}");
+            for name in ["low", "medium", "high", "xhigh", "max"] {
+                assert_eq!(r["variants"][name]["reasoning_effort"], name, "{id}");
+            }
+            assert_ne!(
+                r.pointer("/capabilities/reasoning"),
+                Some(&serde_json::json!(false))
+            );
+            let cli = catalog["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["slug"] == id)
+                .unwrap();
+            assert_eq!(cli["default_reasoning_level"], "medium");
+        }
+        assert_eq!(row("limit-only")["context"], 64000);
+        assert_eq!(row("custom")["variants"].as_object().unwrap().len(), 1);
+        assert_eq!(row("mixed")["reasoning"], true);
+        for id in ["disabled", "plain"] {
+            assert!(row(id).get("variants").is_none(), "{id} {}", row(id));
+        }
     }
 
     #[tokio::test]
